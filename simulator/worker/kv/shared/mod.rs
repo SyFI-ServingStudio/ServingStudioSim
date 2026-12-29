@@ -14,8 +14,9 @@
 //!   peak-occupancy projection.
 //! - [`request_ledger`] — the request-keyed side tables (placement, promised,
 //!   held, resolved prefill context) and their per-partition sums.
-//! - [`prefix_cache`] — the evictable retained-session tier and its four
-//!   replacement policies.
+//! - [`eviction_order`] — which retained context leaves first, in HBM and in
+//!   every tier behind it.
+//! - [`prefix_cache`] — the evictable retained-session tier.
 //! - [`prefix_cache_journal`] — turning cache mutations into logged events.
 //! - [`balanced_retention`] — a pipeline's retained prefixes stored once over
 //!   its stages, and the copy-engine pull a hit makes.
@@ -30,6 +31,7 @@
 //!   found where.
 
 pub(crate) mod balanced_retention;
+pub(crate) mod eviction_order;
 pub(crate) mod handoff_bytes;
 pub(crate) mod host_tier;
 pub(crate) use ledger::kv_accounting;

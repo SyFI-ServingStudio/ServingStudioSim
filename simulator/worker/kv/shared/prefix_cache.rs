@@ -32,6 +32,8 @@ use serde::Deserialize;
 
 use common::IdMap;
 use crate::worker::kv::shared::balanced_retention::RetainedScale;
+pub use crate::worker::kv::shared::eviction_order::PrefixCachePolicy;
+use crate::worker::kv::shared::eviction_order::{EvictionKey, Residency};
 use crate::worker::kv::shared::kv_accounting::{KvAccounting, ResumePositions, SharedKvAccounting};
 use crate::worker::kv::shared::state_retention::{
     normalize, Carried, RoundState, StateRetention, StateTag,
@@ -47,21 +49,6 @@ pub enum PrefixCacheMode {
     /// Retain into whatever physical attention slack is currently available.
     #[default]
     Opportunistic,
-}
-
-/// Victim selection when retained session KV must be evicted.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum PrefixCachePolicy {
-    /// Hits refresh recency; the least recently used session is evicted first.
-    #[default]
-    Lru,
-    /// Hits do not refresh order; the oldest inserted session is evicted first.
-    Fifo,
-    /// The least frequently consumed session is evicted, with age as the tie-break.
-    Lfu,
-    /// The largest retained session is evicted, with age as the tie-break.
-    LargestFirst,
 }
 
 /// Validated runtime configuration for the retained-session tier.
@@ -162,9 +149,7 @@ struct PrefixEntry {
     earlier: Vec<RoundState>,
     /// Units the entry occupies.
     charge: u64,
-    insertion_sequence: u64,
-    last_access_sequence: u64,
-    frequency: u64,
+    residency: Residency,
 }
 
 impl PrefixEntry {
@@ -275,7 +260,7 @@ pub(crate) struct PrefixCache {
     /// `entries` ordered by the policy's eviction key, session id last, so the
     /// victim is the first element. A retained entry never changes (a hit
     /// removes it), so only insert and remove touch this.
-    eviction_order: BTreeSet<(u64, u64, u32)>,
+    eviction_order: BTreeSet<EvictionKey>,
     next_sequence: u64,
 }
 
@@ -356,8 +341,8 @@ impl PrefixCache {
         let return_metadata = removed_entry
             .as_ref()
             .map(|entry| PrefixCacheReturnMetadata {
-                insertion_sequence: entry.insertion_sequence,
-                frequency: entry.frequency.saturating_add(1),
+                insertion_sequence: entry.residency.inserted,
+                frequency: entry.residency.uses.saturating_add(1),
             });
         if let Some(entry) =
             removed_entry.filter(|_| self.retention.keeps_earlier() && hit_tokens > 0)
@@ -676,19 +661,18 @@ impl PrefixCache {
             }
         }
         let sequence = self.take_sequence();
-        let insertion_sequence = return_metadata
-            .map(|value| value.insertion_sequence)
-            .unwrap_or(sequence);
-        let frequency = return_metadata.map(|value| value.frequency).unwrap_or(0);
+        let residency = return_metadata.map_or(Residency::starting(sequence), |value| Residency {
+            inserted: value.insertion_sequence,
+            last_used: sequence,
+            uses: value.frequency,
+        });
         let cache_used_before = self.used_tokens;
         let entry = PrefixEntry {
             positions,
             end,
             earlier,
             charge,
-            insertion_sequence,
-            last_access_sequence: sequence,
-            frequency,
+            residency,
         };
         self.eviction_order
             .insert(self.eviction_key(session_id, &entry));
@@ -728,25 +712,12 @@ impl PrefixCache {
     }
 
     fn victim(&self) -> Option<u32> {
-        self.eviction_order
-            .first()
-            .map(|&(_, _, session_id)| session_id)
+        self.eviction_order.first().map(|key| key.session_id)
     }
 
-    /// Where `entry` sorts in [`Self::eviction_order`]: smallest is evicted
-    /// first, with the session id breaking every tie.
-    fn eviction_key(&self, session_id: u32, entry: &PrefixEntry) -> (u64, u64, u32) {
-        match self.policy {
-            PrefixCachePolicy::Lru => (entry.last_access_sequence, 0, session_id),
-            PrefixCachePolicy::Fifo => (entry.insertion_sequence, 0, session_id),
-            PrefixCachePolicy::Lfu => (entry.frequency, entry.insertion_sequence, session_id),
-            // Largest first: a larger charge sorts earlier.
-            PrefixCachePolicy::LargestFirst => (
-                u64::MAX - entry.charge,
-                entry.insertion_sequence,
-                session_id,
-            ),
-        }
+    /// Where `entry` sorts in [`Self::eviction_order`].
+    fn eviction_key(&self, session_id: u32, entry: &PrefixEntry) -> EvictionKey {
+        self.policy.key(session_id, entry.residency, entry.charge)
     }
 
     /// Take `session_id`'s whole entry out, uncharged, for a move to another
