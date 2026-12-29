@@ -74,10 +74,9 @@ pub(crate) struct ResidentPartitionState {
     decode_index: IdMap<RequestId, usize>,
     /// Requests realized as prefill for the current iteration.
     prefill_admits: Vec<RequestId>,
-    /// Projected peak as of the last decode entry or exit; `None` until read.
-    /// Entry and exit only invalidate it, so a step that admits and finishes
-    /// many decodes sorts the batch once instead of once per request. An
-    /// advance settles it first, so the value never sees an advanced state.
+    /// Projected peak of the decodes as they are; `None` until read. Every
+    /// change to them only clears it, so a step that admits, advances and
+    /// finishes many decodes sorts the batch once instead of once per request.
     cached_peak: Cell<Option<u64>>,
 }
 
@@ -252,7 +251,7 @@ impl ResidentPartitionState {
     /// Advance every live decode by `steps` tokens (each capped at its decode
     /// budget).
     pub(crate) fn advance_decodes(&mut self, steps: u32) {
-        self.settle_peak();
+        self.cached_peak.set(None);
         for (_, state) in &mut self.decodes {
             if state.remaining_decode > 0 {
                 let (added, added_checkpoint) = state.advance(&self.accounting, steps);
@@ -267,7 +266,7 @@ impl ResidentPartitionState {
     /// The by-id index preserves the original insertion order while avoiding
     /// the old O(decodes × requests) scan.
     pub(crate) fn advance_subset(&mut self, requests: &[RequestId], steps: u32) {
-        self.settle_peak();
+        self.cached_peak.set(None);
         for &request in requests {
             if let Some(&position) = self.decode_index.get(&request) {
                 let state = &mut self.decodes[position].1;
@@ -334,10 +333,7 @@ impl ResidentPartitionState {
         }
     }
 
-    /// Compute the projected peak of the current state if entry or exit
-    /// invalidated it. Before an advance this pins the value to the
-    /// pre-advance state, as computing it at every entry and exit did.
-    fn settle_peak(&self) -> u64 {
+    pub(crate) fn projected_peak_units(&self) -> u64 {
         if let Some(peak) = self.cached_peak.get() {
             return peak;
         }
@@ -348,10 +344,6 @@ impl ResidentPartitionState {
         );
         self.cached_peak.set(Some(peak));
         peak
-    }
-
-    pub(crate) fn projected_peak_units(&self) -> u64 {
-        self.settle_peak()
     }
 
     /// Context tokens of every resident decode: what a host tier
@@ -646,32 +638,19 @@ mod tests {
         );
     }
 
-    /// Entry and exit defer the peak to the next read, but an advance must
-    /// not leak into it: the value stays the one of the last entry or exit.
+    /// Two decodes of 8 tokens peak at 20, when the first leaves. If only the
+    /// second gains a token first, they peak at 21.
     #[test]
-    fn projected_peak_is_the_state_at_the_last_entry_or_exit() {
+    fn projected_peak_follows_a_decode_that_advances_alone() {
         let mut partition = tokens(1000);
-        partition.begin_decode(request_id(1), 10, 1, 10);
-        partition.begin_decode(request_id(2), 0, 10, 0);
-        partition.begin_decode(request_id(3), 50, 4, 50);
-        partition.release_decode(request_id(3));
-        // Both grow one token before request 1 leaves: 10 + 2. Read on a
-        // copy, so the partition itself reaches the advance unsettled.
-        assert_eq!(partition.clone().projected_peak_units(), 12);
+        partition.begin_decode(request_id(1), 8, 2, 8);
+        partition.begin_decode(request_id(2), 8, 5, 8);
+        assert_eq!(partition.projected_peak_units(), 20);
 
-        // Request 1 grows one token, request 2 three. Computed afresh the
-        // advanced state would project 14 (it already holds 14).
-        partition.advance_decodes(3);
-        assert_eq!(partition.resident_units(), 14);
-        assert_eq!(
-            projected_peak(
-                &partition.accounting,
-                partition.resident_units(),
-                partition.decodes.iter().map(|(_, state)| state),
-            ),
-            14
-        );
-        assert_eq!(partition.projected_peak_units(), 12);
+        partition.advance_subset(&[request_id(2)], 1);
+        assert_eq!(partition.projected_peak_units(), 21);
+        partition.advance_subset(&[request_id(1)], 1);
+        assert_eq!(partition.projected_peak_units(), 20);
     }
 
     #[test]
