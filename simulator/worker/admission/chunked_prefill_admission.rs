@@ -50,7 +50,7 @@ use crate::worker::kv::{KvCacheStore, ResolvedPrefillContext};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
-use super::bounded_future::BoundedFuture;
+use super::bounded_future::{footprint_if_fits, BoundedFuture};
 use super::dsa_placement::{DsaCpConfig, DsaPlacement};
 use super::external_decode::ExternalDecode;
 use super::fresh_reads::{FreshReads, FreshSource, HeadPass, PolicyQueue};
@@ -506,24 +506,14 @@ where
             let Some(chunk_tokens) = chunk else {
                 break;
             };
-            let context_tokens = resolved_prefill.post_prefill_context_tokens();
-            let footprint = match &self.bounded {
-                None => {
-                    let footprint = kv_store.footprint(
-                        candidate.request_id,
-                        context_tokens,
-                        candidate.remaining_output_tokens,
-                    );
-                    kv_store.fits(partition, &footprint).then_some(footprint)
-                }
-                Some(bounded) => bounded.footprint_if_fits(
-                    kv_store,
-                    partition,
-                    candidate,
-                    context_tokens,
-                    decode_step_tokens,
-                ),
-            };
+            let footprint = footprint_if_fits(
+                self.bounded.as_ref(),
+                kv_store,
+                partition,
+                candidate,
+                resolved_prefill.post_prefill_context_tokens(),
+                decode_step_tokens,
+            );
             let Some(footprint) = footprint else {
                 break;
             };

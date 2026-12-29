@@ -25,7 +25,7 @@
 use common::{IdMap, RequestId, SessionInput, Time, WorkerId};
 use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::worker::admission::back_batching::BackBatching;
-use crate::worker::admission::bounded_future::BoundedFuture;
+use crate::worker::admission::bounded_future::{footprint_if_fits, BoundedFuture};
 use crate::worker::admission::external_decode::ExternalDecode;
 use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass, PolicyQueue};
 use crate::worker::admission::placement::SessionPlacement;
@@ -492,24 +492,14 @@ impl FillPrefillBudget for Prompts {
             let Some(tokens) = chunk else {
                 break;
             };
-            let context_tokens = resolved.post_prefill_context_tokens();
-            let footprint = match &self.bounded {
-                Some(bounded) => bounded.footprint_if_fits(
-                    kv_store,
-                    rank,
-                    candidate,
-                    context_tokens,
-                    self.decode_rows,
-                ),
-                None => {
-                    let whole = kv_store.footprint(
-                        candidate.request_id,
-                        context_tokens,
-                        candidate.remaining_output_tokens,
-                    );
-                    kv_store.fits(rank, &whole).then_some(whole)
-                }
-            };
+            let footprint = footprint_if_fits(
+                self.bounded.as_ref(),
+                kv_store,
+                rank,
+                candidate,
+                resolved.post_prefill_context_tokens(),
+                self.decode_rows,
+            );
             let Some(footprint) = footprint else {
                 break;
             };

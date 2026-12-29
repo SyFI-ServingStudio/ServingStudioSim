@@ -17,6 +17,34 @@ use crate::worker::shared::context::WorkerContext;
 
 use super::AdmissionCandidate;
 
+/// What `candidate` reserves on `partition`, or `None` when it does not fit:
+/// by estimate under `bounded`, else its whole footprint.
+/// `decode_step_tokens` as [`KvCacheStore::fits_bounded_future`] takes it.
+pub(in crate::worker) fn footprint_if_fits(
+    bounded: Option<&BoundedFuture>,
+    kv_store: &KvCacheStore,
+    partition: u16,
+    candidate: AdmissionCandidate,
+    post_prefill_context_tokens: u32,
+    decode_step_tokens: u32,
+) -> Option<KvFootprint> {
+    if let Some(bounded) = bounded {
+        return bounded.footprint_if_fits(
+            kv_store,
+            partition,
+            candidate,
+            post_prefill_context_tokens,
+            decode_step_tokens,
+        );
+    }
+    let whole = kv_store.footprint(
+        candidate.request_id,
+        post_prefill_context_tokens,
+        candidate.remaining_output_tokens,
+    );
+    kv_store.fits(partition, &whole).then_some(whole)
+}
+
 pub(in crate::worker) struct BoundedFuture {
     config: BoundedFutureKvAdmissionConfig,
     new_token_ratio: f64,
@@ -40,9 +68,7 @@ impl BoundedFuture {
         }
     }
 
-    /// What `candidate` reserves, or `None` when it does not fit.
-    /// `decode_step_tokens` as [`KvCacheStore::fits_bounded_future`] takes it.
-    pub(in crate::worker) fn footprint_if_fits(
+    fn footprint_if_fits(
         &self,
         kv_store: &KvCacheStore,
         partition: u16,
