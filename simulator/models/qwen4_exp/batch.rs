@@ -69,13 +69,23 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     PREFILL_REQUESTS, PREFILL_ROWS,
 ];
 
+/// vLLM `_BA_PROJ_OVERLAP_MAX_TOKENS` (`layers/mamba/gdn/qwen_gdn_linear_attn.py:278`).
+const BETA_GATE_OVERLAP_MAX_ROWS: u32 = 256;
+
 const FUSED_VERIFY: &str = "fused_verify";
 const UNFUSED_VERIFY: &str = "unfused_verify";
 const HAS_PREFILL_ROWS: &str = "has_prefill_rows";
 const VERIFY_BESIDE_PREFILL: &str = "verify_beside_prefill";
 const ONLY_UNFUSED_VERIFY: &str = "only_unfused_verify";
+const BETA_GATE_OVERLAPS: &str = "beta_gate_overlaps";
 const ONLY_VERIFY: &str = "only_verify";
 const GREEDY_TARGET: &str = "greedy_target";
+
+/// The beta and gate projection runs beside the larger projection of its layer: in a captured graph of at most
+/// [`BETA_GATE_OVERLAP_MAX_ROWS`] rows.
+pub fn beta_gate_overlaps() -> BatchPredicate {
+    BatchPredicate::flag(BETA_GATE_OVERLAPS)
+}
 
 /// Only verify requests, and the fused recurrence + norm kernel supports their shape.
 pub fn fused_verify() -> BatchPredicate {
@@ -273,12 +283,14 @@ impl BatchRules {
             ..Default::default()
         };
         let prefill_rows = batch.prefill_token_count();
+        let padded = batch.padded_token_count;
         batch
             .with_row_count("verify_requests", verify.requests)
             .with_row_count("unfused_verify_requests", if unfused { verify.requests } else { 0 })
             .with_row_count("verify_rows", verify.rows)
             .with_row_count("prefill_requests", prefill_requests)
             .with_row_count("prefill_rows", prefill_rows)
+            .with_flag(BETA_GATE_OVERLAPS, padded <= BETA_GATE_OVERLAP_MAX_ROWS && fits_capture(&self.capture_sizes, padded))
             .with_flag(FUSED_VERIFY, fused)
             .with_flag(UNFUSED_VERIFY, unfused)
             .with_flag(HAS_PREFILL_ROWS, has_prefill)
