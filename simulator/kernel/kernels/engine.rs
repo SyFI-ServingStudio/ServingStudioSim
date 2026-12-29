@@ -238,6 +238,11 @@ pub trait KernelSpec: 'static {
         true
     }
 
+    /// The limit [`Self::backend_runs`] checks for `backend`, in words, for the error that names it.
+    fn backend_limit(_config: &Self::Config, _backend: &'static str) -> Option<String> {
+        None
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -394,6 +399,7 @@ trait ConfiguredSpec {
     fn cache_kind(&self, backend: &'static str) -> CacheKind;
     fn cache_coord_field_names(&self) -> &'static [&'static str];
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool;
+    fn backend_limit(&self, backend: &'static str) -> Option<String>;
     fn enumerate(&self, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload>;
     fn spec_type(&self) -> TypeId;
     fn config_hash(&self) -> u64;
@@ -454,6 +460,9 @@ impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     }
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool {
         S::backend_runs(self.0, backend, spec)
+    }
+    fn backend_limit(&self, backend: &'static str) -> Option<String> {
+        S::backend_limit(self.0, backend)
     }
     fn enumerate(&self, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
         S::enumerate(self.0, grid, backend)
@@ -1037,7 +1046,8 @@ impl KernelCaches {
     fn runnable_ranges(&self, spec: &dyn ConfiguredSpec) -> String {
         let range = |(cache, name): (&BackendCache, &&'static str)| {
             let bounds = cache.runnable_bounds().iter().map(|(lo, hi)| format!("[{lo}, {hi}]")).collect::<Vec<_>>();
-            format!("{name} runs grid points {}", if bounds.is_empty() { "nowhere".to_string() } else { bounds.join(" x ") })
+            let limit = spec.backend_limit(name).map(|limit| format!("at most {limit}; ")).unwrap_or_default();
+            format!("{name}: {limit}grid points it runs {}", if bounds.is_empty() { "none".to_string() } else { bounds.join(" x ") })
         };
         self.backend_caches.iter().zip(spec.backends()).map(range).collect::<Vec<_>>().join("; ")
     }
@@ -2221,7 +2231,7 @@ mod tests {
         let leaf = eval_at(&kernel, &Coords::new([2.0, 1.0]));
         assert!(leaf.coverage.contains(CoverageFlags::NO_COVERAGE), "{:?}", leaf.coverage);
         let ranges = kernel.caches.runnable_ranges(&Configured::<DefaultCoordsSpec>(&kernel.config));
-        assert_eq!(ranges, "test runs grid points [1, 2] x [4, 8]", "the error names the limit");
+        assert_eq!(ranges, "test: grid points it runs [1, 2] x [4, 8]", "the error names the limit");
     }
 
     /// Another listed backend that runs the input answers it, however slow.

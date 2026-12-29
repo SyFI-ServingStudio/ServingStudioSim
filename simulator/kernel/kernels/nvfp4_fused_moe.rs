@@ -187,6 +187,12 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
         }
     }
 
+    fn backend_limit(config: &Self::Config, backend: &'static str) -> Option<String> {
+        let experts = rows_per_expert(backend).map(|most| format!("{most} rows per expert"));
+        let tokens = || mxfp4_tokens_per_call(config, backend).map(|most| format!("{most} tokens per call"));
+        experts.or_else(tokens).or_else(|| routed_rows_per_call(backend).map(|most| format!("{most} rows (tokens x top_k) per call")))
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -354,6 +360,8 @@ mod tests {
             Nvfp4FusedMoeSpec::backend_runs(&config(), "cutedsl_routed_fused_fc1_fc2_sm100", &spec)
         };
         assert!(cute(32_768) && !cute(32_769));
+        let limit = Nvfp4FusedMoeSpec::backend_limit(&config(), "cutedsl_routed_fused_fc1_fc2_sm100");
+        assert_eq!(limit.as_deref(), Some("32768 rows per expert"));
         // On the rows the demand gives the hottest expert, not on the token count.
         let drawn = |backend, num_tokens: u32| {
             let grid = SweepGrid::new(vec![vec![f64::from(num_tokens)]]);
