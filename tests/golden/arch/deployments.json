@@ -4742,7 +4742,7 @@
     "model_config": "model/config/llama3_8b.json",
     "tp_size": 1
    },
-   "presets": ["pd_aime_1p32d.yaml", "pd_aime_1p32d_2ks.yaml", "pd_aime_perf.yaml", "pd_smoke.yaml", "pd_sweep_thread_probe.yaml", "pd_sweep_thread_probe_20ks.yaml", "public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["pd_aime_1p32d.yaml", "pd_aime_1p32d_2ks.yaml", "pd_aime_perf.yaml", "pd_smoke.yaml", "pd_sweep_thread_probe.yaml", "pd_sweep_thread_probe_20ks.yaml", "public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml"]
   },
   "llama3_dense_tp: tp_size=4": {
    "gpu": "NVIDIA H200",
@@ -4751,7 +4751,7 @@
     "tp_size": 4,
     "model_config": "model/config/llama3_8b.json"
    },
-   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml"]
   },
   "llama3_dense_tp: tp_size=8": {
    "gpu": "NVIDIA H200",
@@ -4760,7 +4760,7 @@
     "tp_size": 8,
     "model_config": "model/config/llama3_8b.json"
    },
-   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml"]
   },
   "llama3_dense_tp: only": {
    "gpu": "NVIDIA H200",
@@ -4768,7 +4768,7 @@
     "type": "llama3_dense_tp",
     "model_config": "model/config/llama3_8b.json"
    },
-   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml"]
+   "presets": ["public/Llama-3.1-8B/llama3_dense_tp.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_pd.yaml", "public_sim/Llama-3.1-8B/llama3_dense_tp_whole_prompt.yaml"]
   },
   "llama3_dp_attn_tp_ffn: only": {
    "gpu": "NVIDIA H200",
