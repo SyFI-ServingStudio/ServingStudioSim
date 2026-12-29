@@ -77,6 +77,9 @@ impl DenseMlpBlock {
     }
 }
 
+/// The only score DeepGEMM's mega gate supports. A checkpoint's other score is recorded as this one and marked.
+pub const MEASURED_GATE_SCORING: &str = "sqrtsoftplus";
+
 /// MoE layer: NVFP4 experts (W4A4), MXFP8 shared experts.
 ///
 /// Each EP rank brings its own residual rows and MegaMoE synchronizes inside the group, so the layer is recorded once and priced for the
@@ -88,6 +91,8 @@ pub struct MegaMoeBlock {
     fused_backends: BackendDefaults,
     norm: Tensor,
     gate: Tensor,
+    /// The checkpoint's gate score is not [`MEASURED_GATE_SCORING`].
+    gate_score_differs: bool,
     /// This rank's experts: [slots · 3 · intermediate, hidden].
     experts_weight: Tensor,
     shared_count: u32,
@@ -114,6 +119,7 @@ impl MegaMoeBlock {
             experts_weight: dsl::parameter(&name("experts.weight"), vec![slots_per_rank * experts.intermediate.clone() * 3, hidden.clone()], DType::Nvfp4E2m1),
             shared_gate_up: dsl::parameter(&name("shared.gate_up.weight"), vec![shared_intermediate.clone() * 2, hidden.clone()], DType::Mxfp8E4m3),
             shared_down: dsl::parameter(&name("shared.down.weight"), vec![hidden, shared_intermediate.clone()], DType::Mxfp8E4m3),
+            gate_score_differs: deployment.model.scoring_func != MEASURED_GATE_SCORING,
             shared_count,
             shared_intermediate,
             experts: experts.clone(),
@@ -145,6 +151,9 @@ impl MegaMoeBlock {
         // The gate reads the norm's bf16 output. The norm belongs to the two paths below, which write different formats; both need the
         // gate, so it is recorded outside them.
         let selected = op::mega_gate("gate", residual, self.gate, &self.experts);
+        if self.gate_score_differs {
+            selected.approximated(Approximation::Undefined("the checkpoint scores the logits with its own function (scoring_func in its config); recorded and priced as sqrtsoftplus, the only score the measured gate supports"));
+        }
         let norm = |name: &str, extra_scale_layout: Option<&str>| {
             let outputs = NormCastOutputs { bf16: true, nvfp4: true, extra_scale_layout: extra_scale_layout.map(str::to_string), max_rows: self.max_rows };
             op::residual_rms_norm_cast(name, attention_output, residual, self.norm, &outputs)

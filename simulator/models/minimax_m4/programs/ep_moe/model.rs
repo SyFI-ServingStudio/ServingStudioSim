@@ -16,7 +16,7 @@ use op::{self, CommunicationGroup, ExpertGroup, GemmOutput, ExpertParallelGroup,
 
 use super::attention::Msa2AttentionBlock;
 use super::batch::{has_rows, LOGITS_ROWS, REDISTRIBUTED_PREFIXES, SAMPLED_REQUESTS, SAMPLED_ROWS, SHARD_ROWS};
-use super::ffn::{DenseMlpBlock, MegaMoeBlock};
+use super::ffn::{DenseMlpBlock, MegaMoeBlock, MEASURED_GATE_SCORING};
 use super::host_kv::HostKv;
 
 /// The deployment as known when recording: group sizes, widths on one rank, limits of the profile grid.
@@ -141,12 +141,6 @@ pub struct MinimaxM4 {
     redistributed_cache: Option<Vec<KvCachePart>>,
 }
 
-/// DeepGEMM's mega gate supports only `sqrtsoftplus`, which stands for M4's `sigmoid`: the GEMM, top-k and slot mapping are the same,
-/// only the per-logit score differs.
-fn gate_scoring(scoring: &str) -> String {
-    if scoring == "sigmoid" { "sqrtsoftplus".to_string() } else { scoring.to_string() }
-}
-
 impl MinimaxM4 {
     pub fn new(deployment: Deployment, demand: &ExpertDemand, layer_range: Range<u32>, num_aux_layers: u32, draft: Option<DsparkDraft>, redistributed_cache: Option<Vec<KvCachePart>>) -> Self {
         let model = &deployment.model;
@@ -156,7 +150,7 @@ impl MinimaxM4 {
             num_experts: model.n_routed_experts,
             experts_per_token: model.num_experts_per_tok,
             intermediate: Dim::param("moe_intermediate", model.moe_intermediate_size),
-            scoring: gate_scoring(&model.scoring_func),
+            scoring: MEASURED_GATE_SCORING.to_string(),
             demand: demand.clone(),
             placement: deployment.parallel.expert_placement,
             skew_demand: None,
