@@ -90,6 +90,8 @@ from profiling.kernels import (
     hc_combine,  # noqa: F401
     hc_combine_norm,  # noqa: F401
     hc_gate_mix,  # noqa: F401
+    host_row_cache_admit,  # noqa: F401
+    host_row_cache_copy,  # noqa: F401
     indexed_row_copy,  # noqa: F401
     inv_rope_fp8_quant,  # noqa: F401
     kda_chunk_prefill,  # noqa: F401
