@@ -65,6 +65,7 @@ impl Deployment for UnifiedDeployment {
         );
         let g = &pool.groups[0];
 
+        refuse_pd_decode_options(&g.worker)?;
         let worker_config =
             colocated_worker_config("unified", &g.worker, g.arch.max_model_len().ok(), &cfg.io)?;
 
@@ -111,6 +112,18 @@ impl Deployment for UnifiedDeployment {
 
 /// The model's dotted-leaf prefix for this deployment (e.g. `unified.embedding`).
 const MODEL_NAME: &str = "unified";
+
+/// A colocated pool takes no hand-offs.
+fn refuse_pd_decode_options(worker: &IterWorkerSel) -> anyhow::Result<()> {
+    ensure!(
+        worker
+            .pd_decode()
+            .is_none_or(|options| *options == PdDecodeSpec::default()),
+        "unified: pd_decode_rank_cap, pd_handoff_queue, pd_early_handoff and \
+         pd_decode_select apply to a pd deployment's decode pool"
+    );
+    Ok(())
+}
 
 /// Check that `worker` is a recipe `arch` runs on.
 fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<()> {
@@ -268,27 +281,15 @@ where
     }
 }
 
-/// `chunked_prefill`'s per-rank host tiers and external decode. The tiers
-/// reserve every request's whole footprint, a loading area needs a resumable
-/// recurrent state (checked against the layout at build), and the stages'
-/// balanced load is a pipeline what-if.
 /// The worker config of a co-located selector (`barebone`, `hp_unified`,
 /// `chunked_prefill`, `speculative`) under `owner`'s name: the unified
-/// deployment's pool, or a PD decode pool running the speculative worker.
+/// deployment's pool, or a PD decode pool.
 pub(super) fn colocated_worker_config(
     owner: &str,
     worker: &IterWorkerSel,
     max_model_len: Option<u32>,
     io: &crate::deployment::config::IoSpec,
 ) -> anyhow::Result<WorkerConfig> {
-    ensure!(
-        owner == "pd decode"
-            || worker
-                .pd_decode()
-                .is_none_or(|options| *options == PdDecodeSpec::default()),
-        "{owner}: pd_decode_rank_cap, pd_handoff_queue, pd_early_handoff and \
-         pd_decode_select apply to a pd deployment's decode pool"
-    );
     // L5 worker env: `attn_kv_bytes` sizes the worker's KV partitions, and
     // `log_output_token_times` controls request_slo detail logging. The
     // worker *type* is matched against the arch in the arms below.
@@ -459,6 +460,10 @@ pub(super) fn colocated_worker_config(
     Ok(worker_config)
 }
 
+/// `chunked_prefill`'s per-rank host tiers and external decode. The tiers
+/// reserve every request's whole footprint, a loading area needs a resumable
+/// recurrent state (checked against the layout at build), and the stages'
+/// balanced load is a pipeline what-if.
 fn apply_rank_tiers(
     external_decode: bool,
     prefix_tiers: &PrefixTierSpec,
@@ -948,16 +953,9 @@ pools:
             unreachable!()
         };
         pd_decode.pd_decode_rank_cap = Some(8);
-        let io: crate::deployment::config::IoSpec = serde_yaml::from_str(
-            "{ log_dir: logs, log_level: info, quiet: true, force_cache_build: false, \
-                 log_output_token_times: false }",
-        )
-        .expect("io parses");
-        let error = colocated_worker_config("unified", &worker, None, &io)
-            .unwrap_err()
-            .to_string();
+        let error = refuse_pd_decode_options(&worker).unwrap_err().to_string();
         assert!(error.contains("pd_decode_rank_cap"), "{error}");
-        assert!(colocated_worker_config("pd decode", &worker, None, &io).is_ok());
+        assert!(refuse_pd_decode_options(&speculative_worker(3)).is_ok());
     }
 
     /// Catches a speculative worker that drops `external_decode` (a
