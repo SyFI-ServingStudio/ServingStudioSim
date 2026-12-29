@@ -1694,6 +1694,18 @@ def test_flashinfer_cutedsl_bf16_stops_at_the_same_row_count_in_the_simulator() 
     assert int(value) == flashinfer_bf16.MAX_M
 
 
+def test_mxfp8_activation_bound_matches_the_simulator():
+    # Defect: a shape past the bound kills the worker, and with it the whole batch.
+    from profiling.runners.gemm import flashinfer_mxfp8
+
+    rust = Path(__file__).resolve().parents[1] / "simulator/kernel/kernels/single_gemm.rs"
+    pattern = r"const CUTEDSL_MXFP8_ACTIVATION_ELEMENTS: u64 = ([\d_]+);"
+    (value,) = re.findall(pattern, rust.read_text())
+    assert int(value) == flashinfer_mxfp8.MAX_ACTIVATION_ELEMENTS
+    with pytest.raises(ValueError, match="m \\* k"):
+        flashinfer_mxfp8._validate(524288, 1152, 5120, "mxfp8_e4m3")
+
+
 def test_flashinfer_cutedsl_bf16_is_a_pinned_tactic_bf16_sm10x_row():
     # Defect: a tuned BF16 row with no tactic file to pin it (re-tuned per
     # process), or one that accepts a k vLLM would route to F.linear.

@@ -930,7 +930,7 @@ impl KernelCaches {
         lookup: &OnceLock<Arc<LookupSite>>,
         name: &str,
         spec: &dyn ConfiguredSpec,
-        coords: &Coords,
+        kind_coords: &Coords,
         leaf: &LeafMetrics,
         off_grid: &dyn Fn(&'static str) -> OffGrid<()>,
         basis: Option<Basis>,
@@ -973,8 +973,8 @@ impl KernelCaches {
         };
         let cache = &self.backend_caches[index];
         // The site counts in the first backend's coordinates, like its bounds.
-        let site_coords = self.coords_of(0, spec, coords);
-        let coords = &self.coords_of(index, spec, coords);
+        let site_coords = self.coords_of(0, spec, kind_coords);
+        let coords = &self.coords_of(index, spec, kind_coords);
         let beyond_reach = !cache.reaches(coords);
         site.note(&site_coords, leaf.coverage, beyond_reach, || {
             let backend = spec.backends()[index];
@@ -1022,6 +1022,7 @@ impl KernelCaches {
             };
             FireContext {
                 backend,
+                runs: spec.backends().iter().any(|backend| runs_input(spec, backend, kind_coords)),
                 policy,
                 got_ms: leaf.m.time_ms,
                 edge_ms,
