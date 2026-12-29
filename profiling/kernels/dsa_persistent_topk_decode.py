@@ -93,10 +93,6 @@ DOC = KernelDoc(
         "row length. On B200 the difference measured within 2% at 37,500 and 75,000. "
         "Under a full CUDA graph the bound is the capture-time max_model_len; "
         "vllm_cuda_graph passes that.",
-        "The check before timing accepts a long row that differs from "
-        "the reference only when the kernel's known threshold-bin buffer "
-        "overflow explains the difference; such a row's timing is the "
-        "production kernel's, but its selection is wrong.",
         "GB/s counts the valid FP32 logits, one int32 length and top_k int32 "
         "outputs per row, not padding, scratch space or physical transactions.",
     ),
