@@ -3,7 +3,7 @@
 //! when none can. It waits, places and admits as [`PerRankQueues`] does.
 
 use crate::worker::admission::PendingOrderPolicy;
-use crate::worker::kv::{HandoffKv, SessionMigrationKv};
+use crate::worker::kv::TieredPrefixKv;
 use crate::worker::shared::context::WorkerContext;
 use common::Time;
 
@@ -14,7 +14,7 @@ pub(crate) struct PrefillFirst<P: PendingOrderPolicy>(pub(crate) PerRankQueues<P
 impl<P, K> MicrobatchPlanner<K> for PrefillFirst<P>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv + HandoffKv,
+    K: TieredPrefixKv,
 {
     fn accept(&mut self, kv_store: &K, arrival: Arrival) {
         self.0.accept(kv_store, arrival);

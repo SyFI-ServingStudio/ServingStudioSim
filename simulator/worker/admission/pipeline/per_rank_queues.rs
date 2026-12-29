@@ -40,7 +40,7 @@ use crate::worker::admission::started_order::{
 use crate::worker::admission::{
     AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, PartitionLoad, PendingOrderPolicy,
 };
-use crate::worker::kv::{HandoffKv, SessionMigrationKv};
+use crate::worker::kv::TieredPrefixKv;
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use common::{RequestId, SessionInput, Time};
@@ -103,7 +103,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
 
     /// The rank a new request goes to: its retained prefix's or sticky
     /// session's ([`affine_partition`]), else the balance policy's.
-    fn choose_rank<K: SessionMigrationKv>(
+    fn choose_rank<K: TieredPrefixKv>(
         &mut self,
         kv_store: &K,
         session_input: SessionInput,
@@ -136,7 +136,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
 
     /// Bring every rank up to `now`: requests past the force-schedule bound
     /// become overdue, and hits whose copies landed join the started prompts.
-    pub(super) fn refresh<K: SessionMigrationKv>(
+    pub(super) fn refresh<K: TieredPrefixKv>(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
         kv_store: &K,
@@ -166,7 +166,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
     }
 
     /// Schedule `rank`'s prefill out of the `left` tokens of its budget.
-    pub(super) fn schedule_prefill<K: SessionMigrationKv + HandoffKv>(
+    pub(super) fn schedule_prefill<K: TieredPrefixKv>(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
         kv_store: &mut K,
@@ -205,7 +205,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
 impl<P, K> MicrobatchPlanner<K> for PerRankQueues<P>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv + HandoffKv,
+    K: TieredPrefixKv,
 {
     fn accept(&mut self, kv_store: &K, arrival: Arrival) {
         debug_assert_eq!(kv_store.num_partitions(), self.ranks.len());
@@ -260,7 +260,7 @@ where
 impl<P, K> FillPrefillBudget<K> for PerRankQueues<P>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv + HandoffKv,
+    K: TieredPrefixKv,
 {
     type Step = PipelineLifecycle;
 

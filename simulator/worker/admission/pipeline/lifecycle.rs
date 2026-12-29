@@ -55,7 +55,8 @@ use crate::worker::admission::AdmissionCandidate;
 use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{
-    BalancedRetention, HandoffKv, ResolvedPrefillContext, SessionMigrationKv, StageHandoffBytes,
+    BalancedRetention, ChunkedPrefillKv, HandoffKv, IterWorkerKv, ResolvedPrefillContext,
+    StageHandoffBytes, TieredPrefixKv,
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
@@ -347,7 +348,7 @@ impl PipelineLifecycle {
     /// Put a decode step of each of `partition`'s running requests that can
     /// take one now and that `choose` picks into the microbatch being formed;
     /// returns how many. One whose previous step has not returned sits out.
-    pub(super) fn schedule_ready_decodes<K: SessionMigrationKv>(
+    pub(super) fn schedule_ready_decodes<K: IterWorkerKv>(
         &mut self,
         kv_store: &K,
         partition: PartitionId,
@@ -374,7 +375,7 @@ impl PipelineLifecycle {
     /// reserve its KV and stamp its records. Its chunks are the planner's to
     /// schedule.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn admit<K: SessionMigrationKv>(
+    pub(super) fn admit<K: ChunkedPrefillKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
@@ -438,7 +439,7 @@ impl PipelineLifecycle {
     }
 
     /// The prefill tokens of the hits whose pull has not landed.
-    pub(super) fn copying_tokens<K: SessionMigrationKv>(&self, kv_store: &K) -> u64 {
+    pub(super) fn copying_tokens<K: ChunkedPrefillKv>(&self, kv_store: &K) -> u64 {
         self.copies.as_ref().map_or(0, |copies| {
             remaining_tokens(
                 kv_store,
@@ -476,7 +477,7 @@ impl PipelineLifecycle {
 
     /// Start forming a microbatch at `now`: land the reads, forget the last
     /// one's decodes.
-    pub(super) fn begin_microbatch<K: SessionMigrationKv>(&mut self, kv_store: &mut K, now: Time) {
+    pub(super) fn begin_microbatch<K: TieredPrefixKv>(&mut self, kv_store: &mut K, now: Time) {
         self.reads.land(kv_store, now);
         for decodes in &mut self.scheduled_decodes {
             decodes.clear();
@@ -486,7 +487,7 @@ impl PipelineLifecycle {
     /// The planner is done: write the decodes and the back pass into
     /// `batch_plan`. `prefill_waiting`: the planner holds prompts it could
     /// still schedule. `false` when the microbatch carries nothing.
-    pub(super) fn finish_microbatch<K: SessionMigrationKv>(
+    pub(super) fn finish_microbatch<K: IterWorkerKv>(
         &mut self,
         kv_store: &K,
         batch_plan: &mut IterBatchPlan,
@@ -520,7 +521,7 @@ impl PipelineLifecycle {
         has_front || flushes
     }
 
-    pub(super) fn commit_microbatch<K: SessionMigrationKv + HandoffKv>(
+    pub(super) fn commit_microbatch<K: ChunkedPrefillKv + HandoffKv>(
         &mut self,
         kv_store: &mut K,
         now: Time,
@@ -611,7 +612,7 @@ impl PipelineLifecycle {
         })
     }
 
-    pub(super) fn complete_microbatch<K: SessionMigrationKv + HandoffKv>(
+    pub(super) fn complete_microbatch<K: ChunkedPrefillKv + HandoffKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
@@ -763,7 +764,7 @@ impl PipelineLifecycle {
         }
     }
 
-    pub(super) fn release_handoff<K: SessionMigrationKv + HandoffKv>(
+    pub(super) fn release_handoff<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
         request: RequestId,
@@ -782,7 +783,7 @@ impl PipelineLifecycle {
             .accept_writeback(writeback);
     }
 
-    pub(super) fn advance_writebacks<K: SessionMigrationKv + HandoffKv>(
+    pub(super) fn advance_writebacks<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
         now: Time,

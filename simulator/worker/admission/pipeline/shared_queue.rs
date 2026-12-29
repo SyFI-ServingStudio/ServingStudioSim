@@ -13,7 +13,7 @@ use crate::worker::admission::started_order::{
     Admitted, FillPrefillBudget, FreshGate, StartedOrder, WorkAhead,
 };
 use crate::worker::admission::{AdmissionCandidate, Deadline, EnqueueSequence, PendingOrderPolicy};
-use crate::worker::kv::{HandoffKv, SessionMigrationKv};
+use crate::worker::kv::SessionMigrationKv;
 use crate::worker::shared::context::WorkerContext;
 use common::{RequestId, Time};
 
@@ -131,7 +131,7 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
 impl<P, K> MicrobatchPlanner<K> for SharedQueue<P>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv + HandoffKv,
+    K: SessionMigrationKv,
 {
     fn accept(&mut self, kv_store: &K, arrival: Arrival) {
         debug_assert_eq!(kv_store.num_partitions(), self.started.len());
@@ -220,7 +220,7 @@ where
 impl<P, K> FillPrefillBudget<K> for SharedQueue<P>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv + HandoffKv,
+    K: SessionMigrationKv,
 {
     type Step = PipelineLifecycle;
 

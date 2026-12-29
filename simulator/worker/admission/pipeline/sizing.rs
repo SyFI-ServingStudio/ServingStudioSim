@@ -18,7 +18,7 @@
 
 use crate::worker::admission::chunked_prefill_admission::ChunkEndAlignment;
 use crate::worker::admission::microbatch_budget::{BudgetTally, MicrobatchBudget};
-use crate::worker::kv::{ResolvedPrefillContext, SessionMigrationKv};
+use crate::worker::kv::{IterWorkerKv, ResolvedPrefillContext};
 use crate::worker::shared::advance_scope::PartitionId;
 use common::Time;
 
@@ -70,7 +70,7 @@ impl MicrobatchSizing {
 
     /// Schedule `partition`'s ready decodes, one token each, out of its
     /// budget; returns what is left for prefill.
-    pub(super) fn schedule_decodes<K: SessionMigrationKv>(
+    pub(super) fn schedule_decodes<K: IterWorkerKv>(
         &self,
         lifecycle: &mut PipelineLifecycle,
         kv_store: &K,

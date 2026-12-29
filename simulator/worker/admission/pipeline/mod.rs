@@ -27,7 +27,7 @@ pub(crate) mod prefill_first;
 mod shared_queue;
 mod sizing;
 
-use crate::worker::kv::{HandoffKv, SessionMigrationKv};
+use crate::worker::kv::{ChunkedPrefillKv, HandoffKv, TieredPrefixKv};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{DecodeWriteback, IterBatchPlan};
 use common::{RequestId, SessionInput, Time};
@@ -42,7 +42,7 @@ use super::pd_handoff::{EarlyHandoffNote, LandedWriteback, PrefillHandoff};
 use super::{AdmissionCandidate, MicrobatchAdmission};
 
 /// The prefill tokens `prompts`, all admitted, have left to schedule.
-fn remaining_tokens<'a, K: SessionMigrationKv>(
+fn remaining_tokens<'a, K: ChunkedPrefillKv>(
     kv_store: &K,
     prompts: impl IntoIterator<Item = &'a AdmissionCandidate>,
 ) -> u64 {
@@ -115,7 +115,7 @@ impl<K> PipelineAdmission<K> {
     }
 }
 
-impl<K: SessionMigrationKv + HandoffKv> MicrobatchAdmission<K> for PipelineAdmission<K> {
+impl<K: TieredPrefixKv + HandoffKv> MicrobatchAdmission<K> for PipelineAdmission<K> {
     type Ticket = MicrobatchTicket;
 
     fn accept_request(&mut self, kv_store: &mut K, request: RequestId, context: &WorkerContext) {
