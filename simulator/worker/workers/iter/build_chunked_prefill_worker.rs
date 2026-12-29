@@ -346,6 +346,7 @@ mod tests {
                     capacity_gb: 1e-6,
                     read_gb_per_s: 1e-6,
                     writes: TierWrites::EvictionsExclusive,
+                    policy: crate::worker::PrefixCachePolicy::Lru,
                 }],
                 ..worker_config()
             };

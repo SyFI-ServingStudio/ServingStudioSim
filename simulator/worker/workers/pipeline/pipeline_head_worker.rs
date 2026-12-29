@@ -1662,6 +1662,7 @@ mod tests {
                 capacity_gb: 1e-6,
                 read_gb_per_s: 1e-4,
                 writes: crate::worker::kv::TierWrites::EveryContext,
+                policy: crate::worker::PrefixCachePolicy::Lru,
             }],
             ..WorkerConfig::default()
         }
@@ -2101,6 +2102,7 @@ mod tests {
             capacity_gb: 1e-5,
             read_gb_per_s: 1e-5,
             writes: crate::worker::kv::TierWrites::EveryContext,
+            policy: crate::worker::PrefixCachePolicy::Lru,
         });
         let mut worker = staged_head(Rc::clone(&store), staged_config(tiers));
         worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));

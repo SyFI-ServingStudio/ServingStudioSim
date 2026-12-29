@@ -90,7 +90,7 @@ use serde::Serialize;
 
 use common::Time;
 
-use super::eviction_order::PrefixCachePolicy;
+use super::eviction_order::Residency;
 use super::kv_accounting::ResumePositions;
 use super::loading_area::{LoadingAreas, LoadingQueue, StagedCharge};
 use super::state_retention::{normalize, RoundState, StateRetention, StateTag};
@@ -295,6 +295,14 @@ pub(crate) struct TierChain {
     overflow: Option<Vec<(usize, u32, TierEntry)>>,
 }
 
+/// One tier's entry on its way to the same tier of another rank.
+pub(in crate::worker::kv) struct MovedEntry {
+    pub(in crate::worker::kv) tier: usize,
+    pub(in crate::worker::kv) context: LeavingContext,
+    /// Its stay so far, on the clock the ranks share; `None` for a copy.
+    stay: Option<Residency>,
+}
+
 impl TierChain {
     pub(crate) fn new(
         specs: &[TierSpec],
@@ -330,7 +338,7 @@ impl TierChain {
                     contents: TierContents::new(
                         (spec.capacity_gb * 1e9 / per_token) as u64,
                         state_tokens,
-                        PrefixCachePolicy::Lru,
+                        spec.policy,
                     ),
                     channel: ReadChannel {
                         bytes_per_s: spec.read_gb_per_s * 1e9,
@@ -594,31 +602,26 @@ impl TierChain {
     /// Store the session's context in `tier` as one unit, and hand what leaves
     /// the tier for it (whole entries in eviction order, or the context itself when it is
     /// larger than the tier) to the tier behind it, if that is a victim tier.
+    /// Its stay goes on from the session's previous entry's here, or from
+    /// `moved`, its stay in the same tier of the rank it moved from.
     fn store_in(
         &mut self,
         tier: usize,
         kind: TierEventKind,
-        session_id: u32,
-        positions: ResumePositions,
-        end: StateTag,
-        earlier: Vec<RoundState>,
+        context: LeavingContext,
+        moved: Option<Residency>,
     ) {
+        let session_id = context.session_id;
         let mut before = self.before(tier, session_id);
         let previous = self.tiers[tier].contents.remove(session_id);
         let previous_tokens = previous.as_ref().map_or(0, TierEntry::tokens);
-        let tokens = positions.end();
-        let charge = self.tiers[tier].contents.charge(tokens, earlier.len());
+        let tokens = context.positions.end();
+        let charge = self.tiers[tier]
+            .contents
+            .charge(tokens, context.earlier.len());
         if charge > self.tiers[tier].contents.capacity() {
             self.log(before, TierEventKind::TooLarge);
-            self.pass_down(
-                tier,
-                LeavingContext {
-                    session_id,
-                    positions,
-                    end,
-                    earlier,
-                },
-            );
+            self.pass_down(tier, context);
             return;
         }
         let mut left = Vec::new();
@@ -646,7 +649,7 @@ impl TierChain {
             ));
         }
         let written_states = std::iter::once(tokens)
-            .chain(earlier.iter().map(|state| state.at))
+            .chain(context.earlier.iter().map(|state| state.at))
             .filter(|&at| {
                 !previous
                     .as_ref()
@@ -660,9 +663,14 @@ impl TierChain {
             .map_or(0, |entry| self.tiers[tier].contents.charge_of(entry));
         before.used_tokens = self.tiers[tier].contents.used_tokens() + previous_tokens;
         before.used_units = self.tiers[tier].contents.used() + previous_units;
-        self.tiers[tier]
-            .contents
-            .store(session_id, positions, end, earlier, false);
+        self.tiers[tier].contents.store(
+            session_id,
+            context.positions,
+            context.end,
+            context.earlier,
+            false,
+            previous.map(|entry| entry.residency).or(moved),
+        );
         let counters = &mut self.tiers[tier].counters;
         counters.stored_entries += 1;
         counters.written_tokens += tokens.saturating_sub(previous_tokens);
@@ -762,15 +770,18 @@ impl TierChain {
         if held.is_some_and(|entry| {
             entry.positions == positions && entry.end == end && entry.earlier == earlier
         }) {
-            self.tiers[tier].contents.touch(session_id);
+            self.tiers[tier].contents.note_rewritten(session_id);
         } else {
             self.store_in(
                 tier,
                 TierEventKind::Victim,
-                session_id,
-                positions,
-                end,
-                earlier,
+                LeavingContext {
+                    session_id,
+                    positions,
+                    end,
+                    earlier,
+                },
+                None,
             );
         }
     }
@@ -865,7 +876,13 @@ impl TierChain {
                 tag: end,
             },
         );
-        self.store_in(tier, kind, session_id, round.positions, end, earlier);
+        let context = LeavingContext {
+            session_id,
+            positions: round.positions,
+            end,
+            earlier,
+        };
+        self.store_in(tier, kind, context, None);
     }
 
     /// Land a PD decode's finished round in the fastest tier (a sticky
@@ -933,31 +950,43 @@ impl TierChain {
         self.store_in(
             slowest,
             TierEventKind::WarmStart,
-            session_id,
-            positions,
-            StateTag::default(),
-            Vec::new(),
+            LeavingContext {
+                session_id,
+                positions,
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            },
+            None,
         );
     }
 
     /// Take `session_id`'s entries out of every tier, uncharged, for a move to
-    /// another partition's chain ([`Self::implant_session`] there).
-    pub(crate) fn extract_session(&mut self, session_id: u32) -> Vec<(usize, LeavingContext)> {
+    /// another rank's chain ([`Self::implant_session`] there), where their
+    /// stay goes on.
+    pub(super) fn extract_session(&mut self, session_id: u32) -> Vec<MovedEntry> {
         (0..self.tiers.len())
             .filter_map(|tier| {
                 let entry = self.tiers[tier].contents.remove(session_id)?;
-                Some((tier, Self::leaving(session_id, entry)))
+                Some(MovedEntry {
+                    tier,
+                    stay: Some(entry.residency),
+                    context: Self::leaving(session_id, entry),
+                })
             })
             .collect()
     }
 
     /// Copies of `session_id`'s entries in every tier, left in place, for a
-    /// cross-stream prefix's source read on another partition.
-    pub(crate) fn copy_session(&self, session_id: u32) -> Vec<(usize, LeavingContext)> {
+    /// cross-stream prefix's source read on another partition; a copy's stay is its own.
+    pub(in crate::worker::kv) fn copy_session(&self, session_id: u32) -> Vec<MovedEntry> {
         (0..self.tiers.len())
             .filter_map(|tier| {
                 let entry = self.tiers[tier].contents.entry(session_id)?.clone();
-                Some((tier, Self::leaving(session_id, entry)))
+                Some(MovedEntry {
+                    tier,
+                    stay: None,
+                    context: Self::leaving(session_id, entry),
+                })
             })
             .collect()
     }
@@ -975,20 +1004,18 @@ impl TierChain {
     /// [`Self::copy_session`] gave, each in the same tier here, unless this
     /// chain already holds as much there; what they push out goes where any
     /// store's would.
-    pub(crate) fn implant_session(&mut self, moved: Vec<(usize, LeavingContext)>) {
-        for (tier, context) in moved {
+    pub(super) fn implant_session(&mut self, moved: Vec<MovedEntry>) {
+        for MovedEntry {
+            tier,
+            context,
+            stay,
+        } in moved
+        {
             let held = self.tiers[tier].contents.entry_tokens(context.session_id);
             if held >= context.positions.end() {
                 continue;
             }
-            self.store_in(
-                tier,
-                TierEventKind::Migrated,
-                context.session_id,
-                context.positions,
-                context.end,
-                context.earlier,
-            );
+            self.store_in(tier, TierEventKind::Migrated, context, stay);
         }
     }
 
@@ -1137,7 +1164,7 @@ impl TierChain {
         tier.counters.loads += 1;
         tier.counters.loaded_tokens += hit.tokens.saturating_sub(resident);
         tier.counters.loaded_states += 1 + earlier.len() as u64;
-        tier.contents.touch(session_id);
+        tier.contents.note_read(session_id);
         if shared {
             // A copy for another session: the entry stays as it is.
         } else if tier.spec.writes == TierWrites::EvictionsExclusive {
@@ -1179,10 +1206,13 @@ impl TierChain {
                 self.store_in(
                     faster,
                     TierEventKind::ReadCopy,
-                    session_id,
-                    positions,
-                    end,
-                    kept,
+                    LeavingContext {
+                        session_id,
+                        positions,
+                        end,
+                        earlier: kept,
+                    },
+                    None,
                 );
             }
         }
@@ -1252,6 +1282,7 @@ impl TierChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::kv::shared::eviction_order::PrefixCachePolicy;
     use crate::worker::kv::shared::stage_tier_space::{share, spill};
 
     const DRAM: &str = "dram";
@@ -1263,6 +1294,7 @@ mod tests {
             capacity_gb: gb,
             read_gb_per_s: gb_per_s,
             writes,
+            policy: PrefixCachePolicy::Lru,
         }
     }
 
@@ -1353,6 +1385,58 @@ mod tests {
                     tag: StateTag::default(),
                 })
                 .collect(),
+        }
+    }
+
+    /// Catches a tier ignoring its policy, a rewrite counted as a use, or an
+    /// update in place starting the entry's stay again.
+    #[test]
+    fn each_policy_gives_up_a_different_entry() {
+        use PrefixCachePolicy::{Fifo, LargestFirst, Lfu, Lru};
+        for (policy, victim) in [(Lru, 2), (Fifo, 1), (Lfu, 4), (LargestFirst, 3)] {
+            let dram = TierSpec {
+                policy,
+                ..spec(DRAM, 1e-3, 1.0, TierWrites::Evictions)
+            };
+            let mut chain = chain(&[dram], 0, 1);
+            for (session_id, tokens) in [(1, 290), (2, 200), (3, 400), (4, 100)] {
+                chain.take_hbm_eviction(leaving(session_id, tokens, &[]));
+            }
+            for (session_id, tokens) in [(2, 200), (1, 290), (3, 400)] {
+                let hit = chain.lookup(session_id, tokens).unwrap();
+                chain.read(session_id, hit, 0, Time::ZERO);
+            }
+            // Session 4 is written again as it is; session 1 grows in place.
+            chain.take_hbm_eviction(leaving(4, 100, &[]));
+            chain.take_hbm_eviction(leaving(1, 300, &[]));
+            chain.take_hbm_eviction(leaving(5, 100, &[]));
+            let gone: Vec<u32> = (1..=5)
+                .filter(|&session_id| chain.lookup(session_id, 1_000).is_none())
+                .collect();
+            assert_eq!(gone, [victim], "{policy:?}");
+        }
+    }
+
+    /// Catches a move between ranks making the oldest entry the newest.
+    #[test]
+    fn a_moved_entry_keeps_its_age_and_a_copy_starts_anew() {
+        for (copy, first_out) in [(false, 1), (true, 2)] {
+            let ssd = TierSpec {
+                policy: PrefixCachePolicy::Fifo,
+                ..spec(SSD, 1e-2, 0.1, TierWrites::EveryContext)
+            };
+            let mut ranks = vec![chain(&[ssd], 0, 1), chain(&[ssd], 0, 1)];
+            share(&mut ranks);
+            ranks[0].store_round(1, round(3_000, 0));
+            ranks[1].store_round(2, round(3_000, 0));
+            let moved = if copy {
+                ranks[0].copy_session(1)
+            } else {
+                ranks[0].extract_session(1)
+            };
+            ranks[1].implant_session(moved);
+            let first = ranks[1].tiers[0].contents.first_out().unwrap();
+            assert_eq!(first.session_id, first_out, "copy: {copy}");
         }
     }
 

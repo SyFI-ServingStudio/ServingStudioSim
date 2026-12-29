@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use contract::kv_layout::{KvCacheLayout, KvGrowth};
 
+use super::eviction_order::PrefixCachePolicy;
 #[cfg(doc)]
 use super::state_retention::StateRetention;
 
@@ -29,13 +30,16 @@ impl TierWrites {
     }
 }
 
-/// One tier's size and read bandwidth per GPU, and what it is written.
+/// One tier's size and read bandwidth per GPU, what it is written and which
+/// entry it gives up first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TierSpec {
     pub name: &'static str,
     pub capacity_gb: f64,
     pub read_gb_per_s: f64,
     pub writes: TierWrites,
+    /// Which entry leaves first when the tier needs room.
+    pub policy: PrefixCachePolicy,
 }
 
 /// The host DRAM tier's name: its channel is the host-to-GPU copy, which

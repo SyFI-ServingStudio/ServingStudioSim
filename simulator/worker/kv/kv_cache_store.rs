@@ -674,12 +674,14 @@ impl KvCacheStore {
             } else {
                 crate::worker::kv::shared::tier_spec::TierWrites::EveryContext
             },
+            policy: crate::worker::PrefixCachePolicy::Lru,
         };
         let ssd_tier = TierSpec {
             name: "ssd",
             capacity_gb: 1e-2,
             read_gb_per_s: 1e-4,
             writes: crate::worker::kv::shared::tier_spec::TierWrites::EveryContext,
+            policy: crate::worker::PrefixCachePolicy::Lru,
         };
         let specs = if ssd {
             vec![dram, ssd_tier]
@@ -1106,6 +1108,7 @@ mod tests {
                 capacity_gb,
                 read_gb_per_s,
                 writes,
+                policy: crate::worker::PrefixCachePolicy::Lru,
             })
             .collect();
         KvCacheStore::new(
@@ -1216,6 +1219,7 @@ mod tests {
             capacity_gb: 1.0,
             read_gb_per_s: 1.0,
             writes: TierWrites::EveryContext,
+            policy: crate::worker::PrefixCachePolicy::Lru,
         }];
         let mut kv_store = KvCacheStore::new(
             2,
@@ -1535,6 +1539,7 @@ mod tests {
                 capacity_gb: 1.0,
                 read_gb_per_s: 1.0,
                 writes: TierWrites::EveryContext,
+                policy: crate::worker::PrefixCachePolicy::Lru,
             }],
             TierBytes {
                 per_token: 1000,

@@ -32,6 +32,15 @@ pub(super) struct Residency {
 }
 
 impl Residency {
+    /// An entry stored at `at` in place of one whose stay was `earlier`: its
+    /// age and uses go on.
+    pub(super) fn continuing(at: u64, earlier: Self) -> Self {
+        Self {
+            last_used: at,
+            ..earlier
+        }
+    }
+
     /// An entry stored at `at` and not used yet.
     pub(super) fn starting(at: u64) -> Self {
         Self {

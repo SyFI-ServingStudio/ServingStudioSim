@@ -209,7 +209,7 @@ broadcast); support in vLLM is not verified. Each
 partition's `TierChain` (`kv/shared/tier_chain.rs`) keeps one entry per session
 per tier in tier tokens (one GPU's per-token bytes, `TierBytes`; a pipeline's
 folds the stages' layouts, `TierBytes::of_pipeline`), written through or as the victim
-tier of the one above, LRU-evicted, and cut at admission when a victim entry
+tier of the one above, evicted by its own policy, and cut at admission when a victim entry
 outgrows what the request shares. `KvCacheStore` plans, starts, lands and
 restores reads (`kv/shared/tier_reads.rs`): a read holds its request's whole
 footprint on HBM until its landed context is put back just before admission.

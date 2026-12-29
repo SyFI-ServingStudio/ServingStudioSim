@@ -382,6 +382,7 @@ mod tests {
                 capacity_gb: 1e-3,
                 read_gb_per_s: 1e-3,
                 writes: TierWrites::EveryContext,
+                policy: crate::worker::PrefixCachePolicy::Lru,
             }],
             prefix_tier_loading_area: area,
             ..WorkerConfig::default()

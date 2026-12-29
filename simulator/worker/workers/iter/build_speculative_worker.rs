@@ -1044,6 +1044,7 @@ mod tests {
             capacity_gb: 1e-6,
             read_gb_per_s: 1e-4,
             writes: crate::worker::kv::TierWrites::EveryContext,
+            policy: crate::worker::PrefixCachePolicy::Lru,
         };
         assert_eq!(round_one_hit_after_eviction(vec![dram]), Some(50));
         assert_eq!(round_one_hit_after_eviction(Vec::new()), Some(0));

@@ -62,6 +62,7 @@ fn ranks_with_tiers(
         capacity_gb: tokens as f64 * 1000.0 / 1e9,
         read_gb_per_s: 1.0,
         writes,
+        policy: crate::worker::PrefixCachePolicy::Lru,
     };
     let accounting = match block {
         None => KvAccounting::tokens_for_test(capacity),
@@ -431,14 +432,14 @@ fn session_7(kv_store: &KvCacheStore) -> Vec<[u64; 3]> {
     (0..3)
         .map(|rank| {
             let mut held = [kv_store.retained.hbm(rank).entry_tokens(7), 0, 0];
-            for (tier, context) in kv_store
+            for entry in kv_store
                 .retained
                 .tiers()
                 .unwrap()
                 .chain(rank as PartitionId)
                 .copy_session(7)
             {
-                held[tier + 1] = context.positions.end();
+                held[entry.tier + 1] = entry.context.positions.end();
             }
             held
         })

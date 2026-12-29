@@ -625,6 +625,14 @@ pub struct PrefixTierSpec {
     #[serde(default)]
     #[param(string, default = "every-context", choices = DRAM_TIER_WRITES_CHOICES)]
     dram_tier_writes: DramTierWrites,
+    /// Which context DRAM gives up first when it needs room, as
+    /// `prefix_cache_policy` orders HBM's: `lru` and `fifo` by when it was
+    /// last read or written and first stored there, `lfu` by reads (an
+    /// exclusive tier's read takes the context out, so there `lfu` is
+    /// `fifo`), `largest-first` by the room it takes.
+    #[serde(default)]
+    #[param(string, default = "lru", choices = PREFIX_CACHE_POLICY_CHOICES)]
+    dram_tier_policy: PrefixCachePolicy,
     /// Local SSD behind DRAM per GPU (GB; `0`: none).
     #[serde(default)]
     #[param(default = 0.0)]
@@ -639,6 +647,10 @@ pub struct PrefixTierSpec {
     #[serde(default)]
     #[param(string, default = "every-context", choices = SSD_TIER_WRITES_CHOICES)]
     ssd_tier_writes: SsdTierWrites,
+    /// `dram_tier_policy` for the SSD.
+    #[serde(default)]
+    #[param(string, default = "lru", choices = PREFIX_CACHE_POLICY_CHOICES)]
+    ssd_tier_policy: PrefixCachePolicy,
     /// Tiers store and read the stages' mean KV bytes, as if the stages held
     /// equal shares, instead of the most loaded stage's. HBM is unchanged. A
     /// what-if: vLLM's layer split leaves the stages unequal. Pipeline only.
@@ -718,9 +730,11 @@ impl Default for PrefixTierSpec {
             dram_tier_gb: 0.0,
             dram_tier_gb_per_s: default_dram_tier_gb_per_s(),
             dram_tier_writes: DramTierWrites::default(),
+            dram_tier_policy: PrefixCachePolicy::default(),
             ssd_tier_gb: 0.0,
             ssd_tier_gb_per_s: default_ssd_tier_gb_per_s(),
             ssd_tier_writes: SsdTierWrites::default(),
+            ssd_tier_policy: PrefixCachePolicy::default(),
             prefix_tier_balanced_load: false,
             prefix_tier_unique_bytes: false,
             prefix_tier_max_read_wait_ms: 0.0,
@@ -745,7 +759,11 @@ impl PrefixTierSpec {
             self.ssd_tier_writes == SsdTierWrites::EveryContext || (dram_gb > 0.0 && ssd_gb > 0.0),
             "{owner}: ssd_tier_writes: dram-evictions needs dram_tier_gb > 0 and ssd_tier_gb > 0"
         );
-        let tier = |name: &'static str, gb: f64, gb_per_s: f64, writes| -> Result<_> {
+        let tier = |name: &'static str, gb: f64, gb_per_s: f64, writes, policy| -> Result<_> {
+            ensure!(
+                policy == PrefixCachePolicy::Lru || gb > 0.0,
+                "{owner}: {name}_tier_policy needs {name}_tier_gb > 0"
+            );
             ensure!(
                 gb >= 0.0 && (gb == 0.0 || gb_per_s > 0.0),
                 "{owner}: {name}_tier_gb must be >= 0 and its bandwidth positive"
@@ -755,6 +773,7 @@ impl PrefixTierSpec {
                 capacity_gb: gb,
                 read_gb_per_s: gb_per_s,
                 writes,
+                policy,
             }))
         };
         let dram_writes = match self.dram_tier_writes {
@@ -767,8 +786,20 @@ impl PrefixTierSpec {
             SsdTierWrites::DramEvictions => TierWrites::Evictions,
         };
         config.prefix_tiers = [
-            tier(DRAM_TIER, dram_gb, self.dram_tier_gb_per_s, dram_writes)?,
-            tier("ssd", ssd_gb, self.ssd_tier_gb_per_s, ssd_writes)?,
+            tier(
+                DRAM_TIER,
+                dram_gb,
+                self.dram_tier_gb_per_s,
+                dram_writes,
+                self.dram_tier_policy,
+            )?,
+            tier(
+                "ssd",
+                ssd_gb,
+                self.ssd_tier_gb_per_s,
+                ssd_writes,
+                self.ssd_tier_policy,
+            )?,
         ]
         .into_iter()
         .flatten()
@@ -2550,6 +2581,13 @@ mod tests {
         assert!(prefix_tiers("dram_tier_writes: hbm-evictions\n").is_err());
         assert!(prefix_tiers("ssd_tier_gb: 128.0\nssd_tier_writes: dram-evictions\n").is_err());
         assert!(prefix_tiers("dram_tier_gb: -1.0\n").is_err());
+        // Each tier takes its own policy, and only a tier that exists.
+        let config = prefix_tiers(&format!("{both}ssd_tier_policy: largest-first\n")).unwrap();
+        assert_eq!(
+            [config.prefix_tiers[0].policy, config.prefix_tiers[1].policy],
+            [PrefixCachePolicy::Lru, PrefixCachePolicy::LargestFirst]
+        );
+        assert!(prefix_tiers("ssd_tier_gb: 128.0\ndram_tier_policy: lfu\n").is_err());
         assert!(prefix_tiers("dram_tier_gb: 50.0\ndram_tier_gb_per_s: 0.0\n").is_err());
     }
 

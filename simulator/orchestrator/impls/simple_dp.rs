@@ -402,6 +402,7 @@ mod tests {
             capacity_gb: 1.0,
             read_gb_per_s: 1.0,
             writes: crate::worker::kv::TierWrites::EveryContext,
+            policy: crate::worker::PrefixCachePolicy::Lru,
         });
         assert!(config.sticky_sessions());
     }

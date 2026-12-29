@@ -360,6 +360,7 @@ mod tests {
                 capacity_gb: 1.0,
                 read_gb_per_s: 100.0,
                 writes: crate::worker::kv::TierWrites::EvictionsExclusive,
+                policy: crate::worker::PrefixCachePolicy::Lru,
             }]
         } else {
             Vec::new()

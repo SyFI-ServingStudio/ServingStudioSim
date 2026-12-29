@@ -1286,6 +1286,7 @@ mod tests {
                     capacity_gb: 1.0,
                     read_gb_per_s: 1.0,
                     writes: TierWrites::Evictions,
+                    policy: crate::worker::PrefixCachePolicy::Lru,
                 }],
                 TierBytes {
                     per_token: 1,

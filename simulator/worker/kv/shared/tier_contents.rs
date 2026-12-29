@@ -193,8 +193,9 @@ impl TierContents {
             .is_some_and(|entry| kept.is_some_and(|kept| self.key(session_id, entry) >= kept))
     }
 
-    /// Store a context as the session's new entry, its stay starting now. The
-    /// caller has removed the old one and made room.
+    /// Store a context as the session's new entry; its stay goes on from
+    /// `stay`, or starts now. The caller has removed the old one and made
+    /// room.
     pub(super) fn store(
         &mut self,
         session_id: u32,
@@ -202,8 +203,12 @@ impl TierContents {
         end: StateTag,
         earlier: Vec<RoundState>,
         anchors_only: bool,
+        stay: Option<Residency>,
     ) {
-        let residency = Residency::starting(self.next_time());
+        let now = self.next_time();
+        let residency = stay.map_or(Residency::starting(now), |stay| {
+            Residency::continuing(now, stay)
+        });
         self.put(
             session_id,
             TierEntry {
@@ -236,17 +241,28 @@ impl TierContents {
         Some(entry)
     }
 
-    /// The session's entry was used.
-    pub(super) fn touch(&mut self, session_id: u32) {
+    /// The session's entry was read.
+    pub(super) fn note_read(&mut self, session_id: u32) {
+        self.refresh(session_id, 1);
+    }
+
+    /// The session's entry was written what it already holds: current again,
+    /// but nothing was gained from it.
+    pub(super) fn note_rewritten(&mut self, session_id: u32) {
+        self.refresh(session_id, 0);
+    }
+
+    fn refresh(&mut self, session_id: u32, uses: u64) {
         if let Some(mut entry) = self.remove(session_id) {
             entry.residency.last_used = self.next_time();
+            entry.residency.uses += uses;
             self.put(session_id, entry);
         }
     }
 
     /// Keep the session's entry as `states` (ascending, the last its end; at
     /// least one): its context cut there, with only these states (all anchors
-    /// when `anchors_only`), its stay starting again.
+    /// when `anchors_only`), its stay going on.
     pub(super) fn keep_only(
         &mut self,
         session_id: u32,
@@ -256,7 +272,14 @@ impl TierContents {
         let entry = self.remove(session_id).expect("an entry to cut");
         let end = states.pop().expect("a state to keep");
         let positions = entry.positions_cut_at(end.at);
-        self.store(session_id, positions, end.tag, states, anchors_only);
+        self.store(
+            session_id,
+            positions,
+            end.tag,
+            states,
+            anchors_only,
+            Some(entry.residency),
+        );
     }
 
     fn next_time(&self) -> u64 {
