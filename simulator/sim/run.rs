@@ -24,10 +24,10 @@ const HEARTBEAT_INTERVAL_MS: f64 = 1000.0;
 const REQUEST_STATE_SNAPSHOT_INTERVAL_MS: f64 = 10_000.0;
 
 /// Sim-time between stuck-watchdog samples. The watchdog compares a liveness
-/// snapshot (completions, the admitted-id watermark, and the admitted requests'
-/// summed token progress) with the previous sample; it runs only after the trace
-/// is exhausted and once per sample, so the cadence bounds how fast a true stall
-/// is detected, not hot-loop cost. One interval with no progress is a deadlock.
+/// snapshot (arrivals, completions, the admitted-id watermark, and the admitted
+/// requests' summed token progress) with the previous sample, so the cadence
+/// bounds how fast a true stall is detected, not hot-loop cost. One interval with
+/// no progress is a deadlock.
 const WATCHDOG_SAMPLE_MS: f64 = 100_000.0;
 
 /// Iteration-count gate shared by every periodic step in the tick loop
@@ -71,9 +71,8 @@ pub enum TerminationCause {
     DrainComplete,
     /// `--duration-ms` reached with work still outstanding (default, no run_to_end).
     DurationReached,
-    /// Trace exhausted but in-flight work made no progress (no completion,
-    /// admission, or processed token) for a whole
-    /// `WATCHDOG_SAMPLE_MS`.
+    /// No request arrived, was admitted, completed or processed a token for a
+    /// whole `WATCHDOG_SAMPLE_MS`, and none will arrive by itself.
     Stuck,
 }
 
@@ -236,16 +235,16 @@ pub fn run_sim(
             break TerminationCause::DurationReached;
         }
 
-        // 3b. Stuck watchdog. Progress means a request completed, a new request
-        //     was admitted, or an admitted request processed a prefill or output
-        //     token since the last sample. A full sample window with none of
-        //     these (trace already drained, work still in flight) is a deadlock;
-        //     a long decode tail with nothing completing is not. Only checked
-        //     post-exhaustion, where Stuck can occur, and once per sample, so the
-        //     store scan stays off the hot loop.
-        if exhausted && in_flight > 0 && watchdog.fire() {
-            let progress = Some(liveness(frontend.num_completed(), &store.borrow()));
-            if progress == prev_progress {
+        // 3b. Stuck watchdog. Progress means a request arrived, was admitted or
+        //     completed, or an admitted one processed a prefill or output token
+        //     since the last sample. A full sample window with none of these is a
+        //     deadlock, unless a request will still arrive by itself; a long
+        //     decode tail with nothing completing is not. A run held at its
+        //     concurrency cap can stall long before its trace is exhausted. The
+        //     store scan runs once per sample.
+        if watchdog.fire() {
+            let progress = Some(Liveness::of(frontend, &store.borrow()));
+            if progress == prev_progress && !frontend.time_releases_more() {
                 break TerminationCause::Stuck;
             }
             prev_progress = progress;
@@ -346,22 +345,26 @@ pub fn run_sim(
 /// request's prefill progress back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Liveness {
+    submitted: u64,
     completed: u64,
     admitted: u64,
     tokens: u64,
 }
 
-fn liveness(completed: u64, store: &RequestStore) -> Liveness {
-    Liveness {
-        completed,
-        admitted: store.num_admitted(),
-        tokens: store
-            .iter_admitted()
-            .map(|(_, record)| {
-                u64::from(record.progress.prefill_tokens_processed)
-                    + u64::from(record.progress.output_tokens_emitted)
-            })
-            .sum(),
+impl Liveness {
+    fn of(frontend: &super::frontend::TraceFrontend, store: &RequestStore) -> Self {
+        Self {
+            submitted: frontend.submitted(),
+            completed: frontend.num_completed(),
+            admitted: store.num_admitted(),
+            tokens: store
+                .iter_admitted()
+                .map(|(_, record)| {
+                    u64::from(record.progress.prefill_tokens_processed)
+                        + u64::from(record.progress.output_tokens_emitted)
+                })
+                .sum(),
+        }
     }
 }
 
@@ -617,9 +620,10 @@ mod tests {
         assert!(summary.sim_ms > WATCHDOG_SAMPLE_MS);
     }
 
-    /// Holds each arrival for 5 ms before it completes it, as a worker that
-    /// waits to fill a batch, or for a tier read, starts nothing at first.
+    /// Completes each arrival, but nothing before `opens`: 5 ms as a worker that
+    /// waits to fill a batch or for a tier read, never as a deadlock.
     struct LateFlow {
+        opens: Time,
         store: SharedRequests,
         waiting: Vec<RequestId>,
         cluster: crate::worker::SharedGpuCluster,
@@ -632,7 +636,8 @@ mod tests {
         }
 
         fn tick(&mut self, now: Time) -> Vec<OrchAction> {
-            if now < Time::from_ms(5.0) {
+            assert!(now < Time::from_ms(1e6), "the stall is never detected");
+            if now < self.opens {
                 return Vec::new();
             }
             self.waiting
@@ -646,14 +651,14 @@ mod tests {
         }
     }
 
-    /// Catches a watchdog whose first sample already counts as a stall: the
-    /// trace can be exhausted before any request has started.
-    #[test]
-    fn a_trace_exhausted_before_any_request_starts_is_not_stuck() {
+    /// How a run of `requests` rows, all due at 0 and `cap` at a time, ends on a
+    /// [`LateFlow`].
+    fn ends_as(requests: u32, cap: CapacityLimit, opens: Time) -> TerminationCause {
         let dir = tempfile::tempdir().unwrap();
-        let trace = write_trace(dir.path(), 1);
+        let trace = write_trace(dir.path(), requests);
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
         let mut flow = LateFlow {
+            opens,
             store: Rc::clone(&store),
             waiting: Vec::new(),
             cluster: Rc::new(RefCell::new(crate::worker::GpuCluster::new(
@@ -664,13 +669,37 @@ mod tests {
             &[trace],
             &InputFileSchema::text_generation_independent(),
             ArrivalSchedule::trace_timed(1.0).unwrap(),
-            CapacityLimit::unlimited(),
+            cap,
         )
         .unwrap();
         let mut logger = LoggerSession::open(dir.path(), false, false).unwrap();
-        let cfg = TickCfg::new(1000.0, true, 1000);
-        let summary = run_sim(&mut flow, &store, &mut frontend, &mut logger, &cfg).unwrap();
-        assert_eq!(summary.cause, TerminationCause::DrainComplete);
+        let cfg = TickCfg::new(1000.0, true, 10_000);
+        run_sim(&mut flow, &store, &mut frontend, &mut logger, &cfg)
+            .unwrap()
+            .cause
+    }
+
+    /// Catches a watchdog whose first sample already counts as a stall: the
+    /// trace can be exhausted before any request has started.
+    #[test]
+    fn a_trace_exhausted_before_any_request_starts_is_not_stuck() {
+        assert_eq!(
+            ends_as(1, CapacityLimit::unlimited(), Time::from_ms(5.0)),
+            TerminationCause::DrainComplete
+        );
+    }
+
+    /// Catches a watchdog that waits for the trace to be exhausted: a run held
+    /// at its concurrency cap never gets there once it stalls.
+    #[test]
+    fn a_stall_at_the_concurrency_cap_is_stuck() {
+        let never = Time::from_ms(1e9);
+        let cap = CapacityLimit::parse(Some(1)).unwrap();
+        assert_eq!(ends_as(2, cap, never), TerminationCause::Stuck);
+        assert_eq!(
+            ends_as(2, CapacityLimit::unlimited(), never),
+            TerminationCause::Stuck
+        );
     }
 
     #[test]

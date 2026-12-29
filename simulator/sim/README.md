@@ -139,10 +139,11 @@ Each tick, in order:
    snapshots. Plus a heartbeat log line.
 4. **Termination check**: `DrainComplete` (trace exhausted + zero
    in-flight), `DurationReached` (`clock ≥ duration`, unless `run_to_end`), or
-   `Stuck` (a watchdog: trace drained but no completion, admission, or
-   processed prefill/output token for a whole 100 s sample). The first two are
+   `Stuck` (a watchdog: no arrival, admission, completion or processed
+   prefill/output token for a whole 100 s sample, and no request that time alone
+   releases; a run held at its concurrency cap can stall too). The first two are
    O(1); the watchdog sums the admitted requests' token progress once per
-   sample after the trace is exhausted, so a long decode tail with
+   sample, so a long decode tail with
    nothing completing is progress, not a stall.
 5. **Advance** `clock += tick_dt`.
 

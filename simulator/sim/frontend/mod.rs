@@ -265,6 +265,12 @@ impl<Definition: RequestDefinition> TraceFrontend<Definition> {
         }
     }
 
+    /// Whether a request will still arrive although none completes. Asked after
+    /// [`Self::drain_due`].
+    pub fn time_releases_more(&mut self) -> bool {
+        self.replay_scheduler.time_releases_more(&self.releases)
+    }
+
     pub fn record_completion(&mut self, request: RequestId, now: Time) {
         self.completed += 1;
         let in_flight = self.in_flight();
@@ -1648,6 +1654,43 @@ mod tests {
             drain_pairs(&mut frontend, 250.0),
             vec![(RequestId(2), 200.0)]
         );
+    }
+
+    /// Catches a watchdog told that a waiting run is stalled, or the reverse: a
+    /// row before its arrival and a round in its tool wait come by themselves; a
+    /// row the cap holds, and a round whose predecessor runs, do not.
+    #[test]
+    fn only_arrivals_and_tool_waits_release_by_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_csv(
+            dir.path(),
+            "self-release.csv",
+            &format!(
+                "{SESSION_HEADER}\
+                 0,8,2,0.0,1,0,50.0\n\
+                 1,8,2,0.0,1,0,0.0\n\
+                 2,8,2,100.0,2,0,0.0\n"
+            ),
+        );
+        let mut frontend = TraceFrontend::load(
+            &[path],
+            &declare("text_generation", &["session"]),
+            open_loop(1.0),
+            capped(1),
+        )
+        .unwrap();
+        drain_pairs(&mut frontend, 0.0);
+        assert!(frontend.time_releases_more(), "session 2 has yet to arrive");
+        drain_pairs(&mut frontend, 100.0);
+        assert!(!frontend.time_releases_more(), "the cap holds session 2");
+        frontend.record_completion(RequestId(0), Time::from_ms(110.0));
+        drain_pairs(&mut frontend, 110.0);
+        assert!(
+            frontend.time_releases_more(),
+            "session 1 is in its tool wait"
+        );
+        drain_pairs(&mut frontend, 200.0);
+        assert!(!frontend.time_releases_more());
     }
 
     #[test]

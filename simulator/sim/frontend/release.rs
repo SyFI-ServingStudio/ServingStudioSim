@@ -585,6 +585,19 @@ impl ReplayScheduler {
         self.admit(releases, index, release_time)
     }
 
+    /// Whether time alone releases another row: a head still before its arrival,
+    /// or a round in its tool wait. `false`: every row left waits for a
+    /// completion, or none is left. Asked after [`Self::next_ready`] said no.
+    pub(super) fn time_releases_more(&mut self, releases: &Releases) -> bool {
+        let (cursor, tool_waits) = match &mut self.dependency {
+            SessionDependencyState::Independent { cursor } => (*cursor, false),
+            SessionDependencyState::Chained { cursor, ready, .. } => {
+                (*cursor, ready.peek().is_some())
+            }
+        };
+        tool_waits || (cursor < releases.len() && !self.capacity_backlogged)
+    }
+
     /// Book a release into the ledger and hand it back to the drain loop.
     fn admit(
         &mut self,
