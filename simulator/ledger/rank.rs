@@ -175,27 +175,90 @@ impl<'a> RankView<'a> {
     fn compute_peak(&self) -> u64 {
         let mut running: Vec<Running> = self.running().collect();
         running.sort_by_key(|request| request.output_left);
-        let mut staying: u64 = running.iter().map(|request| request.units).sum();
-        let mut peak = staying;
-        let mut index = 0;
-        while index < running.len() {
-            let steps = running[index].output_left;
-            let growth: u64 = match self.accounting.linear_units_per_token() {
-                Some(units) => (running.len() - index) as u64 * u64::from(steps) * units,
-                None => running[index..]
-                    .iter()
-                    .map(|request| {
-                        self.accounting
-                            .growth_over(u64::from(request.context), u64::from(steps))
+        peak_of(&running, self.accounting)
+    }
+}
+
+/// [`RankView::peak_units`] of `running`, sorted by output left.
+///
+/// Summing over everyone at every exit is quadratic. But nobody shrinks, so
+/// between two exits no moment holds more than all that are there at the first
+/// would hold at the last: a stretch that cannot beat the best so far is
+/// skipped whole.
+fn peak_of(running: &[Running], accounting: &KvAccounting) -> u64 {
+    // What `running[first..]` hold when `running[last]` emits its last token.
+    let held = |first: usize, last: usize| -> u64 {
+        let steps = u64::from(running[last].output_left);
+        running[first..]
+            .iter()
+            .map(|r| r.units + accounting.growth_over(u64::from(r.context), steps))
+            .sum()
+    };
+    let mut peak = running.iter().map(|request| request.units).sum();
+    let mut stretches = vec![(0, running.len())];
+    while let Some((first, end)) = stretches.pop() {
+        if first == end || held(first, end - 1) <= peak {
+            continue;
+        }
+        let middle = first + (end - first) / 2;
+        peak = peak.max(held(middle, middle));
+        stretches.push((first, middle));
+        stretches.push((middle + 1, end));
+    }
+    peak
+}
+
+#[cfg(test)]
+mod tests {
+    use contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision};
+
+    use super::*;
+    use crate::kv_accounting::KvAccountingOptions;
+
+    #[test]
+    fn the_peak_is_the_largest_sum_at_any_exit() {
+        let bytes = KvPrecision::FP8_E4M3;
+        let plain = KvCacheLayout::new().with_part(KvCachePart::per_token("kv", 3, bytes.clone()));
+        let blocks = plain
+            .clone()
+            .with_part(KvCachePart::sliding_window("window", 7, 40, bytes))
+            .with_engine(EngineOverhead {
+                block_tokens: Some(64),
+                fixed_device_bytes: 0,
+            });
+        let mut seed = 1_u64;
+        let mut below = |limit: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % limit
+        };
+        for layout in [plain, blocks] {
+            let options = KvAccountingOptions::default();
+            let accounting = KvAccounting::resolve(&layout, options, 1 << 30).unwrap();
+            for count in 0..200 {
+                let mut running: Vec<Running> = (0..count % 40)
+                    .map(|_| {
+                        let context = 1 + below(500) as u32;
+                        Running {
+                            context,
+                            emitted: 0,
+                            output_left: 1 + below(300) as u32,
+                            units: accounting.held_while_running(u64::from(context), 1),
+                        }
                     })
-                    .sum(),
-            };
-            peak = peak.max(staying + growth);
-            while index < running.len() && running[index].output_left == steps {
-                staying -= running[index].units;
-                index += 1;
+                    .collect();
+                running.sort_by_key(|request| request.output_left);
+                let now: u64 = running.iter().map(|r| r.units).sum();
+                let every_step = (1..=300).map(|steps| {
+                    let there = running.iter().filter(|r| r.output_left >= steps);
+                    there
+                        .map(|r| accounting.held_while_running(u64::from(r.context + steps), 1))
+                        .sum()
+                });
+                assert_eq!(
+                    peak_of(&running, &accounting),
+                    every_step.fold(now, u64::max)
+                );
             }
         }
-        peak
     }
 }
