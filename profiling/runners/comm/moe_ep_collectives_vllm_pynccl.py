@@ -6,6 +6,7 @@ from typing import Any
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import VllmLauncher
 from profiling.runners.comm._multinode import MultiNodeVllmLauncher, spans_nodes
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -216,11 +217,8 @@ def _all_gather_per_rank_batch(
     world_size: int,
     communicator: Any,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     import torch
-    import torch.distributed as dist
 
     results = []
     for spec in specs:
@@ -266,14 +264,13 @@ def _all_gather_per_rank_batch(
         ):
             raise KernelLaunchFailed("grouped PyNCCL all-gather failed the Torch reference")
 
-        rank_time_ms = _time_launch(torch, dist, launch, warmup, rep)
-        rank_times = _gather_rank_times(dist, rank, world_size, rank_time_ms)
+        time_ms = collective_time_ms(torch, launch)
         if rank == 0:
             token_bytes = sum(width * size for width, _, size in columns)
             local_payloads = [count * token_bytes for count in token_counts]
             results.append(
                 _metric_payload(
-                    rank_times,
+                    time_ms,
                     sum(local_payloads) / world_size,
                     sum(local_payloads) - min(local_payloads),
                 )
@@ -287,11 +284,8 @@ def _quantized_all_gather_per_rank_batch(
     world_size: int,
     communicator: Any,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     import torch
-    import torch.distributed as dist
 
     results = []
     for spec in specs:
@@ -360,14 +354,13 @@ def _quantized_all_gather_per_rank_batch(
                 "grouped PyNCCL quantized all-gather failed the Torch reference"
             )
 
-        rank_time_ms = _time_launch(torch, dist, launch, warmup, rep)
-        rank_times = _gather_rank_times(dist, rank, world_size, rank_time_ms)
+        time_ms = collective_time_ms(torch, launch)
         if rank == 0:
             token_bytes = quantized_all_gather_token_bytes(hidden_size, top_k, dtype)
             local_payloads = [count * token_bytes for count in token_counts]
             results.append(
                 _metric_payload(
-                    rank_times,
+                    time_ms,
                     sum(local_payloads) / world_size,
                     sum(local_payloads) - min(local_payloads),
                 )
@@ -381,11 +374,8 @@ def _row_all_gather_per_rank_batch(
     world_size: int,
     communicator: Any,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     import torch
-    import torch.distributed as dist
 
     results = []
     for spec in specs:
@@ -410,13 +400,12 @@ def _row_all_gather_per_rank_batch(
         if not torch.equal(output, expected):
             raise KernelLaunchFailed("PyNCCL row all-gather failed the Torch reference")
 
-        rank_time_ms = _time_launch(torch, dist, launch, warmup, rep)
-        rank_times = _gather_rank_times(dist, rank, world_size, rank_time_ms)
+        time_ms = collective_time_ms(torch, launch)
         if rank == 0:
             local_payloads = [count * hidden_size * 2 for count in token_counts]
             results.append(
                 _metric_payload(
-                    rank_times,
+                    time_ms,
                     sum(local_payloads) / world_size,
                     sum(local_payloads) - min(local_payloads),
                 )
@@ -430,8 +419,6 @@ def _reduce_scatter_per_rank_batch(
     world_size: int,
     communicator: Any,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     import torch
     import torch.distributed as dist
@@ -462,13 +449,12 @@ def _reduce_scatter_per_rank_batch(
         if not torch.equal(output, expected):
             raise KernelLaunchFailed("PyNCCL reduce-scatter failed the Torch reference")
 
-        rank_time_ms = _time_launch(torch, dist, launch, warmup, rep)
-        rank_times = _gather_rank_times(dist, rank, world_size, rank_time_ms)
+        time_ms = collective_time_ms(torch, launch)
         if rank == 0:
             largest_shard_bytes = max(token_counts) * hidden_size * 2
             results.append(
                 _metric_payload(
-                    rank_times,
+                    time_ms,
                     largest_shard_bytes,
                     (world_size - 1) * largest_shard_bytes,
                 )
@@ -476,37 +462,11 @@ def _reduce_scatter_per_rank_batch(
     return results if rank == 0 else None
 
 
-def _time_launch(torch_module: Any, dist_module: Any, launch, warmup: int, rep: int) -> float:
-    for _ in range(warmup):
-        launch()
-    torch_module.cuda.synchronize()
-    dist_module.barrier()
-    start = torch_module.cuda.Event(enable_timing=True)
-    end = torch_module.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(rep):
-        launch()
-    end.record()
-    end.synchronize()
-    return float(start.elapsed_time(end) / rep)
-
-
-def _gather_rank_times(
-    dist_module: Any, rank: int, world_size: int, rank_time_ms: float
-) -> list[float] | None:
-    rank_times = [None] * world_size if rank == 0 else None
-    dist_module.gather_object(rank_time_ms, rank_times, dst=0)
-    return rank_times
-
-
 def _metric_payload(
-    rank_times_ms: list[float] | None,
+    time_ms: float,
     algorithm_bytes: float,
     wire_bytes: float,
 ) -> dict[str, float]:
-    if not rank_times_ms:
-        raise KernelLaunchFailed("PyNCCL timing returned no rank durations")
-    time_ms = max(float(value) for value in rank_times_ms)
     elapsed_seconds = time_ms / 1000.0
     return {
         "time_ms": time_ms,

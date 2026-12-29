@@ -8,15 +8,13 @@ running ``(Q, B)`` into rank ``r + d``'s receive slot and a flag raise
 ``torch.bmm`` with TF32 allowed; then the inclusive ``B`` to rank ``r + 1``.
 
 Each shape is checked against an fp64 sequential scan of every rank's maps
-(gathered with NCCL outside timing). Timing follows the measurement harness
-this kernel came from: ``_CALLS`` calls captured back to back in one CUDA
-graph (each call has its own receive slots), ``_REPLAYS`` replays each after a
-flag reset and a barrier, the median per-call time of the slowest rank.
+(gathered with NCCL outside timing). ``_graph`` times it; every captured call has its own
+receive slots.
 """
 
 from __future__ import annotations
 
-import statistics
+import itertools
 
 from profiling.db.args import DType
 from profiling.kernels.kda_cp_state_exchange import (
@@ -25,12 +23,11 @@ from profiling.kernels.kda_cp_state_exchange import (
     tree_distances,
 )
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import GRAPH_CALLS, collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
-_CALLS = 20
-_REPLAYS = 20
 #: TF32 compositions against the fp64 sequential scan (measured 4.3e-4 at H=64, W=8).
 _MAX_REL_ERR = 1e-2
 
@@ -87,10 +84,7 @@ def _per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
-    del warmup, rep
     try:
         import torch
         import torch.distributed as dist
@@ -106,9 +100,10 @@ def _per_rank_batch(
     distances = tree_distances(world_size)
     rounds = len(distances)
     # Per call: one receive slot pair per round, plus the final B.
-    slot_shape = (_CALLS, rounds + 1, 2)
+    slot_shape = (GRAPH_CALLS, rounds + 1, 2)
     largest = max(int(s["num_heads"]) * int(s["head_dim"]) ** 2 for s in specs)
-    buffer = symm_mem.empty(_CALLS * (rounds + 1) * 2 * largest, dtype=torch.float32, device=device)
+    size = GRAPH_CALLS * (rounds + 1) * 2 * largest
+    buffer = symm_mem.empty(size, dtype=torch.float32, device=device)
     handle = symm_mem.rendezvous(buffer, dist.group.WORLD.group_name)
     pad_ptrs = torch.tensor(handle.signal_pad_ptrs, dtype=torch.int64, device=device)
     flags = handle.get_signal_pad(rank, (rounds + 1,), dtype=torch.uint32)
@@ -129,7 +124,7 @@ def _per_rank_batch(
         for spec in specs:
             heads, dim = int(spec["num_heads"]), int(spec["head_dim"])
             shape = (*slot_shape, heads, dim, dim)
-            slots = buffer[: _CALLS * (rounds + 1) * 2 * heads * dim * dim].view(shape)
+            slots = buffer[: GRAPH_CALLS * (rounds + 1) * 2 * heads * dim * dim].view(shape)
             peers = {
                 peer: handle.get_buffer(peer, shape, torch.float32)
                 for peer in range(world_size)
@@ -138,7 +133,7 @@ def _per_rank_batch(
             q_own, b_own = _rank_maps(torch, rank, heads, dim, device)
             running_q = [torch.empty(heads, dim, dim, device=device) for _ in distances]
             running_b = [torch.empty(heads, dim, dim, device=device) for _ in distances]
-            out = torch.empty(_CALLS, heads, dim, dim, device=device)
+            out = torch.empty(GRAPH_CALLS, heads, dim, dim, device=device)
 
             def call(i: int) -> None:
                 bump_kernel[(1,)](epoch)
@@ -167,39 +162,17 @@ def _per_rank_batch(
                     wait_kernel[(1,)](flags, rounds, epoch)
                     out[i].copy_(slots[i, rounds, 1])
 
-            def body() -> None:
-                for i in range(_CALLS):
-                    call(i)
+            slot = itertools.count()
 
-            # Eager pass (Triton JIT, peer mappings), then the check.
-            reset()
-            body()
-            torch.cuda.synchronize()
-            _check(torch, dist, rank, world_size, q_own, b_own, out[_CALLS - 1])
+            def run_once() -> None:
+                call(next(slot) % GRAPH_CALLS)
 
             reset()
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.stream(side), torch.cuda.graph(graph, stream=side):
-                body()
+            run_once()
             torch.cuda.synchronize()
-            per_call = []
-            for _ in range(_REPLAYS):
-                reset()
-                start = torch.cuda.Event(enable_timing=True)
-                end = torch.cuda.Event(enable_timing=True)
-                start.record()
-                graph.replay()
-                end.record()
-                torch.cuda.synchronize()
-                per_call.append(start.elapsed_time(end) / _CALLS)
-            slowest = torch.tensor(
-                [statistics.median(per_call)], dtype=torch.float64, device=device
-            )
-            dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
-            time_ms = float(slowest.item())
-            del graph
+            _check(torch, dist, rank, world_size, q_own, b_own, out[0])
+
+            time_ms = collective_time_ms(torch, run_once)
             reset()
 
             moved = busiest_rank_bytes(world_size, heads, dim, DType.from_value(spec["dtype"]))

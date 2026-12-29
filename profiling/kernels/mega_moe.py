@@ -167,6 +167,9 @@ DOC = KernelDoc(
         "spreads each slot's rows over the source GPUs round-robin.",
         "With unequal per-GPU counts each source GPU's share of a slot's rows "
         "follows its token count.",
+        "DeepGEMM sizes a GPU's expert blocks by that GPU's own token count, not by the rows "
+        "routed to it. A GPU that enters nearly empty takes 16-row blocks, and the call can take "
+        "several times as long. Zero own tokens is slower still than a few; why is open.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_reference",

@@ -32,7 +32,7 @@ from __future__ import annotations
 from functools import partial
 
 from profiling.runners.comm._batch import all_error, run_comm_batch
-from profiling.runners.comm._graph import graph_time_ms as _graph_time_ms
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -128,7 +128,7 @@ def _session(rank: int, world: int, specs: list[dict], bf16_rows: bool):
     return torch, exchange
 
 
-def _per_rank(*, rank, world_size, specs, warmup, rep, leg) -> list[dict] | None:
+def _per_rank(*, rank, world_size, specs, leg) -> list[dict] | None:
     time_leg = _TIME_LEG[leg]
     torch, exchange = _session(rank, world_size, specs, leg in _BF16_ROW_LEGS)
     results = []
@@ -233,7 +233,7 @@ def _time_dispatch(torch, exchange, counts, rank, world):
     for name, got, ref in zip(("payload", "scales", "weights", "ids"), out, want):
         _expect_equal(torch, f"dispatch {name}", _words(torch, got), ref)
     row_bytes = exchange.row.total
-    time_ms = _graph_time_ms(torch, lambda: exchange.dispatch(*inputs, out), total * row_bytes)
+    time_ms = collective_time_ms(torch, lambda: exchange.dispatch(*inputs, out))
     return _metrics(time_ms, *_busiest_gather_bytes(counts, row_bytes))
 
 
@@ -288,10 +288,8 @@ def _time_quant_dispatch(torch, exchange, counts, rank, world):
             torch, f"quant dispatch {name} (vs vLLM NVFP4 quant)", _words(torch, got), ref
         )
     row_bytes = exchange.row.total
-    time_ms = _graph_time_ms(
-        torch,
-        lambda: exchange.quant_dispatch(x, global_scale, weights, ids, out),
-        total * row_bytes,
+    time_ms = collective_time_ms(
+        torch, lambda: exchange.quant_dispatch(x, global_scale, weights, ids, out)
     )
     return _metrics(time_ms, *_busiest_gather_bytes(counts, row_bytes))
 
@@ -319,7 +317,7 @@ def _time_combine(torch, exchange, counts, rank, world):
     exchange.combine(partials, out)
     torch.cuda.synchronize()
     _expect_equal(torch, "combine", out, _combine_reference(torch, counts, rank, world, hidden))
-    time_ms = _graph_time_ms(torch, lambda: exchange.combine(partials, out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.combine(partials, out))
     return _metrics(time_ms, *_busiest_scatter_bytes(counts, hidden))
 
 
@@ -340,7 +338,7 @@ def _time_pull(torch, exchange, counts, rank, world):
     _expect_equal(
         torch, "pull combine", out, _combine_reference(torch, counts, rank, world, hidden)
     )
-    time_ms = _graph_time_ms(torch, lambda: exchange.pull_combine(out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.pull_combine(out))
     dist.barrier()
     return _metrics(time_ms, *_busiest_scatter_bytes(counts, hidden))
 
@@ -363,7 +361,7 @@ def _time_gather(torch, exchange, counts, rank, world):
     exchange.all_gather(rows, out)
     torch.cuda.synchronize()
     _expect_equal(torch, "all-gather", out, _gather_reference(torch, counts, hidden))
-    time_ms = _graph_time_ms(torch, lambda: exchange.all_gather(rows, out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.all_gather(rows, out))
     return _metrics(time_ms, *_busiest_gather_bytes(counts, 2 * hidden))
 
 
@@ -383,7 +381,7 @@ def _time_pull_gather(torch, exchange, counts, rank, world):
     exchange.pull_gather(out)
     torch.cuda.synchronize()
     _expect_equal(torch, "pull all-gather", out, _gather_reference(torch, counts, hidden))
-    time_ms = _graph_time_ms(torch, lambda: exchange.pull_gather(out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.pull_gather(out))
     dist.barrier()
     return _metrics(time_ms, *_busiest_gather_bytes(counts, 2 * hidden))
 

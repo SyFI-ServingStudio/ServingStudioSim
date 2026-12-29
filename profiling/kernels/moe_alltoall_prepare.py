@@ -35,6 +35,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "moe_alltoall_prepare"
 
@@ -69,11 +70,7 @@ DOC = KernelDoc(
         "busbw = algbw",
     ),
     default_metric="time_ms",
-    method=(
-        "Mean time per call from CUDA events around 20 replays of a CUDA graph "
-        "that captures 4 to 100 prepare calls, fewer for larger routing tables. "
-        "Ten eager calls and two replays warm up first. Rank 0's time is kept."
-    ),
+    method=COLLECTIVE_METHOD,
     caveats=(
         "Uniform routing reads low: the runner's notes record a real skewed "
         "layer at 8k tokens taking about 9% longer.",

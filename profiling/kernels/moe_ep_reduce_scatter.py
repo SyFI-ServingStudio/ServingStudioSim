@@ -14,6 +14,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND = "moe_ep_reduce_scatter"
@@ -50,10 +51,8 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "CUDA-event time around 100 repeated PyNCCL reduce-scatter calls after "
-        "50 warm-up calls and a barrier. Each GPU times its own stream; the "
-        "largest mean per-call time across ranks is kept. Input tensors are "
-        "built before timing."
+        "Input tensors are built before timing. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Measured with NCCL_NVLS_ENABLE=0: NVLS multicast is unavailable on the profiling host.",

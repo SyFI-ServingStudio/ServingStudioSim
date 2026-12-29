@@ -17,7 +17,7 @@ from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, span
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
-_WARMUP = 20
+_WARMUP = 50
 _ITERS = 50
 _SEED = 2345
 _SLEEP_CYCLES = 10_000_000
@@ -161,7 +161,7 @@ def _imports():
 
 
 def _per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict[str, Any]], warmup: int, rep: int
+    *, rank: int, world_size: int, specs: list[dict[str, Any]]
 ) -> list[dict[str, float]] | None:
     from profiling.profilers.cupti_kernel_profiler import (
         CuptiKernelProfiler,
@@ -191,8 +191,6 @@ def _per_rank_batch(
     # include_memcpy=True captures copy-engine transfers overlapped with chunked GEMMs;
     # interval_union_duration_ns merges concurrent compute+copy streams without double-counting.
     profiler = CuptiKernelProfiler(device=device, include_memcpy=True)
-    num_warmup = max(int(warmup), _WARMUP) if warmup else _WARMUP
-    num_iters = min(max(int(rep), _ITERS), _ITERS) if rep else _ITERS
 
     ordered: list[dict[str, float] | None] = [None] * len(specs)
     for idx, spec in enumerate(specs):
@@ -227,7 +225,7 @@ def _per_rank_batch(
             world_size=world_size,
         )
 
-        for _ in range(num_warmup):
+        for _ in range(_WARMUP):
             launch()
         torch.cuda.synchronize(device)
         dist.barrier()
@@ -254,7 +252,7 @@ def _per_rank_batch(
         # Time the entire fused call (barriers + chunked GEMMs + splitKreduce + copies)
         # as one synchronized CUPTI unit, keeping slowest rank median across launches.
         per_launch_ms: list[float] = []
-        for _ in range(num_iters):
+        for _ in range(_ITERS):
             records = profiler.capture_once(timed_launch, clear_l2_before_run=True)
             op_records = _records_after_sync_barrier(records)
             if not op_records:

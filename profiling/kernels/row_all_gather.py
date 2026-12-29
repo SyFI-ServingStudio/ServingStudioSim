@@ -14,6 +14,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND = "row_all_gather"
 
@@ -47,9 +48,9 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "N calls captured in one CUDA graph and replayed back to back; CUDA-event time per "
-        "call on each GPU, the slowest GPU kept. Every shape is first checked bit for bit "
-        "against a Torch concatenation of the GPUs' rows."
+        "Every shape is first checked bit for bit against a Torch concatenation of the GPUs' "
+        "rows. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Each group is measured alone on num_gpus GPUs; in serving, the other groups of the "
