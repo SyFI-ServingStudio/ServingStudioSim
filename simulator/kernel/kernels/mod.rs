@@ -93,6 +93,8 @@ pub mod hadamard_fp8_quant_weight_scale;
 pub mod hc_combine;
 pub mod hc_combine_norm;
 pub mod hc_gate_mix;
+pub mod host_row_cache_admit;
+pub mod host_row_cache_copy;
 pub mod indexed_row_copy;
 pub mod inv_rope_fp8_quant;
 pub mod kda_chunk_prefill;
@@ -490,6 +492,14 @@ pub use hadamard_fp8_quant_weight_scale::{
 pub use hc_combine::{HcCombineKernel, HcCombineSpec};
 pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
 pub use hc_gate_mix::{HcGateMixKernel, HcGateMixSpec};
+pub use host_row_cache_admit::{
+    HostRowCacheAdmitKernel, HostRowCacheAdmitKernelConfig, HostRowCacheAdmitKernelInput,
+    HostRowCacheAdmitSpec,
+};
+pub use host_row_cache_copy::{
+    HostRowCacheCopyKernel, HostRowCacheCopyKernelConfig, HostRowCacheCopyKernelInput,
+    HostRowCacheCopySpec,
+};
 pub use indexed_row_copy::{
     IndexedRowCopyKernel, IndexedRowCopyKernelConfig, IndexedRowCopyKernelInput,
     IndexedRowCopySpec,

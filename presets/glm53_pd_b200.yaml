@@ -6,6 +6,7 @@
 # Simulated on the uncapped AgentX trace, requests finishing in 60-180 min, per GPU over all 56: 768.3 output tok/s,
 # 0.731 req/s, TTFT mean 1.66 s and p90 2.65 s, TPOT mean 8.48 ms, P90 user speed (1000 / TPOT p90) 108.0 tok/s.
 # The limits are P90 >= 100 tok/s per user and TTFT p90 <= 3 s; c1008 reaches 778.6 with TTFT p90 at 2.998 s.
+# These runs are older than the measured HiSparse kernels and the ring-replacement miss table below.
 #
 # Trace: generated, not tracked. `make_all.sh agentx_full_turn0_150k_xprefix` makes it (trace/pd_cluster/README.md).
 #
@@ -94,13 +95,8 @@ pools:
         draft_qk_norm_rope_kv_write: true
         draft_conv_residual_norm: true
         hisparse_buffer_tokens: 65536
-        hisparse_miss_table: model/hisparse/glm53_swe_rebench_lru_warm.json
-        hisparse_kernel_model: model/hisparse/glm53_hisparse_widetile512_B200_costmodel.json
-        hisparse_top_k: 2048
+        hisparse_miss_table: model/hisparse/glm53_swe_rebench_ring_warm.json
         hisparse_host_dram_gb_per_node: 1200.0
-        hisparse_h2d_gb_per_s: 50.0
-        hisparse_exposed_io_fraction: 0.5
-        hisparse_intra_step_overlap: 0.5
       worker:
         type: speculative
         max_batch_tokens: 8192

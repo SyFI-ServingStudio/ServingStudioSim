@@ -10,13 +10,11 @@ mod minimax_m4_pp;
 mod minimax_m4_tp_attn_ep_moe_dspark;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use anyhow::{bail, ensure, Error, Result};
+use anyhow::{bail, ensure, Result};
 use model_shared::dspark_draft::DsparkConfig;
 use model_shared::routing::ExpertDemandSource;
 use model_shared::spec::{ModelSpec, RoutingKind};
-use op::hisparse::{HisparseConfig, HisparsePrefill, MissTable};
 use kernel::expert_demand::ExpertDemand;
 use serde::Deserialize;
 
@@ -86,38 +84,6 @@ fn expert_demand(model: &MinimaxM4ModelCfg, parallel: &MinimaxM4Parallel, routin
         num_routed_layers: model.num_moe_layers(),
     };
     source.demand(0..model.num_moe_layers() as usize, parallel.draft_tokens + 1)
-}
-
-/// The `hisparse_*` params of the archs that can keep the K/V cache in host memory.
-struct HisparseParams<'a> {
-    buffer_tokens: Option<u32>,
-    host_dram_gb_per_node: Option<f64>,
-    gpus_per_node: Option<u16>,
-    h2d_gb_per_s: Option<f64>,
-    exposed_io_fraction: Option<f64>,
-    miss_table: Option<&'a str>,
-    prefill: Option<&'a str>,
-}
-
-impl HisparseParams<'_> {
-    /// `None` unless `hisparse_buffer_tokens` is set. The program validates it: the model's block selection fixes `top_k` and rounds the
-    /// buffer to whole blocks first.
-    fn config(self) -> Result<Option<HisparseConfig>> {
-        let Some(buffer_tokens) = self.buffer_tokens else {
-            return Ok(None);
-        };
-        let defaults = HisparseConfig::default();
-        Ok(Some(HisparseConfig {
-            buffer_tokens,
-            host_dram_gb_per_node: self.host_dram_gb_per_node.unwrap_or(defaults.host_dram_gb_per_node),
-            gpus_per_node: self.gpus_per_node,
-            h2d_gb_per_s: self.h2d_gb_per_s.unwrap_or(defaults.h2d_gb_per_s),
-            exposed_io_fraction: self.exposed_io_fraction.unwrap_or(defaults.exposed_io_fraction),
-            miss_table: self.miss_table.map(MissTable::load).transpose().map_err(Error::msg)?.map(Arc::new),
-            prefill: HisparsePrefill::parse(self.prefill).map_err(Error::msg)?,
-            ..defaults
-        }))
-    }
 }
 
 #[cfg(test)]

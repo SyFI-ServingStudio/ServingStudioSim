@@ -207,9 +207,9 @@ impl Msa2AttentionBlock {
     }
 
     /// The selected blocks this rank's buffers miss come from host memory, when the cache is there.
-    fn copy_missing_blocks(&self, blocks: Tensor) {
+    fn load_missing_blocks(&self, blocks: Tensor) {
         if let (Some(host_kv), Some(device_buffer)) = (&self.deployment.host_kv, self.device_buffer) {
-            host_kv.copy_missing_blocks(blocks, device_buffer);
+            host_kv.load_missing_blocks(blocks, device_buffer);
         }
     }
 
@@ -230,7 +230,7 @@ impl Msa2AttentionBlock {
             }
             _ => self.select_blocks(inputs.index_query),
         };
-        self.copy_missing_blocks(blocks);
+        self.load_missing_blocks(blocks);
         self.project_output(self.attend(query, blocks))
     }
 
@@ -291,7 +291,7 @@ impl Msa2AttentionBlock {
                 let inputs = self.define_projection_parts(projected, None);
                 let query = self.write_caches(self.all_heads(own_heads), &inputs);
                 let blocks = self.select_blocks(inputs.index_query);
-                self.copy_missing_blocks(blocks);
+                self.load_missing_blocks(blocks);
                 self.attend(query, blocks)
             })
         });

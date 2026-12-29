@@ -59,6 +59,7 @@ use crate::kernels::QkNormRopeFp8KvWritePooledIndexKernelInput;
 use crate::kernels::Fp32RowSplitLayerNormKernelInput;
 use crate::kernels::HadamardFp8QuantKernelInput;
 use crate::kernels::HadamardFp8QuantWeightScaleKernelInput;
+use crate::kernels::{HostRowCacheAdmitKernelInput, HostRowCacheCopyKernelInput};
 use crate::kernels::IndexedRowCopyKernelInput;
 use crate::kernels::MegaMoeKernelInput;
 use crate::kernels::KdaCpStateExchangeKernelInput;
@@ -140,20 +141,6 @@ pub struct AttnPrefillLog {
 #[derive(Clone, Serialize)]
 pub struct Dflash2DraftAttnLog {
     pub rectangles: Vec<(u32, u32)>,
-}
-
-/// SGLang HiSparse's analytic host -> device miss copy for one attention DP
-/// rank in one step (`op::hisparse`): the rank's decode requests, how many
-/// overflow the device buffer, their summed context, the misses per layer
-/// summed over requests, and the bytes copied over all layers. The slot's time
-/// is the exposed share of that copy.
-#[derive(Clone, Serialize)]
-pub struct HisparseH2dIoLog {
-    pub decode_requests: u32,
-    pub offloaded_requests: u32,
-    pub context_tokens: u64,
-    pub misses_per_layer: f64,
-    pub io_bytes: f64,
 }
 
 /// Gated DeltaNet causal-convolution prefill fan-in: every request-local
@@ -349,7 +336,6 @@ log_inputs! {
     AttnDecode  => FlashinferAttnDecodeKernelInput,
     AttnRect    => FlashinferAttnRectKernelInput,
     Dflash2DraftAttn => Dflash2DraftAttnLog,
-    HisparseH2dIo => HisparseH2dIoLog,
     KvCacheAppend => KvCacheAppendKernelInput,
     MlaCacheAppend => MlaCacheAppendKernelInput,
     DsaIndexCacheAppend => DsaIndexCacheAppendKernelInput,
@@ -375,6 +361,8 @@ log_inputs! {
     QkNormRopeFp8KvWritePooledIndex => QkNormRopeFp8KvWritePooledIndexKernelInput,
     ScaledSilu => ScaledSiluKernelInput,
     StaticFp8Quant => StaticFp8QuantKernelInput,
+    HostRowCacheAdmit => HostRowCacheAdmitKernelInput,
+    HostRowCacheCopy => HostRowCacheCopyKernelInput,
     IndexedRowCopy => IndexedRowCopyKernelInput,
     QkRmsNormRopeGate => QkRmsNormRopeGateKernelInput,
     SparseGqaPagedAttention => SparseGqaAttentionLog,

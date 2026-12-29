@@ -1,6 +1,6 @@
 //! `type: minimax_m4_owner_attn_ep_moe_dspark`
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use model_shared::spec::{ArchParams, ModelSpec, RoutingKind, BUILD_CONTEXT, MARGINAL_ROUTING_KINDS};
 use op::hisparse::HisparseConfig;
 use kernel::PerfApiBridge;
@@ -8,7 +8,7 @@ use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::{expert_demand, load_configs, HisparseParams, ATTENTION_PROLOGUES};
+use super::{expert_demand, load_configs, ATTENTION_PROLOGUES};
 use crate::config::{expert_placement, AttentionPlacement, AttentionPrologue, IndexerSplit, MinimaxM4Parallel};
 use crate::programs::ep_moe::{self, UnisonMinimaxM4Model};
 
@@ -112,12 +112,11 @@ pub struct MinimaxM4OwnerAttnEpMoeDspark {
     #[serde(default)]
     pub cudagraph_capture_sizes: Vec<u32>,
     /// SGLang HiSparse KV offload of the MSA2 shared KV, `owner` placement only,
-    /// enabled by setting `hisparse_buffer_tokens` (the per-request LRU
+    /// enabled by setting `hisparse_buffer_tokens` (the per-request
     /// device buffer, KV token slots per layer, rounded up to whole
     /// 16-token blocks). Absent: the whole cache stays on the GPU. The
-    /// selection (top-k) comes from the model config; no M4 analytic
-    /// miss curve or kernel model exists, so `hisparse_miss_table` is
-    /// required.
+    /// selection (top-k) comes from the model config. No kernel that loads
+    /// 16-token blocks of KV is measured yet, so building it fails.
     #[serde(default)]
     #[param(cache_key)]
     pub hisparse_buffer_tokens: Option<u32>,
@@ -130,18 +129,8 @@ pub struct MinimaxM4OwnerAttnEpMoeDspark {
     #[serde(default)]
     #[param(cache_key)]
     pub hisparse_gpus_per_node: Option<u16>,
-    /// Host -> device bandwidth per GPU, GB/s (default 50).
-    #[serde(default)]
-    #[param(cache_key)]
-    pub hisparse_h2d_gb_per_s: Option<f64>,
-    /// Share of the miss copy not hidden by the lookahead-2 indexer's
-    /// prefetch (default 0.5; unmeasured for M4).
-    #[serde(default)]
-    #[param(cache_key)]
-    pub hisparse_exposed_io_fraction: Option<f64>,
-    /// Replay-measured miss table (JSON, `op::hisparse::MissTable`) of
-    /// M4 MSA2 block selections at top_k = 2048 tokens; required with
-    /// HiSparse.
+    /// Misses per step, replayed from real selections (JSON, `op::hisparse::MissTable`, made by
+    /// `tools/dsa-topk-capture/`). Required with HiSparse, with the deployment's buffer and top-k in it.
     #[serde(default)]
     #[param(cache_key)]
     pub hisparse_miss_table: Option<String>,
@@ -179,16 +168,8 @@ impl MinimaxM4OwnerAttnEpMoeDspark {
 
     /// The `hisparse_*` params as one config, `None` unless `hisparse_buffer_tokens` is set.
     pub fn hisparse(&self) -> Result<Option<HisparseConfig>> {
-        let params = HisparseParams {
-            buffer_tokens: self.hisparse_buffer_tokens,
-            host_dram_gb_per_node: self.hisparse_host_dram_gb_per_node,
-            gpus_per_node: self.hisparse_gpus_per_node,
-            h2d_gb_per_s: self.hisparse_h2d_gb_per_s,
-            exposed_io_fraction: self.hisparse_exposed_io_fraction,
-            miss_table: self.hisparse_miss_table.as_deref(),
-            prefill: self.hisparse_prefill.as_deref(),
-        };
-        params.config()
+        HisparseConfig::from_params(self.hisparse_buffer_tokens, self.hisparse_host_dram_gb_per_node, self.hisparse_gpus_per_node,
+            self.hisparse_miss_table.as_deref(), self.hisparse_prefill.as_deref()).map_err(Error::msg)
     }
 }
 

@@ -1,5 +1,5 @@
-//! The K/V cache in host memory (`hisparse_*`): cache facts, the copies of a step and rejections. The numbers are in
-//! `tests/golden/arch/deployments/minimax_m4_hisparse`. A TP prefill that read prefixes from the host tiers is rejected
+//! The K/V cache in host memory (`hisparse_*`): cache facts, the blocks each layer loads and rejections. No step has a price: the kernel
+//! that loads missing rows is not compiled for this model's 4 KiB blocks ([`no_kernel_loads_this_models_blocks`]). A TP prefill that read prefixes from the host tiers is rejected
 //! ([`tier_reads_are_rejected`]).
 
 use std::sync::Arc;
@@ -7,26 +7,19 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::*;
-use op::hisparse::{DEVICE_BUFFER_PART, HISPARSE_H2D_IO_KIND, HisparseConfig, HisparsePrefill, KernelModel, MissTable, MissTableBuffer};
+use op::hisparse::{DEVICE_BUFFER_PART, HisparseConfig, HisparsePrefill, MissTable, MissTableBuffer};
 use contract::kv_layout::{KvCachePart, KvGrowth};
 use language::compile::listing;
-use model_testing::test_support as support;
 use language::workspace::WorkspaceParams;
 
-/// Made-up misses: uneven in context, width and buffer, so that a wrong lookup gives another number.
+/// Misses per layer in tokens: at 100K context 320 for one row and 1600 for eight.
 fn miss_table(top_k: u32) -> MissTable {
-    let grid = |scale: f64| vec![vec![161.3 * scale, 323.9 * scale, 401.7 * scale], vec![803.1 * scale, 1607.7 * scale, 1999.9 * scale]];
-    MissTable {
-        source: "synthetic, for tests".into(),
-        top_k,
-        widths: vec![1, 8],
-        ctx_points: vec![10_000.0, 100_000.0, 600_000.0],
-        buffers: [(4016, 1.0), (8192, 0.7)].map(|(buffer_tokens, scale)| MissTableBuffer { buffer_tokens, misses_per_layer: grid(scale), prefetchable_fraction: vec![vec![0.0; 3]; 2] }).into(),
-    }
+    let buffers = vec![MissTableBuffer { buffer_tokens: 8192, misses_per_layer: vec![vec![160.0, 320.0], vec![800.0, 1600.0]] }];
+    MissTable { source: "synthetic, for tests".into(), top_k, widths: vec![1, 8], ctx_points: vec![10_000.0, 100_000.0], buffers }
 }
 
 fn config() -> HisparseConfig {
-    HisparseConfig { buffer_tokens: 8192, gpus_per_node: Some(8), miss_table: Some(Arc::new(miss_table(2048))), ..HisparseConfig::default() }
+    HisparseConfig { buffer_tokens: 8192, host_dram_gb_per_node: 2000.0, gpus_per_node: Some(8), miss_table: Arc::new(miss_table(2048)), prefill: HisparsePrefill::None }
 }
 
 fn build_offloaded(name: &str, parallel: &MinimaxM4Parallel, config: &HisparseConfig, bridge: &PerfApiBridge) -> UnisonMinimaxM4Model {
@@ -35,9 +28,17 @@ fn build_offloaded(name: &str, parallel: &MinimaxM4Parallel, config: &HisparseCo
     build(name.to_string(), &model, &draft, parallel.clone(), &demand, Some(config.clone()), LayerFolding::AllIdentical, bridge).unwrap()
 }
 
-/// What the host copies of one step are priced at, one slot per attention DP group.
-fn copies(evaluated: &support::Evaluated) -> Vec<LeafMetrics> {
-    evaluated.tree.slots.iter().zip(&evaluated.slots).filter(|(slot, _)| slot.kind == HISPARSE_H2D_IO_KIND).map(|(_, metrics)| *metrics).collect()
+/// Catches 4 KiB blocks priced from the rows of a kernel that copies 576 bytes.
+#[test]
+fn no_kernel_loads_this_models_blocks() {
+    let bridge = PerfApiBridge::structure_only();
+    bridge.enable_config_records();
+    let (model, draft) = (load_target(), load_draft());
+    for parallel in [report(1, 8, 7), report(8, 1, 7), owner(8, 1, 7), report(1, 8, 0)] {
+        let built = build("m4".into(), &model, &draft, parallel, &demand(&model), Some(config()), LayerFolding::AllIdentical, &bridge);
+        let error = format!("{:?}", built.err().expect("the kernel cannot run"));
+        assert!(error.contains("not 4096"), "{error}");
+    }
 }
 
 #[test]
@@ -45,19 +46,14 @@ fn rejects_bad_configs() {
     let bridge = PerfApiBridge::structure_only().answering_misses();
     let (model, draft) = (load_target(), load_draft());
     let demand = demand(&model);
-    let kernel_model = KernelModel { source: "glm".into(), anchors: 21.0, anchor_const_us: 0.0, anchor_per_request_us: 0.0, anchor_per_miss_row_us: 0.0, follower_alpha_us: 0.0, follower_knee: 0.0 };
     let data_parallel = report(1, 8, 7);
     let configs = [
-        HisparseConfig { miss_table: None, ..config() },
         HisparseConfig { gpus_per_node: None, ..config() },
-        HisparseConfig { kernel_model: Some(kernel_model), ..config() },
-        HisparseConfig { miss_table: Some(Arc::new(miss_table(1024))), ..config() },
+        HisparseConfig { miss_table: Arc::new(miss_table(1024)), ..config() },
         // The table has no buffer of this size.
         HisparseConfig { buffer_tokens: 2048, ..config() },
         HisparseConfig { buffer_tokens: 0, ..config() },
-        HisparseConfig { h2d_gb_per_s: 0.0, ..config() },
         HisparseConfig { host_dram_gb_per_node: 0.0, ..config() },
-        HisparseConfig { exposed_io_fraction: 1.5, ..config() },
     ];
     let deployments = configs.into_iter().map(|config| (data_parallel.clone(), config))
         .chain([(decode_context_parallel(), config()), (context_parallel(8), config())]);
@@ -81,22 +77,8 @@ fn tier_reads_are_rejected() {
 /// 68 layers x one 256-d FP8 vector.
 const KV_BYTES_PER_TOKEN: u64 = 68 * 256;
 
-/// A table whose grid points are the contexts the tests use; `scale` 0 is a cache that never misses.
-fn round_miss_table(scale: f64) -> MissTable {
-    let misses = |values: [f64; 2]| values.map(|misses| misses * scale).to_vec();
-    MissTable {
-        source: "unit test".into(),
-        top_k: 2048,
-        widths: vec![1, 8],
-        ctx_points: vec![10_000.0, 100_000.0],
-        buffers: vec![MissTableBuffer { buffer_tokens: 8192, misses_per_layer: vec![misses([160.0, 320.0]), misses([800.0, 1600.0])], prefetchable_fraction: vec![vec![0.0; 2]; 2] }],
-    }
-}
-
-fn build_structure_offloaded(parallel: MinimaxM4Parallel, miss_scale: f64) -> UnisonMinimaxM4Model {
-    let model = load_target();
-    let config = HisparseConfig { h2d_gb_per_s: 50.0, exposed_io_fraction: 0.5, host_dram_gb_per_node: 2000.0, miss_table: Some(Arc::new(round_miss_table(miss_scale))), ..config() };
-    build("m4".into(), &model, &load_draft(), parallel, &demand(&model), Some(config), LayerFolding::AllIdentical, &PerfApiBridge::structure_only().answering_misses()).unwrap()
+fn build_structure_offloaded(parallel: MinimaxM4Parallel) -> UnisonMinimaxM4Model {
+    build_offloaded("m4", &parallel, &config(), &PerfApiBridge::structure_only().answering_misses())
 }
 
 fn part<'a>(layout: &'a KvCacheLayout, name: &str) -> Option<&'a KvCachePart> {
@@ -110,7 +92,7 @@ fn hisparse_swaps_the_shared_kv_for_a_device_buffer() {
     for tensor_parallel_size in [1_u16, 8] {
         let ranks = u64::from(tensor_parallel_size);
         let plain = SpeculativeUnifiedModel::kv_cache_layout(&build_structure(report(tensor_parallel_size, 1, 7)));
-        let model = build_structure_offloaded(report(tensor_parallel_size, 1, 7), 1.0);
+        let model = build_structure_offloaded(report(tensor_parallel_size, 1, 7));
         let layout = SpeculativeUnifiedModel::kv_cache_layout(&model);
         layout.check_placement(tensor_parallel_size).unwrap();
         layout.validate().unwrap();
@@ -139,7 +121,7 @@ fn hisparse_swaps_the_shared_kv_for_a_device_buffer() {
 fn an_owner_keeps_one_buffer_and_one_host_copy_per_request() {
     for (tensor_parallel_size, data_parallel_size) in [(8, 1), (4, 2)] {
         let plain = SpeculativeUnifiedModel::kv_cache_layout(&build_structure(owner(tensor_parallel_size, data_parallel_size, 7)));
-        let model = build_structure_offloaded(owner(tensor_parallel_size, data_parallel_size, 7), 1.0);
+        let model = build_structure_offloaded(owner(tensor_parallel_size, data_parallel_size, 7));
         let layout = SpeculativeUnifiedModel::kv_cache_layout(&model);
         layout.check_placement(1).unwrap();
         assert!(part(&layout, "msa2_kv").is_none());
@@ -156,69 +138,51 @@ fn decode_input(contexts: &[Vec<u32>], draft_tokens: u32) -> SpeculativeArchInpu
     speculative_input(&groups, draft_tokens)
 }
 
-/// Half of the time to copy this many missing K/V vectors in each of the 68 layers at 50 GB/s.
-fn exposed_ms(misses_per_layer: f64) -> f64 {
-    0.5 * misses_per_layer * 256.0 * 68.0 / 50e9 * 1e3
+/// (requests, blocks) each rank loads in one layer.
+fn loads(parallel: MinimaxM4Parallel, contexts: &[Vec<u32>]) -> Vec<(u64, u64)> {
+    let input = decode_input(contexts, parallel.draft_tokens);
+    let evaluated = evaluate_speculative(&build_structure_offloaded(parallel), &input);
+    let loads: Vec<_> = evaluated.tree.slots.iter().zip(&evaluated.inputs).filter(|(slot, _)| slot.kind == "host_row_cache_admit")
+        .map(|(_, input)| (input["requests"].as_u64().unwrap(), input["missing_rows"].as_u64().unwrap())).collect();
+    // Identical layers share their slots; every distinct layer has one per rank.
+    let mut layers = loads.chunks(contexts.len());
+    let first = layers.next().expect("a slot").to_vec();
+    assert!(layers.all(|layer| layer == first), "{loads:?}");
+    first
 }
 
-/// The copies of one step, and what they add to the step of the same deployment with the cache on the GPU.
-fn assert_step_waits(parallel: MinimaxM4Parallel, input: &SpeculativeArchInput, group_misses: &[f64], longest: f64) {
-    let (plain, offloaded) = (evaluate_speculative(&build_structure(parallel.clone()), input), evaluate_speculative(&build_structure_offloaded(parallel, 1.0), input));
-    let copied: Vec<f64> = copies(&offloaded).iter().map(|copy| f64::from(copy.m.time_ms)).collect();
-    assert_eq!(copied.len(), group_misses.len());
-    assert!(copied.iter().zip(group_misses).all(|(copied, &misses)| (copied - exposed_ms(misses)).abs() < 1e-6), "{copied:?}");
-    let added = f64::from(offloaded.total.m.time_ms) - f64::from(plain.total.m.time_ms);
-    assert!((added - exposed_ms(longest)).abs() < 1e-3, "{added}");
-}
-
-/// Catches a DP group without its copy (or one per TP rank), a context the buffer holds billed, or misses read at another width.
+/// Catches a DP group without its load, a context the buffer holds loaded, tokens counted as blocks, or misses read at another width.
 #[test]
-fn one_io_step_per_attention_dp_group_and_none_inside_the_buffer() {
+fn each_attention_dp_group_loads_its_own_missing_blocks() {
     for (tensor_parallel_size, data_parallel_size) in [(1, 8), (8, 2), (8, 1)] {
-        let groups = usize::from(data_parallel_size);
-        // Group 0: one request inside the buffer, one at 100K that misses 1600 at 8 rows; the others idle.
-        let mut contexts = vec![Vec::new(); groups];
+        // Group 0: one request inside the buffer, one at 100K that misses 1600 tokens at 8 rows; the others idle.
+        let mut contexts = vec![Vec::new(); usize::from(data_parallel_size)];
         contexts[0] = vec![8192, 100_000];
-        let mut misses = vec![0.0; groups];
-        misses[0] = 1600.0;
-        assert_step_waits(report(tensor_parallel_size, data_parallel_size, 7), &decode_input(&contexts, 7), &misses, 1600.0);
-        assert_step_waits(report(tensor_parallel_size, data_parallel_size, 7), &decode_input(&vec![vec![8192]; groups], 7), &vec![0.0; groups], 0.0);
+        let mut expected = vec![(0, 0); contexts.len()];
+        expected[0] = (1, 1600 / 16);
+        assert_eq!(loads(report(tensor_parallel_size, data_parallel_size, 7), &contexts), expected);
     }
     // Without a draft the table is read at one row.
-    assert_step_waits(report(1, 1, 0), &decode_input(&[vec![100_000]], 0), &[320.0], 320.0);
+    assert_eq!(loads(report(1, 1, 0), &[vec![100_000]]), [(1, 320 / 16)]);
 }
 
-/// Catches one copy billed for a whole projection group, ranks' copies summed instead of maxed, or a request billed to a rank not owning it.
+/// Catches one load for a whole projection group, or a request counted on a rank not owning it.
 #[test]
-fn an_owner_step_waits_for_the_rank_with_the_most_misses() {
+fn each_owner_loads_its_own_requests_blocks() {
     // Rank 2 owns one missing request, rank 5 two; the rest hit or idle.
     let mut contexts = vec![vec![8192]; 8];
     contexts[0].clear();
     contexts[2] = vec![100_000];
     contexts[5] = vec![100_000, 8192, 100_000];
     for (tensor_parallel_size, data_parallel_size) in [(8, 1), (4, 2)] {
-        assert_step_waits(owner(tensor_parallel_size, data_parallel_size, 7), &decode_input(&contexts, 7), &[0.0, 0.0, 1600.0, 0.0, 0.0, 3200.0, 0.0, 0.0], 3200.0);
+        assert_eq!(loads(owner(tensor_parallel_size, data_parallel_size, 7), &contexts), [(0, 0), (0, 0), (1, 100), (0, 0), (0, 0), (2, 200), (0, 0), (0, 0)]);
     }
 }
 
-/// Catches HiSparse changing an owner step by anything but its copy.
-#[test]
-fn an_owner_step_without_misses_is_the_plain_step() {
-    let input = decode_input(&vec![vec![100_000, 50_000]; 8], 7);
-    let plain = evaluate_speculative(&build_structure(owner(8, 1, 7)), &input);
-    let offloaded = evaluate_speculative(&build_structure_offloaded(owner(8, 1, 7), 0.0), &input);
-    assert_eq!(offloaded.total.m.time_ms, plain.total.m.time_ms);
-    let kernels = |evaluated: &support::Evaluated| -> Vec<(String, Value, f32)> {
-        evaluated.tree.slots.iter().zip(&evaluated.inputs).zip(&evaluated.slots).filter(|((slot, _), _)| slot.kind != HISPARSE_H2D_IO_KIND)
-            .map(|((slot, input), metrics)| (slot.name.clone(), input.clone(), metrics.m.time_ms)).collect()
-    };
-    assert_eq!(kernels(&offloaded), kernels(&plain));
-}
-
-/// Every layer records its copy on the rank that attends, between the selection it reads and the attention, into that layer's own
+/// Every layer records its load on the rank that attends, between the selection it reads and the attention, into that layer's own
 /// buffer; the listing of one rank has the gaps of the same deployment with the cache on the GPU.
 #[test]
-fn each_layer_records_its_copy_on_the_rank_that_attends() {
+fn each_layer_records_its_load_on_the_rank_that_attends() {
     let bridge = PerfApiBridge::structure_only().answering_misses();
     let (model, draft) = (load_target(), load_draft());
     let deployments = [(report(1, 8, 7), vec![3]), (tensor_parallel(8, 7, 8192), vec![]), (owner(4, 2, 7), vec![1, 2]), (report(1, 8, 0), vec![0])];
@@ -236,22 +200,17 @@ fn each_layer_records_its_copy_on_the_rank_that_attends() {
         let run = list(Some(config()), decode.clone());
         assert_eq!(run["gaps"], list(None, decode)["gaps"]);
         let calls = run["calls"].as_array().unwrap();
-        let copies: Vec<usize> = (0..calls.len()).filter(|&index| calls[index]["name"] == "host_kv_miss_copy").collect();
-        assert_eq!(copies.len(), 68);
-        for (layer, &index) in copies.iter().enumerate() {
+        let loads: Vec<usize> = (0..calls.len()).filter(|&index| calls[index]["name"] == "host_kv_admit").collect();
+        assert_eq!(loads.len(), 68);
+        for (layer, &index) in loads.iter().enumerate() {
             let call = &calls[index];
             assert_eq!((&call["layer"], &call["row_mismatches"]), (&json_of(layer), &json_of(Vec::<u32>::new())));
             assert!(call["conditions"].as_array().unwrap().iter().all(|condition| condition["met"] == true));
-            assert_eq!(call["writes"][0]["tensor"], format!("layers.{layer}.attention.kv_device_buffer"));
-            assert_eq!(call["writes"][0]["shape"], json_of([5, 8192, 256]));
+            assert_eq!(call["writes"][1]["tensor"], format!("layers.{layer}.attention.kv_device_buffer"));
+            assert_eq!(call["writes"][1]["shape"], json_of([5, 8192, 256]));
             assert!(calls[call["reads"][0]["written_by"].as_u64().unwrap() as usize]["name"].as_str().unwrap().starts_with("indexer"));
             assert!(calls[index + 1]["name"].as_str().unwrap().starts_with("attn_decode"));
         }
-        // One priced slot for this rank; with nothing to copy the steps do not run.
-        assert_eq!(calls.iter().filter(|call| call["name"] == "host_kv").count(), 1);
-        let prefill = list(Some(config()), Group { prefills: vec![(50_000, 64)], decodes: vec![] });
-        let idle = prefill["calls"].as_array().unwrap().iter().filter(|call| call["name"] == "host_kv_miss_copy");
-        assert!(idle.flat_map(|call| call["conditions"].as_array().unwrap()).any(|condition| condition["met"] == false));
     }
 }
 

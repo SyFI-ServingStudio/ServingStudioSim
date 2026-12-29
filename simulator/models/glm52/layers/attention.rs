@@ -6,7 +6,7 @@ use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, Stash, Tensor};
-use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
+use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, HostRowCache, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
 
 use crate::batch::{has_rows, INDEXER_PREFILL, PADDED_DECODE_ROWS};
 
@@ -54,6 +54,8 @@ pub struct AttentionPath {
     /// not known which rows they are: scoring is sharded by context and the query comes from other ranks, or the engine's row order is
     /// unverified.
     pub prefill_rows_follow_decode: bool,
+    /// The latent is in host memory, with a buffer per request on the GPU (SGLang HiSparse); None keeps it on the GPU.
+    pub host_latent: Option<HostRowCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +73,8 @@ pub struct SelectedTokens {
     /// The query used for scoring [rows, heads·(head_dim + scale)], fp8: sent to the other ranks when the indexer is sharded by context.
     /// None when the indices came from the previous pipeline stage.
     pub indexer_query: Option<Tensor>,
+    /// With the latent in host memory: the selected rows the buffers missed, which the layers that share the selection copy.
+    pub missing_rows: Option<Tensor>,
 }
 
 /// Tensors the main path computes and attention needs.
@@ -94,6 +98,8 @@ pub struct SparseMlaBlock {
     o_proj: Tensor,
     /// Only in layers that compute their own top-k.
     indexer_weights: Option<IndexerWeights>,
+    /// The per-request latent buffer, with [`AttentionPath::host_latent`].
+    latent_buffer: Option<Tensor>,
     indexer: TokenIndexer,
     /// The indexer as the scoring kernel sees it: only the head count can differ ([`AttentionPath::scoring_heads`]).
     scoring: TokenIndexer,
@@ -149,6 +155,7 @@ impl SparseMlaBlock {
                     vec![index_head_dim.clone() + index_heads.clone(), hidden], DType::Bf16, Some(path.linear_dtype)),
                 key_norm: weight("indexer.key_norm", vec![index_head_dim.clone()], DType::Bf16),
             }),
+            latent_buffer: path.host_latent.as_ref().map(|cache| cache.buffer(&format!("layers.{layer}.attention.latent_buffer"), kv_lora.clone() + rope.clone())),
             scoring: TokenIndexer { heads: scoring_heads, ..indexer.clone() },
             indexer,
             sparse: SparseLatentAttention {
@@ -199,10 +206,25 @@ impl SparseMlaBlock {
     pub fn forward_normed(&self, input: Tensor, selected: &mut Option<SelectedTokens>) -> Tensor {
         let projected = dsl::when(&has_rows(RowCountSource::Tokens), || self.project(input));
         if let Some(weights) = &self.indexer_weights {
-            *selected = Some(self.select_tokens(weights, projected.input, projected.q_a));
+            let computed = self.select_tokens(weights, projected.input, projected.q_a);
+            *selected = Some(SelectedTokens { missing_rows: self.admit_missing_rows(computed.indices), ..computed });
         }
         let indices = selected.expect("the first layer computes its own top-k").indices;
         dsl::when(&has_rows(RowCountSource::Tokens), || self.attend(&projected, indices))
+    }
+
+    /// Loads the selected rows the requests' buffers miss from host memory, when the latent is there. The attention kernels do not name the
+    /// cache they read, and still remap the indices, which the admission has already turned into slots.
+    fn admit_missing_rows(&self, indices: Tensor) -> Option<Tensor> {
+        let (cache, buffer) = (self.path.host_latent.as_ref()?, self.latent_buffer?);
+        Some(op::host_row_cache_admit("attention.host_latent_admit", cache, indices, buffer))
+    }
+
+    /// The same for a layer that shares an earlier selection: that layer's rows only have to be copied. Call before its attention, on the
+    /// attention batch.
+    pub fn copy_missing_rows(&self, missing_rows: Tensor) {
+        let (cache, buffer) = (self.path.host_latent.as_ref().expect("the latent is in host memory"), self.latent_buffer.expect("the latent is in host memory"));
+        op::host_row_cache_copy("attention.host_latent_copy", cache, missing_rows, buffer);
     }
 
     fn project(&self, input: Tensor) -> Projected {
@@ -279,7 +301,7 @@ impl SparseMlaBlock {
             op::causal_tail_topk_with("indexer.prefill_topk", logits, prefill_indices, indexer, LaunchLog::All);
         });
         dsl::when(&has_rows_here, || self.select_for_decode(query, head_weights, indices));
-        SelectedTokens { indices, indexer_query: Some(query) }
+        SelectedTokens { indices, indexer_query: Some(query), missing_rows: None }
     }
 
     /// The rows that [`INDEXER_PREFILL`] scores.

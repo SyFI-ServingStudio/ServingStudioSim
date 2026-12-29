@@ -118,6 +118,7 @@ impl Glm52AllToAll {
         let mut selected = dsl::per_rank_with_local_batch(self.exchange.ep_size, |_| (!mtp.layer.attention.computes_index()).then(|| SelectedTokens {
             indices: dsl::input_port("mtp.selected_tokens", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::param("index_topk", self.index_top_k))], DType::Fp32, false),
             indexer_query: None,
+            missing_rows: None,
         }));
         let hidden = dsl::call_prefix("mtp", || self.layer(&mtp.layer, &hidden, &mut selected));
         dsl::output_port("draft_logits", self.each_rank(|rank| mtp.ends.logits(hidden[rank])));
@@ -255,6 +256,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmDsaMoePara
         // Scoring with 32 heads has not been measured; the 64-head rows are used.
         scoring_heads: Some(64),
         prefill_rows_follow_decode: true,
+        host_latent: None,
     };
     let sparse_layer = |layer: usize, computes_index: bool| Layer {
         attention: SparseMlaBlock::new(layer, model, computes_index, &path),

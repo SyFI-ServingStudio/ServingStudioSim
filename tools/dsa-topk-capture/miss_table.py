@@ -84,7 +84,7 @@ def main():
     ap.add_argument("--nbuckets", type=int, default=16)
     ap.add_argument("--min-steps", type=int, default=100)
     ap.add_argument("--widths", nargs="+", default=["1:1", "2:2", "4:3", "8:4"], help="width:stride for the table")
-    ap.add_argument("--buffers", type=int, nargs="+", default=[16384, 24576, 49152, 98304])
+    ap.add_argument("--buffers", type=int, nargs="+", default=[16384, 24576, 32768, 49152, 65536, 98304])
     args = ap.parse_args()
 
     files = sorted(f for f in Path(args.replay).glob("*.npz") if not f.name.endswith(".tmp.npz"))
@@ -181,7 +181,7 @@ def main():
     points = [(cb + 0.5) * args.bucket for cb in range(NBK)]
     out_buffers = []
     for B in args.buffers:
-        grids_m, grids_p, ok = [], [], True
+        grids_m, ok = [], True
         for w, s in ws:
             key = f"B{B}_w{w}_{args.init}" + (f"_s{s}" if s != w else "")
             rows = [r for r in (weighted(key) or []) if r] if key in S else []
@@ -190,12 +190,11 @@ def main():
                 break
             xs = [r["ctx"] for r in rows]
             grids_m.append([round(float(np.interp(p, xs, [r["misses_per_layer"] for r in rows])), 3) for p in points])
-            grids_p.append([round(float(np.interp(p, xs, [r["prefetchable"] for r in rows])), 5) for p in points])
         if ok:
-            out_buffers.append({"buffer_tokens": B, "misses_per_layer": grids_m, "prefetchable_fraction": grids_p})
+            out_buffers.append({"buffer_tokens": B, "misses_per_layer": grids_m})
     table = {
         "source": f"GLM-5.3 NVFP4 DSA top-k (vLLM 5629b26 teacher-forced prefill) on {len(files)} SWE-rebench OpenHands "
-                  f"transcripts; LRU replay, {args.init} buffer per round, width:stride {' '.join(args.widths)}; "
+                  f"transcripts; ring replay, {args.init} buffer per round, width:stride {' '.join(args.widths)}; "
                   f"reweighted to round lengths of {Path(args.trace).name}; tools/dsa-topk-capture",
         "top_k": 2048,
         "widths": [w for w, _ in ws],

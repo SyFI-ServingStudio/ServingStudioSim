@@ -1,13 +1,15 @@
 //! [`crate::programs::tensor_parallel::program_tests`] for the data-parallel attention deployment.
 
+use std::sync::Arc;
+
 use serde_json::json;
 
-use contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
+use contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use kernel::{BuildError, PerfApiBridge};
 use language::compile::LayerFolding;
 use model_testing::test_support::{group, iteration, Evaluated};
 use model_shared::expert_exchange::ExpertExchange;
-use op::hisparse::HisparseConfig;
+use op::hisparse::{HisparseConfig, HisparsePrefill, MissTable, MissTableBuffer};
 
 use crate::programs::data_parallel::{self, DataParallelOptions, UnisonGlm52DpModel};
 use crate::programs::data_parallel::rules::{DsaTopkDecode, Glm52VllmNvfp4DpAttnParallel};
@@ -95,19 +97,67 @@ fn refuses_groups_contexts_and_capture_sizes() {
     assert!(IterwiseUnifiedModel::check_input(&model, &iteration(4, &[group(&[], &[])])).is_err());
 }
 
-/// HiSparse moves the MLA latent to host memory; the 21 layers' index keys stay on the GPU, and each rank has one copy call.
+/// A cache of 65,536 rows per request whose misses are made up: 100 per request at 80K context, 200 at 120K.
+fn hisparse() -> DataParallelOptions {
+    let miss_table = MissTable {
+        source: "synthetic, for tests".into(),
+        top_k: 2048,
+        widths: vec![1],
+        ctx_points: vec![80_000.0, 120_000.0],
+        buffers: vec![MissTableBuffer { buffer_tokens: 65_536, misses_per_layer: vec![vec![100.0, 200.0]] }],
+    };
+    let config = HisparseConfig { buffer_tokens: 65_536, host_dram_gb_per_node: 2000.0, gpus_per_node: None, miss_table: Arc::new(miss_table), prefill: HisparsePrefill::None };
+    DataParallelOptions { hisparse: Some(config), dflash2: None }
+}
+
+/// HiSparse moves the MLA latent to host memory; the 21 layers' index keys stay on the GPU.
 #[test]
 fn hisparse_moves_only_the_latent_to_the_host() {
-    let model = unison(&parallel(8), &DataParallelOptions { hisparse: Some(HisparseConfig::default()), dflash2: None }).unwrap();
-    assert_eq!(launches(model.forward.tree(), |kind, _| kind == "hisparse_h2d_io"), 8);
+    let model = unison(&parallel(8), &hisparse()).unwrap();
     let model: &dyn IterwiseUnifiedModel = &model;
     assert_eq!(model.kv_cache_layout().per_token_bytes(), 21 * 132);
     let offload = model.kv_host_offload().unwrap();
-    // 78 layers x 576 B = 44_928 B a token; the default config buffers 4096 tokens a request and gives a node's 8 ranks 2 TB.
+    // 78 layers x 576 B = 44_928 B a token; a node's 8 ranks share 2 TB.
     assert_eq!(offload.host_bytes_per_token, 78 * 576);
-    assert_eq!(offload.device_bytes_per_request, 4_096 * 44_928);
+    assert_eq!(offload.device_bytes_per_request, 65_536 * 44_928);
     assert_eq!(offload.host_bytes_per_partition, 250_000_000_000);
     assert!(IterwiseUnifiedModel::kv_host_offload(&unison(&parallel(8), &PLAIN).unwrap()).is_none());
+}
+
+/// Catches a layer whose missing rows nobody loads, a copy added to the time of the layer it runs beside, prefill chunks or contexts inside
+/// the buffer counted as misses, and any other launch changed by HiSparse.
+#[test]
+fn the_21_selecting_layers_admit_and_the_57_others_copy() {
+    for expert_exchange in [ExpertExchange::MegaMoe, ExpertExchange::FixedPattern] {
+        let parallel = Glm52VllmNvfp4DpAttnParallel { expert_exchange, ..parallel(4) };
+        let model = unison(&parallel, &hisparse()).unwrap();
+        let tree = model.forward.tree();
+        assert_eq!(launches(tree, |kind, _| kind == "host_row_cache_admit"), 4 * 21);
+        assert_eq!(launches(tree, |kind, _| kind == "host_row_cache_copy"), 4 * 57);
+
+        let evaluate = |model: &UnisonGlm52DpModel, groups: &[ArchGroupInput]| Evaluated::iterwise(model, model.forward.tree().clone(), &iteration(4, groups));
+        let busy = [group(&[], &[80_000, 65_536, 120_000]), group(&[], &[100_000]), group(&[(119_999, 1)], &[]), group(&[], &[])];
+        let evaluated = evaluate(&model, &busy);
+        let mut inputs: Vec<(u64, u64)> = evaluated.tree.slots.iter().zip(&evaluated.inputs).filter(|(slot, _)| slot.kind.starts_with("host_row_cache"))
+            .map(|(_, input)| (input["requests"].as_u64().unwrap(), input["missing_rows"].as_u64().unwrap())).collect();
+        inputs.sort_unstable();
+        inputs.dedup();
+        assert_eq!(inputs, [(0, 0), (1, 150), (2, 300)]);
+
+        let plain = unison(&parallel, &PLAIN).unwrap();
+        let others = |evaluated: &Evaluated| -> Vec<(String, String)> {
+            evaluated.tree.slots.iter().zip(&evaluated.inputs).filter(|(slot, _)| !slot.kind.starts_with("host_row_cache")).map(|(slot, input)| (slot.name.clone(), input.to_string())).collect()
+        };
+        let without = evaluate(&plain, &busy);
+        let (mut with_cache, mut on_gpu) = (others(&evaluated), others(&without));
+        with_cache.sort_unstable();
+        with_cache.dedup();
+        on_gpu.sort_unstable();
+        on_gpu.dedup();
+        assert_eq!(with_cache, on_gpu);
+        let resident = [group(&[], &[60_000]), group(&[], &[65_536]), group(&[], &[]), group(&[], &[])];
+        assert_eq!(evaluate(&model, &resident).total.m.time_ms, evaluate(&plain, &resident).total.m.time_ms);
+    }
 }
 
 /// MegaMoE is one launch per sparse layer that holds the exchange, the routed experts and the shared expert.

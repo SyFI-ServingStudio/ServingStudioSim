@@ -33,6 +33,10 @@ pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
 /// by context they differ from the rank's own prefill requests, and a rank with no requests still has work.
 pub const INDEXER_PREFILL: &str = "indexer_prefill";
 
+/// In the attention batch, with the latent in host memory: the decode requests, whose selected rows may have to be loaded. A prefill chunk
+/// is not one, short or long: `hisparse_prefill` says how it gets its prefix.
+pub const HOST_KV_READERS: &str = "host_kv_readers";
+
 pub fn has_rows(row_count_source: RowCountSource) -> BatchPredicate {
     BatchPredicate::row_count_at_most(row_count_source, 0).negated()
 }
@@ -62,9 +66,17 @@ pub(super) fn attention_batch(input: &Glm52DsaAttnLocalInput, request_count: u32
 
 /// The batch of one attention group.
 pub(crate) fn group_batch(group: &NormalizedGroup, verify_width: u32) -> IterationBatch {
-    rows(group.batch_tokens, group.request_count)
-        .with_row_count("logits_rows", group.logits_rows)
-        .with_named_batch(ATTENTION, attention_batch(&group.attention_input, group.request_count, verify_width))
+    group_batch_with(group, attention_batch(&group.attention_input, group.request_count, verify_width))
+}
+
+/// [`group_batch`] with the latent in host memory; `decode_kv_lens` are the group's decode requests as the engine gave them.
+pub(crate) fn group_batch_with_host_latent(group: &NormalizedGroup, verify_width: u32, decode_kv_lens: &[u32]) -> IterationBatch {
+    let readers = IterationBatch { decode_requests: decode_kv_lens.iter().map(|&kv_len| DecodeRequest::single(kv_len)).collect(), ..Default::default() };
+    group_batch_with(group, attention_batch(&group.attention_input, group.request_count, verify_width).with_named_batch(HOST_KV_READERS, readers))
+}
+
+fn group_batch_with(group: &NormalizedGroup, attention: IterationBatch) -> IterationBatch {
+    rows(group.batch_tokens, group.request_count).with_row_count("logits_rows", group.logits_rows).with_named_batch(ATTENTION, attention)
 }
 
 /// One row per request, prefill requests too, at its context after this iteration plus context_advance (at most max_model_len).

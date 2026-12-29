@@ -11,11 +11,9 @@ mod glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2;
 mod glm53_vllm_nvfp4_dsa_moe_dflash2;
 
 use std::path::Path;
-use std::sync::Arc;
 
-use anyhow::{ensure, Context, Error, Result};
+use anyhow::{ensure, Context, Result};
 use model_shared::spec::ModelSpec;
-use op::hisparse::{HisparseConfig, HisparsePrefill, KernelModel, MissTable};
 
 pub use glm52_sglang_nvfp4_tp_dsa_moe::Glm52SglangNvfp4TpDsaMoe;
 pub use glm52_vllm_dsa_moe::Glm52VllmDsaMoe;
@@ -49,44 +47,6 @@ pub fn nvfp4_model_cfg(spec: &ModelSpec) -> Result<Glm52ModelCfg> {
 /// Sparse (MoE) layers in the checkpoint's own layer schedule. An expert-popularity profile is keyed by this count.
 pub fn num_sparse_layers(model: &Glm52ModelCfg) -> u32 {
     model.mlp_layer_types.iter().filter(|kind| kind.as_str() == "sparse").count() as u32
-}
-
-/// The `hisparse_*` params of the data-parallel archs.
-struct HisparseParams<'a> {
-    buffer_tokens: Option<u32>,
-    top_k: Option<u32>,
-    host_dram_gb_per_node: Option<f64>,
-    gpus_per_node: Option<u16>,
-    h2d_gb_per_s: Option<f64>,
-    exposed_io_fraction: Option<f64>,
-    intra_step_overlap: Option<f64>,
-    miss_table: Option<&'a str>,
-    kernel_model: Option<&'a str>,
-    prefill: Option<&'a str>,
-}
-
-impl HisparseParams<'_> {
-    /// `None` unless `hisparse_buffer_tokens` is set.
-    fn config(self) -> Result<Option<HisparseConfig>> {
-        let Some(buffer_tokens) = self.buffer_tokens else {
-            return Ok(None);
-        };
-        let defaults = HisparseConfig::default();
-        let config = HisparseConfig {
-            buffer_tokens,
-            top_k: self.top_k.unwrap_or(defaults.top_k),
-            host_dram_gb_per_node: self.host_dram_gb_per_node.unwrap_or(defaults.host_dram_gb_per_node),
-            gpus_per_node: self.gpus_per_node.or(defaults.gpus_per_node),
-            h2d_gb_per_s: self.h2d_gb_per_s.unwrap_or(defaults.h2d_gb_per_s),
-            exposed_io_fraction: self.exposed_io_fraction.unwrap_or(defaults.exposed_io_fraction),
-            intra_step_overlap: self.intra_step_overlap.unwrap_or(defaults.intra_step_overlap),
-            miss_table: self.miss_table.map(MissTable::load).transpose().map_err(Error::msg)?.map(Arc::new),
-            kernel_model: self.kernel_model.map(|path| KernelModel::load(path, buffer_tokens)).transpose().map_err(Error::msg)?,
-            prefill: HisparsePrefill::parse(self.prefill).map_err(Error::msg)?,
-        };
-        config.validate().map_err(Error::msg)?;
-        Ok(Some(config))
-    }
 }
 
 #[cfg(test)]

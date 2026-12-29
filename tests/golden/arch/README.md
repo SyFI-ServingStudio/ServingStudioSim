@@ -58,7 +58,7 @@ Only when the numbers are meant to change, for example after a `profile.db` row 
 `simulator/arch_selector/deployment_tests.rs` builds models the way a run does and gives each the same few batches:
 
 - `<arch type>.json.zst`: every deployment under `presets/`, listed in `deployments.json` with the preset's `backends`.
-- `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp`, `ergo_vllm_mxfp4_tp_attn_ep_moe` and `minimax_m4_hisparse`: no preset uses them.
+- `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp` and `ergo_vllm_mxfp4_tp_attn_ep_moe`: no preset uses them.
 
 `glm53_flash_split_chunks` holds batches these do not have: prefill chunks split over ranks (`simulator/models/glm53_flash/programs/data_parallel/speculative_tests.rs`).
 

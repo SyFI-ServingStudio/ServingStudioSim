@@ -88,6 +88,7 @@ impl Glm52Sglang {
         let mut selected = (!mtp.layer.attention.computes_index()).then(|| SelectedTokens {
             indices: dsl::input_port("mtp.selected_tokens", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(Dim::param("index_topk", self.index_top_k))], DType::Fp32, false),
             indexer_query: None,
+            missing_rows: None,
         });
         // The MTP layer is priced like a layer in the middle of the body: its input norm belongs to the preceding fused launch and is
         // priced here only when that launch is split. The fused launch at the end of this layer still includes a norm; when split it is
@@ -201,6 +202,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52SglangNvfp4TpD
         kernels: AttentionKernels::SglangFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: false,
+        host_latent: None,
     };
     let decoder_layer = |layer: usize, computes_index: bool, dense: bool| DecoderLayer {
         attention: SparseMlaBlock::new(layer, model, computes_index, &path),

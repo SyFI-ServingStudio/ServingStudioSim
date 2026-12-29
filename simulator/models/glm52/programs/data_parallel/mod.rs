@@ -32,19 +32,19 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::expert_placement::SlotPlacement;
 use kernel::kernels::{
-    DsaPersistentTopkDecodeSpec, MegaMoeSpec, MoeEpQuantizedAllGatherSpec, MoeEpReduceScatterSpec,
+    DsaPersistentTopkDecodeSpec, HostRowCacheAdmitSpec, HostRowCacheCopySpec, MegaMoeSpec, MoeEpQuantizedAllGatherSpec, MoeEpReduceScatterSpec,
     Nvfp4FusedMoeSpec, RowAllGatherSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
-use language::dsl::{self, Approximation, program, Extent, Tensor};
+use language::dsl::{self, Approximation, AsyncHandle, AsyncStream, program, Extent, Tensor};
 use model_shared::dflash2_draft::{draft_batches, Dflash2Draft};
-use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, RowsPerRank};
+use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, FusedSharedExperts, GemmOutput, HostRowCache, MegaMoeRankInputs, RowsPerRank};
 use model_shared::dflash2_draft::checkpoint::GLM53_DFLASH2;
 
 use crate::layers::attention::{AttentionKernels, AttentionPath, SelectedTokens};
-use crate::batch::{group_batch, has_rows, ATTENTION, LOGITS_ROWS};
+use crate::batch::{group_batch, group_batch_with_host_latent, has_rows, HOST_KV_READERS, ATTENTION, LOGITS_ROWS};
 use crate::layers::ffn::{MoeWeights, NVFP4_GROUP, SHARED_EXPERTS_STREAM};
 use crate::dflash2::{check_dflash2, Dflash2Deployment};
 use crate::layers::decoder::{DecoderLayer, FeedForward, Hidden};
@@ -59,6 +59,9 @@ const INDEXER_SHARDED: &str = "indexer_sharded";
 /// The query shards a rank sends and the candidates it gets back, counted in 8 KiB rows.
 const SHARD_QUERY_ROWS: RowCountSource = RowCountSource::Named("indexer_shard_query_rows");
 const SHARD_CANDIDATE_ROWS: RowCountSource = RowCountSource::Named("indexer_shard_candidate_rows");
+
+/// Copies from host memory for the next layer.
+const HOST_COPY_STREAM: AsyncStream = AsyncStream::new("host_copy");
 
 /// What a rank computes before the EP exchange.
 #[derive(Clone, Copy)]
@@ -80,8 +83,6 @@ struct Glm52DataParallel {
     group: ExpertParallelGroup,
     mega_moe: bool,
     shards_indexer: bool,
-    hisparse: Option<HisparseConfig>,
-    verify_width: u32,
     draft: Option<Dflash2Draft>,
 }
 
@@ -108,7 +109,7 @@ impl Glm52DataParallel {
         });
         let mut selected = vec![None; self.rank_count() as usize];
         for (index, layer) in self.layers.iter().enumerate() {
-            hidden = dsl::in_layer(index, || self.layer(layer, &hidden, &mut selected));
+            hidden = dsl::in_layer(index, || self.layer(layer, self.layers.get(index + 1), &hidden, &mut selected));
         }
         let outputs = self.each_rank(|rank| {
             let Hidden { sublayer_output, residual } = hidden[rank as usize];
@@ -117,9 +118,6 @@ impl Glm52DataParallel {
             (normed, dsl::when(&has_rows(LOGITS_ROWS), || op::gemm("lm_head", sampled, self.lm_head.transposed(), GemmOutput::New)))
         });
         dsl::output_port("logits", outputs.iter().map(|&(_, logits)| logits).collect());
-        if let Some(hisparse) = &self.hisparse {
-            self.each_rank(|_| op::host_kv_miss_copy("hisparse", hisparse, mla_bytes_per_layer_token(), self.layers.len() as u32, self.verify_width));
-        }
         if let Some(draft) = &self.draft {
             // Every rank drafts for its own requests at the same time, at TP 1.
             let scores = self.each_rank(|rank| draft.forward(with_rows(outputs[rank as usize].0, RowCountSource::Tokens, "draft_hidden")));
@@ -127,7 +125,12 @@ impl Glm52DataParallel {
         }
     }
 
-    fn layer(&self, layer: &DecoderLayer, hidden: &[Hidden], selected: &mut [Option<SelectedTokens>]) -> Vec<Hidden> {
+    /// With the latent in host memory, a layer that shares a selection has its missing rows copied beside the layer before it. The copy starts
+    /// with that layer, or after that layer's attention if it is the one that computes the selection (a little later than the admission
+    /// allows, and the next layer's own work before its attention does not hide the copy either).
+    fn layer(&self, layer: &DecoderLayer, next: Option<&DecoderLayer>, hidden: &[Hidden], selected: &mut [Option<SelectedTokens>]) -> Vec<Hidden> {
+        let early_copy = if layer.attention.computes_index() { None } else { self.start_copy_for(next, selected) };
+        let start_copy = |selected: &[Option<SelectedTokens>]| early_copy.or_else(|| self.start_copy_for(next, selected));
         match &layer.feed_forward {
             FeedForward::Dense(mlp) => {
                 let outputs = self.each_rank(|rank| {
@@ -135,6 +138,7 @@ impl Glm52DataParallel {
                     Hidden { sublayer_output: dsl::when(&has_rows(GRAPH_ROWS), || mlp.forward(normed)), residual }
                 });
                 self.exchange_sharded_index(layer, selected);
+                start_copy(selected).into_iter().for_each(dsl::wait);
                 outputs
             }
             FeedForward::Moe(moe) => {
@@ -143,11 +147,26 @@ impl Glm52DataParallel {
                     (residual, self.before_exchange(moe, normed))
                 });
                 self.exchange_sharded_index(layer, selected);
+                let copy = start_copy(selected);
                 let inputs: Vec<ExpertInputs> = locals.iter().map(|&(_, inputs)| inputs).collect();
                 let outputs = if self.mega_moe { self.mega_moe(moe, &inputs) } else { self.exchange_and_combine(moe, &inputs) };
+                copy.into_iter().for_each(dsl::wait);
                 self.each_rank(|rank| Hidden { sublayer_output: with_rows(outputs[rank as usize], GRAPH_ROWS, "ffn.output_rows"), residual: locals[rank as usize].0 })
             }
         }
+    }
+
+    /// Starts copying the rows that `next` needs from host memory, if it shares the selection of `selected`.
+    fn start_copy_for(&self, next: Option<&DecoderLayer>, selected: &[Option<SelectedTokens>]) -> Option<AsyncHandle> {
+        let next = next.filter(|next| !next.attention.computes_index())?;
+        let missing_rows: Vec<Tensor> = selected.iter().map(|rank| rank.and_then(|rank| rank.missing_rows)).collect::<Option<_>>()?;
+        let (copy, _) = dsl::start_async(HOST_COPY_STREAM, || self.each_rank(|rank| {
+            dsl::on_batch(ATTENTION, || next.attention.copy_missing_rows(missing_rows[rank as usize]));
+            dsl::approximate_last_call(Approximation::PriceOnly(
+                "the copy's own time, hidden while the layer computes; how much the two slow each other is left out. Beside GEMMs of 80 and 320 us a \
+                 layer, the 57 copies of a step cost about 0.7 ms at 16 requests x 100 missing rows and 2.6 ms at 24 x 150 on B200, where this gives 0"));
+        }));
+        Some(copy)
     }
 
     /// One rank's attention sublayer and the norm after it. Returns (residual stream, normalized activation).
@@ -249,6 +268,8 @@ fn backend_defaults(parallel: &Glm52VllmNvfp4DpAttnParallel) -> BackendDefaults 
         .kind::<MoeEpQuantizedAllGatherSpec>(collective)
         .kind::<MoeEpReduceScatterSpec>(collective)
         .kind::<RowAllGatherSpec>(&["mnnvl_lamport", "mnnvl_pull"])
+        .kind::<HostRowCacheAdmitSpec>(&["cuda_cluster_ring"])
+        .kind::<HostRowCacheCopySpec>(&["cuda_shared_tile"])
 }
 
 /// What a deployment can add to the plain one.
@@ -269,7 +290,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
         return Err(invalid(format!("the expert demand covers {} experts, but the model has {}", demand.num_experts(), model.num_experts.get())));
     }
     if let Some(hisparse) = &options.hisparse {
-        hisparse.validate().map_err(invalid)?;
+        hisparse.validate(model.index_top_k).map_err(invalid)?;
     }
     if let Some(dflash2) = &options.dflash2 {
         check_dflash2(&name, dflash2)?;
@@ -285,6 +306,14 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
         kernels: AttentionKernels::TrtllmFp8,
         scoring_heads: None,
         prefill_rows_follow_decode: parallel.indexer_shard_min_context.is_none(),
+        host_latent: options.hisparse.as_ref().map(|config| HostRowCache {
+            config: config.clone(),
+            tokens_per_row: 1,
+            row_bytes: mla_bytes_per_layer_token() as u32,
+            top_k: model.index_top_k,
+            query_rows: draft_tokens + 1,
+            readers: HOST_KV_READERS,
+        }),
     };
     let host_offload = options.hisparse.as_ref()
         .map(|hisparse| hisparse.kv_host_offload(u64::from(model.num_layers) * mla_bytes_per_layer_token(), 0, parallel.nvl_num_gpu, 1));
@@ -308,8 +337,6 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
             group: ExpertParallelGroup::new(rank_count, Fabric::Nvlink, MAX_RANK_BATCH_TOKENS * rank_count),
             mega_moe: parallel.expert_exchange == ExpertExchange::MegaMoe,
             shards_indexer: parallel.indexer_shard_min_context.is_some(),
-            hisparse: options.hisparse.clone(),
-            verify_width: path.verify_width,
             draft,
         }.forward();
     });
@@ -384,12 +411,17 @@ impl UnisonGlm52DpModel {
         };
         let eight_kib_rows = |rows: u32, bytes: u32| (u64::from(rows) * u64::from(bytes)).div_ceil(u64::from(INDEXER_SHARD_ROW_VALUES * 2)) as u32;
         Ok(batch.groups.iter().enumerate().map(|(rank, group)| {
-            let mut rank_batch = group_batch(group, self.draft_tokens + 1)
+            let decode_kv_lens: Vec<u32> = input.groups[rank].decode_requests.iter().map(|request| request.kv_len).collect();
+            let rank_batch = match self.host_offload {
+                Some(_) => group_batch_with_host_latent(group, self.draft_tokens + 1, &decode_kv_lens),
+                None => group_batch(group, self.draft_tokens + 1),
+            };
+            let mut rank_batch = rank_batch
                 .with_row_count("graph_rows", batch.rows[rank])
                 .with_row_count("indexer_shard_query_rows", eight_kib_rows(shard_rows[rank], INDEXER_SHARD_QUERY_BYTES))
                 .with_row_count("indexer_shard_candidate_rows", eight_kib_rows(shard_rows[rank], INDEXER_SHARD_CANDIDATE_BYTES * self.parallel.indexer_shard_candidates));
             rank_batch.padded_token_count = batch.collective_tokens[rank];
-            rank_batch.decode_requests = input.groups[rank].decode_requests.iter().map(|request| DecodeRequest::single(request.kv_len)).collect();
+            rank_batch.decode_requests = decode_kv_lens.into_iter().map(DecodeRequest::single).collect();
             rank_batch
         }).collect())
     }
