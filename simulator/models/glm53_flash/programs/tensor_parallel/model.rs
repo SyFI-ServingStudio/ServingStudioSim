@@ -95,7 +95,9 @@ fn backend_defaults_by_kind(quant: Glm53FlashQuant) -> BackendDefaults {
         .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["flashinfer_cutedsl"])
         .kind::<Fp8PerTokenGroupQuantSpec>(&["vllm_cuda"])
         .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
-        .kind::<GemmFp32OutputSpec>(&["torch_cublas"])
+        // The router: vLLM's `GateLinear`, a low-latency kernel up to 16 rows (`cute_dsl_ll_bf16` in the FP8 capture) and cuBLAS above.
+        .kind_with_dtype::<GemmFp32OutputSpec>(DType::Bf16, &["vllm_gate_linear"])
+        .kind_with_dtype::<GemmFp32OutputSpec>(DType::Fp32, &["torch_cublas"])
         .kind::<ElementwiseSpec>(&["triton"])
         .kind::<RmsNormSpec>(&["vllm_cuda"])
         .kind::<GdnCausalConvPrefillSpec>(&["vllm_triton"])

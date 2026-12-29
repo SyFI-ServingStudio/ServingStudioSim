@@ -199,7 +199,7 @@ impl Dflash2Deployment {
             backends = backends.call("moe.dispatch_all_gather", &["mnnvl_lamport"]).call("moe.combine_reduce_scatter", &["mnnvl_lamport"]);
         }
         if let Some(writer) = front.hidden_split_state_writer {
-            backends = backends.kind::<Fp32RowSplitLayerNormSpec>(&[writer]).kind::<DsaFp32SplitStateUpdateSpec>(&[writer]);
+            backends = backends.call("dsa.hidden_gemm", &["torch_cublas"]).kind::<Fp32RowSplitLayerNormSpec>(&[writer]).kind::<DsaFp32SplitStateUpdateSpec>(&[writer]);
         }
         if let Some(page_table) = front.topk_page_table {
             backends = backends.kind::<DsaPooledTopkPageTableSpec>(&[page_table]);
