@@ -140,8 +140,14 @@ fn q_heads_per_kv_head(config: &RelBiasAttentionKernelConfig) -> u32 {
     config.num_qo_heads.get() / config.num_kv_heads.get()
 }
 
-/// `inkling_fa4_num_splits` (fa4_rel_attention.py) on SM10x: the static
-/// split cap, set by the batch size, the bucketed query and `max_model_len`.
+/// `inkling_fa4_num_splits` on SM10x (vLLM c5db9bd,
+/// `models/inkling/nvidia/ops/fa4_rel_attention.py:71`): the static split cap,
+/// set by the batch size, the bucketed query and `max_model_len`. The engine
+/// computes it and passes it to the kernel (`models/inkling/nvidia/attention.py:284-305`).
+/// It is here and not in the op because the measured rows follow it too: a
+/// row's args are a batch without a split count, the runner derives the count
+/// by this rule, and [`project`] needs it for every canonical batch it
+/// compares the real one with.
 /// On device `FlashPrepareScheduler` lowers each request's count to
 /// `ceil(tiles / tiles_per_sm)`, `tiles_per_sm` being the batch's KV tiles
 /// times 1.157 x KV heads over B200's 148 SMs, so a request never gets more splits
