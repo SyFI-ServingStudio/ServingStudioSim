@@ -112,9 +112,10 @@ impl KernelSpec for DsaCompressedTopkPrefillSpec {
 
 impl DsaCompressedTopkPrefillSpec {
     /// Past the grid the top-k holds its bandwidth, the only rate the profiler
-    /// reports for it. On H200 that predicts the largest measured points from
-    /// their neighbors better than extending the cache does (median 6% vs 8%
-    /// along queries, 18% vs 43% along requests).
+    /// reports for it. That was chosen on rows timed on increasing scores. On the
+    /// normal scores of today's rows a straight line through the last two points
+    /// predicts the largest H200 points better: median error 3% against 5% along
+    /// queries, 13% against 18% along context, 9% against 42% along requests.
     fn off_grid(
         config: &<Self as KernelSpec>::Config,
         _grid: &SweepGrid,
