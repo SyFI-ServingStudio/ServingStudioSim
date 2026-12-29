@@ -244,18 +244,20 @@ fn tp8_rows_indexer_split_scores_a_slice_and_gathers_block_ids() {
     assert!(SpeculativeUnifiedModel::cost_log_manifest(&one_rank).slots.iter().all(|slot| !slot.name.contains("indexer_select_ag")));
 }
 
-/// Every exchange is sized in measured rows of 7168 BF16 columns that hold the bytes one rank sends each peer.
+/// Every all-gather is sized in measured rows of 7168 BF16 columns that hold the bytes one rank sends each peer; the all-to-all in blocks
+/// of one head of one row.
 #[test]
 fn decode_context_parallel_sizes_each_exchange() {
     let input = speculative_input(&[Group { prefills: vec![], decodes: vec![(65_536, 8); 8] }], 7);
     let evaluated = evaluate_speculative(&build_structure(decode_context_parallel()), &input);
-    // Own rows x (16 index heads x 72 + 256 + 72); all rows x 16 heads x 256; all rows x 128 x 8; all rows x 16 x (2 x 192 + 4) to each peer.
-    let exchanges = [("kv_index_all_gather", 8 * (16 * 72 + 256 + 72)), ("q_all_gather", 64 * 16 * 256), ("candidate_all_gather", 64 * 128 * 8),
-        ("partial_all_to_all", 64 * 16 * (2 * 192 + 4))];
+    // Own rows x (16 index heads x 72 + 256 + 72); all rows x 16 heads x 256; all rows x 128 x 8.
+    let exchanges = [("kv_index_all_gather", 8 * (16 * 72 + 256 + 72)), ("q_all_gather", 64 * 16 * 256), ("candidate_all_gather", 64 * 128 * 8)];
     for (call, bytes) in exchanges {
         let rows = u32::div_ceil(bytes, 2 * 7168);
         assert!(call_inputs(&evaluated, call, "per_rank_tokens").iter().all(|ranks| *ranks == json!(vec![rows; 8])), "{call}");
     }
+    assert_every_layer_group(&evaluated, "partial_all_to_all", "blocks_per_peer", &[64 * 16]);
+    assert_eq!(call_configs(&evaluated.tree, "partial_all_to_all", &["value_elements", "stats_elements"]), json!([[192, 2]]));
     // The merge of a row reads 8 ranks x 16 heads x 388 B and writes 16 heads x 192 B. It is priced on a copy of 1024 B in, 1024 B out.
     assert_eq!(call_configs(&evaluated.tree, "combine", &["input_bytes_per_token", "output_bytes_per_token"]), json!([[1024, 1024]]));
     assert_every_layer_group(&evaluated, "combine", "num_tokens", &[64 * (8 * 16 * 388 + 16 * 192) / 2048]);

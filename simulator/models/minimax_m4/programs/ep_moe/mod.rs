@@ -29,7 +29,7 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceSpec, CompressStatePrefillSpec, CuteGemmRsSpec, DeepSelectTopkSpec, ElementwiseSpec, FixedCollectiveSpec, HostRowCacheAdmitSpec,
-    FlashinferAttnRectSpec, FusedAgGemmSpec, FusedBlockIndexerPrefillSpec, FusedNormRopeCastSpec, MegaGateSpec, MegaMoeSpec, MoeEpReduceScatterSpec,
+    FlashinferAttnRectSpec, FusedAgGemmSpec, FusedBlockIndexerPrefillSpec, FusedNormRopeCastSpec, MegaGateSpec, MegaMoeSpec, MoeEpReduceScatterSpec, PartialOutputAllToAllSpec,
     QkNormRopeFp8KvWritePooledIndexSpec, QkNormRopeFp8KvWriteSpec, ResidualRmsNormSpec, RmsNormMxfp8Spec, RmsNormSpec, RowAllGatherSpec, SiluAndMulSpec,
     SingleGemmSpec,
 };
@@ -55,8 +55,9 @@ fn backend_defaults(parallel: &MinimaxM4Parallel, samples: bool) -> BackendDefau
         .kind::<HostRowCacheAdmitSpec>(&["cuda_cluster_ring"])
         .kind::<ResidualRmsNormSpec>(&backends.attn_residual_norm)
         .kind::<SiluAndMulSpec>(&backends.act)
-        .kind::<RowAllGatherSpec>(&backends.sp_collective)
-        .kind::<MoeEpReduceScatterSpec>(&backends.sp_collective)
+        .kind::<RowAllGatherSpec>(&backends.row_all_gather)
+        .kind::<MoeEpReduceScatterSpec>(&backends.row_reduce_scatter)
+        .kind::<PartialOutputAllToAllSpec>(&backends.partial_all_to_all)
         .kind::<FusedAgGemmSpec>(&backends.fused_ag_gemm)
         .kind::<CuteGemmRsSpec>(&backends.cute_gemm_rs)
         .kind::<FixedCollectiveSpec>(&["nccl"])
