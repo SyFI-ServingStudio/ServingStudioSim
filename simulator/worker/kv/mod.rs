@@ -9,6 +9,7 @@ use self::shared::prefix_cache::PrefixCacheReturnMetadata;
 
 mod active_kv;
 mod kv_cache_store;
+mod retained_kv;
 mod shared;
 
 pub use active_kv::KvFootprint;

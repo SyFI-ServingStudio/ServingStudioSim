@@ -93,9 +93,11 @@ itself.
 footprint → fits → reserve → commit_resident → advance → release
 ```
 
-It is the only store (`kv/kv_cache_store.rs`). What requests hold or have
-reserved is its `ActiveKv` (`kv/active_kv.rs`), which knows nothing of retained
-context and only says how much room it leaves. The store owns:
+It is the only store (`kv/kv_cache_store.rs`). It is two types
+that do not know each other: `ActiveKv` (`kv/active_kv.rs`), what requests hold
+or have reserved, which says how much room it leaves; and `RetainedKv`
+(`kv/retained_kv.rs`), finished sessions' context in HBM and the host tiers,
+which keeps within the room it is given. Together they own:
 
 - one private `ResidentPartitionState` per independent KV partition;
 - the promised reservation ledger;
@@ -118,7 +120,8 @@ hot path.
 The implementation is split by ownership: requests' KV and the only strict
 capacity gate live in `kv/active_kv.rs`, each partition's resident decodes in
 `kv/shared/resident_partition.rs`; the host DRAM/SSD tiers, and the reads
-from them, in `kv/shared/prefix_tiers.rs`, which knows nothing of HBM. Partition placement and the prefill
+from them, in `kv/shared/prefix_tiers.rs`, which knows nothing of HBM; `kv/retained_kv.rs`
+moves contexts between HBM and them. Partition placement and the prefill
 token gate belong to admission (`admission/placement.rs` and
 `admission/token_budget.rs`).
 
@@ -587,7 +590,7 @@ DRAM tier: the `Writeback` starts at once (it holds nothing on the head), the
 decode rank scatters each stage its slice (`submit_kv_writeback`, kind
 `pd_kv_writeback`), and at the landing the round becomes DRAM's entry for the
 session and supersedes every shorter copy (HBM and each tier,
-`kv/kv_cache_store/writeback.rs`). The head's `WritebackLanded` frees the
+`kv/retained_kv/writeback.rs`). The head's `WritebackLanded` frees the
 decode's hold.
 
 With several attention partitions (an attention-DP arch), `dp_placement`

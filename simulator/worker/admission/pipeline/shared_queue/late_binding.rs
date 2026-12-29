@@ -42,7 +42,7 @@
 //! lands on a sibling's before it leaves the stage.
 //!
 //! A PD write-back lands on the rank that has the session when it arrives
-//! (`kv/kv_cache_store/writeback.rs`). Staged loading, a prefill rank, cost
+//! (`kv/retained_kv/writeback.rs`). Staged loading, a prefill rank, cost
 //! classes and the PD early hand-off and copy-keeping options do not combine
 //! with late binding (`deployment::pp::validate_late_binding`).
 
