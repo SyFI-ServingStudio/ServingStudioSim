@@ -21,9 +21,9 @@ forward (one step, FULL graph for a pure verify step, breakable piecewise otherw
                             chunked delta rule (with their int64 casts), cu_seqlens cast, exp(g), index_copy_ x2,
                             output_gate copy, gated RMSNorm
              -> out_proj GEMM
-  QSA        qkv GEMM -> q/k norm + RoPE + gate -> index_qk GEMM -> pre-indexer -> indexer logits (uniform / prefill)
-             -> top-k (cooperative / filtered) -> expand -> FP8 KV append -> out zero -> sparse split-K attention
-             (+ merge) -> o_proj GEMM
+  QSA        one q/k/v/gate/index GEMM -> prepare (norms, RoPE, both cache appends) -> indexer logits and top-k of the
+             decode rows, then of the prefill rows -> sparse split-K attention (+ merge) of the decode rows ->
+             block-sparse attention of the prefill rows -> o_proj GEMM
   PLE        (layer 1) hc_combine, finalize copy, fp8->bf16 cast, scale mul, kv_proj GEMM, ple_gate, ple_conv
              (+ writeback; twice in a mixed step)
   MoE        router GEMM (+ reduce) -> NVFP4 quant -> trtllm routing / FC1 / FC2 / finalize; BF16 shared expert
@@ -42,6 +42,7 @@ import json
 from pathlib import Path
 
 SRC = "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"
+QSA_SRC = "01_micro_throughput_c256/profile_nsys (Slurm job 33817, vLLM v0.36.0)"
 NONE = "<none>"
 rules: list[dict] = []
 bodies: dict[str, tuple] = {}
@@ -68,8 +69,14 @@ SCALE_COPY = "at::native::elementwise_kernel<(int)128, (int)2, void at::native::
 GATHER = "vectorized_gather_kernel"
 ISEL = "indexSelectSmallIndex"
 CAT = "CatArrayBatchedCopy"
-QK_ROPE = "_fused_qk_rmsnorm_rope_gate_kernel"
-ATTN = "_qsa_sparse_paged_gqa_splitk_kernel"
+PREPARE = "_qsa_prepare_kernel"
+GVR2 = "gvr2_topk_decode"
+BLOCK_SPARSE_BITMAP = "QTokenKvBlockSparseBitmapMetadataKernel"
+BLOCK_SPARSE = "kernel_cutlass_decode_gen_kernel_"
+PHYSICAL_SLOTS = "_qsa_physical_slots_kernel"
+ZERO_TAIL = "_zero_partial_tail_kernel"
+GATE_MUL = "_sigmoid_gate_mul_kernel"
+ATTN = "_qsa_sparse_paged_decode_kernel"
 MERGE = "_qsa_merge_splitk_kernel"
 POST_CONV_MTP = "gdn_decode_post_conv_mtp_kernel"
 GATED_NORM = "layer_norm_fwd_kernel"
@@ -88,7 +95,7 @@ def op(operation, type_, role, slots, phase="forward", exclude_mtp=True):
         if exclude_mtp:
             r["excluded_slot_prefixes"] = ["unified.mtp."]
         r.update(evidence)
-        r["source_experiment"] = SRC
+        r["source_experiment"] = QSA_SRC if ".qsa." in f".{operation}" else SRC
         rules.append(r)
     return rule
 
@@ -137,37 +144,33 @@ def layer(phase):
       ["attn_hc.gate_mix", "mlp_hc.gate_mix", "final_mixer.gate_mix"])(GATE_MIX)
 
     # QSA
-    qkv = o("qsa.qkv_proj", "attention", "q/k/v + gate BF16 GEMM (2560 -> 13312)", ["qsa.qkv_proj"])
-    gemm_before(qkv, P + "qsa.qkv_proj", before_name=QK_ROPE)
-    o("qsa.qk_norm_rope_gate", "attention", "q/k RMSNorm + partial RoPE + gate split",
-      ["qsa.qk_norm_rope_gate"])(QK_ROPE)
-    idx = o("qsa.index_qk_proj", "attention", "indexer q/k BF16 GEMM (2560 -> 640)", ["qsa.index_qk_proj"])
-    gemm(idx, P + "qsa.index_qk_proj", after_name=QK_ROPE)
-    o("qsa.indexer.prepare", "attention", "qsa_pre_indexer: indexer q norm + RoPE, compressed key cache, ring",
-      ["qsa.indexer.prepare"])("_qsa_pre_indexer_kernel")
-    o("qsa.indexer.logits_decode", "attention", "indexer ReLU-sum logits over the paged compressed keys (uniform rows)",
+    qkv = o("qsa.qkv_index_proj", "attention", "q/k/v + gate + indexer q/k BF16 GEMM (2560 -> 13952)",
+            ["qsa.qkv_index_proj"])
+    gemm_before(qkv, P + "qsa.qkv_index_proj", before_name=PREPARE)
+    o("qsa.prepare", "attention", "norms, partial RoPE, gate split, KV append and compressed index keys in one kernel",
+      ["qsa.prepare"])(PREPARE)
+    o("qsa.indexer.logits_decode", "attention", "indexer ReLU-sum logits of the decode / verify rows",
       ["qsa.indexer.logits_decode"])("_qsa_mqa_paged_uniform_kernel")
-    o("qsa.indexer.logits_prefill", "attention", "indexer logits of prefill rows (per chunk)",
+    o("qsa.indexer.logits_prefill", "attention", "indexer logits of the prefill rows",
       ["qsa.indexer.logits_prefill"])("_qsa_mqa_paged_prefill_kernel")
-    o("qsa.indexer.topk_cooperative", "attention", "cooperative top-512 (<= 64 rows)",
-      ["qsa.indexer.topk_cooperative"])("vllm::cooperative::cooperative_topk")
-    topk = o("qsa.indexer.topk_persistent", "attention", "filtered / persistent top-512",
-             ["qsa.indexer.topk_persistent"])
-    topk("vllm::filtered_topk::FilteredTopKUnifiedKernel")
-    topk("persistent_topk")
-    o("qsa.indexer.expand", "attention", "expand compressed block indices to token indices",
-      ["qsa.indexer.expand"])("_expand_qsa_indices_kernel")
-    o("qsa.attention.kv_append", "attention", "FP8 paged KV append (reshape_and_cache_flash)",
-      ["qsa.attention.kv_append"])("vllm::reshape_and_cache_flash_kernel")
-    o("qsa.attention.out_zero", "attention", "output.zero_() before the sparse attention",
-      ["qsa.attention.out_zero"])(FILL_BF16, after=P + "qsa.attention.kv_append")
-    attn = o("qsa.attention", "attention", "sparse GQA paged split-K attention with the sigmoid gate (+ split merge)",
-             ["qsa.attention.attn_uniform", "qsa.attention.attn_prefill_cfg"])
+    o("qsa.indexer.topk_decode", "attention", "top-512 of the decode / verify rows",
+      ["qsa.indexer.topk_decode"])(GVR2, after=P + "qsa.indexer.logits_decode")
+    o("qsa.indexer.topk_prefill", "attention", "top-512 of the prefill rows",
+      ["qsa.indexer.topk_prefill"])(GVR2, after=P + "qsa.indexer.logits_prefill")
+    attn = o("qsa.attention.decode", "attention", "sparse GQA paged split-K attention of the decode rows (+ split merge)",
+             ["qsa.attention.attn_decode"])
+    attn(PHYSICAL_SLOTS)
     attn(ATTN)
     attn(MERGE)
+    prefill_attn = o("qsa.attention.prefill", "attention",
+                     "prefill rows: clear the partial tail blocks, FlashInfer block-sparse attention, sigmoid gate",
+                     ["qsa.attention.attn_prefill"])
+    for kernel in (ZERO_TAIL, BLOCK_SPARSE_BITMAP, BLOCK_SPARSE, GATE_MUL):
+        prefill_attn(kernel)
     o_proj = o("qsa.o_proj", "attention", "o_proj BF16 GEMM (6144 -> 2560)", ["qsa.o_proj"])
     gemm(o_proj, P + "qsa.o_proj", after_name=MERGE)
     gemm(o_proj, P + "qsa.o_proj", after_name=ATTN)
+    gemm(o_proj, P + "qsa.o_proj", after_name=GATE_MUL)
 
     # MoE: router, routed experts, BF16 gated shared expert, shared + routed add
     quant = FP8_QUANT if draft else FP4_QUANT
