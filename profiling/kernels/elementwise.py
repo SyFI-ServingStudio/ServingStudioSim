@@ -67,7 +67,7 @@ DOC = KernelDoc(
     ),
     category="Other",
     formula=(
-        "fan-in = ⌈input_size_bytes / output_size_bytes⌉, or 0 for zero-fill",
+        "fan-in = max(1, ⌊input_size_bytes / output_size_bytes⌋), or 0 for zero-fill",
         "GB/s = (input_size_bytes + output_size_bytes) / time",
     ),
     default_metric="memory_bandwidth_gbps",
@@ -80,8 +80,11 @@ DOC = KernelDoc(
         "The backends match byte counts, not values: Triton sums each fan-in, "
         "while torch uses bitwise_not for one input, amax for multiple inputs or an "
         "integer cast for a wider output.",
-        "When the ratio is not whole, the last Triton input ends part-way through "
-        "the output: the leading output bytes sum one more input than the rest.",
+        "Input bytes past the last whole output-sized input are read by the Triton "
+        "kernel in equal shares, in the same pass and as 4-byte words, and enter no "
+        "output byte. The time follows the ratio without a step: on B200, with 80 MiB "
+        "of output, 1.001 times as much input takes 5% longer than an equal input. "
+        "An input shorter than the output is read by the leading blocks only.",
         "The Triton kernel's block size follows the fan-in alone: 4 KiB up to 3 "
         "inputs, 1 KiB up to 8, 512 bytes beyond. No engine launches this kernel, so "
         "the choice follows no production setting; on B200 it is at most 18% slower "
@@ -109,7 +112,7 @@ DOC = KernelDoc(
 # it by 55% at 7.8k tokens, and its cat over-predicted by 54%.
 _SUMMARIES = {
     "triton": "Triton kernels: elementwise_fan_kernel sums the fan-in uint8 "
-    "inputs, elementwise_zero_kernel fills zeros.",
+    "inputs and reads the rest beside them, elementwise_zero_kernel fills zeros.",
     "torch": "Eager PyTorch: bitwise_not for fan-in 1, amax over the inputs for "
     "more, copy_ into a wider integer dtype for an output 2, 4 or 8 times the "
     "input, zero_ for a fill.",
