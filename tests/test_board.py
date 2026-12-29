@@ -24,7 +24,7 @@ class _Board:
         names = ("GpuIdle", "", "SwPowerCap", "HwSlowdown", "", "SwThermalSlowdown")
         names += ("HwThermalSlowdown", "HwPowerBrakeSlowdown")
         bits = {f"nvmlClocksThrottleReason{n}": 1 << i for i, n in enumerate(names) if n}
-        pynvml = SimpleNamespace(
+        nvml = SimpleNamespace(
             NVML_CLOCK_SM=1,
             **bits,
             nvmlDeviceGetMaxClockInfo=lambda handle, domain: _FULL,
@@ -37,7 +37,8 @@ class _Board:
             synchronize=self.synchronized.append,
         )
         monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
-        monkeypatch.setattr(board, "_nvml_device", lambda device: (pynvml, f"handle{device}"))
+        monkeypatch.setattr(board, "nvml", nvml)
+        monkeypatch.setattr(board, "_nvml_device", lambda device: f"handle{device}")
         clock = SimpleNamespace(perf_counter=lambda: self.now, sleep=self.sleep)
         monkeypatch.setattr(board, "time", clock)
 
@@ -91,7 +92,7 @@ def test_a_window_reads_the_limit_while_the_gpu_works_and_its_power_after(
     counter refreshes every 100 ms and the window ends between refreshes."""
     gpu = _Board([(_FULL, _POWER)])
     gpu.install(monkeypatch)
-    pynvml, _ = board._nvml_device(0)
+    nvml = board.nvml
     start: float | None = None
     end: float | None = None
 
@@ -101,8 +102,8 @@ def test_a_window_reads_the_limit_while_the_gpu_works_and_its_power_after(
         busy = 0.0 if start is None else min(tick, end or tick) - start
         return round(1e3 * (120.0 * (tick - busy) + 400.0 * busy))
 
-    pynvml.nvmlDeviceGetTotalEnergyConsumption = energy_mj
-    pynvml.nvmlDeviceGetEnforcedPowerLimit = lambda handle: 700_000
+    nvml.nvmlDeviceGetTotalEnergyConsumption = energy_mj
+    nvml.nvmlDeviceGetEnforcedPowerLimit = lambda handle: 700_000
     monkeypatch.setattr(board, "_idle_watts", lambda device: 120.0)
     window = board.BoardWindow(0)
     window.start()
@@ -121,7 +122,7 @@ def test_a_window_reads_the_limit_while_the_gpu_works_and_its_power_after(
 def test_the_idle_power_is_read_once_per_board(monkeypatch: pytest.MonkeyPatch):
     gpu = _Board([(_FULL, 0x1)])
     gpu.install(monkeypatch)
-    pynvml, _ = board._nvml_device(0)
+    nvml = board.nvml
     reads: list[float] = []
 
     def energy_mj(handle: str) -> int:
@@ -129,7 +130,7 @@ def test_the_idle_power_is_read_once_per_board(monkeypatch: pytest.MonkeyPatch):
         reads.append(gpu.now)
         return 118_000 * int(gpu.now * 10 + 1e-6) // 10
 
-    pynvml.nvmlDeviceGetTotalEnergyConsumption = energy_mj
+    nvml.nvmlDeviceGetTotalEnergyConsumption = energy_mj
     board._idle_watts.cache_clear()
     assert board._idle_watts(3) == pytest.approx(118.0, rel=0.02)
     count = len(reads)

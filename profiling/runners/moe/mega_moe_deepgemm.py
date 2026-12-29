@@ -553,11 +553,7 @@ class _Layer:
         """Mean per-GPU energy of back-to-back calls; every rank runs the same count."""
         import torch.distributed as dist
 
-        try:
-            import pynvml  # type: ignore[import-not-found]
-        except ImportError:  # same image on every rank, so all ranks skip together
-            return 0.0
-
+        from profiling.profilers import nvml
         from profiling.profilers._duration import DEFAULT_MIN_DURATION_MS, iters_for_duration
         from profiling.profilers.energy import (
             _measure_total_energy_counter_once,
@@ -567,11 +563,11 @@ class _Layer:
         torch = self.torch
         iters = iters_for_duration(DEFAULT_MIN_DURATION_MS, time_ms)
         self._write_inputs(inputs, num_tokens, block_m)
-        pynvml.nvmlInit()
-        handle = _nvml_handle_for_cuda_device(pynvml, torch, torch.cuda.current_device())
+        nvml.nvmlInit()
+        handle = _nvml_handle_for_cuda_device(torch, torch.cuda.current_device())
         dist.barrier()
         attempt = _measure_total_energy_counter_once(
-            pynvml, torch, handle, lambda: self._call(y), iters
+            torch, handle, lambda: self._call(y), iters
         )
         per_call = torch.tensor([attempt.energy_j / iters], device="cuda", dtype=torch.float64)
         dist.all_reduce(per_call)

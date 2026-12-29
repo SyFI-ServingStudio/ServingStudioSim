@@ -16,7 +16,8 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from typing import Any
+
+from profiling.profilers import nvml
 
 # Slowdowns that end once the GPU rests, by NVML's names.
 _HOLDS = (
@@ -56,14 +57,14 @@ def wait_for_full_clock(device: int | None = None) -> float:
     if device is None:
         device = torch.cuda.current_device()
     torch.cuda.synchronize(device)
-    pynvml, handle = _nvml_device(device)
-    limit = pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
-    holds = _hold_bits(pynvml)
+    handle = _nvml_device(device)
+    limit = nvml.nvmlDeviceGetMaxClockInfo(handle, nvml.NVML_CLOCK_SM)
+    holds = _hold_bits()
     started = time.perf_counter()
     highest, risen_at = 0, 0.0
     while True:
-        clock = pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM)
-        reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
+        clock = nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_SM)
+        reasons = nvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
         waited = time.perf_counter() - started
         held = reasons & holds
         if held or clock > highest:
@@ -73,7 +74,7 @@ def wait_for_full_clock(device: int | None = None) -> float:
         if waited > _TIMEOUT_S:
             raise RuntimeError(
                 f"the SM clock is {clock} MHz of {limit} after {_TIMEOUT_S:.0f} s without work"
-                f" (held by {_reason_names(pynvml, reasons)}); a time taken now would be too long"
+                f" (held by {_reason_names(reasons)}); a time taken now would be too long"
             )
         time.sleep(_POLL_S)
 
@@ -88,19 +89,19 @@ class BoardWindow:
     after ``drained``, less the idle time in between."""
 
     def __init__(self, device: int) -> None:
-        self._pynvml, self._handle = _nvml_device(device)
+        self._handle = _nvml_device(device)
         self._idle_w = _idle_watts(device)
         self._mean_w: float | None = None
-        self.limit_w = self._pynvml.nvmlDeviceGetEnforcedPowerLimit(self._handle) / 1e3
+        self.limit_w = nvml.nvmlDeviceGetEnforcedPowerLimit(self._handle) / 1e3
 
     def start(self) -> None:
         self._first = ThreadPoolExecutor(1)
-        self._refresh = self._first.submit(_energy_refresh, self._pynvml, self._handle)
+        self._refresh = self._first.submit(_energy_refresh, self._handle)
 
     def issued(self) -> None:
         # Not after the GPU is drained: NVML drops the limit within milliseconds.
-        reasons = self._pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(self._handle)
-        self.power_limited = bool(reasons & _hold_bits(self._pynvml))
+        reasons = nvml.nvmlDeviceGetCurrentClocksThrottleReasons(self._handle)
+        self.power_limited = bool(reasons & _hold_bits())
 
     def drained(self) -> None:
         drained_s = time.perf_counter()
@@ -108,7 +109,7 @@ class BoardWindow:
         self._first.shutdown()
         if drained_s - start_s < _MIN_POWER_S:
             return
-        end_j, end_s = _energy_refresh(self._pynvml, self._handle)
+        end_j, end_s = _energy_refresh(self._handle)
         worked_j = end_j - start_j - self._idle_w * (end_s - drained_s)
         self._mean_w = worked_j / (drained_s - start_s)
 
@@ -124,36 +125,36 @@ class BoardWindow:
 def _idle_watts(device: int) -> float:
     """The power of ``device`` with a CUDA context and no work."""
     wait_for_full_clock(device)
-    pynvml, handle = _nvml_device(device)
-    start_j, start_s = _energy_refresh(pynvml, handle)
+    handle = _nvml_device(device)
+    start_j, start_s = _energy_refresh(handle)
     time.sleep(_IDLE_S)
-    end_j, end_s = _energy_refresh(pynvml, handle)
+    end_j, end_s = _energy_refresh(handle)
     return (end_j - start_j) / (end_s - start_s)
 
 
-def _energy_refresh(pynvml: Any, handle: object) -> tuple[float, float]:
+def _energy_refresh(handle: object) -> tuple[float, float]:
     """The energy counter in joules at its next refresh, and the time of that refresh."""
-    before = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+    before = nvml.nvmlDeviceGetTotalEnergyConsumption(handle)
     started = time.perf_counter()
-    while (now := pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)) == before:
+    while (now := nvml.nvmlDeviceGetTotalEnergyConsumption(handle)) == before:
         if time.perf_counter() - started > _TIMEOUT_S:
             raise RuntimeError(f"NVML's energy counter did not move in {_TIMEOUT_S:.0f} s")
         time.sleep(_ENERGY_POLL_S)
     return now / 1e3, time.perf_counter()
 
 
-def _hold_bits(pynvml: Any) -> int:
-    return sum(getattr(pynvml, f"nvmlClocksThrottleReason{name}") for name in _HOLDS)
+def _hold_bits() -> int:
+    return sum(getattr(nvml, f"nvmlClocksThrottleReason{name}") for name in _HOLDS)
 
 
-def _reason_names(pynvml: Any, reasons: int) -> str:
+def _reason_names(reasons: int) -> str:
     """The set bits of NVML's clock event reasons, by NVML's own names."""
     prefix = "nvmlClocksThrottleReason"
     names = [
         name.removeprefix(prefix)
-        for name in sorted(dir(pynvml))
+        for name in sorted(dir(nvml))
         if name.startswith(prefix)
-        and isinstance(bit := getattr(pynvml, name), int)
+        and isinstance(bit := getattr(nvml, name), int)
         and bit.bit_count() == 1
         and reasons & bit
     ]
@@ -161,14 +162,13 @@ def _reason_names(pynvml: Any, reasons: int) -> str:
 
 
 @lru_cache(maxsize=8)
-def _nvml_device(device_idx: int) -> tuple[Any, object]:
-    import pynvml
+def _nvml_device(device_idx: int) -> object:
     import torch
 
     from profiling.profilers.energy import _nvml_handle_for_cuda_device
 
-    pynvml.nvmlInit()
-    handle = _nvml_handle_for_cuda_device(pynvml, torch, device_idx)
+    nvml.nvmlInit()
+    handle = _nvml_handle_for_cuda_device(torch, device_idx)
     if handle is None:
         raise RuntimeError(f"NVML has no device for CUDA device {device_idx}")
-    return pynvml, handle
+    return handle

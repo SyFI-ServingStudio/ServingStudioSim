@@ -141,10 +141,10 @@ def test_align_telemetry_bins_runtimes_onto_samples():
     assert aligned[2]["runtime_mean_ms"] == 3.0
 
 
-def test_summarize_telemetry_shape_without_pynvml():
+def test_summarize_telemetry_shape_without_nvml():
     from profiling.profilers import telemetry
 
-    # No clock_throttle_reasons / pstate keys, so the pynvml-backed decode path is
+    # No clock_throttle_reasons / pstate keys, so the NVML-backed decode path is
     # never reached — this stays a pure CPU test.
     aligned = [
         {"time_s": t, "power_w": 300.0 + t, "sm_clock_mhz": 1800.0, "runtime_mean_ms": 2.0 + t}

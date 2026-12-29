@@ -661,13 +661,13 @@ than last-wins.
 
 **Off by default because the window is expensive.** `Energy.perf` opens a second
 loop per spec that runs for a fixed `DEFAULT_MIN_DURATION_MS` (500 ms) plus
-warmup and a `pynvml.nvmlInit()`. Measured on B200: 64 `rms_norm` specs profile
+warmup and a `nvmlInit()`. Measured on B200: 64 `rms_norm` specs profile
 in 3.57 s with it off and 77.95 s with it on, and on a clean tp4/ep4 fill it was
 the single largest cost — larger than the CUPTI timing it accompanies. Nothing
 in the timing path needs it.
 
 **On means rows must actually carry it.** `energy_j = 0.0` means "not measured"
-on every path that can produce it (window skipped, pynvml absent, NVML handle
+on every path that can produce it (window skipped, NVML handle
 unresolvable, column default), and the simulator writes the value straight into
 its output parquet — where a cache filled without the window reads as a run that
 drew no power. So `energy: true` also sets `VIBESIM_REQUIRE_ENERGY`, and
