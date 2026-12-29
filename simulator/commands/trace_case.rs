@@ -1,5 +1,5 @@
 //! What `simulator unison-trace` runs: takes a case (model, deployment parameters, layer folding, output path), builds the model, looks
-//! up durations in profile.db ([`trace::mixed_durations`]), schedules, writes the Chrome trace JSON ([`trace::chrome_trace`]) and returns
+//! up durations in profile.db ([`trace::measured_durations`]), schedules, writes the Chrome trace JSON ([`trace::chrome_trace`]) and returns
 //! a summary.
 //!
 //! `glm53_flash::train::tests::export_train_step_traces` (an `#[ignore]` test) does the same with fixed parameters. Needs a real bridge
@@ -89,7 +89,7 @@ pub fn generate(case: &TraceCase) -> Result<Value, String> {
     }
 }
 
-/// Whether the slot's launches are measured, whatever rule then prices them: the same split as the streams' `measured_ms`.
+/// Whether the slot's launches are measured, whatever rule then prices them.
 fn is_measured(source: DurationSource) -> bool {
     matches!(source, DurationSource::Measured | DurationSource::ByRule)
 }
@@ -97,7 +97,7 @@ fn is_measured(source: DurationSource) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 struct SlotCounts {
     measured: usize,
-    placeholder: usize,
+    no_data: usize,
     not_executed: usize,
 }
 
@@ -106,7 +106,7 @@ impl SlotCounts {
         let count = |keep: fn(DurationSource) -> bool| sources.iter().filter(|source| keep(**source)).count();
         SlotCounts {
             measured: count(is_measured),
-            placeholder: count(|source| source == DurationSource::Placeholder),
+            no_data: count(|source| source == DurationSource::NoData),
             not_executed: count(|source| source == DurationSource::NotExecuted),
         }
     }
@@ -130,7 +130,7 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
     let recording = model.recording();
     let compiled = model.train_step_program();
     let batch = model.micro_batch();
-    let durations = trace::mixed_durations(compiled, &batch, &bridge, trace::placeholder_kind_time_ms);
+    let durations = trace::measured_durations(compiled, &batch, &bridge);
     let title = format!(
         "GLM-5.3-Flash train_step, 64 × B200, EP{} × eFSDP{}, CP{}, sequence {}, {} micro-batches (one rank)",
         case.expert_parallel_size, case.expert_fsdp_size, deployment.context_parallel_size, case.sequence_length, case.micro_batch_count,
@@ -144,15 +144,13 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
     let activation_memory = report::scheduled_memory(recording, program_index, &batch, &schedule);
     let [parameter_bytes, gradient_bytes, optimizer_state_bytes] = report::resident_bytes(recording, &[program_index]);
 
-    let SlotCounts { measured: measured_slot_count, placeholder: placeholder_slot_count, not_executed: not_executed_slot_count } = SlotCounts::of(&durations.sources);
+    let SlotCounts { measured: measured_slot_count, no_data: no_data_slot_count, not_executed: not_executed_slot_count } = SlotCounts::of(&durations.sources);
     let mut measured_slots_by_kind: BTreeMap<String, usize> = BTreeMap::new();
     for (slot, source) in compiled.tree().slots.iter().zip(&durations.sources) {
         if is_measured(*source) {
             *measured_slots_by_kind.entry(slot.kind.clone()).or_insert(0) += 1;
         }
     }
-    let busy_ms: f64 = summary.streams.iter().map(|stream| stream.busy_ms).sum();
-    let measured_ms: f64 = summary.streams.iter().map(|stream| stream.measured_ms).sum();
 
     Ok(json!({
         "case": case,
@@ -164,18 +162,15 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
         "streams": summary.streams.iter().map(|stream| json!({
             "name": stream.name,
             "busy_ms": stream.busy_ms,
-            "measured_ms": stream.measured_ms,
-            "placeholder_ms": stream.placeholder_ms,
-            "measured_fraction": stream.measured_ms / stream.busy_ms.max(1e-9),
         })).collect::<Vec<_>>(),
         "slot_count": durations.sources.len(),
         "measured_slot_count": measured_slot_count,
-        "placeholder_slot_count": placeholder_slot_count,
+        // Slots that run and have no rows in profile.db: the times count them as zero, so with any of them they are lower bounds.
+        "no_data_slot_count": no_data_slot_count,
+        "calls_without_data": summary.calls_without_data,
         "not_executed_slot_count": not_executed_slot_count,
-        // Share of measured slots among those that run in this iteration (measured + placeholder).
-        "measured_slot_fraction": measured_slot_count as f64 / (measured_slot_count + placeholder_slot_count).max(1) as f64,
-        // Share of measured time: measured ms / busy ms over all streams.
-        "measured_time_fraction": measured_ms / busy_ms.max(1e-9),
+        // Share of measured slots among those that run in this iteration.
+        "measured_slot_fraction": measured_slot_count as f64 / (measured_slot_count + no_data_slot_count).max(1) as f64,
         "measured_slots_by_kind": measured_slots_by_kind,
         "activation_peak_gib": report::gib(activation_memory.peak),
         "activation_peak_time_ms": activation_memory.peak_time_ms,
@@ -184,7 +179,7 @@ fn generate_glm53_flash_train(case: &TraceCase) -> Result<Value, String> {
         "resident_parameter_gib": report::gib(parameter_bytes),
         "resident_gradient_gib": report::gib(gradient_bytes),
         "resident_optimizer_state_gib": report::gib(optimizer_state_bytes),
-        "placeholder_reasons": durations.placeholder_reasons.iter().map(|((kind, reason), slot_count)| json!({
+        "no_data_reasons": durations.no_data_reasons.iter().map(|((kind, reason), slot_count)| json!({
             "kind": kind, "reason": reason, "slot_count": slot_count,
         })).collect::<Vec<_>>(),
     }))
@@ -196,10 +191,10 @@ mod tests {
 
     #[test]
     fn a_slot_priced_by_a_rule_counts_as_measured() {
-        use DurationSource::{ByRule, Measured, NotExecuted, Placeholder};
+        use DurationSource::{ByRule, Measured, NoData, NotExecuted};
         assert_eq!(
-            SlotCounts::of(&[Measured, ByRule, Placeholder, NotExecuted, ByRule]),
-            SlotCounts { measured: 3, placeholder: 1, not_executed: 1 }
+            SlotCounts::of(&[Measured, ByRule, NoData, NotExecuted, ByRule]),
+            SlotCounts { measured: 3, no_data: 1, not_executed: 1 }
         );
     }
 }

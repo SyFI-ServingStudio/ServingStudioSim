@@ -4,7 +4,7 @@ use kernel::{LeafMetrics, PerfApiBridge, SlotInput};
 use language::batch::IterationBatch;
 use language::compile::CompiledProgram;
 use model_testing::test_support::{slot_keys, Evaluated};
-use language::compile::trace::mixed_durations;
+use language::compile::trace::measured_durations;
 
 /// A kernel that does not query the DB (structure_only) is zero even when it ran, but is marked as uncovered.
 fn ran(metrics: &LeafMetrics) -> bool {
@@ -21,7 +21,7 @@ pub fn active_keys(evaluated: &Evaluated) -> Vec<String> {
 pub fn check_launches(context: &str, compiled: &CompiledProgram, batch: &IterationBatch, evaluated: &Evaluated, bridge: Option<&PerfApiBridge>) {
     const ELEMENTWISE_GRID_EDGE: u64 = 65_536;
     let launches = compiled.slot_launches(batch);
-    let summed = bridge.map(|bridge| mixed_durations(compiled, batch, bridge, |_| 0.0));
+    let summed = bridge.map(|bridge| measured_durations(compiled, batch, bridge));
     for (index, slot) in compiled.tree().slots.iter().enumerate() {
         let time = evaluated.slots[index].m.time_ms;
         assert_eq!(launches[index].is_some(), time > 0.0, "{context} {}: launched {}, time {time}", slot.name, launches[index].is_some());

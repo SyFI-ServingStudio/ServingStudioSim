@@ -287,9 +287,24 @@ fn resident_memory_matches_hand_count() {
 
 // ───────────────────────── Fake durations: schedule by stream ─────────────────────────
 
-/// Fake duration: one fixed value per L1 kind, see `language::compile::trace::placeholder_kind_time_ms`.
+/// Made-up durations (milliseconds, one per L1 kind) that no run prints as a prediction: these tests check the order and the memory of
+/// the schedule, which only need communication and compute of comparable length.
 fn fake_kind_time_ms(kind: &str) -> f32 {
-    language::compile::trace::placeholder_kind_time_ms(kind)
+    match kind {
+        "all_gather" => 3.0,
+        "reduce_scatter" => 6.0,
+        "all_reduce" => 8.0,
+        "p2p_inter" => 1.0,
+        "moe_alltoall" => 1.5,
+        "grouped_gemm" | "grouped_gemm_wgrad" => 4.0,
+        "single_gemm" | "gemm_dgrad" | "gemm_wgrad" => 0.8,
+        "kda_chunk_prefill" | "dsa_sparse_mla_attention" => 3.0,
+        "kda_chunk_train_backward" | "dsa_sparse_mla_train_backward" => 6.0,
+        "multi_tensor_adam" => 2.0,
+        "multi_tensor_l2norm" => 0.5,
+        "elementwise" => 0.2,
+        _ => 0.3,
+    }
 }
 
 /// FSDP communication slots (parameter all-gather, gradient reduce-scatter, all-reduce over replicas), recognized by name. The CP
@@ -622,7 +637,7 @@ fn dry_run_lists_missing_profile_rows() {
 }
 
 
-// ───────────────────────── Timeline: measured and placeholder durations ─────────────────────────
+// ───────────────────────── Timeline: measured durations ─────────────────────────
 
 /// Where timelines go: `UNISON_TRACE_DIR`, by default `tmp/unison-trace/` in the workspace root.
 fn trace_directory() -> std::path::PathBuf {
@@ -639,8 +654,8 @@ fn hand_p2p_inter_ms(message_size_bytes: u64) -> f64 {
 }
 
 /// Timelines of the GLM train_step (sequence 131072, micro_batch_count 2) in both expert grids. Each slot takes its measured time if
-/// profile.db has it, else a placeholder (`language::compile::trace`). Writes Chrome trace JSON (open in Perfetto) and prints the step time, busy time
-/// of each stream (measured / placeholder), exposed communication, and p2p_inter prices against the hand count.
+/// profile.db has it, else none (`language::compile::trace`). Writes Chrome trace JSON (open in Perfetto) and prints the step time, busy time
+/// of each stream, the calls without data, exposed communication, and p2p_inter prices against the hand count.
 ///
 /// Prices against the hand count (per step 0.030 ms + bytes / 48.7 GB/s; 2026-11-25, H200 nccl curve; error = (price − hand) / hand):
 /// - eFSDP expert all-gather, 226.5 MB per step (a layer's local experts in bf16 / eFSDP): between the 128 MB and 256 MB rows, −0.4%;
@@ -660,7 +675,7 @@ fn export_train_step_traces() {
         let recording = model.recording();
         let compiled = model.train_step_program();
         let batch = model.micro_batch();
-        let durations = trace::mixed_durations(compiled, &batch, &bridge, trace::placeholder_kind_time_ms);
+        let durations = trace::measured_durations(compiled, &batch, &bridge);
         let title = format!("GLM-5.3-Flash train_step, 64 × B200, EP{expert_parallel_size} × eFSDP{expert_fsdp_size}, CP8, sequence 131072, 2 micro-batches (one rank)");
         let (trace_json, schedule, summary) = trace::chrome_trace(recording, "train_step", compiled, &batch, &durations, &title).unwrap();
         let file_name = if expert_parallel_size == 16 { "glm53_train_step.json".to_string() } else { format!("glm53_train_step_ep{expert_parallel_size}_efsdp{expert_fsdp_size}.json") };
@@ -670,7 +685,7 @@ fn export_train_step_traces() {
         println!("\n=== {title}");
         println!("wrote {} ({:.1} MB)", path.display(), std::fs::metadata(&path).unwrap().len() as f64 / 1e6);
         let measured_slots = durations.sources.iter().filter(|source| **source == trace::DurationSource::Measured).count();
-        println!("slots: {}, measured {measured_slots}, placeholder {}", durations.sources.len(), durations.sources.len() - measured_slots);
+        println!("slots: {}, measured {measured_slots}, without data or not run {}", durations.sources.len(), durations.sources.len() - measured_slots);
         let mut measured_kinds: BTreeMap<String, usize> = BTreeMap::new();
         for (slot, source) in compiled.tree().slots.iter().zip(&durations.sources) {
             if *source == trace::DurationSource::Measured {
@@ -678,15 +693,14 @@ fn export_train_step_traces() {
             }
         }
         println!("measured slots by kind: {measured_kinds:?}");
-        println!("why placeholders are used (kind, slots, reason):");
-        for ((kind, reason), count) in &durations.placeholder_reasons {
+        println!("slots without data (kind, slots, reason):");
+        for ((kind, reason), count) in &durations.no_data_reasons {
             println!("  {kind:<32} {count:>4}  {}", reason.chars().take(110).collect::<String>());
         }
-        println!("step {:.1} ms, exposed communication (compute idle in a wait) {:.1} ms", summary.total_ms, summary.exposed_wait_ms);
-        println!("{:<22} {:>10} {:>10} {:>10} {:>8}", "stream", "busy ms", "meas. ms", "plh. ms", "meas. %");
+        println!("step {:.1} ms, exposed communication (compute idle in a wait) {:.1} ms; {} calls without data count as zero", summary.total_ms, summary.exposed_wait_ms, summary.calls_without_data);
+        println!("{:<22} {:>10}", "stream", "busy ms");
         for stream in &summary.streams {
-            println!("{:<22} {:>10.1} {:>10.1} {:>10.1} {:>7.1}%", stream.name, stream.busy_ms, stream.measured_ms, stream.placeholder_ms,
-                100.0 * stream.measured_ms / stream.busy_ms.max(1e-9));
+            println!("{:<22} {:>10.1}", stream.name, stream.busy_ms);
         }
 
         // Prices of cross-node communication, one line per p2p_inter slot.
@@ -735,5 +749,5 @@ fn export_train_step_traces() {
         }
     }
     println!("\nTo view: https://ui.perfetto.dev → Open trace file (or chrome://tracing → Load) and pick the JSON above. Lanes: layers (layer spans), compute, \
-        fsdp_all_gather, fsdp_reduce_scatter; calls prefixed with \"~ \" include placeholder durations; the two counters below are activation and resident memory (GiB).");
+        fsdp_all_gather, fsdp_reduce_scatter; calls named \"no data: ...\" or \"~ ...\" lack durations; the two counters below are activation and resident memory (GiB).");
 }

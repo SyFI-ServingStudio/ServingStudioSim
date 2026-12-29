@@ -13,11 +13,15 @@
 //! which batch to use. How to compute it is up to the deployment, so model code has no engine rules. Row counts and conditions can also
 //! refer to values the deployment names ([`RowCountSource::Named`], [`BatchPredicate::flag`]).
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fmt;
+
 use contract::{ArchGroupInput, SpeculativeArchGroupInput, split_short_appends};
 use crate::query_shard::QueryShardRule;
 
 /// A row count that changes per iteration.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowCountSource {
     /// Real tokens (`ArchGroupInput::batch_tokens`). Row order as in vLLM: the decode requests' rows, then the prefill requests'.
     Tokens,
@@ -40,6 +44,39 @@ pub enum RowCountSource {
     TokenChunk { chunk_tokens: u32 },
     /// A row count the deployment gives ([`IterationBatch::with_row_count`]), such as the rows that need logits.
     Named(&'static str),
+}
+
+thread_local! {
+    static PRINTED_NAMES: RefCell<Option<BTreeSet<&'static str>>> = const { RefCell::new(None) };
+}
+
+/// Prints like a derived `Debug`, and tells [`names_printed_by`] about a name.
+impl fmt::Debug for RowCountSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RowCountSource::Tokens => formatter.write_str("Tokens"),
+            RowCountSource::PaddedTokens => formatter.write_str("PaddedTokens"),
+            RowCountSource::Requests => formatter.write_str("Requests"),
+            RowCountSource::DecodeRequests => formatter.write_str("DecodeRequests"),
+            RowCountSource::DecodeRows => formatter.write_str("DecodeRows"),
+            RowCountSource::PrefillTokens => formatter.write_str("PrefillTokens"),
+            RowCountSource::PrefillPrefixTokens => formatter.write_str("PrefillPrefixTokens"),
+            RowCountSource::GatheredTokens => formatter.write_str("GatheredTokens"),
+            RowCountSource::TokenChunk { chunk_tokens } => formatter.debug_struct("TokenChunk").field("chunk_tokens", chunk_tokens).finish(),
+            RowCountSource::Named(name) => {
+                PRINTED_NAMES.with_borrow_mut(|names| if let Some(names) = names { names.insert(name); });
+                formatter.debug_tuple("Named").field(name).finish()
+            }
+        }
+    }
+}
+
+/// Runs `print` and returns the names of the row counts it printed. An op's fold key prints all its fields, nested ops included, so this
+/// lists every named row count the op can look up without each op listing its own.
+pub(crate) fn names_printed_by<Out>(print: impl FnOnce() -> Out) -> (Out, BTreeSet<&'static str>) {
+    PRINTED_NAMES.set(Some(BTreeSet::new()));
+    let out = print();
+    (out, PRINTED_NAMES.take().unwrap())
 }
 
 /// A set of requests, per iteration.

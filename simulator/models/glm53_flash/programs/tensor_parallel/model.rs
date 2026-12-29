@@ -758,7 +758,7 @@ mod tests {
         let memory = report::program_memory(&recording, recording.program_index("forward"), &batch);
         let report::MemoryAccuracy::Approximate { reasons } = &memory.accuracy else { panic!("the GLM TP memory timeline should be marked approximate") };
         for structure in ["dsl::when", "dsl::select", "dsl::start_async", "dsl::per_rank"] {
-            assert!(reasons.iter().any(|reason| reason.contains(structure)), "the reasons should have {structure}: {reasons:?}");
+            assert!(reasons.iter().any(|reason| reason.to_string().contains(structure)), "the reasons should have {structure}: {reasons:?}");
         }
         println!("GLM TP forward peak {:.0} MiB, {}", report::mib(memory.peak), memory.accuracy);
     }
