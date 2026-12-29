@@ -1,4 +1,4 @@
-//! `PipelineHeadWorker<K, A, E>` — stage 0 of a pipeline-parallel replica.
+//! `PipelineHeadWorker<K, E>` — stage 0 of a pipeline-parallel replica.
 //!
 //! Owns: request admission and KV for the whole pipeline, microbatch formation,
 //! stage 0's compute timeline, the in-flight window, and request completion.
@@ -53,12 +53,13 @@ use std::rc::Rc;
 
 use common::{RequestId, Time, WorkerId};
 use contract::UnifiedArchInput;
+use crate::worker::admission::pipeline::MicrobatchTicket;
 use crate::worker::admission::{
-    EarlyHandoffNote, LandedWriteback, MicrobatchAdmission, PrefillHandoff,
+    EarlyHandoffNote, LandedWriteback, PipelineAdmission, PrefillHandoff,
 };
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::iter_worker::IterWorker;
-use crate::worker::kv::{IterWorkerKv, TierBytes};
+use crate::worker::kv::{HandoffKv, TierBytes, TieredPrefixKv};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{
     DecodeWriteback, IterBatchPlan, PipelineHeadEvent, PipelineHeadMsg, PipelineMicrobatch,
@@ -82,15 +83,14 @@ struct ComputingMicrobatch {
     compute_end: Time,
 }
 
-pub struct PipelineHeadWorker<K, A, E>
+pub struct PipelineHeadWorker<K, E>
 where
-    K: IterWorkerKv,
-    A: MicrobatchAdmission<K>,
+    K: TieredPrefixKv + HandoffKv,
     E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
 {
     context: WorkerContext,
     kv_store: K,
-    admission: A,
+    admission: PipelineAdmission<K>,
     execution: E,
     layout: PipelineLayout,
     /// Communication group the next stage pulls stage 0's output from.
@@ -109,7 +109,7 @@ where
     /// inside the front's stage steps; the window then counts units, up to
     /// two per stage.
     split_back: bool,
-    in_flight: VecDeque<(u64, A::Ticket)>,
+    in_flight: VecDeque<(u64, MicrobatchTicket)>,
     /// Exits received since the last tick.
     exits: Vec<(u64, Time)>,
     /// PD prefill: pulls acknowledged since the last tick, with when each landed.
@@ -132,16 +132,15 @@ where
     landed_writebacks: Vec<LandedWriteback>,
 }
 
-impl<K, A, E> PipelineHeadWorker<K, A, E>
+impl<K, E> PipelineHeadWorker<K, E>
 where
-    K: IterWorkerKv,
-    A: MicrobatchAdmission<K>,
+    K: TieredPrefixKv + HandoffKv,
     E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
 {
     pub(super) fn from_components(
         context: WorkerContext,
         kv_store: K,
-        admission: A,
+        admission: PipelineAdmission<K>,
         execution: E,
         layout: PipelineLayout,
         send_gid: u16,
@@ -203,10 +202,9 @@ where
     }
 }
 
-impl<K, A, E> IterWorker for PipelineHeadWorker<K, A, E>
+impl<K, E> IterWorker for PipelineHeadWorker<K, E>
 where
-    K: IterWorkerKv,
-    A: MicrobatchAdmission<K>,
+    K: TieredPrefixKv + HandoffKv,
     E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
 {
     type Msg = PipelineHeadMsg;
@@ -245,15 +243,14 @@ where
     }
 }
 
-impl<K, A, E> PipelineHeadWorker<K, A, E>
+impl<K, E> PipelineHeadWorker<K, E>
 where
-    K: IterWorkerKv,
-    A: MicrobatchAdmission<K>,
+    K: TieredPrefixKv + HandoffKv,
     E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
 {
     fn on_msg_request(&mut self, request: RequestId) {
         self.admission
-            .accept_request(&mut self.kv_store, request, &self.context);
+            .accept_request(&self.kv_store, request, &self.context);
         self.request_arrived = true;
     }
 
@@ -266,7 +263,7 @@ where
     }
 
     fn on_msg_writeback(&mut self, writeback: DecodeWriteback) {
-        self.admission.accept_writeback(writeback);
+        self.admission.lifecycle.accept_writeback(writeback);
         self.writeback_arrived = true;
     }
 
@@ -275,7 +272,8 @@ where
             self.state_changed_at = self.state_changed_at.max(now);
         }
         // A balanced-retention pull that landed by now changes what can form.
-        if let Some(landing) = self.admission.next_landing().filter(|&at| at <= now) {
+        let landing = self.admission.lifecycle.next_landing();
+        if let Some(landing) = landing.filter(|&at| at <= now) {
             self.state_changed_at = self.state_changed_at.max(landing);
         }
         // Releases, then exits: both free KV the next formation may need, and
@@ -284,7 +282,7 @@ where
         self.release_pulled_contexts();
         self.complete_exited_microbatches(events);
         // A landed read can be admitted from its landing on.
-        if let Some(landed) = self.admission.land_reads(&mut self.kv_store, now) {
+        if let Some(landed) = self.admission.lifecycle.land_reads(&mut self.kv_store, now) {
             self.state_changed_at = self.state_changed_at.max(landed);
         }
         self.advance_writebacks(now, events);
@@ -343,7 +341,7 @@ where
                 oldest, microbatch,
                 "microbatches must leave the pipeline in formation order"
             );
-            self.admission.complete_microbatch(
+            self.admission.lifecycle.complete_microbatch(
                 &mut self.kv_store,
                 &self.context,
                 ticket,
@@ -359,7 +357,7 @@ where
                         req,
                     }),
             );
-            self.admission.take_handoffs(&mut self.handed_off);
+            self.admission.lifecycle.take_handoffs(&mut self.handed_off);
             events.extend(self.handed_off.drain(..).map(|handoff| {
                 PipelineHeadEvent::PrefillDone {
                     worker: self.context.id,
@@ -376,7 +374,7 @@ where
     /// last prefill chunk microbatch `id`, formed at `start`, carries, unless
     /// it completes here (one output token).
     fn note_early_handoffs(&mut self, id: u64, start: Time) {
-        self.admission.take_early_handoffs(&mut self.early_notes);
+        self.admission.lifecycle.take_early_handoffs(&mut self.early_notes);
         if self.early_notes.is_empty() {
             return;
         }
@@ -404,7 +402,7 @@ where
     /// entry the next formation may hit) and start the ones that arrived.
     fn advance_writebacks(&mut self, now: Time, events: &mut Vec<PipelineHeadEvent>) {
         let arrived = std::mem::take(&mut self.writeback_arrived);
-        self.admission
+        self.admission.lifecycle
             .advance_writebacks(&mut self.kv_store, now, &mut self.landed_writebacks);
         if arrived {
             // A foreign one is acknowledged at once.
@@ -424,7 +422,7 @@ where
     /// PD prefill: release the contexts whose decode pull has landed.
     fn release_pulled_contexts(&mut self) {
         for (request, at) in std::mem::take(&mut self.releases) {
-            self.admission
+            self.admission.lifecycle
                 .release_handoff(&mut self.kv_store, request, at);
             self.state_changed_at = self.state_changed_at.max(at);
         }
@@ -442,7 +440,7 @@ where
         );
         let id = self.next_microbatch;
         self.next_microbatch += 1;
-        let mut ticket = self.admission.commit_microbatch(&mut self.kv_store, start);
+        let mut ticket = self.admission.lifecycle.commit_microbatch(&mut self.kv_store, start);
         self.note_early_handoffs(id, start);
         let back_rows = input
             .back_pass
@@ -451,7 +449,7 @@ where
         // A back-only microbatch (front empty) is already one back unit.
         let front_rows = input.groups.iter().any(|g| g.batch_tokens > 0);
         let back_ticket = (self.split_back && back_rows && front_rows)
-            .then(|| self.admission.split_back(&mut ticket))
+            .then(|| self.admission.lifecycle.split_back(&mut ticket))
             .flatten();
         self.in_flight.push_back((id, ticket));
         if let Some(back_ticket) = back_ticket {
@@ -504,12 +502,12 @@ where
     fn next_wakeup(&self, now: Time) -> Option<Time> {
         let compute = match &self.computing {
             Some(computing) => Some(computing.compute_end),
-            None => self.admission.next_landing_after(now),
+            None => self.admission.lifecycle.next_landing_after(now),
         };
         [
             compute,
-            self.admission.next_read_landing(&self.kv_store),
-            self.admission.next_writeback_landing(),
+            self.kv_store.next_tier_landing(),
+            self.admission.lifecycle.next_writeback_landing(),
         ]
         .into_iter()
         .flatten()

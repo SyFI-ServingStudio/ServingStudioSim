@@ -14,11 +14,9 @@ pub use pipeline_stage_worker::PipelineStageWorker;
 use std::rc::Rc;
 
 use common::WorkerId;
-use crate::worker::admission::MicrobatchAdmission;
-use crate::worker::admission::PipelineAdmission;
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::IterWorkerKv;
+use crate::worker::kv::{HandoffKv, TieredPrefixKv};
 
 /// The comm groups a pipeline stage sends from. L6 reads them once per stage
 /// when it builds the pipeline.
@@ -57,10 +55,9 @@ fn register_rank_send_groups(
         .collect()
 }
 
-impl<K, A, E> PipelineSendGroup for PipelineHeadWorker<K, A, E>
+impl<K, E> PipelineSendGroup for PipelineHeadWorker<K, E>
 where
-    K: IterWorkerKv,
-    A: MicrobatchAdmission<K>,
+    K: TieredPrefixKv + HandoffKv,
     E: IterModelExecution<K, Input = contract::UnifiedArchInput> + PipelineStageExecution,
 {
     fn send_group(&self) -> u16 {
@@ -87,7 +84,6 @@ use crate::worker::kv::KvCacheStore;
 /// Production pipeline head: KV sized for the stage with the most KV per
 /// token, the pipeline admission with the planner the config chose, and
 /// stage-0 execution.
-pub type PipelineHead<M> =
-    PipelineHeadWorker<KvCacheStore, PipelineAdmission<KvCacheStore>, UnifiedIterExecution<M>>;
+pub type PipelineHead<M> = PipelineHeadWorker<KvCacheStore, UnifiedIterExecution<M>>;
 /// Production follower stage.
 pub type PipelineStage<M> = PipelineStageWorker<UnifiedIterExecution<M>>;

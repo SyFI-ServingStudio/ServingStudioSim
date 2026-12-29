@@ -205,14 +205,6 @@ pub struct MicrobatchTicket {
 }
 
 impl MicrobatchTicket {
-    /// Prefill tokens the microbatch carries.
-    pub fn tokens(&self) -> u64 {
-        self.chunks
-            .iter()
-            .map(|chunk| u64::from(chunk.chunk_tokens))
-            .sum()
-    }
-
     fn has_decodes(&self) -> bool {
         self.decodes.iter().any(|decodes| !decodes.is_empty())
     }
@@ -475,10 +467,20 @@ impl PipelineLifecycle {
         }
     }
 
+    /// Take in the host-tier reads landed by `now`; returns the latest landing,
+    /// if any landed.
+    pub(crate) fn land_reads<K: TieredPrefixKv>(
+        &mut self,
+        kv_store: &mut K,
+        now: Time,
+    ) -> Option<Time> {
+        self.reads.land(kv_store, now)
+    }
+
     /// Start forming a microbatch at `now`: land the reads, forget the last
     /// one's decodes.
     pub(super) fn begin_microbatch<K: TieredPrefixKv>(&mut self, kv_store: &mut K, now: Time) {
-        self.reads.land(kv_store, now);
+        self.land_reads(kv_store, now);
         for decodes in &mut self.scheduled_decodes {
             decodes.clear();
         }
@@ -521,7 +523,7 @@ impl PipelineLifecycle {
         has_front || flushes
     }
 
-    pub(super) fn commit_microbatch<K: ChunkedPrefillKv + HandoffKv>(
+    pub(crate) fn commit_microbatch<K: ChunkedPrefillKv + HandoffKv>(
         &mut self,
         kv_store: &mut K,
         now: Time,
@@ -602,7 +604,7 @@ impl PipelineLifecycle {
         ticket
     }
 
-    pub(super) fn split_back(&mut self, ticket: &mut MicrobatchTicket) -> Option<MicrobatchTicket> {
+    pub(crate) fn split_back(&mut self, ticket: &mut MicrobatchTicket) -> Option<MicrobatchTicket> {
         if self.back.is_none() || ticket.has_decodes() {
             return None;
         }
@@ -612,7 +614,7 @@ impl PipelineLifecycle {
         })
     }
 
-    pub(super) fn complete_microbatch<K: ChunkedPrefillKv + HandoffKv>(
+    pub(crate) fn complete_microbatch<K: ChunkedPrefillKv + HandoffKv>(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
@@ -752,19 +754,19 @@ impl PipelineLifecycle {
         }
     }
 
-    pub(super) fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>) {
+    pub(crate) fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>) {
         if let Some(pd_handoff) = &mut self.pd_handoff {
             handed_off.extend(pd_handoff.take_handed_off());
         }
     }
 
-    pub(super) fn take_early_handoffs(&mut self, out: &mut Vec<EarlyHandoffNote>) {
+    pub(crate) fn take_early_handoffs(&mut self, out: &mut Vec<EarlyHandoffNote>) {
         if let Some(pd_handoff) = &mut self.pd_handoff {
             pd_handoff.take_early(out);
         }
     }
 
-    pub(super) fn release_handoff<K: HandoffKv>(
+    pub(crate) fn release_handoff<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
         request: RequestId,
@@ -776,14 +778,14 @@ impl PipelineLifecycle {
             .release(kv_store, request, at);
     }
 
-    pub(super) fn accept_writeback(&mut self, writeback: DecodeWriteback) {
+    pub(crate) fn accept_writeback(&mut self, writeback: DecodeWriteback) {
         self.pd_handoff
             .as_mut()
             .expect("only a PD prefill head takes a decode's context back")
             .accept_writeback(writeback);
     }
 
-    pub(super) fn advance_writebacks<K: HandoffKv>(
+    pub(crate) fn advance_writebacks<K: HandoffKv>(
         &mut self,
         kv_store: &mut K,
         now: Time,
@@ -794,17 +796,17 @@ impl PipelineLifecycle {
         }
     }
 
-    pub(super) fn next_writeback_landing(&self) -> Option<Time> {
+    pub(crate) fn next_writeback_landing(&self) -> Option<Time> {
         self.pd_handoff.as_ref()?.next_writeback_landing()
     }
 
-    pub(super) fn next_landing(&self) -> Option<Time> {
+    pub(crate) fn next_landing(&self) -> Option<Time> {
         self.copies
             .as_ref()
             .and_then(|copies| copies.copying.front().map(|&(ready, _)| ready))
     }
 
-    pub(super) fn next_landing_after(&self, now: Time) -> Option<Time> {
+    pub(crate) fn next_landing_after(&self, now: Time) -> Option<Time> {
         let copying = &self.copies.as_ref()?.copying;
         let first = copying.partition_point(|&(ready, _)| ready <= now);
         copying.get(first).map(|&(ready, _)| ready)

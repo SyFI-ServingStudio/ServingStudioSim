@@ -555,7 +555,7 @@ holds beyond HBM goes pending -> reading -> landed -> started; landed requests
 are offered first. `prefix_tier_max_read_wait_ms` with
 `prefix_tier_read_wait_policy` (`ReadWait`, `admission/read_wait.rs`) passes
 over or stops at a request whose read would wait too long for its channel. The
-shell wakes at each landing (`MicrobatchAdmission::next_read_landing`;
+shell wakes at each landing (`TieredPrefixKv::next_tier_landing`;
 `IterAdmission::next_read_landing` when every queued request is reading). A
 `chunked_prefill` rank with tiers or `external_decode` keeps sessions sticky:
 the rank retaining the session in HBM, else the session's last rank, else load. With

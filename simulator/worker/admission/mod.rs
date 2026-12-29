@@ -3,7 +3,7 @@
 use common::{RequestId, Time};
 use crate::worker::kv::KvStore;
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::{DecodeWriteback, IterBatchPlan};
+use crate::worker::types::IterBatchPlan;
 
 mod chunked_prefill_admission;
 mod decode_completion;
@@ -84,98 +84,6 @@ pub trait IterAdmission<K: KvStore> {
     }
     /// When the next host-tier read lands.
     fn next_read_landing(&self, _kv_store: &K) -> Option<Time> {
-        None
-    }
-}
-
-/// Admission surface of the pipeline-head family.
-///
-/// Several microbatches are in flight at once, so a request's prefill progress
-/// is committed when its chunk is scheduled (`commit_microbatch`), and its
-/// token and completion wait until that microbatch leaves the last stage
-/// (`complete_microbatch`). A running request has at most one microbatch in
-/// flight. The shell keeps one ticket per in-flight microbatch.
-pub trait MicrobatchAdmission<K: KvStore> {
-    /// What completion needs to know about one formed microbatch.
-    type Ticket;
-
-    fn accept_request(&mut self, kv_store: &mut K, request: RequestId, context: &WorkerContext);
-    /// Schedule the next microbatch's prefill chunks into KV and its decodes
-    /// into `batch_plan`. `false` when nothing can run.
-    fn form_microbatch(
-        &mut self,
-        kv_store: &mut K,
-        context: &WorkerContext,
-        batch_plan: &mut IterBatchPlan,
-        now: Time,
-    ) -> bool;
-    /// Called after execution lowered the microbatch: commit its prefill
-    /// progress so the next microbatch can carry each request's following chunk.
-    fn commit_microbatch(&mut self, kv_store: &mut K, now: Time) -> Self::Ticket;
-    /// Virtual-stage back dispatch: move the back pass's completion out of
-    /// `ticket` into its own ticket, so the back pass runs as its own work
-    /// unit behind the front (the caller splits only a microbatch whose back
-    /// pass has rows). `None` when the microbatch carries decodes (a
-    /// decode's back layers need its own front, so it stays one unit).
-    fn split_back(&mut self, _ticket: &mut Self::Ticket) -> Option<Self::Ticket> {
-        None
-    }
-    /// The microbatch left the last stage at `at`; push the requests it finished.
-    fn complete_microbatch(
-        &mut self,
-        kv_store: &mut K,
-        context: &WorkerContext,
-        ticket: Self::Ticket,
-        completed: &mut Vec<RequestId>,
-        at: Time,
-    );
-    /// PD prefill: move the requests handed off since the last call (their
-    /// prompt done, their context held for the decode side's pull) into
-    /// `handed_off`. A lifecycle that completes every request here hands
-    /// nothing off.
-    fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>);
-    /// PD prefill with `pd_early_handoff`: the requests whose last prefill
-    /// chunk the microbatches committed since the last call carry.
-    fn take_early_handoffs(&mut self, _out: &mut Vec<EarlyHandoffNote>) {}
-    /// PD prefill: the decode side's pull of `request` landed at `at`;
-    /// release the context held for it.
-    fn release_handoff(&mut self, kv_store: &mut K, request: RequestId, at: Time);
-    /// PD prefill with a write-back: queue a decode's return of a finished
-    /// round's context (`pd_handoff.rs`).
-    fn accept_writeback(&mut self, _writeback: DecodeWriteback) {
-        unreachable!("only a PD prefill head with a write-back takes a decode's context back")
-    }
-    /// PD prefill with a write-back: put back the write-backs landed by `now`
-    /// (pushing each done one to `done`), then start the waiting ones the
-    /// store has room for.
-    fn advance_writebacks(
-        &mut self,
-        _kv_store: &mut K,
-        _now: Time,
-        _done: &mut Vec<LandedWriteback>,
-    ) {
-    }
-    /// When the next write-back lands.
-    fn next_writeback_landing(&self) -> Option<Time> {
-        None
-    }
-    fn queued_requests(&self) -> u32;
-    /// Take in the host-tier reads landed by `now`; returns the latest
-    /// landing, if any landed.
-    fn land_reads(&mut self, _kv_store: &mut K, _now: Time) -> Option<Time> {
-        None
-    }
-    /// When the next host-tier read lands.
-    fn next_read_landing(&self, _kv_store: &K) -> Option<Time> {
-        None
-    }
-    /// The earliest time something admitted becomes schedulable on its own
-    /// (a balanced-retention pull landing); `None`: nothing waits on time.
-    fn next_landing(&self) -> Option<Time> {
-        None
-    }
-    /// The first such time after `now`: when an idle head must wake.
-    fn next_landing_after(&self, _now: Time) -> Option<Time> {
         None
     }
 }

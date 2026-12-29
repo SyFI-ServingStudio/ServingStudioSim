@@ -32,9 +32,9 @@ mod per_rank_queues;
 mod shared_queue;
 mod sizing;
 
-use crate::worker::kv::{ChunkedPrefillKv, HandoffKv, TieredPrefixKv};
+use crate::worker::kv::{ChunkedPrefillKv, TieredPrefixKv};
 use crate::worker::shared::context::WorkerContext;
-use crate::worker::types::{DecodeWriteback, IterBatchPlan};
+use crate::worker::types::IterBatchPlan;
 use common::{RequestId, SessionInput, Time};
 
 pub use lifecycle::MicrobatchTicket;
@@ -43,8 +43,7 @@ pub(crate) use per_rank_queues::PerRankQueues;
 pub(crate) use shared_queue::SharedQueue;
 pub(crate) use sizing::MicrobatchSizing;
 
-use super::pd_handoff::{EarlyHandoffNote, LandedWriteback, PrefillHandoff};
-use super::{AdmissionCandidate, MicrobatchAdmission};
+use super::AdmissionCandidate;
 
 /// The prefill tokens `prompts`, all admitted, have left to schedule.
 fn remaining_tokens<'a, K: ChunkedPrefillKv>(
@@ -96,8 +95,9 @@ pub(crate) trait MicrobatchPlanner<K> {
 }
 
 /// The admission of a pipeline head: the books, and the planner chosen for it.
+/// Whatever does not involve the planner, the head asks the books directly.
 pub struct PipelineAdmission<K> {
-    lifecycle: PipelineLifecycle,
+    pub(crate) lifecycle: PipelineLifecycle,
     planner: Box<dyn MicrobatchPlanner<K>>,
 }
 
@@ -118,17 +118,27 @@ impl<K> PipelineAdmission<K> {
     pub(crate) fn reading_requests(&self) -> usize {
         self.lifecycle.reads.reading()
     }
+
+    /// Requests waiting in a queue or for a host-tier read.
+    pub(crate) fn queued_requests(&self) -> u32 {
+        (self.planner.queued() + self.lifecycle.reads.len()) as u32
+    }
 }
 
-impl<K: TieredPrefixKv + HandoffKv> MicrobatchAdmission<K> for PipelineAdmission<K> {
-    type Ticket = MicrobatchTicket;
-
-    fn accept_request(&mut self, kv_store: &mut K, request: RequestId, context: &WorkerContext) {
+impl<K: TieredPrefixKv> PipelineAdmission<K> {
+    pub(crate) fn accept_request(
+        &mut self,
+        kv_store: &K,
+        request: RequestId,
+        context: &WorkerContext,
+    ) {
         let arrival = self.lifecycle.arrive(request, context);
         self.planner.accept(kv_store, arrival);
     }
 
-    fn form_microbatch(
+    /// Schedule the next microbatch's prefill chunks into `kv_store` and its
+    /// decodes into `batch_plan`. `false` when nothing can run.
+    pub(crate) fn form_microbatch(
         &mut self,
         kv_store: &mut K,
         context: &WorkerContext,
@@ -140,69 +150,5 @@ impl<K: TieredPrefixKv + HandoffKv> MicrobatchAdmission<K> for PipelineAdmission
             .form(&mut self.lifecycle, kv_store, context, now);
         self.lifecycle
             .finish_microbatch(kv_store, batch_plan, self.planner.prefill_waiting())
-    }
-
-    fn commit_microbatch(&mut self, kv_store: &mut K, now: Time) -> MicrobatchTicket {
-        self.lifecycle.commit_microbatch(kv_store, now)
-    }
-
-    fn split_back(&mut self, ticket: &mut MicrobatchTicket) -> Option<MicrobatchTicket> {
-        self.lifecycle.split_back(ticket)
-    }
-
-    fn complete_microbatch(
-        &mut self,
-        kv_store: &mut K,
-        context: &WorkerContext,
-        ticket: MicrobatchTicket,
-        completed: &mut Vec<RequestId>,
-        at: Time,
-    ) {
-        self.lifecycle
-            .complete_microbatch(kv_store, context, ticket, completed, at);
-    }
-
-    fn take_handoffs(&mut self, handed_off: &mut Vec<PrefillHandoff>) {
-        self.lifecycle.take_handoffs(handed_off);
-    }
-
-    fn take_early_handoffs(&mut self, out: &mut Vec<EarlyHandoffNote>) {
-        self.lifecycle.take_early_handoffs(out);
-    }
-
-    fn release_handoff(&mut self, kv_store: &mut K, request: RequestId, at: Time) {
-        self.lifecycle.release_handoff(kv_store, request, at);
-    }
-
-    fn accept_writeback(&mut self, writeback: DecodeWriteback) {
-        self.lifecycle.accept_writeback(writeback);
-    }
-
-    fn advance_writebacks(&mut self, kv_store: &mut K, now: Time, done: &mut Vec<LandedWriteback>) {
-        self.lifecycle.advance_writebacks(kv_store, now, done);
-    }
-
-    fn next_writeback_landing(&self) -> Option<Time> {
-        self.lifecycle.next_writeback_landing()
-    }
-
-    fn queued_requests(&self) -> u32 {
-        (self.planner.queued() + self.lifecycle.reads.len()) as u32
-    }
-
-    fn land_reads(&mut self, kv_store: &mut K, now: Time) -> Option<Time> {
-        self.lifecycle.reads.land(kv_store, now)
-    }
-
-    fn next_read_landing(&self, kv_store: &K) -> Option<Time> {
-        kv_store.next_tier_landing()
-    }
-
-    fn next_landing(&self) -> Option<Time> {
-        self.lifecycle.next_landing()
-    }
-
-    fn next_landing_after(&self, now: Time) -> Option<Time> {
-        self.lifecycle.next_landing_after(now)
     }
 }
