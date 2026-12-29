@@ -46,7 +46,13 @@ DOC = KernelDoc(
         f"{CUPTI_METHOD} One launch. The output is checked against a Torch "
         "transcription before timing."
     ),
-    caveats=("GB/s counts x, the streams and the mixes read and the streams written once.",),
+    caveats=(
+        "GB/s counts x, the streams and the mixes read and the streams written once.",
+        "Timed after reads have cleared L2, like every CUPTI row. This launch depends on that "
+        "state more than most: right after the kernels that wrote its inputs a small batch is "
+        "faster (Timer.cupti with clear_l2=False), and a large batch is slower when L2 holds "
+        "lines not yet written back.",
+    ),
 )
 
 register(
