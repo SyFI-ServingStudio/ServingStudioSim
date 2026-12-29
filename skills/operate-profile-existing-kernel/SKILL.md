@@ -90,8 +90,9 @@ unverified rather than inferring equivalence from table/backend alone.
 For framework and specialized compute rows, verify that the timed boundary is
 the production public callable and that `Timer.cupti` sums one logical
 invocation: a stable single kernel may use a name filter, while a compound
-callable must include its full launch sequence with `kernel_name=None`. Allocation, compile, correctness, and
-synchronization must be outside the timed closure.
+callable must include its full launch sequence with `kernel_name=None`.
+Allocation, compile, correctness, and synchronization must be outside the timed
+closure.
 
 Inspect input generation before trusting a row for a data-sensitive algorithm.
 The synthetic workload must exercise the same planner, histogram/radix path, or

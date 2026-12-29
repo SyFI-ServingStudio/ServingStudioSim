@@ -116,10 +116,10 @@ class Timer:
     thermal limit, or the kernels would draw over the limit back to back. Any of
     them pays the full 2000 ms, sized from the probe's closing rate, so that path costs
     one estimate, not two. Such a window in which the GPU idled for over 5%, and longer
-    between kernels than with a full queue, is taken again, and after three the call raises. Pass ``min_duration_ms`` to fix the
-    budget instead. By default each launch is preceded by a read-only 64 MiB
-    L2-displacement reduction; pass ``clear_l2=False`` only for an explicit
-    warm-cache probe.
+    between kernels than with a full queue, is taken again, and after three the call
+    raises. Pass ``min_duration_ms`` to fix the budget instead. By default each launch is
+    preceded by a read-only 64 MiB L2-displacement reduction; pass ``clear_l2=False`` only
+    for an explicit warm-cache probe.
 
     ``rep`` fixes the launch count instead: three captures of that many launches, and
     their median, with a warning when they differ by 1.1x or more. A count sized from
@@ -259,9 +259,9 @@ class Timer:
                 raise RuntimeError("the window was too short to measure the GPU's power")
             raise RuntimeError(
                 f"the GPU was busy {summary.busy_share:.0%} of the window in each of"
-                f" {_CUPTI_TRIES} tries, idle {summary.idle_us_per_kernel:.1f} us a kernel; back to back these kernels would draw"
-                f" {summary.full_queue_w:.0f} W of {summary.power_limit_w:.0f} and run slower"
-                " than the time read"
+                f" {_CUPTI_TRIES} tries, idle {summary.idle_us_per_kernel:.1f} us a kernel;"
+                f" back to back these kernels would draw {summary.full_queue_w:.0f} W of"
+                f" {summary.power_limit_w:.0f} and run slower than the time read"
             )
 
         if min_duration_ms is not None:
