@@ -8,6 +8,7 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::expert_placement::SlotPlacement;
 use kernel::kernels::mega_mhc::SF_LAYOUT_MEGA_MOE;
 use kernel::Dim;
+use model_shared::cuda_graphs::PADDING_PRICED_AS_FREE;
 use language::batch::{BatchPredicate, RowCountSource};
 use language::dsl::{self, AsyncStream, Tensor};
 use op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, GemmOutput, MegaMoeRankInputs, MhcBoundary};
@@ -136,11 +137,12 @@ impl MoeBlock {
 
     /// The busiest rank's experts. Padded rows have ID −1 and reach no expert, so the row count is the real rows.
     fn busiest_experts(&self, quantized: Tensor, selected: [Tensor; 2], demand: &ExpertDemand) -> Tensor {
-        let scheduled = |value: Tensor| dsl::view_with_rows(value, RowCountSource::Tokens, "ffn.routed.scheduled");
         dsl::when(&has_rows(RowCountSource::Tokens), || {
             let model = &self.geometry.model;
-            op::gathered_fused_moe("ffn.routed.experts", scheduled(quantized), DType::Bf16, MX_GROUP, &selected.map(scheduled), self.experts, &self.routing(demand), 0,
-                Some(moe_rows_per_launch(model.top_k, model.num_experts)))
+            let output = op::gathered_fused_moe("ffn.routed.experts", quantized, DType::Bf16, MX_GROUP, &selected, self.experts, &self.routing(demand), RowCountSource::Tokens, 0,
+                Some(moe_rows_per_launch(model.top_k, model.num_experts)));
+            dsl::approximate_last_call(PADDING_PRICED_AS_FREE);
+            output
         })
     }
 
@@ -160,8 +162,7 @@ impl MoeBlock {
             let shared = |suffix: &str| self.shared(input, suffix);
             let (routed, shared) = beside(geometry.has_streams(), &few_rows(), &[(SHARED_EXPERTS_STREAM, &shared)], || {
                 let (selected, quantized) = self.route(input);
-                let routed = self.busiest_experts(quantized, [dsl::part(selected, "weights"), dsl::part(selected, "ids")], demand);
-                dsl::view_with_rows(routed, ROWS, "ffn.routed.output")
+                self.busiest_experts(quantized, [dsl::part(selected, "weights"), dsl::part(selected, "ids")], demand)
             });
             geometry.all_reduce("ffn.tp_all_reduce", self.add_residual(routed, shared[0]))
         });
@@ -209,7 +210,6 @@ impl MoeBlock {
                 let (gathered, weights, ids) = op::moe_ep_quantized_all_gather("ffn.routed.all_gather", &of_ranks(&|local| local.quantized),
                     &of_ranks(&|local| dsl::part(local.selected, "weights")), &of_ranks(&|local| dsl::part(local.selected, "ids")), group);
                 let partial = self.busiest_experts(gathered, [weights, ids], demand);
-                let partial = dsl::view_with_rows(partial, RowCountSource::GatheredTokens, "ffn.routed.partial");
                 let routed = op::moe_ep_reduce_scatter("ffn.routed.reduce_scatter", &vec![partial; ranks as usize], ROWS, group);
                 dsl::wait(shared_done);
                 dsl::wait(mixes_done);

@@ -5,7 +5,6 @@ use crate::config::Qwen4ExpModelCfg;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::Dim;
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use language::batch::{BatchPredicate, RowCountSource};
 use language::dsl::{self, AsyncStream, Tensor};
 use language::math::RoutingRule;
@@ -112,9 +111,7 @@ impl MoeBlock {
             rule: RoutingRule::default(),
             swiglu_limit: None,
         };
-        let output = op::fused_moe("moe.routed", input, quantized, group_size, router_logits, self.experts, &routing, 0);
-        dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
-        output
+        op::fused_moe("moe.routed", input, quantized, group_size, router_logits, self.experts, &routing, 0)
     }
 }
 

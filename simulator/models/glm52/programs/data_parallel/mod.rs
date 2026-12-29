@@ -10,6 +10,9 @@
 //! ```
 //! There is no all-reduce across ranks. The ranks replay CUDA graphs together, padded to one size; which
 //! part of attention keeps the rank's own rows is in [`crate::layers::attention`].
+//!
+//! No capture of this deployment exists. Padding follows vLLM 0.36.0: the grouped top-k marks it -1 and the experts skip it. (Fork
+//! 79838a5a18, of the DFlash2 capture, had no such mark in this top-k and sent padding to experts.)
 
 pub mod rules;
 #[cfg(test)]
@@ -18,7 +21,7 @@ mod program_tests;
 mod tests;
 
 use contract::{IterwiseUnifiedModel, KvHostOffload, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
+use model_shared::cuda_graphs::PADDING_PRICED_AS_FREE;
 use model_shared::expert_exchange::ExpertExchange;
 use crate::config::{Glm52ModelCfg, Glm52MtpMode};
 use crate::programs::data_parallel::rules::{
@@ -224,8 +227,8 @@ impl Glm52DataParallel {
         let (gathered, gathered_weights, gathered_ids) = op::moe_ep_quantized_all_gather("moe.dispatch", &quantized, &weights, &ids, &self.group);
         // EP ranks are ordered by load; each is priced on all the gathered rows.
         let partial = dsl::per_rank(self.rank_count(), |rank| {
-            let output = op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, rank, None);
-            dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
+            let output = op::gathered_fused_moe("moe.routed_experts", gathered, DType::Bf16, NVFP4_GROUP, &[gathered_weights, gathered_ids], moe.experts[rank as usize], &moe.routing, RowCountSource::Tokens, rank, None);
+            dsl::approximate_last_call(PADDING_PRICED_AS_FREE);
             output
         });
         let routed = op::moe_ep_reduce_scatter("moe.combine", &partial, RowCountSource::PaddedTokens, &self.group);

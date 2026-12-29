@@ -635,7 +635,7 @@ pub use nccl_reduce::{
     NcclReduceKernel, NcclReduceKernelConfig, NcclReduceKernelInput, NcclReduceSpec,
 };
 pub use nvfp4_fused_moe::{
-    Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput, Nvfp4FusedMoeSpec,
+    selects_experts_itself, Nvfp4FusedMoeKernel, Nvfp4FusedMoeKernelConfig, Nvfp4FusedMoeKernelInput, Nvfp4FusedMoeSpec,
 };
 pub use nvfp4_quant::{
     Nvfp4QuantKernel, Nvfp4QuantKernelConfig, Nvfp4QuantKernelInput, Nvfp4QuantSpec,
