@@ -10,7 +10,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -38,6 +38,7 @@ impl KernelSpec for BatchedGemmSpec {
     type Input = BatchedGemmKernelInput;
 
     const KIND: KernelKind = "batched_gemm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])

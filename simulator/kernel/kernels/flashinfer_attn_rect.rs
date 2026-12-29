@@ -13,8 +13,8 @@
 //! of one shared context.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -57,6 +57,7 @@ impl KernelSpec for FlashinferAttnRectSpec {
     type Input = FlashinferAttnRectKernelInput;
 
     const KIND: KernelKind = "flashinfer_attn_rect";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 12 x 4 x 8 = 384 points per config.
@@ -69,7 +70,7 @@ impl KernelSpec for FlashinferAttnRectSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Product)
     }
 
     fn enumerate(
@@ -101,7 +102,7 @@ mod tests {
         FlashinferAttnRectKernelConfig, FlashinferAttnRectKernelInput, FlashinferAttnRectSpec,
     };
     use crate::bridge::DType;
-    use crate::cache::CacheKind;
+    use crate::cache::{CacheKind, Extrapolation};
     use crate::kernels::engine::KernelSpec;
     use crate::SweepCoords;
     use serde_json::Value;
@@ -131,7 +132,7 @@ mod tests {
         assert_eq!(&*input.coords(), &[32.0, 8.0, 2048.0]);
         assert_eq!(
             FlashinferAttnRectSpec::cache_kind("fa2"),
-            CacheKind::Cache3DLinear
+            CacheKind::Cache3DLinear(Extrapolation::Product)
         );
     }
 

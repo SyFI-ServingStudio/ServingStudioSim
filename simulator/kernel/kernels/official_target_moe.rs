@@ -6,7 +6,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -102,6 +102,7 @@ impl KernelSpec for OfficialTargetMoeSpec {
     type Config = OfficialTargetMoeKernelConfig;
     type Input = OfficialTargetMoeKernelInput;
     const KIND: KernelKind = "official_target_moe";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn validate_config(c: &Self::Config) -> anyhow::Result<()> {
         let limit = match (c.stack.as_str(), c.rank_role.as_str()) {
@@ -180,12 +181,6 @@ impl KernelSpec for OfficialTargetMoeSpec {
         ])
     }
 
-    // Only the actually measured D range is supported by the grid at a given B. An outside
-    // query uses the nearest boundary with EXTRAPOLATED coverage, not an unconstrained slope.
-    fn off_grid(_: &Self::Config, _: &Self::Input, _: &'static str) -> OffGrid<Self::Input> {
-        OffGrid::Edge
-    }
-
     fn enumerate(c: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
         grid.expand_2d(|shape, level| {
             let shape = shape as u32;
@@ -212,6 +207,14 @@ impl KernelSpec for OfficialTargetMoeSpec {
             }
             args
         })
+    }
+}
+
+impl OfficialTargetMoeSpec {
+    // Only the actually measured D range is supported by the grid at a given B. An outside
+    // query uses the nearest boundary with EXTRAPOLATED coverage, not an unconstrained slope.
+    fn off_grid(_: &<Self as KernelSpec>::Config, _: &<Self as KernelSpec>::Input, _: &'static str) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Edge
     }
 }
 

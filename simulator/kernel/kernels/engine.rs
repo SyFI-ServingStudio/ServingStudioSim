@@ -137,6 +137,9 @@ pub trait KernelSpec: 'static {
 
     const KIND: KernelKind;
 
+    /// What an input past the measured range costs, and what says so. No default: every kernel states it.
+    const PAST_GRID: PastGrid<Self::Config, Self::Input>;
+
     /// Profiler facade / `profile.db` table the specs are profiled against
     /// (`get_{profile_kind}_times`). Defaults to `KIND`. Override when a cache
     /// *variant* (same physical kernel, different cache axes) reuses an existing
@@ -212,16 +215,6 @@ pub trait KernelSpec: 'static {
         *shipped
     }
 
-    /// How `backend` answers an input past the profiled grid. Only called for
-    /// such inputs. Default: [`OffGrid::Cache`], the cache's own extrapolation.
-    fn off_grid(
-        _config: &Self::Config,
-        _input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Cache
-    }
-
     /// Whether `backend`'s code can run the grid cell `spec` (one `enumerate`
     /// row): a shape bound of one backend's production kernel that the others
     /// lack (a 16-bit row count, a minimum context). Default: every backend
@@ -232,7 +225,7 @@ pub trait KernelSpec: 'static {
     /// cells it runs (flagged `EXTRAPOLATED`, a `reach` lookup warning), and
     /// best-of-N prefers a backend that reaches the input. Past the grid's own
     /// edge, where the backend is unmeasured rather than unable, it answers as
-    /// [`Self::off_grid`] says. A backend that runs no cell answers
+    /// [`Self::PAST_GRID`] says. A backend that runs no cell answers
     /// `NO_COVERAGE`.
     fn backend_runs(_config: &Self::Config, _backend: &'static str, _spec: &ArgsPayload) -> bool {
         true
@@ -275,11 +268,39 @@ pub struct RefinedGrid {
 /// other missing row.
 pub const OPTIONAL_GRID_ENV: &str = "SERVINGSTUDIO_OPTIONAL_GRID";
 
-/// A backend's answer for an input past its profiled grid, picked per spec by
-/// how the kernel scales there.
+/// A kernel's rule for inputs past its measured range ([`KernelSpec::PAST_GRID`]).
+pub enum PastGrid<C: 'static, I: 'static> {
+    /// Every such input follows the table's trend ([`BackendCache::eval_past_grid`]).
+    Trend(Basis),
+    /// The kernel is known to behave otherwise for some inputs; the function's comment says how it is known.
+    ByInput(fn(&C, &I, &'static str) -> OffGrid<I>),
+}
+
+impl<C, I> PastGrid<C, I> {
+    fn answer(&self, config: &C, input: &I, backend: &'static str) -> OffGrid<I> {
+        match self {
+            PastGrid::Trend(_) => OffGrid::Trend,
+            PastGrid::ByInput(rule) => rule(config, input, backend),
+        }
+    }
+}
+
+/// How far the trend can be trusted for a kernel. Not an opinion: `past_grid_tests` works it out from profile.db, by leaving out the
+/// measured points within 4x of each end of each axis and predicting the end from the rest, and fails when the kernel says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub enum Basis {
+    /// On every axis nine of ten predictions are within 1.5x of the measurement.
+    HeldOut,
+    /// On some axis they are not (`tests/golden/arch/past_grid.json` has the errors). Measure further before relying on it.
+    Rough,
+    /// The measured tables are too short to try, or there are none.
+    Untested,
+}
+
+/// A backend's answer for one input past its profiled grid.
 pub enum OffGrid<I> {
-    /// Extend the cache's interpolant.
-    Cache,
+    /// Follow the table's trend: [`BackendCache::eval_past_grid`].
+    Trend,
     /// The nearest grid point's metrics. A spec picks it where its kernel's
     /// time measured flat past that edge (launch-bound small shapes).
     Edge,
@@ -298,11 +319,19 @@ impl<I> OffGrid<I> {
     /// The same answer with only the number of launches.
     fn without_inputs(self) -> OffGrid<()> {
         match self {
-            OffGrid::Cache => OffGrid::Cache,
+            OffGrid::Trend => OffGrid::Trend,
             OffGrid::Edge => OffGrid::Edge,
             OffGrid::Bandwidth(bytes) => OffGrid::Bandwidth(bytes),
             OffGrid::Launches(launches) => OffGrid::Launches(vec![(); launches.len()]),
         }
+    }
+}
+
+/// What the trend of `S` rests on; `None` when `S` has a rule of its own.
+const fn basis<S: KernelSpec>() -> Option<Basis> {
+    match S::PAST_GRID {
+        PastGrid::Trend(basis) => Some(basis),
+        PastGrid::ByInput(_) => None,
     }
 }
 
@@ -484,7 +513,7 @@ impl<S: KernelSpec> Kernel<S> {
     /// [`CoverageFlags::NO_COVERAGE`] one.
     ///
     /// Each backend answers an input past its grid as its spec's
-    /// [`KernelSpec::off_grid`] says.
+    /// [`KernelSpec::PAST_GRID`] says.
     pub fn eval(&self, input: &S::Input) -> LeafMetrics {
         #[cfg(debug_assertions)]
         KERNEL_EVALS.with(|count| count.set(count.get() + 1));
@@ -519,7 +548,8 @@ impl<S: KernelSpec> Kernel<S> {
             &Configured::<S>(&self.config),
             coords,
             leaf,
-            &|backend| S::off_grid(&self.config, input, backend).without_inputs(),
+            &|backend| S::PAST_GRID.answer(&self.config, input, backend).without_inputs(),
+            basis::<S>(),
         );
     }
 
@@ -560,8 +590,8 @@ impl<S: KernelSpec> Kernel<S> {
         if backend_cache.contains(coords) {
             return backend_cache.eval(coords);
         }
-        match S::off_grid(&self.config, input, self.config.backends()[index]) {
-            OffGrid::Cache => backend_cache.eval(coords),
+        match S::PAST_GRID.answer(&self.config, input, self.config.backends()[index]) {
+            OffGrid::Trend => backend_cache.eval(coords),
             OffGrid::Edge => backend_cache.eval_at_edge(coords),
             OffGrid::Bandwidth(bytes) => backend_cache.eval_at_edge_bandwidth(coords, bytes),
             OffGrid::Launches(launches) => {
@@ -893,6 +923,7 @@ impl KernelCaches {
         coords: &Coords,
         leaf: &LeafMetrics,
         off_grid: &dyn Fn(&'static str) -> OffGrid<()>,
+        basis: Option<Basis>,
     ) {
         let Some(first_cache) = self.backend_caches.first() else {
             return;
@@ -957,12 +988,10 @@ impl KernelCaches {
                 ("in-grid lookup".to_string(), None)
             } else {
                 let policy = match off_grid(backend) {
-                    OffGrid::Cache => {
-                        cache.off_grid_policy(self.refined_fit(index).map_or_else(
-                            || spec.cache_kind(backend),
-                            |fit| fit.1,
-                        ))
-                    }
+                    OffGrid::Trend => match basis {
+                        Some(basis) => format!("the table's start plus its last point's work rate ({basis:?})"),
+                        None => "the table's start plus its last point's work rate".to_string(),
+                    },
                     OffGrid::Edge => "OffGrid::Edge, the nearest grid point".to_string(),
                     OffGrid::Bandwidth(_) => {
                         "OffGrid::Bandwidth, the input's bytes at the nearest grid point's \
@@ -1120,6 +1149,10 @@ where
     fn peak_rates(&self) -> PeakRates {
         Kernel::peak_rates(self)
     }
+
+    fn held_out(&self) -> Vec<crate::cache::HeldOut> {
+        self.caches.backend_caches.iter().flat_map(BackendCache::held_out).collect()
+    }
 }
 
 impl<S: KernelSpec> Probe for Kernel<S> {
@@ -1147,6 +1180,8 @@ impl<S: KernelSpec> Probe for Kernel<S> {
 /// alias), so adding a kernel touches only that kernel's own file.
 pub struct KernelQueryEntry {
     pub kind: &'static str,
+    /// What the kernel says its trend past the grid rests on; `None` when it has a rule of its own ([`KernelSpec::PAST_GRID`]).
+    pub basis: Option<Basis>,
     /// The DB kind whose rows the kernel reads (`KernelSpec::profile_kind`).
     pub profile_kind: fn() -> KernelKind,
     /// `KernelConfig` fields (serde names): what fixes one kernel instance.
@@ -1199,6 +1234,7 @@ impl KernelQueryEntry {
     {
         KernelQueryEntry {
             kind: S::KIND,
+            basis: basis::<S>(),
             profile_kind: S::profile_kind,
             config_fields: serde_field_names::<S::Config>,
             input_fields: serde_field_names::<S::Input>,
@@ -1333,7 +1369,7 @@ where
     rows_of_config(&Configured::<S>(&config), backend, inputs, &|input, backend, in_grid| {
         let input: S::Input = from_json(input.clone(), "input", S::KIND, "Input")?;
         let coords = S::cache_coords(&config, &input);
-        let launches = match S::off_grid(&config, &input, backend) {
+        let launches = match S::PAST_GRID.answer(&config, &input, backend) {
             OffGrid::Launches(pieces) if !in_grid(&coords) => pieces.iter().map(|piece| S::cache_coords(&config, piece)).collect(),
             _ => vec![coords],
         };
@@ -1815,7 +1851,7 @@ fn ensure_has_backends(
 mod tests {
     use std::marker::PhantomData;
 
-    use super::{
+    use super::{Basis, PastGrid,
         ensure_backends_compute, ensure_has_backends, Configured, Kernel, KernelCaches, KernelConfig, KernelSpec,
     };
     use crate::bridge::{ArgsPayload, KernelKind, KernelMetrics};
@@ -1864,13 +1900,14 @@ mod tests {
         type Input = DefaultCoordsInput;
 
         const KIND: KernelKind = "default_coords_test";
+        const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
         fn sweep_grid(_config: &Self::Config) -> SweepGrid {
             SweepGrid::new(vec![vec![1.0], vec![1.0]])
         }
 
         fn cache_kind(_backend: &'static str) -> CacheKind {
-            CacheKind::Cache2DLinear(Extrapolation::Clamp)
+            CacheKind::Cache2DLinear(Extrapolation::Sum)
         }
 
         fn enumerate(
@@ -1891,13 +1928,14 @@ mod tests {
         type Input = DefaultCoordsInput;
 
         const KIND: KernelKind = "grid_test";
+        const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
         fn sweep_grid(_config: &Self::Config) -> SweepGrid {
             SweepGrid::new(vec![vec![1.0, 2.0], vec![10.0, 20.0]])
         }
 
         fn cache_kind(_backend: &'static str) -> CacheKind {
-            CacheKind::Cache2DLinear(Extrapolation::Clamp)
+            CacheKind::Cache2DLinear(Extrapolation::Sum)
         }
 
         fn infeasible_mask(_config: &Self::Config, _grid: &SweepGrid) -> Vec<bool> {
@@ -2065,7 +2103,7 @@ mod tests {
         let backend_caches = times
             .iter()
             .map(|&time_ms| {
-                BackendCache::fit(CacheKind::Cache2DLinear(Extrapolation::Clamp),
+                BackendCache::fit(CacheKind::Cache2DLinear(Extrapolation::Sum),
                     &grid,
                     &vec![metrics(time_ms); 4],
                 )

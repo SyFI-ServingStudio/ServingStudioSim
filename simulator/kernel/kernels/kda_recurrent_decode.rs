@@ -11,7 +11,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::gdn_recurrent_decode::{verify_batch_axis, verify_tokens_per_request};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -52,6 +52,7 @@ impl KernelSpec for KdaRecurrentDecodeSpec {
     type Input = KdaRecurrentDecodeKernelInput;
 
     const KIND: KernelKind = "kda_recurrent_decode";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     /// Batch 1..512 in powers of two. Batch 1 stays a measured point because
     /// it has no copy launches and so sits off the batch >= 2 line. A verify

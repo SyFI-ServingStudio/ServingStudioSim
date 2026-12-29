@@ -3,7 +3,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mega_moe::token_points;
 use crate::sweep::SweepGrid;
 use crate::{KernelConfig, SweepCoords};
@@ -31,6 +31,7 @@ impl KernelSpec for CandidateCompactLensSpec {
     type Input = CandidateCompactLensKernelInput;
 
     const KIND: KernelKind = "candidate_compact_lens";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![token_points(config.max_tokens_per_rank)])

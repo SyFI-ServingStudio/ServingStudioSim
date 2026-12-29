@@ -8,7 +8,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::gdn_recurrent_decode::verify_batch_axis;
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -45,6 +45,7 @@ impl KernelSpec for GdnRecurrentDecodeGatedNormSpec {
     type Input = GdnRecurrentDecodeGatedNormKernelInput;
 
     const KIND: KernelKind = "gdn_recurrent_decode_gated_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let q = config.tokens_per_request.get();

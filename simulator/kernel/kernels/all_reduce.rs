@@ -31,7 +31,7 @@
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -64,6 +64,7 @@ impl KernelSpec for AllReduceSpec {
     type Input = AllReduceKernelInput;
 
     const KIND: KernelKind = "all_reduce";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 4 KB .. 1 GB byte ladder (2^12 .. 2^30).

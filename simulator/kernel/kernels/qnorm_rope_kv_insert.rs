@@ -2,7 +2,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -51,6 +51,7 @@ impl KernelSpec for QnormRopeKvInsertSpec {
     type Config = QnormRopeKvInsertKernelConfig;
     type Input = QnormRopeKvInsertKernelInput;
     const KIND: KernelKind = "qnorm_rope_kv_insert";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert_eq!(
@@ -75,7 +76,7 @@ impl KernelSpec for QnormRopeKvInsertSpec {
     }
 
     fn cache_kind(_: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(_: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

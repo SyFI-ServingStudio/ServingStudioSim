@@ -10,7 +10,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::dsa_pooled_topk_page_table::batch_axis;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -55,6 +55,7 @@ impl KernelSpec for DsaPooledLogitsPageTableSpec {
     type Input = DsaPooledLogitsPageTableKernelInput;
 
     const KIND: KernelKind = "dsa_pooled_logits_page_table";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![batch_axis(config.next_n), Axis::values(CONTEXT_AXIS)])

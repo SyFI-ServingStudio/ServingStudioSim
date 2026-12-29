@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -157,6 +157,7 @@ impl KernelSpec for KvCompressStoreSpec {
     type Input = KvCompressStoreKernelInput;
 
     const KIND: KernelKind = "kv_compress_store";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         validate_config(config);
@@ -173,7 +174,7 @@ impl KernelSpec for KvCompressStoreSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
@@ -183,17 +184,6 @@ impl KernelSpec for KvCompressStoreSpec {
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand_2d(|num_tokens, num_active_tokens| num_active_tokens > num_tokens)
-    }
-
-    /// Past the grid the kernel holds its bandwidth: on H200 the largest
-    /// measured points sit within 35% of their neighbor's bandwidth and up to
-    /// 87% off its TFLOPS.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 
     fn enumerate(
@@ -224,6 +214,19 @@ impl KernelSpec for KvCompressStoreSpec {
                 .with("cache_layout", config.cache_layout.clone())
                 .with("scale_format", config.scale_format.clone())
         })
+    }
+}
+
+impl KvCompressStoreSpec {
+    /// Past the grid the kernel holds its bandwidth: on H200 the largest
+    /// measured points sit within 35% of their neighbor's bandwidth and up to
+    /// 87% off its TFLOPS.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 }
 

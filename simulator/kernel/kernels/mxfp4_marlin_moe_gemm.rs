@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::routing::RoutingDistribution;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -96,6 +96,7 @@ impl KernelSpec for Mxfp4MarlinMoeGemmSpec {
     type Input = Mxfp4MarlinMoeGemmKernelInput;
 
     const KIND: KernelKind = "mxfp4_marlin_moe_gemm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let num_local_experts = validate_config(config);

@@ -19,7 +19,7 @@ use crate::cache::CacheKind;
 use crate::kernels::all_reduce_fusion::{
     flashinfer_fusion_max_bytes, mnnvl_max_oneshot_tokens,
 };
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -71,6 +71,7 @@ impl KernelSpec for AllReduceResidualRmsNormSpec {
     type Input = AllReduceResidualRmsNormKernelInput;
 
     const KIND: KernelKind = "all_reduce_residual_rms_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let max_fused_tokens = Self::max_fused_tokens(config);

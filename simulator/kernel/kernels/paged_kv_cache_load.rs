@@ -5,7 +5,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mega_moe::token_points;
 use crate::sweep::SweepGrid;
 use crate::{KernelConfig, SweepCoords};
@@ -52,6 +52,7 @@ impl KernelSpec for PagedKvCacheLoadSpec {
     type Input = PagedKvCacheLoadKernelInput;
 
     const KIND: KernelKind = "paged_kv_cache_load";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![load_points(config.max_tokens)])

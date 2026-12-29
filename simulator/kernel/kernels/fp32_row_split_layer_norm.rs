@@ -8,7 +8,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -38,6 +38,7 @@ impl KernelSpec for Fp32RowSplitLayerNormSpec {
     type Config = Fp32RowSplitLayerNormKernelConfig;
     type Input = Fp32RowSplitLayerNormKernelInput;
     const KIND: KernelKind = "fp32_row_split_layer_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_: &Self::Config) -> SweepGrid {
         // One program per row: time grows with rows, no in-call switches.

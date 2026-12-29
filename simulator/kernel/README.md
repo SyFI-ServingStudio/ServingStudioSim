@@ -126,6 +126,36 @@ and, if its input reaches a leaf, one line in `slot_input.rs`. Full end-to-end
 procedure: skill `top-add-kernel`; the Rust kernel/cache wiring alone is skill
 `impl-wire-kernel-to-rust`, and its cache-fidelity check is `impl-validate-kernel-cache`.
 
+Every spec also declares `const PAST_GRID`, with no default: how it prices an
+input past the profiled grid, and what that rests on.
+
+- **`PastGrid::Trend(basis)`** — one rule for every cache
+  (`BackendCache::eval_past_grid`). Above the grid a launch is a start and work:
+  the start comes from the axis's first point, the speed of the work from its last
+  point alone, and n times the size is n times the work. It is never less than the
+  edge. Several axes past their last points add or multiply their work as the
+  `Extrapolation` of a 2D or 3D `CacheKind` says. Below it
+  the time keeps the slope from the first point to twice it, is never more than the
+  edge, never less than proportional to the size, and never zero. `basis` says how
+  far to trust it, and a test holds it to the tables in `profile.db`: each table,
+  without its points in the outermost factor of 4, predicts its own outermost
+  points. `Basis::HeldOut`: nine of ten predictions on every axis side are within
+  1.5x. `Basis::Rough`: some side is worse. `Basis::Untested`: no table has enough
+  points to try. The errors are in `tests/golden/arch/past_grid.json`; the test is
+  `just test-arch-golden past_grid`. Write `Basis::Untested` for a new kernel, add
+  its config to `past_grid_configs.json.zst`, and the test says what to put.
+- **`PastGrid::ByInput(f)`** — the kernel's own rule, for a kernel whose code or
+  measurements say more than the trend. `OffGrid::Bandwidth` holds the nearest grid
+  point's achieved bandwidth: the input's logical bytes, counted as the backend's
+  profiler counts them, over that point's own, for a kernel whose bandwidth measured
+  flat across its largest shapes. An input nowhere below the grid never costs less
+  than the edge, and one without bytes takes the trend. `OffGrid::Launches` splits
+  an input the kernel runs as independent sequential launches and sums them.
+  `OffGrid::Trend` is the trend. `dsa_sparse_mla_prefill` (bandwidth) and
+  `compressed_sparse_mla_prefill` (64-request launches, then bandwidth) are examples.
+
+A missing grid point is never a reason to reject a shape the production kernel runs.
+
 Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed):
 
 - **`profile_kind()`** — the profiler facade / `profile.db` table the specs are
@@ -138,28 +168,10 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   the cache drops + renormalizes instead of fabricating a value. `flashinfer_attn_prefill`
   is the shipped example: its `(A,B)` re-axis grid has an unreachable `A < B/2`
   corner that the mask strips.
-- **`off_grid()`** — how each backend answers an input past the profiled grid.
-  The default extends the cache's interpolant. `OffGrid::Bandwidth` holds the
-  nearest grid point's achieved bandwidth instead: the input's logical bytes,
-  counted as the backend's profiler counts them, over that point's own, for a
-  kernel whose bandwidth measured flat across its largest shapes.
-  `OffGrid::Launches` splits an input the kernel runs as independent sequential
-  launches and sums them. A missing grid point is never a
-  reason to reject a shape the production kernel runs. `dsa_sparse_mla_prefill`
-  (bandwidth) and `compressed_sparse_mla_prefill` (64-request launches, then
-  bandwidth) are the shipped examples.
-  `OffGrid::Cache` takes the cache's own form, except where that form is not
-  a measured trend: a `Cache3DLinear` or `Cache2DLinear(Clamp)` cache extends
-  each axis's last measured segment above its grid (per-axis rises add, a
-  falling segment adds nothing) and holds the edge below the first point
-  (`BackendCache::eval`). The trilinear form otherwise multiplies two
-  overshooting axes and, at an edge cell with a masked corner, falls back to
-  the edge value or below it.
-
 - **`backend_runs()`** — whether one backend's code can run a grid cell (a
   shape bound the other backends lack, such as a 16-bit row count). A cell a
   backend cannot run is never profiled for it. Past the grid's own edge the
-  backend answers as `off_grid` says; beyond a cell it cannot run it answers
+  backend answers as `PAST_GRID` says; beyond a cell it cannot run it answers
   from a cache refitted over the box of cells it runs (low edge held, off-grid
   rule above), flagged `EXTRAPOLATED`, and best-of-N prefers any backend that
   reaches the input (`BackendCache::limit_reach`). Only a backend that runs no

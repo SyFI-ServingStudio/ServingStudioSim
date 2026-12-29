@@ -7,7 +7,7 @@
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -36,6 +36,7 @@ impl KernelSpec for CuteGemmRsSpec {
     type Input = CuteGemmRsKernelInput;
 
     const KIND: KernelKind = "cute_gemm_rs";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 30 points spanning [128..16384], aligned to the 2-CTA 256-row wave

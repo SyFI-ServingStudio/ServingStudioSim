@@ -338,7 +338,7 @@ pub use embedding_row_gather::{
     EmbeddingRowGatherKernel, EmbeddingRowGatherKernelConfig, EmbeddingRowGatherKernelInput,
     EmbeddingRowGatherSpec,
 };
-pub use engine::{Kernel, KernelConfig, KernelSpec, OffGrid};
+pub use engine::{Basis, Kernel, KernelConfig, KernelSpec, OffGrid, PastGrid};
 pub use engram_gate::{EngramGateKernel, EngramGateKernelConfig, EngramGateKernelInput, EngramGateSpec};
 pub use engram_lookup::{
     EngramLookupKernel, EngramLookupKernelConfig, EngramLookupKernelInput, EngramLookupSpec,

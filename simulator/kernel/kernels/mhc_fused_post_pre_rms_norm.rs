@@ -28,7 +28,7 @@
 
 use crate::bridge::{ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mhc_pre_rms_norm::{
     enumerate, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };
@@ -106,6 +106,7 @@ impl KernelSpec for MhcFusedPostPreRmsNormSpec {
     type Input = MhcRmsNormKernelInput;
 
     const KIND: KernelKind = "mhc_fused_post_pre_rms_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         fused_sweep_grid(config)

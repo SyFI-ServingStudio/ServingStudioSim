@@ -5,7 +5,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, RefinedGrid};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, RefinedGrid, register_kernel};
 use crate::kernels::moe_ep_all_gather::{
     canonical_tokens, collective_grid_with_totals, extra_total_off_the_zero_line,
     split_ratio_coords, split_ratio_grid, MoeEpCollectiveKernelInput,
@@ -52,13 +52,14 @@ impl KernelSpec for RowAllGatherSpec {
     type Input = MoeEpCollectiveKernelInput;
 
     const KIND: KernelKind = "row_all_gather";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         collective_grid_with_totals(config.max_total_tokens, &config.extra_total_tokens)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

@@ -9,7 +9,7 @@ use crate::sweep::Axis;
 /// a step runs (`max_num_batched_tokens`), which ends the axis when it is
 /// below the last point. A step budget past `base` (an unchunked worker's
 /// max_model_len) keeps `base`: a longer step is answered past the grid
-/// (`off_grid`), not measured.
+/// (`PAST_GRID`), not measured.
 pub(crate) fn query_axis(base: &[u32], max_num_batched_tokens: u32) -> Vec<f64> {
     let mut values: Vec<u32> = base
         .iter()

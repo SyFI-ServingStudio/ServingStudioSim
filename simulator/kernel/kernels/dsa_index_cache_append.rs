@@ -6,7 +6,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -38,6 +38,7 @@ impl KernelSpec for DsaIndexCacheAppendSpec {
     type Input = DsaIndexCacheAppendKernelInput;
 
     const KIND: KernelKind = "dsa_index_cache_append";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // Decode needs direct small-token coverage. The adjacent 264/265 points

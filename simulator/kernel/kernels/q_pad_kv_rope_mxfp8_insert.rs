@@ -20,7 +20,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -75,6 +75,7 @@ impl KernelSpec for QPadKvRopeMxfp8InsertSpec {
     type Config = QPadKvRopeMxfp8InsertKernelConfig;
     type Input = QPadKvRopeMxfp8InsertKernelInput;
     const KIND: KernelKind = "q_pad_kv_rope_mxfp8_insert";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         validate_config(config);

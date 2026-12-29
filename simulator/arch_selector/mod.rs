@@ -12,4 +12,6 @@ mod kv_layout_tests;
 #[cfg(test)]
 mod weight_crosscheck;
 #[cfg(test)]
+mod past_grid_tests;
+#[cfg(test)]
 mod work_map_tests;

@@ -2,7 +2,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::kernels::kv_compress_store::FP8_DS_MLA_ROW_BYTES;
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -134,6 +134,7 @@ impl KernelSpec for PackedKvCacheGatherSpec {
     type Input = PackedKvCacheGatherKernelInput;
 
     const KIND: KernelKind = "packed_kv_cache_gather";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(matches!(config.block_size, 2 | 64));
@@ -156,16 +157,6 @@ impl KernelSpec for PackedKvCacheGatherSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache2DLinear(Extrapolation::Product)
-    }
-
-    /// Past the grid the copy holds its bandwidth. Unmeasured: the kernel only
-    /// moves rows.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 
     fn enumerate(
@@ -192,6 +183,18 @@ impl KernelSpec for PackedKvCacheGatherSpec {
                 .with("cache_layout", config.cache_layout.clone())
                 .with("scale_format", config.scale_format.clone())
         })
+    }
+}
+
+impl PackedKvCacheGatherSpec {
+    /// Past the grid the copy holds its bandwidth. Unmeasured: the kernel only
+    /// moves rows.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 }
 

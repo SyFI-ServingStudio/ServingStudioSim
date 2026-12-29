@@ -12,7 +12,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -44,6 +44,7 @@ impl KernelSpec for KdaChunkTrainBackwardSpec {
     type Input = KdaChunkTrainBackwardKernelInput;
 
     const KIND: KernelKind = "kda_chunk_train_backward";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 1 .. 8 segments of 64 (one chunk) .. 65536 tokens.

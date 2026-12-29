@@ -6,7 +6,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -32,6 +32,7 @@ impl KernelSpec for GdnGatedRmsNormSpec {
     type Input = GdnGatedRmsNormKernelInput;
 
     const KIND: KernelKind = "gdn_gated_rms_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // Power-of-two flattened rows (tokens x value heads): 2^19 covers an

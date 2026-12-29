@@ -6,7 +6,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -40,6 +40,7 @@ impl KernelSpec for SparseIndexerLogitsPrefillSpec {
     type Input = SparseIndexerLogitsPrefillKernelInput;
 
     const KIND: KernelKind = "sparse_indexer_logits_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::values(QUERIES_AXIS), Axis::values(PREFIX_AXIS)])
@@ -47,30 +48,6 @@ impl KernelSpec for SparseIndexerLogitsPrefillSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache2DLinear(Extrapolation::Product)
-    }
-
-    /// A chunk past the grid runs as consecutive full-edge chunks, each seeing
-    /// the tokens before it as prefix.
-    fn off_grid(
-        _config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        let max_queries = QUERIES_AXIS[QUERIES_AXIS.len() - 1];
-        if input.num_queries <= max_queries {
-            return OffGrid::Cache;
-        }
-        let mut pieces = Vec::new();
-        let mut done = 0;
-        while done < input.num_queries {
-            let piece = (input.num_queries - done).min(max_queries);
-            pieces.push(SparseIndexerLogitsPrefillKernelInput {
-                num_queries: piece,
-                prefix_len: input.prefix_len + done,
-            });
-            done += piece;
-        }
-        OffGrid::Launches(pieces)
     }
 
     fn enumerate(
@@ -88,6 +65,32 @@ impl KernelSpec for SparseIndexerLogitsPrefillSpec {
                 .with("compress_ratio", config.compress_ratio)
                 .with("dtype", config.dtype.as_str())
         })
+    }
+}
+
+impl SparseIndexerLogitsPrefillSpec {
+    /// A chunk past the grid runs as consecutive full-edge chunks, each seeing
+    /// the tokens before it as prefix.
+    fn off_grid(
+        _config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        let max_queries = QUERIES_AXIS[QUERIES_AXIS.len() - 1];
+        if input.num_queries <= max_queries {
+            return OffGrid::Trend;
+        }
+        let mut pieces = Vec::new();
+        let mut done = 0;
+        while done < input.num_queries {
+            let piece = (input.num_queries - done).min(max_queries);
+            pieces.push(SparseIndexerLogitsPrefillKernelInput {
+                num_queries: piece,
+                prefix_len: input.prefix_len + done,
+            });
+            done += piece;
+        }
+        OffGrid::Launches(pieces)
     }
 }
 

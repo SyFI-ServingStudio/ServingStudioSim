@@ -94,22 +94,11 @@ impl Cache for Cache1DLinear {
 
 impl Cache1DLinear {
     /// Locate the bracketing interval for `x` once (shared branchless `locate`),
-    /// then lerp all four metrics in a single pass. Returns the interpolated
-    /// `Metrics4` plus whether `x` fell outside the kept points. There the edge
-    /// segment extends, within [`Metrics4::above_edge`] and [`Metrics4::below_edge`]. Callers that need only one field still pay one
-    /// locate, not four. Precondition: `xs` is non-empty (caller checks).
+    /// then lerp all four metrics in a single pass. Outside the kept points it reads
+    /// the nearest one and says so. Precondition: `xs` is non-empty (caller checks).
     fn interpolate(&self, x: f32) -> (Metrics4, bool) {
         let (lo, hi, t, outside) = locate(&self.xs, x);
-        let extended = self.metrics[lo].lerp(self.metrics[hi], t);
-        if !outside {
-            return (extended, false);
-        }
-        let priced = if x > self.xs[hi] {
-            extended.above_edge(self.metrics[hi])
-        } else {
-            extended.below_edge(self.metrics[lo], x / self.xs[lo])
-        };
-        (priced, true)
+        (self.metrics[lo].lerp(self.metrics[hi], t.clamp(0.0, 1.0)), outside)
     }
 }
 
@@ -133,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn linear_1d_interpolates_and_extrapolates() {
+    fn linear_1d_interpolates_and_holds_its_edge() {
         let grid = SweepGrid::new(vec![vec![1.0, 2.0]]);
         let samples = vec![
             KernelMetrics {
@@ -163,48 +152,8 @@ mod tests {
         assert!(inside.coverage.is_empty());
 
         let outside = cache.eval(&[3.0]);
-        assert_eq!(outside.m.time_ms, 5.0);
+        assert_eq!(outside.m.time_ms, 3.0);
         assert!(outside.coverage.contains(CoverageFlags::EXTRAPOLATED));
-    }
-
-    fn times(xs: &[f64], times: &[f64]) -> Cache1DLinear {
-        let samples: Vec<_> = times.iter().map(|&time_ms| finite_sample(time_ms)).collect();
-        Cache1DLinear::from_samples(&SweepGrid::new(vec![xs.to_vec()]), &samples).0
-    }
-
-    #[test]
-    fn a_falling_last_segment_holds_the_edge_above_the_grid() {
-        let cache = times(&[1.0, 2.0], &[2.0, 1.0]);
-        for x in [3.0, 4.0, 100.0] {
-            let leaf = cache.eval(&[x]);
-            assert_eq!(leaf.m.time_ms, 1.0, "x={x}");
-            assert!(leaf.coverage.contains(CoverageFlags::EXTRAPOLATED));
-        }
-    }
-
-    /// The last grid point was dropped, so the edge is the last one kept.
-    #[test]
-    fn the_edge_is_the_last_kept_point() {
-        let cache = times(&[1.0, 2.0, 3.0], &[2.0, 1.0, f64::NAN]);
-        assert_eq!(cache.eval(&[3.0]).m.time_ms, 1.0);
-        assert_eq!(cache.eval(&[4.0]).m.time_ms, 1.0);
-    }
-
-    #[test]
-    fn below_the_grid_time_falls_but_not_to_zero() {
-        let cache = times(&[10.0, 20.0], &[4.0, 6.0]);
-        assert_eq!(cache.eval(&[5.0]).m.time_ms, 3.0);
-        let steep = times(&[10.0, 20.0], &[4.0, 12.0]);
-        // The segment reaches 0 at 5: from there down it would be free, so the time follows the size, without a jump.
-        let priced: Vec<f32> = (1..=10).map(|x| steep.eval(&[f64::from(x)]).m.time_ms).collect();
-        assert!(priced.windows(2).all(|pair| pair[0] < pair[1] && pair[1] - pair[0] < 0.5), "{priced:?}");
-        assert_eq!((priced[4], priced[9]), (2.0, 4.0));
-    }
-
-    #[test]
-    fn a_measured_zero_and_a_single_point_hold() {
-        assert_eq!(times(&[1.0, 2.0], &[0.0, 0.0]).eval(&[5.0]).m.time_ms, 0.0);
-        assert_eq!(times(&[4.0], &[2.0]).eval(&[9.0]).m.time_ms, 2.0);
     }
 
     #[test]

@@ -19,7 +19,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -56,6 +56,7 @@ impl KernelSpec for ElementwiseSpec {
     type Input = ElementwiseKernelInput;
 
     const KIND: KernelKind = "elementwise";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::token_axis()])
@@ -63,21 +64,6 @@ impl KernelSpec for ElementwiseSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
-    }
-
-    /// Below the grid the kernel is launch-bound: it costs the smallest
-    /// point. Above it the copy holds the largest point's bandwidth. Checked
-    /// against B200 rows measured at 1..16 and 2^17..2^24 tokens.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        if input.num_tokens < MIN_GRID_TOKENS {
-            OffGrid::Edge
-        } else {
-            OffGrid::Bandwidth(total_bytes(config, input.num_tokens) as f64)
-        }
     }
 
     /// Cells whose input plus output exceed one GPU's memory (128 GiB) cannot
@@ -104,6 +90,23 @@ impl KernelSpec for ElementwiseSpec {
                     config.output_bytes_per_token.get() as u64 * tokens,
                 )
         })
+    }
+}
+
+impl ElementwiseSpec {
+    /// Below the grid the kernel is launch-bound: it costs the smallest
+    /// point. Above it the copy holds the largest point's bandwidth. Checked
+    /// against B200 rows measured at 1..16 and 2^17..2^24 tokens.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        if input.num_tokens < MIN_GRID_TOKENS {
+            OffGrid::Edge
+        } else {
+            OffGrid::Bandwidth(total_bytes(config, input.num_tokens) as f64)
+        }
     }
 }
 

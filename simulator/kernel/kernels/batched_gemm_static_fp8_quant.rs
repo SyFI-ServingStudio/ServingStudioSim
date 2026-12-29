@@ -9,7 +9,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -42,6 +42,7 @@ impl KernelSpec for BatchedGemmStaticFp8QuantSpec {
     type Input = BatchedGemmStaticFp8QuantKernelInput;
 
     const KIND: KernelKind = "batched_gemm_static_fp8_quant";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     /// `batched_gemm`'s token curve: the two kinds price the same rows.
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {

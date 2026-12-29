@@ -3,7 +3,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepCoords, SweepGrid};
 use crate::KernelConfig;
 
@@ -206,6 +206,7 @@ impl KernelSpec for OfficialTargetAttentionSpec {
     type Config = OfficialTargetAttentionKernelConfig;
     type Input = OfficialTargetAttentionKernelInput;
     const KIND: KernelKind = "official_target_attention";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(c: &Self::Config) -> anyhow::Result<()> {
         let segment = (c.min_batch_size, c.max_batch_size);
@@ -276,12 +277,12 @@ impl KernelSpec for OfficialTargetAttentionSpec {
     }
 
     fn cache_kind(_: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Clamp)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn cache_kind_for_config(c: &Self::Config, backend: &'static str) -> CacheKind {
         if c.uses_scored_request_axis() {
-            CacheKind::Cache3DLinear
+            CacheKind::Cache3DLinear(Extrapolation::Sum)
         } else {
             Self::cache_kind(backend)
         }

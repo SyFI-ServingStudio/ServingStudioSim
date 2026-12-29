@@ -5,7 +5,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -29,6 +29,7 @@ impl KernelSpec for MultiTensorL2normSpec {
     type Input = MultiTensorL2normKernelInput;
 
     const KIND: KernelKind = "multi_tensor_l2norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 2^16 .. 2^34 elements (from a few hundred thousand in one layer to over ten billion in a whole model, per rank).

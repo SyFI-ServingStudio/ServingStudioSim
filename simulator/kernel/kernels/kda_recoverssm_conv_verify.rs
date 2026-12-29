@@ -15,7 +15,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::kda_recoverssm_verify::{batch_axis, value_blocks};
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -47,6 +47,7 @@ impl KernelSpec for KdaRecoverSSMConvVerifySpec {
     type Input = KdaRecoverSSMConvVerifyKernelInput;
 
     const KIND: KernelKind = "kda_recoverssm_conv_verify";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     /// The verify kind's batch axis: every batch while the (request, head,
     /// value block) work is a few waves deep, then powers of two to 512.

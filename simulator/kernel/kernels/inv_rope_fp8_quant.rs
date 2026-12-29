@@ -2,7 +2,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -25,6 +25,7 @@ impl KernelSpec for InvRopeFp8QuantSpec {
     type Input = InvRopeFp8QuantKernelInput;
 
     const KIND: KernelKind = "inv_rope_fp8_quant";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // The production Triton kernel switches from one to four tokens per

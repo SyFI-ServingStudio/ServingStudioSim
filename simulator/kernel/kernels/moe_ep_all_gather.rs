@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, RefinedGrid};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, RefinedGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -63,13 +63,14 @@ impl KernelSpec for MoeEpAllGatherSpec {
     type Input = MoeEpCollectiveKernelInput;
 
     const KIND: KernelKind = "moe_ep_all_gather";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         collective_grid(config.max_total_tokens)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -314,7 +315,7 @@ mod tests {
                 },
             )
             .collect();
-        let (cache, _) = Cache2DLinear::from_samples_with(&grid, &samples, Extrapolation::Weighted);
+        let (cache, _) = Cache2DLinear::from_samples(&grid, &samples);
         let time_us = |per_rank_tokens: Vec<u32>| {
             let coords = MoeEpCollectiveKernelInput { per_rank_tokens }.coords();
             f64::from(cache.eval(&coords).m.time_ms) * 1e3

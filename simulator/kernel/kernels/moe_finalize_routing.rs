@@ -8,7 +8,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::routing::RoutingDistribution;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -54,6 +54,7 @@ impl KernelSpec for MoeFinalizeRoutingSpec {
     type Input = MoeFinalizeRoutingKernelInput;
 
     const KIND: KernelKind = "moe_finalize_routing";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // Decode needs points below the shared token curve. The upper end is

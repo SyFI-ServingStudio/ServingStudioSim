@@ -4,7 +4,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -43,6 +43,7 @@ impl KernelSpec for OfficialDsparkSpec {
     type Config = OfficialDsparkKernelConfig;
     type Input = OfficialDsparkKernelInput;
     const KIND: KernelKind = "official_dspark";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(c: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(c.rank < 8, "DSpark requires a TP8 rank");
@@ -123,7 +124,7 @@ impl KernelSpec for OfficialDsparkSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Clamp)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn enumerate(c: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {

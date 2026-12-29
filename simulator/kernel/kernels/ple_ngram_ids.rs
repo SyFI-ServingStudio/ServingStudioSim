@@ -5,7 +5,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -31,6 +31,7 @@ impl KernelSpec for PleNgramIdsSpec {
     type Config = PleNgramIdsKernelConfig;
     type Input = PleNgramIdsKernelInput;
     const KIND: KernelKind = "ple_ngram_ids";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(
@@ -44,7 +45,7 @@ impl KernelSpec for PleNgramIdsSpec {
     }
 
     fn cache_kind(_: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     /// A request has at least one token.

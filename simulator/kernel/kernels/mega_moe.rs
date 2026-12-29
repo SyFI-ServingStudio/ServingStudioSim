@@ -72,10 +72,10 @@
 //! scaled total, so the rig's receivers get more rows than the true ones.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
+use crate::cache::{CacheKind, Extrapolation};
 use crate::expert_demand::ExpertDemand;
 use crate::expert_placement::SlotPlacement;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::moe_ep_all_gather::canonical_tokens;
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -553,6 +553,7 @@ impl KernelSpec for MegaMoeSpec {
     type Input = MegaMoeKernelInput;
 
     const KIND: KernelKind = "mega_moe";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
@@ -565,7 +566,7 @@ impl KernelSpec for MegaMoeSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     /// Configs profiled before the corner joined the axis lack its rows; they

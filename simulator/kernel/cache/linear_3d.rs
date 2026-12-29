@@ -125,7 +125,10 @@ impl Cache3DLinear {
     /// of the cell was dropped.
     fn interpolate_cell(&self, query: [f32; 3]) -> Option<(Metrics4, bool)> {
         let located: [(usize, usize, f32, bool); 3] =
-            std::array::from_fn(|axis| locate(&self.axes[axis], query[axis]));
+            std::array::from_fn(|axis| {
+                let (lo, hi, t, out) = locate(&self.axes[axis], query[axis]);
+                (lo, hi, t.clamp(0.0, 1.0), out)
+            });
         let outside = located.iter().any(|entry| entry.3);
         let corners: [([usize; 3], usize, f32); 8] = std::array::from_fn(|mask| {
             let indices = std::array::from_fn(|axis| {
@@ -446,8 +449,7 @@ mod tests {
         samples[7] = nan_sample();
         let (cache, _) = Cache3DLinear::from_samples(&grid, &samples);
         let extrapolated = cache.eval(&[-10.0, 0.0, 0.0]);
-        assert_eq!(extrapolated.m.time_ms, 0.0);
-        assert!(extrapolated.m.flops >= 0.0);
+        assert_eq!(extrapolated.m.time_ms, 1.0);
         assert!(cache.peak_rates().tflops > 0.0);
         assert!(cache.peak_rates().gbps > 0.0);
     }
@@ -466,7 +468,7 @@ mod tests {
         }
 
         let (grid, samples) = cube_samples(|x| x.iter().sum::<f64>() + 1.0);
-        let (cache, _) = build_cache(CacheKind::Cache3DLinear, &grid, &samples);
+        let (cache, _) = build_cache(CacheKind::Cache3DLinear(Extrapolation::Sum), &grid, &samples);
         assert_eq!(cache.eval(&[0.5; 3]).coverage, CoverageFlags::EMPTY);
 
         for (kind, grid, samples) in [
@@ -476,7 +478,7 @@ mod tests {
                 vec![sample(1.0), sample(2.0)],
             ),
             (
-                CacheKind::Cache2DLinear(Extrapolation::Clamp),
+                CacheKind::Cache2DLinear(Extrapolation::Sum),
                 SweepGrid::new(vec![vec![1.0], vec![1.0]]),
                 vec![sample(1.0)],
             ),

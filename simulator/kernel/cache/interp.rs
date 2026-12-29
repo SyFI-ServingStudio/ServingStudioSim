@@ -51,8 +51,7 @@ impl Metrics4 {
         }
     }
 
-    /// Field-wise linear blend `self*(1-t) + other*t`. `t` outside `[0, 1]`
-    /// extrapolates (the 1D two-point path).
+    /// Field-wise linear blend `self*(1-t) + other*t`.
     pub fn lerp(self, other: Metrics4, t: f32) -> Metrics4 {
         Metrics4 {
             time_ms: self.time_ms + (other.time_ms - self.time_ms) * t,
@@ -62,32 +61,22 @@ impl Metrics4 {
         }
     }
 
-    /// The answer for a shape larger than the grid, whose extended form gives `self` and whose nearest point measured `edge`: at least
-    /// the edge, metric by metric. This is an assumption, not a measurement. It keeps a noisy last segment, or a product with a
-    /// negative cross term, from making a larger shape free.
-    pub(crate) fn above_edge(self, edge: Metrics4) -> Metrics4 {
-        Metrics4 {
-            time_ms: self.time_ms.max(edge.time_ms),
-            flops: self.flops.max(edge.flops),
-            bytes: self.bytes.max(edge.bytes),
-            energy_j: self.energy_j.max(edge.energy_j),
-        }
-    }
-
-    /// The answer for a shape below the grid, `fraction` (0 to 1) of the size of the grid's edge, which measured `edge`. The extended
-    /// form's intercept is the launch overhead; where the first segment is so steep that it has none, the time is proportional to the
-    /// size instead. The larger of the two is continuous. At size 0 it can be nothing, and holds the edge: a launch is never free.
-    pub(crate) fn below_edge(self, edge: Metrics4, fraction: f32) -> Metrics4 {
-        let time_ms = self.time_ms.max(edge.time_ms * fraction);
-        Metrics4 { time_ms: if time_ms > 0.0 { time_ms } else { edge.time_ms }, ..self }
-    }
-
     /// `self += other * weight`, field-wise (the 2D bilinear accumulation).
     pub fn add_scaled(&mut self, other: Metrics4, weight: f32) {
         self.time_ms += other.time_ms * weight;
         self.flops += other.flops * weight;
         self.bytes += other.bytes * weight;
         self.energy_j += other.energy_j * weight;
+    }
+
+    /// `f` of each metric of `self` and the same metric of `other`.
+    pub(crate) fn zip(self, other: Metrics4, f: impl Fn(f32, f32) -> f32) -> Metrics4 {
+        Metrics4 {
+            time_ms: f(self.time_ms, other.time_ms),
+            flops: f(self.flops, other.flops),
+            bytes: f(self.bytes, other.bytes),
+            energy_j: f(self.energy_j, other.energy_j),
+        }
     }
 
     pub fn scale(&mut self, factor: f32) {

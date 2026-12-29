@@ -4,7 +4,7 @@
 use super::mqa_logits_prefill_chunk::{context_points, tail_infeasible, CHUNK_QUERY_POINTS};
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -36,6 +36,7 @@ impl KernelSpec for FusedBlockIndexerPrefillSpec {
     type Config = FusedBlockIndexerPrefillKernelConfig;
     type Input = FusedBlockIndexerPrefillKernelInput;
     const KIND: KernelKind = "fused_block_indexer_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(c: &Self::Config) -> SweepGrid {
         // Include both sides of enumeration and the deployment's normal prefill span.

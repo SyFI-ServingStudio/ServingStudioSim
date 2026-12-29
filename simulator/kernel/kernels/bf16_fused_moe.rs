@@ -12,7 +12,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::expert_demand::ExpertDemand;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -53,6 +53,7 @@ impl KernelSpec for Bf16FusedMoeSpec {
     type Input = Bf16FusedMoeKernelInput;
 
     const KIND: KernelKind = "bf16_fused_moe";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // Deliberately the same axis as `nvfp4_fused_moe`. A draft step and a

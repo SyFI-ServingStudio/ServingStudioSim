@@ -22,7 +22,7 @@
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -136,27 +136,14 @@ impl KernelSpec for RowScatterGatherSpec {
     type Input = RowScatterGatherKernelInput;
 
     const KIND: KernelKind = "row_scatter_gather";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         grid(config.num_gpus - 1, config.max_total_tokens)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
-    }
-
-    /// Past the total axis the transfer is bandwidth-bound: hold the edge
-    /// cell's achieved bandwidth at the same imbalance. The weighted fit's total
-    /// slope mixes the one-peer rows (one link) into equal splits (seven links)
-    /// and over-predicted 1.5-1.8x at 1.5-2x the grid. The bytes are the
-    /// profiler's own count, `sum(peer_tokens) · hidden · 2`.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        let total: u64 = input.peer_tokens.iter().map(|&t| u64::from(t)).sum();
-        OffGrid::Bandwidth(total as f64 * config.hidden_size.get() as f64 * 2.0)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn enumerate(
@@ -183,6 +170,22 @@ impl KernelSpec for RowScatterGatherSpec {
                 .with("direction", config.direction.as_str())
                 .with("fabric", config.fabric.as_str())
         })
+    }
+}
+
+impl RowScatterGatherSpec {
+    /// Past the total axis the transfer is bandwidth-bound: hold the edge
+    /// cell's achieved bandwidth at the same imbalance. The weighted fit's total
+    /// slope mixes the one-peer rows (one link) into equal splits (seven links)
+    /// and over-predicted 1.5-1.8x at 1.5-2x the grid. The bytes are the
+    /// profiler's own count, `sum(peer_tokens) · hidden · 2`.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        let total: u64 = input.peer_tokens.iter().map(|&t| u64::from(t)).sum();
+        OffGrid::Bandwidth(total as f64 * config.hidden_size.get() as f64 * 2.0)
     }
 }
 

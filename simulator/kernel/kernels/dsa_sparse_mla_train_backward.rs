@@ -13,7 +13,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -49,6 +49,7 @@ impl KernelSpec for DsaSparseMlaTrainBackwardSpec {
     type Input = DsaSparseMlaTrainBackwardKernelInput;
 
     const KIND: KernelKind = "dsa_sparse_mla_train_backward";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // Queries 1024 .. 65536 (local tokens); keys 4096 .. 1048576 (full sequence).
@@ -57,7 +58,7 @@ impl KernelSpec for DsaSparseMlaTrainBackwardSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         // Work ≈ queries × selected_k; the keys only add a separate cost (clearing the gradient buffer, scattering), so the axes add.
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn enumerate(config: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {

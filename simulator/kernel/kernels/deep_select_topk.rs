@@ -13,7 +13,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -81,6 +81,7 @@ impl KernelSpec for DeepSelectTopkSpec {
     type Input = DeepSelectTopkKernelInput;
 
     const KIND: KernelKind = "deep_select_topk";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
@@ -92,29 +93,6 @@ impl KernelSpec for DeepSelectTopkSpec {
     fn cache_kind(_backend: &'static str) -> CacheKind {
         // One CTA streams each row: rows x length is the work.
         CacheKind::Cache2DLinear(Extrapolation::Product)
-    }
-
-    /// A row shorter than the row-length axis's first point (`top_k` or 512)
-    /// is a copy of at most that many scores: hold that point's time. The
-    /// cache's Product extension below it ran to 0 ms (DSv4.1 decode rows of
-    /// 1-91 scores). Rows past the row axis still extend linearly, as one
-    /// launch at the lifted row length.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        let first = row_len_points(config.top_k, config.max_row_len)[0];
-        if input.row_len >= first {
-            return OffGrid::Cache;
-        }
-        if input.num_rows <= *ROW_POINTS.last().expect("non-empty axis") {
-            return OffGrid::Edge;
-        }
-        OffGrid::Launches(vec![DeepSelectTopkKernelInput {
-            num_rows: input.num_rows,
-            row_len: first,
-        }])
     }
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
@@ -139,6 +117,31 @@ impl KernelSpec for DeepSelectTopkSpec {
                 .with("top_k", config.top_k)
                 .with("dtype", config.dtype.as_str())
         })
+    }
+}
+
+impl DeepSelectTopkSpec {
+    /// A row shorter than the row-length axis's first point (`top_k` or 512)
+    /// is a copy of at most that many scores: hold that point's time. The
+    /// cache's Product extension below it ran to 0 ms (DSv4.1 decode rows of
+    /// 1-91 scores). Rows past the row axis still extend linearly, as one
+    /// launch at the lifted row length.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        let first = row_len_points(config.top_k, config.max_row_len)[0];
+        if input.row_len >= first {
+            return OffGrid::Trend;
+        }
+        if input.num_rows <= *ROW_POINTS.last().expect("non-empty axis") {
+            return OffGrid::Edge;
+        }
+        OffGrid::Launches(vec![DeepSelectTopkKernelInput {
+            num_rows: input.num_rows,
+            row_len: first,
+        }])
     }
 }
 
@@ -206,7 +209,7 @@ mod tests {
         let at = |num_rows, row_len| {
             DeepSelectTopkSpec::off_grid(&c, &DeepSelectTopkKernelInput { num_rows, row_len }, "deep_select")
         };
-        assert!(matches!(at(64, 512), OffGrid::Cache));
+        assert!(matches!(at(64, 512), OffGrid::Trend));
         assert!(matches!(at(64, 200), OffGrid::Edge));
         match at(16384, 200) {
             OffGrid::Launches(l) => assert!(l.len() == 1 && l[0].num_rows == 16384 && l[0].row_len == 512),

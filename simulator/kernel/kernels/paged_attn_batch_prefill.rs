@@ -24,8 +24,8 @@
 //! prefix while the short ones finish early.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::fa4_varlen_projection::B200_SMS;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
@@ -153,6 +153,7 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
     type Input = PagedAttnBatchPrefillKernelInput;
 
     const KIND: KernelKind = "paged_attn_batch_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         if let Some(window) = config.sliding_window {
@@ -177,7 +178,7 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Product)
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

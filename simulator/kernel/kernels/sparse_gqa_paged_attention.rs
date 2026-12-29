@@ -16,7 +16,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -95,6 +95,7 @@ impl KernelSpec for SparseGqaPagedAttentionSpec {
     type Input = SparseGqaPagedAttentionKernelInput;
 
     const KIND: KernelKind = "sparse_gqa_paged_attention";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let (rows, context) = (rows_axis(config), context_axis(config));
@@ -109,31 +110,6 @@ impl KernelSpec for SparseGqaPagedAttentionSpec {
     fn cache_kind(_backend: &'static str) -> CacheKind {
         // Rows are independent programs, so time scales with rows at fixed context.
         CacheKind::Cache2DLinear(Extrapolation::Product)
-    }
-
-    /// Past the last profiled context the selection is saturated and the scatter
-    /// flat (under 3% from 8192 to 262144), so the edge holds; rows past the
-    /// edge run as consecutive full-edge pieces.
-    fn off_grid(
-        _config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        let max_rows = MAX_ROWS;
-        if input.num_rows <= max_rows {
-            return if input.context_len > MAX_CONTEXT { OffGrid::Edge } else { OffGrid::Cache };
-        }
-        let mut pieces = Vec::new();
-        let mut rows = input.num_rows;
-        while rows > 0 {
-            let piece = rows.min(max_rows);
-            pieces.push(SparseGqaPagedAttentionKernelInput {
-                num_rows: piece,
-                context_len: input.context_len,
-            });
-            rows -= piece;
-        }
-        OffGrid::Launches(pieces)
     }
 
     fn enumerate(
@@ -155,6 +131,33 @@ impl KernelSpec for SparseGqaPagedAttentionSpec {
                 .with("kv_dtype", config.kv_dtype.as_str())
                 .with("prefill_config", config.prefill_config)
         })
+    }
+}
+
+impl SparseGqaPagedAttentionSpec {
+    /// Past the last profiled context the selection is saturated and the scatter
+    /// flat (under 3% from 8192 to 262144), so the edge holds; rows past the
+    /// edge run as consecutive full-edge pieces.
+    fn off_grid(
+        _config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        let max_rows = MAX_ROWS;
+        if input.num_rows <= max_rows {
+            return if input.context_len > MAX_CONTEXT { OffGrid::Edge } else { OffGrid::Trend };
+        }
+        let mut pieces = Vec::new();
+        let mut rows = input.num_rows;
+        while rows > 0 {
+            let piece = rows.min(max_rows);
+            pieces.push(SparseGqaPagedAttentionKernelInput {
+                num_rows: piece,
+                context_len: input.context_len,
+            });
+            rows -= piece;
+        }
+        OffGrid::Launches(pieces)
     }
 }
 

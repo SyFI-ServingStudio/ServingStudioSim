@@ -13,7 +13,7 @@ use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::dsa_mqa_logits_prefill::{
     exceeds_span, pooled_span, pooled_sweep_grid,
 };
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -55,6 +55,7 @@ impl KernelSpec for DsaTopkPrefillSpec {
     type Input = DsaTopkPrefillKernelInput;
 
     const KIND: KernelKind = "dsa_topk_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         if pooled_span(config.queries_per_key).is_some() {

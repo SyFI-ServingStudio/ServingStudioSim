@@ -5,7 +5,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -31,6 +31,7 @@ impl KernelSpec for MoeAlignBlockSizeSpec {
     type Input = MoeAlignBlockSizeKernelInput;
 
     const KIND: KernelKind = "moe_align_block_size";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // T<9 bypasses alignment in vLLM's real expert-assignment path. T31 and
@@ -46,7 +47,7 @@ impl KernelSpec for MoeAlignBlockSizeSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Clamp)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn enumerate(
@@ -94,7 +95,7 @@ mod tests {
         assert_eq!(payloads.len(), 18 * 5);
         assert_eq!(
             MoeAlignBlockSizeSpec::cache_kind("vllm_cuda"),
-            CacheKind::Cache2DLinear(Extrapolation::Clamp)
+            CacheKind::Cache2DLinear(Extrapolation::Sum)
         );
 
         let input_8 = MoeAlignBlockSizeKernelInput {

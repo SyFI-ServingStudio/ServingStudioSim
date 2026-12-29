@@ -9,7 +9,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mqa_logits_prefill_chunk::{
     context_points, tail_infeasible, CHUNK_QUERY_POINTS,
 };
@@ -43,6 +43,7 @@ impl KernelSpec for SparseMqaLogitsMetadataSpec {
     type Input = SparseMqaLogitsMetadataKernelInput;
 
     const KIND: KernelKind = "sparse_mqa_logits_metadata";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
@@ -52,7 +53,7 @@ impl KernelSpec for SparseMqaLogitsMetadataSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Clamp)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

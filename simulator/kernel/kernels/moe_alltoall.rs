@@ -73,7 +73,7 @@
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -190,6 +190,7 @@ impl KernelSpec for MoeAlltoallSpec {
     type Input = MoeAlltoallKernelInput;
 
     const KIND: KernelKind = "moe_alltoall";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![row_axis(config.max_rows), row_axis(config.max_rows)])
@@ -203,7 +204,7 @@ impl KernelSpec for MoeAlltoallSpec {
         // from `ep_size` senders in parallel, egress leaves one GPU), and that
         // ratio is not identifiable from the grid. Fitting under-predicts the
         // far field; the bilinear cross term over-predicted it by 78x.
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -357,7 +358,7 @@ mod tests {
         assert_eq!(grid.axes()[0].last().copied(), Some(65_536.0));
         assert_eq!(
             MoeAlltoallSpec::cache_kind("flashinfer_mnnvl"),
-            CacheKind::Cache2DLinear(Extrapolation::Weighted)
+            CacheKind::Cache2DLinear(Extrapolation::Sum)
         );
     }
 

@@ -36,7 +36,7 @@ use crate::kernels::dsa_persistent_topk_decode::{
     DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeKernelInput,
     DsaPersistentTopkDecodeSpec,
 };
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 
 /// The cooperative backend and its row ceiling (`cooperative_topk.cu:63`).
@@ -91,6 +91,7 @@ impl KernelSpec for SparseIndexerTopkSpec {
     type Input = DsaPersistentTopkDecodeKernelInput;
 
     const KIND: KernelKind = "sparse_indexer_topk";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn profile_kind() -> KernelKind {
         DsaPersistentTopkDecodeSpec::KIND
@@ -121,19 +122,29 @@ impl KernelSpec for SparseIndexerTopkSpec {
         runs_rows(backend, config.next_n, spec)
     }
 
+    fn enumerate(
+        config: &Self::Config,
+        grid: &SweepGrid,
+        backend: &'static str,
+    ) -> Vec<ArgsPayload> {
+        DsaPersistentTopkDecodeSpec::enumerate(config, grid, backend)
+    }
+}
+
+impl SparseIndexerTopkSpec {
     /// Rows are independent: a call past the grid runs as full-edge pieces,
     /// each no larger than the feasible edge (64 rows for the cooperative
     /// backend).
     fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
         backend: &'static str,
-    ) -> OffGrid<Self::Input> {
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
         let most_rows = if backend == COOPERATIVE_BACKEND { COOPERATIVE_MAX_ROWS } else { MAX_ROWS };
         // At least one request, so that the pieces end; a backend that cannot run even that has no cell to answer from.
         let max_batch = (most_rows / config.next_n).max(1);
         if input.batch_size <= max_batch {
-            return OffGrid::Cache;
+            return OffGrid::Trend;
         }
         let mut pieces = Vec::new();
         let mut batch = input.batch_size;
@@ -146,14 +157,6 @@ impl KernelSpec for SparseIndexerTopkSpec {
             batch -= piece;
         }
         OffGrid::Launches(pieces)
-    }
-
-    fn enumerate(
-        config: &Self::Config,
-        grid: &SweepGrid,
-        backend: &'static str,
-    ) -> Vec<ArgsPayload> {
-        DsaPersistentTopkDecodeSpec::enumerate(config, grid, backend)
     }
 }
 

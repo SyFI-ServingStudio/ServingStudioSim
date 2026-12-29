@@ -23,7 +23,7 @@
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -48,6 +48,7 @@ impl KernelSpec for P2pInterSpec {
     type Input = P2pInterKernelInput;
 
     const KIND: KernelKind = "p2p_inter";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 1 KB .. 256 MB byte ladder (2^10 .. 2^28).

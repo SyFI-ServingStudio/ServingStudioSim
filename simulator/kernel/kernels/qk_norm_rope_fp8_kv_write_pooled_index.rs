@@ -9,13 +9,13 @@
 //!
 //! Two axes: the launch's rows and the requests they belong to (each request
 //! runs its own index blocks; the profile splits the rows evenly). Rows and
-//! requests add -> `Cache2DLinear(Weighted)`; cells with more requests than
+//! requests add -> `Cache2DLinear(Sum)`; cells with more requests than
 //! rows are infeasible.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::draft_rows::DRAFT_ROW_AXIS;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -74,6 +74,7 @@ impl KernelSpec for QkNormRopeFp8KvWritePooledIndexSpec {
     type Input = QkNormRopeFp8KvWritePooledIndexKernelInput;
 
     const KIND: KernelKind = "qk_norm_rope_fp8_kv_write_pooled_index";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![row_axis(), Axis::values(REQUEST_POINTS)])
@@ -82,7 +83,7 @@ impl KernelSpec for QkNormRopeFp8KvWritePooledIndexSpec {
     fn cache_kind(_backend: &'static str) -> CacheKind {
         // The main branch scales with rows, the index branch's block count with
         // rows / block + a few blocks per request: the axes add.
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

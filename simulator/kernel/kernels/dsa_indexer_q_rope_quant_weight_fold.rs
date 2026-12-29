@@ -3,7 +3,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::causal_rows::query_axis;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -40,6 +40,7 @@ impl KernelSpec for DsaIndexerQRopeQuantWeightFoldSpec {
     type Input = DsaIndexerQRopeQuantWeightFoldKernelInput;
 
     const KIND: KernelKind = "dsa_indexer_q_rope_quant_weight_fold";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![query_axis(

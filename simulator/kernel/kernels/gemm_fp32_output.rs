@@ -14,7 +14,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -58,6 +58,7 @@ impl KernelSpec for GemmFp32OutputSpec {
     type Input = GemmFp32OutputKernelInput;
 
     const KIND: KernelKind = "gemm_fp32_output";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let mut m = Axis::chain([Axis::pow2(0, 4), Axis::token_axis()]);

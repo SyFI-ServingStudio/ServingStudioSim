@@ -18,8 +18,8 @@
 //! in the keys up to about 1024 and linear past 2048.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -57,6 +57,7 @@ impl KernelSpec for SparseIndexerLogitsDecodeSpec {
     type Input = SparseIndexerLogitsDecodeKernelInput;
 
     const KIND: KernelKind = "sparse_indexer_logits_decode";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
@@ -67,35 +68,11 @@ impl KernelSpec for SparseIndexerLogitsDecodeSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand_3d(|_batch, keys, width| keys > width)
-    }
-
-    /// Requests are independent programs: a batch past the grid runs as
-    /// full-edge pieces.
-    fn off_grid(
-        _config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        let max_batch = BATCH_AXIS[BATCH_AXIS.len() - 1];
-        if input.batch_size <= max_batch {
-            return OffGrid::Cache;
-        }
-        let mut pieces = Vec::new();
-        let mut batch = input.batch_size;
-        while batch > 0 {
-            let piece = batch.min(max_batch);
-            pieces.push(SparseIndexerLogitsDecodeKernelInput {
-                batch_size: piece,
-                ..input.clone()
-            });
-            batch -= piece;
-        }
-        OffGrid::Launches(pieces)
     }
 
     fn enumerate(
@@ -114,6 +91,32 @@ impl KernelSpec for SparseIndexerLogitsDecodeSpec {
                 .with("head_dim", config.head_dim.get())
                 .with("dtype", config.dtype.as_str())
         })
+    }
+}
+
+impl SparseIndexerLogitsDecodeSpec {
+    /// Requests are independent programs: a batch past the grid runs as
+    /// full-edge pieces.
+    fn off_grid(
+        _config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        let max_batch = BATCH_AXIS[BATCH_AXIS.len() - 1];
+        if input.batch_size <= max_batch {
+            return OffGrid::Trend;
+        }
+        let mut pieces = Vec::new();
+        let mut batch = input.batch_size;
+        while batch > 0 {
+            let piece = batch.min(max_batch);
+            pieces.push(SparseIndexerLogitsDecodeKernelInput {
+                batch_size: piece,
+                ..input.clone()
+            });
+            batch -= piece;
+        }
+        OffGrid::Launches(pieces)
     }
 }
 

@@ -9,7 +9,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -36,6 +36,7 @@ impl KernelSpec for Fp8BlockQuantSpec {
     type Input = Fp8BlockQuantKernelInput;
 
     const KIND: KernelKind = "fp8_block_quant";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // Routed decode rows can be much smaller than the shared token axis's

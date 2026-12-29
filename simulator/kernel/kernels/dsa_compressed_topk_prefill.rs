@@ -1,12 +1,12 @@
 //! DSA indexer-prefill top-k over compressed keys, for one complete request batch.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
+use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
 use crate::kernels::dsa_compressed_mqa_logits_prefill::{
     canonical_pairs, infeasible_mask, sweep_grid, DsaCompressedPrefillKernelInput,
 };
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::SweepGrid;
 use crate::KernelConfig;
 
@@ -48,6 +48,7 @@ impl KernelSpec for DsaCompressedTopkPrefillSpec {
     type Input = DsaCompressedPrefillKernelInput;
 
     const KIND: KernelKind = "dsa_compressed_topk_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert_eq!(config.max_logits_bytes, 512 * 1024 * 1024);
@@ -56,23 +57,11 @@ impl KernelSpec for DsaCompressedTopkPrefillSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Product)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         infeasible_mask(grid)
-    }
-
-    /// Past the grid the top-k holds its bandwidth, the only rate the profiler
-    /// reports for it. On H200 that predicts the largest measured points from
-    /// their neighbors better than extending the cache does (median 6% vs 8%
-    /// along queries, 18% vs 43% along requests).
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 
     fn enumerate(
@@ -98,6 +87,20 @@ impl KernelSpec for DsaCompressedTopkPrefillSpec {
                 .with("logits_dtype", config.logits_dtype.as_str())
                 .with("index_dtype", config.index_dtype.clone())
         })
+    }
+}
+
+impl DsaCompressedTopkPrefillSpec {
+    /// Past the grid the top-k holds its bandwidth, the only rate the profiler
+    /// reports for it. On H200 that predicts the largest measured points from
+    /// their neighbors better than extending the cache does (median 6% vs 8%
+    /// along queries, 18% vs 43% along requests).
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 }
 

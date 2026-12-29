@@ -33,8 +33,8 @@
 //! masked.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
@@ -125,6 +125,7 @@ impl KernelSpec for KdaChunkPrefillSpec {
     type Input = KdaChunkPrefillKernelInput;
 
     const KIND: KernelKind = "kda_chunk_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         if config.many_decodes {
@@ -140,7 +141,7 @@ impl KernelSpec for KdaChunkPrefillSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

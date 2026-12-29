@@ -65,4 +65,7 @@ pub trait CacheProbe {
     /// per-config "best batching" ceiling. Reads the built cache cells directly
     /// (no re-eval, no coords remap), so it is correct for re-axis kernels too.
     fn peak_rates(&self) -> crate::cache::PeakRates;
+
+    /// How well the table's trend predicts its own outermost measured points, over every backend.
+    fn held_out(&self) -> Vec<crate::cache::HeldOut>;
 }

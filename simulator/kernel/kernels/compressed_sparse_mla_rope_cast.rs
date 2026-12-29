@@ -65,8 +65,8 @@
 //! run 5-18% under the cache.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -766,6 +766,7 @@ impl KernelSpec for CompressedSparseMlaRopeCastSpec {
     type Input = CompressedSparseMlaRopeCastKernelInput;
 
     const KIND: KernelKind = "compressed_sparse_mla_rope_cast";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         validate_config(config);
@@ -777,7 +778,7 @@ impl KernelSpec for CompressedSparseMlaRopeCastSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
@@ -786,19 +787,6 @@ impl KernelSpec for CompressedSparseMlaRopeCastSpec {
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand(|point| canonical_pairs(config, point).is_none())
-    }
-
-    /// Past the grid (more query rows than the step budget, or more gather
-    /// area than two longest requests) the launch holds its bandwidth, as
-    /// compressed_sparse_mla_decode and _prefill do: on B200 the last two
-    /// measured points along the query axis sit within 2% of each other's
-    /// bandwidth in decode and within 13% in prefill.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 
     fn enumerate(
@@ -827,6 +815,21 @@ impl KernelSpec for CompressedSparseMlaRopeCastSpec {
                 )
                 .with("output_dtype", config.output_dtype.as_str())
         })
+    }
+}
+
+impl CompressedSparseMlaRopeCastSpec {
+    /// Past the grid (more query rows than the step budget, or more gather
+    /// area than two longest requests) the launch holds its bandwidth, as
+    /// compressed_sparse_mla_decode and _prefill do: on B200 the last two
+    /// measured points along the query axis sit within 2% of each other's
+    /// bandwidth in decode and within 13% in prefill.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 }
 

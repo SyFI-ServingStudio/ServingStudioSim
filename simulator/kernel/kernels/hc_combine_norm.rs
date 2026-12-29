@@ -8,7 +8,7 @@
 
 use crate::bridge::{ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mhc_pre_rms_norm::{
     enumerate, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };
@@ -21,6 +21,7 @@ impl KernelSpec for HcCombineNormSpec {
     type Input = MhcRmsNormKernelInput;
 
     const KIND: KernelKind = "hc_combine_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         sweep_grid()

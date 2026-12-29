@@ -20,7 +20,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::kda_recoverssm_verify::{batch_axis, value_blocks};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -68,6 +68,7 @@ impl KernelSpec for KdaRecoverSSMCommitSpec {
     type Input = KdaRecoverSSMCommitKernelInput;
 
     const KIND: KernelKind = "kda_recoverssm_commit";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     /// Batch as the verify kind lays it out (every batch while the fold launch
     /// is a few waves deep, then powers of two to 512), by accepted length 1,

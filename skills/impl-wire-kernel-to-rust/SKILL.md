@@ -58,6 +58,8 @@ The new kernel file should follow the closest existing kind and define:
 - `enumerate`;
 - optional `profile_kind()` only when a cache variant reuses another Python
   profile table;
+- `PAST_GRID`: how it prices an input past the grid and what that rests on
+  (`simulator/kernel/README.md`; `just test-arch-golden past_grid` checks it);
 - optional `infeasible_mask()` for physically unreachable grid cells;
 - `register_kernel!(<Name>Kernel, <Name>Spec)`.
 

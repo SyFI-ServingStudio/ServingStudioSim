@@ -11,7 +11,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -37,6 +37,7 @@ impl KernelSpec for RmsNormSpec {
     type Input = RmsNormKernelInput;
 
     const KIND: KernelKind = "rms_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::token_axis()])
@@ -44,20 +45,6 @@ impl KernelSpec for RmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
-    }
-
-    /// Below the grid the norm is launch-bound: it costs the smallest point.
-    /// Above it the cache extrapolates.
-    fn off_grid(
-        _config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        if f64::from(input.m) < Axis::token_axis()[0] {
-            OffGrid::Edge
-        } else {
-            OffGrid::Cache
-        }
     }
 
     fn enumerate(
@@ -72,6 +59,22 @@ impl KernelSpec for RmsNormSpec {
                 .with("hidden", config.hidden.get())
                 .with("dtype", config.dtype.as_str())
         })
+    }
+}
+
+impl RmsNormSpec {
+    /// Below the grid the norm is launch-bound: it costs the smallest point.
+    /// Above it the cache extrapolates.
+    fn off_grid(
+        _config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        if f64::from(input.m) < Axis::token_axis()[0] {
+            OffGrid::Edge
+        } else {
+            OffGrid::Trend
+        }
     }
 }
 
@@ -176,6 +179,6 @@ mod tests {
         };
         let off_grid = |m| RmsNormSpec::off_grid(&cfg, &RmsNormKernelInput { m }, "flashinfer");
         assert!(matches!(off_grid(1), OffGrid::Edge));
-        assert!(matches!(off_grid(1 << 20), OffGrid::Cache));
+        assert!(matches!(off_grid(1 << 20), OffGrid::Trend));
     }
 }

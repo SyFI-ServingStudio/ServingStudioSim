@@ -21,7 +21,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -53,6 +53,7 @@ impl KernelSpec for FlashinferAttnDecodeSpec {
     type Input = FlashinferAttnDecodeKernelInput;
 
     const KIND: KernelKind = "flashinfer_attn_decode";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // batch_size: 1..=256 (pow2); total_tokens: 32..=4194304 (pow2, up to
@@ -65,7 +66,7 @@ impl KernelSpec for FlashinferAttnDecodeSpec {
         // the two axes must not be multiplied again: doubling `batch_size` at a
         // fixed `total_tokens` re-slices the same KV read, it does not double it.
         // Time follows the tokens; batch only moves parallelism and launch cost.
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn enumerate(
@@ -153,7 +154,7 @@ mod tests {
     fn cache_kind_is_two_dimensional_linear() {
         assert_eq!(
             FlashinferAttnDecodeSpec::cache_kind("fa2"),
-            CacheKind::Cache2DLinear(Extrapolation::Weighted)
+            CacheKind::Cache2DLinear(Extrapolation::Sum)
         );
     }
 

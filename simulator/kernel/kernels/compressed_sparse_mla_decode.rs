@@ -2,7 +2,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::kernels::kv_compress_store::FP8_DS_MLA_ROW_BYTES;
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
@@ -133,6 +133,7 @@ impl KernelSpec for CompressedSparseMlaDecodeSpec {
     type Input = CompressedSparseMlaDecodeKernelInput;
 
     const KIND: KernelKind = "compressed_sparse_mla_decode";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         validate_config(config);
@@ -144,17 +145,6 @@ impl KernelSpec for CompressedSparseMlaDecodeSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache2DLinear(Extrapolation::Product)
-    }
-
-    /// Past the grid the launch holds its bandwidth: on H200 the last measured
-    /// step along the selected-row axis sits within 21% of its neighbor's
-    /// bandwidth and up to 29% off its TFLOPS; along batch the two agree.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 
     fn enumerate(
@@ -184,6 +174,19 @@ impl KernelSpec for CompressedSparseMlaDecodeSpec {
                 .with("output_dtype", config.output_dtype.as_str())
                 .with("planner_mode", config.planner_mode.clone())
         })
+    }
+}
+
+impl CompressedSparseMlaDecodeSpec {
+    /// Past the grid the launch holds its bandwidth: on H200 the last measured
+    /// step along the selected-row axis sits within 21% of its neighbor's
+    /// bandwidth and up to 29% off its TFLOPS; along batch the two agree.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 }
 

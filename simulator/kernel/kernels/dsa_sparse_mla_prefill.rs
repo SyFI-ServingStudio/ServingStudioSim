@@ -16,9 +16,9 @@
 //! `context - queries + 1 ..= context` rather than all seeing the endpoint.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
+use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -179,6 +179,7 @@ impl KernelSpec for DsaSparseMlaPrefillSpec {
     type Input = DsaSparseMlaPrefillKernelInput;
 
     const KIND: KernelKind = "dsa_sparse_mla_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(config.max_model_len > 0);
@@ -196,25 +197,13 @@ impl KernelSpec for DsaSparseMlaPrefillSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand_3d(|num_queries, num_requests, context| {
             canonical_pairs(num_queries as u32, num_requests as u32, context as u32).is_none()
         })
-    }
-
-    /// Past the grid the launch holds its bandwidth: one row per query token
-    /// with no request dimension, it streams the cache rows each row selects,
-    /// and B200 measurements up to 65535 rows and 512 requests stay within 7%
-    /// of the edge's logical bandwidth while its TFLOPS moves by 30%.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input, backend))
     }
 
     fn enumerate(
@@ -245,6 +234,20 @@ impl KernelSpec for DsaSparseMlaPrefillSpec {
                 .with("index_distribution", config.index_distribution.clone())
                 .with("cache_layout", config.cache_layout.clone())
         })
+    }
+}
+
+impl DsaSparseMlaPrefillSpec {
+    /// Past the grid the launch holds its bandwidth: one row per query token
+    /// with no request dimension, it streams the cache rows each row selects,
+    /// and B200 measurements up to 65535 rows and 512 requests stay within 7%
+    /// of the edge's logical bandwidth while its TFLOPS moves by 30%.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Bandwidth(logical_bytes(config, input, backend))
     }
 }
 

@@ -8,7 +8,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mqa_logits_prefill_chunk::{
     context_points, tail_infeasible, CHUNK_QUERY_POINTS,
 };
@@ -41,6 +41,7 @@ impl KernelSpec for CandidateBlockMaxSpec {
     type Input = CandidateBlockMaxKernelInput;
 
     const KIND: KernelKind = "candidate_block_max";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![

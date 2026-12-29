@@ -7,7 +7,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
 use crate::kernels::draft_rows::draft_block_row_axis;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -36,6 +36,7 @@ impl KernelSpec for GroupedConvResidualRmsNormSpec {
     type Input = GroupedConvResidualRmsNormKernelInput;
 
     const KIND: KernelKind = "grouped_conv_residual_rms_norm";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     /// Rows are whole draft blocks (the fork's kernel asserts it).
     fn sweep_grid(config: &Self::Config) -> SweepGrid {

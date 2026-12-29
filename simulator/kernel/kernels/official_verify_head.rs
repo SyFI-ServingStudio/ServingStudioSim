@@ -2,7 +2,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -33,6 +33,7 @@ impl KernelSpec for OfficialVerifyHeadSpec {
     type Config = OfficialVerifyHeadKernelConfig;
     type Input = OfficialVerifyHeadKernelInput;
     const KIND: KernelKind = "official_verify_head";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
     fn validate_config(c: &Self::Config) -> anyhow::Result<()> {
         let single = c.min_batch_size == 1 && c.max_batch_size == 1;

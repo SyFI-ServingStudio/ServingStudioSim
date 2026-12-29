@@ -1,9 +1,9 @@
 //! Compressed sparse MLA prefill over one complete request batch.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
+use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -135,6 +135,7 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     type Input = CompressedSparseMlaPrefillKernelInput;
 
     const KIND: KernelKind = "compressed_sparse_mla_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert_eq!(config.prefill_chunk_size, 4);
@@ -153,7 +154,7 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -165,30 +166,6 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
             )
             .is_none()
         })
-    }
-
-    /// Requests run four to a launch, one launch after another, so a batch
-    /// past the profiled 16 launches is the sum of 64-request batches. Past
-    /// the query and context axes the launch holds its bandwidth: on H200 the
-    /// largest measured points sit within 9% of their neighbor's bandwidth and
-    /// up to 39% off its TFLOPS.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        if input.query_context_pairs.len() > PROFILED_REQUESTS {
-            return OffGrid::Launches(
-                input
-                    .query_context_pairs
-                    .chunks(PROFILED_REQUESTS)
-                    .map(|pairs| CompressedSparseMlaPrefillKernelInput {
-                        query_context_pairs: pairs.to_vec(),
-                    })
-                    .collect(),
-            );
-        }
-        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 
     fn enumerate(
@@ -230,6 +207,32 @@ impl KernelSpec for CompressedSparseMlaPrefillSpec {
                 .with("output_dtype", config.output_dtype.as_str())
                 .with("cache_layout", config.cache_layout.clone())
         })
+    }
+}
+
+impl CompressedSparseMlaPrefillSpec {
+    /// Requests run four to a launch, one launch after another, so a batch
+    /// past the profiled 16 launches is the sum of 64-request batches. Past
+    /// the query and context axes the launch holds its bandwidth: on H200 the
+    /// largest measured points sit within 9% of their neighbor's bandwidth and
+    /// up to 39% off its TFLOPS.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        if input.query_context_pairs.len() > PROFILED_REQUESTS {
+            return OffGrid::Launches(
+                input
+                    .query_context_pairs
+                    .chunks(PROFILED_REQUESTS)
+                    .map(|pairs| CompressedSparseMlaPrefillKernelInput {
+                        query_context_pairs: pairs.to_vec(),
+                    })
+                    .collect(),
+            );
+        }
+        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 }
 

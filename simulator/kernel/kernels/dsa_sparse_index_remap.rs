@@ -17,8 +17,8 @@
 //! for the runner's payload.
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
-use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -190,6 +190,7 @@ impl KernelSpec for DsaSparseIndexRemapSpec {
     type Input = DsaSparseIndexRemapKernelInput;
 
     const KIND: KernelKind = "dsa_sparse_index_remap";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(
@@ -216,7 +217,7 @@ impl KernelSpec for DsaSparseIndexRemapSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {

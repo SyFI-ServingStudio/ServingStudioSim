@@ -32,7 +32,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
@@ -201,6 +201,7 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
     type Input = DsaSparseMlaAttentionKernelInput;
 
     const KIND: KernelKind = "dsa_sparse_mla_attention";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let (query_axis, cache_axis): (Vec<u32>, Vec<u32>) = match config.valid_counts_pattern {
@@ -236,7 +237,7 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
         // is a Config field, not an axis. Work is therefore ~linear in
         // `num_queries`; `num_cache_tokens` sets the gather footprint the
         // indices point into, not how many of them are read.
-        CacheKind::Cache2DLinear(Extrapolation::Weighted)
+        CacheKind::Cache2DLinear(Extrapolation::Sum)
     }
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
@@ -1189,11 +1190,11 @@ mod tests {
     fn both_backends_use_the_existing_physical_bilinear_cache() {
         assert_eq!(
             DsaSparseMlaAttentionSpec::cache_kind(TORCH_BACKEND),
-            CacheKind::Cache2DLinear(Extrapolation::Weighted)
+            CacheKind::Cache2DLinear(Extrapolation::Sum)
         );
         assert_eq!(
             DsaSparseMlaAttentionSpec::cache_kind(FLASHMLA_BACKEND),
-            CacheKind::Cache2DLinear(Extrapolation::Weighted)
+            CacheKind::Cache2DLinear(Extrapolation::Sum)
         );
     }
 

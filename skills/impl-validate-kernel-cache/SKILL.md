@@ -132,9 +132,9 @@ failure before changing code:
 
 - interior interpolation error → consider a denser sweep grid, a different
   built-in cache kind, or an existing fitted variant;
-- extrapolation error → give the spec an `off_grid` policy (hold the edge's
-  TFLOPS or bandwidth, whichever the largest measured shapes keep flat, or split
-  independent launches), or widen the profiled grid. Do not narrow the supported
+- extrapolation error → widen the profiled grid, or give the spec its own rule
+  with `PastGrid::ByInput` (hold the edge's bandwidth where the largest measured
+  shapes keep it flat, or split independent launches). Do not narrow the supported
   domain for a shape the production kernel runs;
 - re-axis/domain error → verify probes are physical query points and revise the
   re-axis if the projection is wrong;

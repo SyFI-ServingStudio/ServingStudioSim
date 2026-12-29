@@ -5,7 +5,7 @@
 //! chunk, not the final length: every grid point is a physically legal chunk.
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -54,6 +54,7 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
     type Config = SparseSharedKvMqaAttentionKernelConfig;
     type Input = SparseSharedKvMqaAttentionKernelInput;
     const KIND: KernelKind = "sparse_shared_kv_mqa_attention";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(c: &Self::Config) -> SweepGrid {
         let mut rows = ROWS.to_vec();
@@ -121,34 +122,6 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
         }
     }
 
-    fn off_grid(c: &Self::Config, i: &Self::Input, _: &'static str) -> OffGrid<Self::Input> {
-        let prefill = c.rows_per_request == 0;
-        let prefix = if prefill {
-            i.context_len.saturating_sub(i.num_rows)
-        } else {
-            i.context_len
-        };
-        if i.num_rows <= MAX_ROWS {
-            return if prefix > MAX_CONTEXT { OffGrid::Edge } else { OffGrid::Cache };
-        }
-        let mut pieces = Vec::new();
-        let mut done = 0;
-        while done < i.num_rows {
-            let n = (i.num_rows - done).min(MAX_ROWS);
-            let end = if prefill {
-                prefix.saturating_add(done + n)
-            } else {
-                prefix
-            };
-            pieces.push(Self::Input {
-                num_rows: n,
-                context_len: end,
-            });
-            done += n;
-        }
-        OffGrid::Launches(pieces)
-    }
-
     /// The geometry the runner profiles (`profiling/runners/attention/sparse_shared_kv_mqa_attention.py`); no row can exist for another.
     fn validate_config(c: &Self::Config) -> anyhow::Result<()> {
         let (heads, head) = (c.num_q_heads.get(), (c.qk_dim.get(), c.rope_dim.get(), c.v_dim.get()));
@@ -197,6 +170,36 @@ impl KernelSpec for SparseSharedKvMqaAttentionSpec {
                 .with("q_dtype", c.q_dtype.as_str())
                 .with("kv_dtype", c.kv_dtype.as_str())
         })
+    }
+}
+
+impl SparseSharedKvMqaAttentionSpec {
+    fn off_grid(c: &<Self as KernelSpec>::Config, i: &<Self as KernelSpec>::Input, _: &'static str) -> OffGrid<<Self as KernelSpec>::Input> {
+        let prefill = c.rows_per_request == 0;
+        let prefix = if prefill {
+            i.context_len.saturating_sub(i.num_rows)
+        } else {
+            i.context_len
+        };
+        if i.num_rows <= MAX_ROWS {
+            return if prefix > MAX_CONTEXT { OffGrid::Edge } else { OffGrid::Trend };
+        }
+        let mut pieces = Vec::new();
+        let mut done = 0;
+        while done < i.num_rows {
+            let n = (i.num_rows - done).min(MAX_ROWS);
+            let end = if prefill {
+                prefix.saturating_add(done + n)
+            } else {
+                prefix
+            };
+            pieces.push(SparseSharedKvMqaAttentionKernelInput {
+                num_rows: n,
+                context_len: end,
+            });
+            done += n;
+        }
+        OffGrid::Launches(pieces)
     }
 }
 register_kernel!(

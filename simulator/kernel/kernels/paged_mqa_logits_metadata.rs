@@ -8,7 +8,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::sparse_mqa_logits_decode::DECODE_BATCH_POINTS;
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
@@ -36,6 +36,7 @@ impl KernelSpec for PagedMqaLogitsMetadataSpec {
     type Input = PagedMqaLogitsMetadataKernelInput;
 
     const KIND: KernelKind = "paged_mqa_logits_metadata";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::values(DECODE_BATCH_POINTS)])

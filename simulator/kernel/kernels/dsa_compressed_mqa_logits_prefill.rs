@@ -1,9 +1,9 @@
 //! DSA indexer-prefill MQA logits over compressed keys, for one complete request batch.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
+use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::causal_rows;
-use crate::kernels::engine::{register_kernel, KernelSpec, OffGrid};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -140,6 +140,7 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
     type Input = DsaCompressedPrefillKernelInput;
 
     const KIND: KernelKind = "dsa_compressed_mqa_logits_prefill";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert_eq!(config.max_logits_bytes, 512 * 1024 * 1024);
@@ -148,23 +149,11 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Product)
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         infeasible_mask(grid)
-    }
-
-    /// Past the grid the launches hold their bandwidth. On H200 the largest
-    /// measured points sit closer to their neighbor's bandwidth than to its
-    /// TFLOPS, and the 64-request edge already runs in the chunked regime
-    /// that more requests stay in.
-    fn off_grid(
-        config: &Self::Config,
-        input: &Self::Input,
-        _backend: &'static str,
-    ) -> OffGrid<Self::Input> {
-        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 
     fn enumerate(
@@ -195,6 +184,20 @@ impl KernelSpec for DsaCompressedMqaLogitsPrefillSpec {
                 .with("output_dtype", config.output_dtype.as_str())
                 .with("clean_logits", config.clean_logits)
         })
+    }
+}
+
+impl DsaCompressedMqaLogitsPrefillSpec {
+    /// Past the grid the launches hold their bandwidth. On H200 the largest
+    /// measured points sit closer to their neighbor's bandwidth than to its
+    /// TFLOPS, and the 64-request edge already runs in the chunked regime
+    /// that more requests stay in.
+    fn off_grid(
+        config: &<Self as KernelSpec>::Config,
+        input: &<Self as KernelSpec>::Input,
+        _backend: &'static str,
+    ) -> OffGrid<<Self as KernelSpec>::Input> {
+        OffGrid::Bandwidth(logical_bytes(config, input))
     }
 }
 

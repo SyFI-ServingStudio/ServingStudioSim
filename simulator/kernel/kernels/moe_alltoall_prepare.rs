@@ -20,7 +20,7 @@
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -51,6 +51,7 @@ impl KernelSpec for MoeAlltoallPrepareSpec {
     type Input = MoeAlltoallPrepareKernelInput;
 
     const KIND: KernelKind = "moe_alltoall_prepare";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // The full token ladder, unbounded by memory: the only token-sized

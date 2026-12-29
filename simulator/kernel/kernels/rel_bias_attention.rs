@@ -38,8 +38,8 @@
 //! steps at 1, 2, 4, 8, 16 requests and nowhere between.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
-use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::cache::{CacheKind, Extrapolation};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::fa4_varlen_projection::{
     canonical_pairs, counts, global_context_axis, project, Fa4VarlenCall, VarlenTiling,
     CONTEXT_TILE_OFFSET,
@@ -273,6 +273,7 @@ impl KernelSpec for RelBiasAttentionSpec {
     type Input = RelBiasAttentionKernelInput;
 
     const KIND: KernelKind = "rel_bias_attention";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(config.max_model_len > 0 && config.rel_extent > 0);
@@ -288,7 +289,7 @@ impl KernelSpec for RelBiasAttentionSpec {
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache3DLinear
+        CacheKind::Cache3DLinear(Extrapolation::Sum)
     }
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {

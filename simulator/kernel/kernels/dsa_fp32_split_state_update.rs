@@ -14,7 +14,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{register_kernel, KernelSpec};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -53,6 +53,7 @@ impl KernelSpec for DsaFp32SplitStateUpdateSpec {
     type Config = DsaFp32SplitStateUpdateKernelConfig;
     type Input = DsaFp32SplitStateUpdateKernelInput;
     const KIND: KernelKind = "dsa_fp32_split_state_update";
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_: &Self::Config) -> SweepGrid {
         // The request axis of dsa_pooled_index_cache_update: the per-request
