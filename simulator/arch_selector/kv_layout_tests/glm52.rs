@@ -50,7 +50,7 @@ fn glm52_kv_cache_layout_reproduces_vllms_logged_concurrency() {
             "{gib_per_rank} GiB {mtp_mode:?}: {concurrency} vs {logged}"
         );
         // `kv_cache.json` reports the same two numbers.
-        let report = accounting.report(Some(max_model_len as u32)).result;
+        let report = crate::worker::kv::kv_cache_report(&accounting, Some(max_model_len as u32)).result;
         assert_eq!(report.capacity_tokens, Some(tokens));
         assert_eq!(report.max_concurrency_at_max_model_len, Some(concurrency));
     }

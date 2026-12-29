@@ -20,6 +20,9 @@ L6 still sees only `IterWorker` (plus the narrow AFD capabilities).
 6. `workers/` — cadence shells and one `build_*_worker.rs` recipe per concrete
    production worker.
 
+`runtime/`, `schedule/` and `cache/` hold the worker that will replace
+`workers/iter/`: see `runtime/README.md`.
+
 The organizing equation is:
 
 ```text
@@ -122,7 +125,7 @@ token gate belong to admission (`admission/placement.rs` and
 `admission/token_budget.rs`).
 
 Every charge is in KV units of the partition's `KvAccounting`
-(`kv/shared/kv_accounting.rs`), resolved once at build from the model's
+(`../ledger/kv_accounting.rs`), resolved once at build from the model's
 `KvCacheLayout`; the store never sees layout parts. One unit is the gcd of the
 parts' entry bytes, so a layout of one per-token part counts plain tokens. The
 accounting answers what a running request holds (`held_while_running`), what a
@@ -170,7 +173,7 @@ under `vllm`; `context_end` keeps the state at the unfloored context end, so a
 hit is the whole context or nothing; with it, `recurrent_state_checkpoints: k`
 on the chunked selectors keeps the latest `k` round-end states per entry, one
 unit with the context, and `recurrent_state_anchors` the latest hand-back and
-pass ends plus strided earlier pass ends, `kv/shared/state_retention.rs`). A hit is the largest position at or below the declared prefix.
+pass ends plus strided earlier pass ends, `../ledger/state_retention.rs`). A hit is the largest position at or below the declared prefix.
 A running request's tails and states at positions it has already passed are
 live checkpoints: like retained entries they are a soft, evictable tier that
 never enters `fits` or `kv_usage`, and they win the slack over retained

@@ -20,6 +20,7 @@ pub use shared::handoff_bytes::{check_handoff_layouts, StageHandoffBytes};
 pub use shared::host_tier::HostKvTier;
 pub(crate) use shared::kv_accounting::{KvAccounting, KvAccountingOptions, SharedKvAccounting};
 pub use shared::kv_accounting::{KvOverhead, PartCharge, PartPadding, PrefixResumePoints};
+pub(crate) use shared::kv_cache_report::kv_cache_report;
 pub use shared::kv_cache_report::KvCacheReport;
 pub use shared::prefix_cache::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use shared::state_retention::StateRetention;

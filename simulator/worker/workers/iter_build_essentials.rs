@@ -27,15 +27,15 @@ use crate::worker::kv::{
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::WorkerConfig;
 
-pub(super) struct IterBuildEssentials {
-    pub(super) context: WorkerContext,
-    pub(super) allocation_base: u16,
-    pub(super) sampler: Option<KvSampler>,
+pub(crate) struct IterBuildEssentials {
+    pub(crate) context: WorkerContext,
+    pub(crate) allocation_base: u16,
+    pub(crate) sampler: Option<KvSampler>,
     /// Reusable cost/slot buffers, already wired to this worker's cost log. The
     /// recipe hands them to whichever execution adapter it selected.
-    pub(super) cost: CostBuffers,
+    pub(crate) cost: CostBuffers,
     /// Where the KV store leaves its tiers' end-of-run report.
-    pub(super) tiers_reports: SharedTiersReports,
+    pub(crate) tiers_reports: SharedTiersReports,
 }
 
 /// One KV partition's accounting: the arch's layout against the worker's
@@ -220,7 +220,7 @@ pub(crate) fn prefill_chunk_end_quantum(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_iter_build_essentials(
+pub(crate) fn prepare_iter_build_essentials(
     id: WorkerId,
     pool_tag: &'static str,
     requests: SharedRequests,

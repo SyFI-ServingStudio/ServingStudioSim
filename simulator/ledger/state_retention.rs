@@ -23,14 +23,14 @@
 /// it resumed from, 0 when it resumed from none), and whether it is a
 /// handed-back decode's end rather than the end of a pass this engine ran.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct StateTag {
-    pub(crate) round: u32,
-    pub(crate) handback: bool,
+pub struct StateTag {
+    pub round: u32,
+    pub handback: bool,
 }
 
 impl StateTag {
     /// The tag of the state a pass resuming from `resume` leaves at its end.
-    pub(crate) fn after(resume: Option<StateTag>) -> Self {
+    pub fn after(resume: Option<StateTag>) -> Self {
         Self {
             round: resume.map_or(0, |tag| tag.round + 1),
             handback: false,
@@ -40,7 +40,7 @@ impl StateTag {
     /// The tag of a handed-back decode's end, given `latest`, the latest
     /// state of the context at or before the prompt's end: the decode
     /// belongs to that state's round (0 without one).
-    pub(crate) fn handed_back(latest: Option<RoundState>) -> Self {
+    pub fn handed_back(latest: Option<RoundState>) -> Self {
         Self {
             round: latest.map_or(0, |state| state.tag.round),
             handback: true,
@@ -51,17 +51,17 @@ impl StateTag {
 /// One round-end state: where it sits in the context, and what it is.
 /// Ordered by position first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct RoundState {
-    pub(crate) at: u64,
-    pub(crate) tag: StateTag,
+pub struct RoundState {
+    pub at: u64,
+    pub tag: StateTag,
 }
 
 /// The states a running request carries from the entry it took, and the tag
 /// of the state it resumed from (`None`: it resumed from none).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Carried {
-    pub(crate) states: Vec<RoundState>,
-    pub(crate) resume: Option<StateTag>,
+pub struct Carried {
+    pub states: Vec<RoundState>,
+    pub resume: Option<StateTag>,
 }
 
 /// Which round-end states of a context stay with it.
@@ -88,7 +88,7 @@ impl Default for StateRetention {
 
 impl StateRetention {
     /// Whether an entry keeps states below its end.
-    pub(crate) fn keeps_earlier(self) -> bool {
+    pub fn keeps_earlier(self) -> bool {
         match self {
             Self::Latest { k } => k > 1,
             Self::Anchors { .. } => true,
@@ -97,7 +97,7 @@ impl StateRetention {
 
     /// The states of `states` (ascending, one per position, the entry's end
     /// last) that stay.
-    pub(crate) fn keep(self, mut states: Vec<RoundState>) -> Vec<RoundState> {
+    pub fn keep(self, mut states: Vec<RoundState>) -> Vec<RoundState> {
         match self {
             Self::Latest { k } => {
                 states.drain(..states.len().saturating_sub(k as usize));
@@ -133,7 +133,7 @@ impl StateRetention {
     /// Whether each of `states` (ascending, one per position, as an entry
     /// keeps them, its end last) is an anchor: neither the latest handed-back
     /// decode's end nor the latest pass's end. `Latest` keeps none.
-    pub(crate) fn anchors(self, states: &[RoundState]) -> Vec<bool> {
+    pub fn anchors(self, states: &[RoundState]) -> Vec<bool> {
         match self {
             Self::Latest { .. } => vec![false; states.len()],
             Self::Anchors { .. } => {
@@ -150,12 +150,7 @@ impl StateRetention {
     /// resumed from a `resume` state), those still kept once that round adds
     /// its `added` states: its pass's end, and with 2 a handed-back decode's
     /// end.
-    pub(crate) fn survivors(
-        self,
-        states: &[RoundState],
-        resume: StateTag,
-        added: u32,
-    ) -> Vec<RoundState> {
+    pub fn survivors(self, states: &[RoundState], resume: StateTag, added: u32) -> Vec<RoundState> {
         let pass = StateTag::after(Some(resume));
         let mut all = states.to_vec();
         all.push(RoundState {
@@ -178,7 +173,7 @@ impl StateRetention {
 }
 
 /// Sort `states` by position and keep one per position, the latest round's.
-pub(crate) fn normalize(states: &mut Vec<RoundState>) {
+pub fn normalize(states: &mut Vec<RoundState>) {
     states.sort_unstable_by(|a, b| a.at.cmp(&b.at).then(b.tag.cmp(&a.tag)));
     states.dedup_by_key(|state| state.at);
 }

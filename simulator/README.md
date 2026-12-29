@@ -14,7 +14,8 @@ rebuilds that crate and what uses it.
 | `models/shared/` | L3 | What several families really have in common | crate |
 | `arch_selector/` | L4 | The preset's `arch:` block to a compiled model | |
 | `log/` | L7 | Parquet streams the layers below write to | |
-| `worker/` | L5 | One worker: admission, KV pool, execution | |
+| `ledger/` | L5 | A worker's requests and the KV they hold; the only code that changes either | crate |
+| `worker/` | L5 | One worker: scheduling, KV pool, execution | |
 | `orchestrator/` | L6 | Pools of workers and routing between them | |
 | `deployment/` | L6/L7 seam | The preset's `deployment:` block to an orchestrator | |
 | `sim/` | L7 | The clock loop, the request trace, `report/` about a whole run | |

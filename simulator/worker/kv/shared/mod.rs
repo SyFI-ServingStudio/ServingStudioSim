@@ -29,12 +29,12 @@
 pub(crate) mod balanced_retention;
 pub(crate) mod handoff_bytes;
 pub(crate) mod host_tier;
-pub(crate) mod kv_accounting;
+pub(crate) use ledger::kv_accounting;
 pub(crate) mod kv_cache_report;
 pub(crate) mod prefix_cache;
 pub(crate) mod prefix_cache_journal;
 pub(crate) mod request_ledger;
 pub(crate) mod resident_partition;
-pub(crate) mod state_retention;
+pub(crate) use ledger::state_retention;
 pub(crate) mod tier_chain;
 pub(crate) mod tier_reads;

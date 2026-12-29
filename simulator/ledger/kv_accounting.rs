@@ -22,8 +22,7 @@
 //! the model itself must keep. `part_padding` overrides one part's entry bytes
 //! and leaves every other rule of the mode in place.
 //!
-//! [`KvAccounting::report`] restates one resolved pool as a
-//! [`KvCacheReport`](super::kv_cache_report::KvCacheReport), built once per
+//! The worker's `kv_cache_report` restates one resolved pool, built once per
 //! pool at construction.
 
 use std::sync::Arc;
@@ -60,7 +59,7 @@ impl KvOverhead {
     }
 
     /// The other mode, which a report compares against.
-    pub(crate) fn other(self) -> Self {
+    pub fn other(self) -> Self {
         match self {
             Self::Vllm => Self::None,
             Self::None => Self::Vllm,
@@ -186,7 +185,7 @@ pub struct KvAccountingOptions {
 
 /// One part's share of [`KvAccounting::estimated_request_units`] (vLLM's concurrency estimate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PartInEstimate {
+pub struct PartInEstimate {
     /// Context tokens the part holds: the block-rounded prompt for a per-token
     /// part, the kept window for a sliding window; `None` for per-request state.
     pub tokens_held: Option<u64>,
@@ -211,12 +210,12 @@ struct WindowCharge {
 
 /// Resolved charges of one KV partition. Built once per worker.
 #[derive(Clone, Debug)]
-pub(crate) struct KvAccounting {
-    /// What it was resolved from, kept only for [`Self::report`].
+pub struct KvAccounting {
+    /// What it was resolved from, kept only for the report.
     layout: KvCacheLayout,
     options: KvAccountingOptions,
     budget_bytes: u64,
-    /// GPUs one partition's budget spans, kept only for [`Self::report`].
+    /// GPUs one partition's budget spans, kept only for the report.
     attention_shards: u16,
     /// Units [`Self::reserving`] set aside out of the resolved capacity.
     reserved_units: u64,
@@ -243,18 +242,16 @@ pub(crate) struct KvAccounting {
     resume_interval: Option<u64>,
 }
 
-pub(crate) type SharedKvAccounting = Arc<KvAccounting>;
+pub type SharedKvAccounting = Arc<KvAccounting>;
 
 impl KvAccounting {
     /// Plain token accounting: one unit per token, `capacity_tokens` of them.
-    #[cfg(test)]
-    pub(crate) fn tokens_for_test(capacity_tokens: u64) -> SharedKvAccounting {
-        let layout =
-            KvCacheLayout::new().with_part(contract::kv_layout::KvCachePart::per_token(
-                "kv",
-                1,
-                contract::kv_layout::KvPrecision::FP8_E4M3,
-            ));
+    pub fn tokens_for_test(capacity_tokens: u64) -> SharedKvAccounting {
+        let layout = KvCacheLayout::new().with_part(contract::kv_layout::KvCachePart::per_token(
+            "kv",
+            1,
+            contract::kv_layout::KvPrecision::FP8_E4M3,
+        ));
         Arc::new(Self::resolve(&layout, KvAccountingOptions::default(), capacity_tokens).unwrap())
     }
 
@@ -263,7 +260,7 @@ impl KvAccounting {
     /// engine keeps in its shared pool are charged; a part in its own pool or
     /// in preallocated slots costs the pool nothing beyond the engine's fixed
     /// bytes.
-    pub(crate) fn resolve(
+    pub fn resolve(
         layout: &KvCacheLayout,
         options: KvAccountingOptions,
         budget_bytes: u64,
@@ -407,29 +404,29 @@ impl KvAccounting {
         })
     }
 
-    pub(crate) fn bytes_per_unit(&self) -> u64 {
+    pub fn bytes_per_unit(&self) -> u64 {
         self.bytes_per_unit
     }
 
-    pub(crate) fn capacity_units(&self) -> u64 {
+    pub fn capacity_units(&self) -> u64 {
         self.capacity_units
     }
 
     /// Requests of `max_model_len` tokens the pool admits at once, as vLLM's
     /// "Maximum concurrency for N tokens per request" log line counts them:
     /// the admission charge plus the align copies its estimate adds.
-    pub(crate) fn concurrency_at(&self, max_model_len: u64) -> f64 {
+    pub fn concurrency_at(&self, max_model_len: u64) -> f64 {
         self.capacity_units as f64 / self.estimated_request_units(max_model_len) as f64
     }
 
     /// Units vLLM's concurrency estimate charges a `prompt_tokens` request.
-    pub(super) fn estimated_request_units(&self, prompt_tokens: u64) -> u64 {
+    pub fn estimated_request_units(&self, prompt_tokens: u64) -> u64 {
         self.needed_to_admit(prompt_tokens) + self.align_estimate_units
     }
 
     /// The same accounting with `units` of capacity set aside, as PD decode
     /// does for its pull backlog.
-    pub(crate) fn reserving(&self, units: u64) -> Self {
+    pub fn reserving(&self, units: u64) -> Self {
         Self {
             capacity_units: self.capacity_units.saturating_sub(units).max(1),
             reserved_units: self.reserved_units + units,
@@ -439,53 +436,53 @@ impl KvAccounting {
 
     /// The same accounting, recorded as spanning `attention_shards` GPUs: the
     /// report divides the partition's bytes by them. Charges do not change.
-    pub(crate) fn over_attention_shards(self, attention_shards: u16) -> Self {
+    pub fn over_attention_shards(self, attention_shards: u16) -> Self {
         Self {
             attention_shards: attention_shards.max(1),
             ..self
         }
     }
 
-    pub(super) fn attention_shards(&self) -> u16 {
+    pub fn attention_shards(&self) -> u16 {
         self.attention_shards
     }
 
-    pub(super) fn layout(&self) -> &KvCacheLayout {
+    pub fn layout(&self) -> &KvCacheLayout {
         &self.layout
     }
 
-    pub(crate) fn options(&self) -> &KvAccountingOptions {
+    pub fn options(&self) -> &KvAccountingOptions {
         &self.options
     }
 
-    pub(super) fn budget_bytes(&self) -> u64 {
+    pub fn budget_bytes(&self) -> u64 {
         self.budget_bytes
     }
 
-    pub(super) fn reserved_units(&self) -> u64 {
+    pub fn reserved_units(&self) -> u64 {
         self.reserved_units
     }
 
     /// Allocation and resume granularity; 1 when blocks are not modeled.
-    pub(super) fn block_tokens(&self) -> u64 {
+    pub fn block_tokens(&self) -> u64 {
         self.block_tokens
     }
 
-    pub(super) fn resume_points(&self) -> PrefixResumePoints {
+    pub fn resume_points(&self) -> PrefixResumePoints {
         self.resume_points
     }
 
-    pub(crate) fn state_retention(&self) -> StateRetention {
+    pub fn state_retention(&self) -> StateRetention {
         self.options.state_retention
     }
 
     /// Units of one reusable state, what each kept round-end state costs.
-    pub(crate) fn reusable_state_units(&self) -> u64 {
+    pub fn reusable_state_units(&self) -> u64 {
         self.reusable_state_units
     }
 
     /// The longest context whose running charge fits `units`.
-    pub(crate) fn tokens_fitting(&self, units: u64) -> u64 {
+    pub fn tokens_fitting(&self, units: u64) -> u64 {
         let (mut low, mut high) = (0u64, units.saturating_mul(self.block_tokens).max(1));
         while low < high {
             let mid = low + (high - low).div_ceil(2);
@@ -498,19 +495,19 @@ impl KvAccounting {
         low
     }
 
-    pub(crate) fn overhead(&self) -> KvOverhead {
+    pub fn overhead(&self) -> KvOverhead {
         self.overhead
     }
 
     /// Units of `bytes` of retained-prefix budget (a preset's byte ceiling).
-    pub(crate) fn units_of_bytes(&self, bytes: u64) -> u64 {
+    pub fn units_of_bytes(&self, bytes: u64) -> u64 {
         bytes / self.bytes_per_unit
     }
 
     /// The boundary prefill chunks end on so a recurrent state can be
     /// checkpointed there, when the layout has a resumable per-request state
     /// and an engine block.
-    pub(crate) fn checkpoint_block_tokens(&self) -> Option<u32> {
+    pub fn checkpoint_block_tokens(&self) -> Option<u32> {
         (self.reusable_state_units > 0)
             .then_some(self.checkpoint_block_tokens)
             .flatten()
@@ -518,7 +515,7 @@ impl KvAccounting {
 
     /// Whether the overhead mode aligns prefill chunks to checkpoints when the
     /// preset leaves it open: vLLM does, the model alone does not need to.
-    pub(crate) fn aligns_chunks_by_default(&self) -> bool {
+    pub fn aligns_chunks_by_default(&self) -> bool {
         self.overhead == KvOverhead::Vllm
     }
 
@@ -543,7 +540,7 @@ impl KvAccounting {
     /// Units a request with `len` context tokens holds while a step processes
     /// `step_tokens` of them. vLLM keeps a window's `W - 1` previous tokens plus
     /// the step's own; the model alone needs only `W`.
-    pub(crate) fn held_while_running(&self, len: u64, step_tokens: u64) -> u64 {
+    pub fn held_while_running(&self, len: u64, step_tokens: u64) -> u64 {
         if let Some(units_per_token) = self.linear_units_per_token {
             return len * units_per_token + self.state_units;
         }
@@ -557,7 +554,7 @@ impl KvAccounting {
     /// Units a waiting request with a `prompt_tokens` prompt needs free before
     /// it starts: vLLM's whole-prompt gate, with each window capped at what the
     /// step's in-flight tokens can make it hold.
-    pub(crate) fn needed_to_admit(&self, prompt_tokens: u64) -> u64 {
+    pub fn needed_to_admit(&self, prompt_tokens: u64) -> u64 {
         if let Some(units_per_token) = self.linear_units_per_token {
             return prompt_tokens * units_per_token + self.state_units;
         }
@@ -574,7 +571,7 @@ impl KvAccounting {
     /// [`Self::estimated_request_units`] split over the layout's shared-pool
     /// parts ([`KvCacheLayout::pool_parts`]), in their order: what each part holds for the request and its units.
     /// Built for the report only; the parts sum to `estimated_request_units`.
-    pub(super) fn estimated_request_by_part(&self, prompt_tokens: u64) -> Vec<PartInEstimate> {
+    pub fn estimated_request_by_part(&self, prompt_tokens: u64) -> Vec<PartInEstimate> {
         let in_flight = self.max_in_flight_tokens.unwrap_or(prompt_tokens);
         let allocated = prompt_tokens.div_ceil(self.block_tokens) * self.block_tokens;
         self.layout
@@ -612,13 +609,13 @@ impl KvAccounting {
 
     /// What admission reserves for a request reaching `context_tokens` after
     /// prefill and `future_tokens` more by the end of the reservation.
-    pub(crate) fn footprint(&self, context_tokens: u64, future_tokens: u64) -> u64 {
+    pub fn footprint(&self, context_tokens: u64, future_tokens: u64) -> u64 {
         self.held_while_running(context_tokens + future_tokens, 1)
             .max(self.needed_to_admit(context_tokens))
     }
 
     /// Units `tokens` more decode tokens add to a request at `len`.
-    pub(crate) fn growth_over(&self, len: u64, tokens: u64) -> u64 {
+    pub fn growth_over(&self, len: u64, tokens: u64) -> u64 {
         if let Some(units_per_token) = self.linear_units_per_token {
             return tokens * units_per_token;
         }
@@ -626,12 +623,12 @@ impl KvAccounting {
     }
 
     /// Whether every charge grows linearly with context.
-    pub(crate) fn linear_units_per_token(&self) -> Option<u64> {
+    pub fn linear_units_per_token(&self) -> Option<u64> {
         self.linear_units_per_token
     }
 
     /// Bytes of a request at `len` context tokens, as a KV transfer moves them.
-    pub(crate) fn transfer_bytes(&self, len: u64) -> u64 {
+    pub fn transfer_bytes(&self, len: u64) -> u64 {
         self.held_while_running(len, 1) * self.bytes_per_unit
     }
 
@@ -642,17 +639,13 @@ impl KvAccounting {
     /// Whether a running request keeps soft checkpoints
     /// ([`Self::checkpoint_units`]) and retained entries resume only at chosen
     /// positions: some reusable part does not grow per token.
-    pub(crate) fn keeps_checkpoints(&self) -> bool {
+    pub fn keeps_checkpoints(&self) -> bool {
         self.sparse()
     }
 
     /// Positions a request with a `prompt_tokens` prompt that finished at
     /// `context_tokens` can be resumed from.
-    pub(crate) fn resume_positions(
-        &self,
-        prompt_tokens: u64,
-        context_tokens: u64,
-    ) -> ResumePositions {
+    pub fn resume_positions(&self, prompt_tokens: u64, context_tokens: u64) -> ResumePositions {
         let block = self.block_tokens;
         let floor = |tokens: u64| tokens / block * block;
         if !self.sparse() {
@@ -680,7 +673,7 @@ impl KvAccounting {
     /// Units a retained entry occupies: the per-token parts up to its last
     /// position, each reusable window's tails before every position (counted
     /// once where they overlap), and one reusable state per position.
-    pub(crate) fn entry_charge(&self, positions: &ResumePositions) -> u64 {
+    pub fn entry_charge(&self, positions: &ResumePositions) -> u64 {
         let mut units = self.per_token_units(positions.end);
         if !self.sparse() {
             return units;
@@ -694,7 +687,7 @@ impl KvAccounting {
     /// Soft units a running request at `len` already keeps for its future
     /// entry: tails and states at positions it has passed. Like a retained
     /// prefix they are evictable, so they never gate admission.
-    pub(crate) fn checkpoint_units(&self, prompt_tokens: u64, len: u64) -> u64 {
+    pub fn checkpoint_units(&self, prompt_tokens: u64, len: u64) -> u64 {
         if !self.sparse() || len == 0 {
             return 0;
         }
@@ -703,7 +696,7 @@ impl KvAccounting {
     }
 
     /// The longest prefix of `positions` whose entry fits `capacity_units`.
-    pub(crate) fn largest_fitting(
+    pub fn largest_fitting(
         &self,
         positions: &ResumePositions,
         capacity_units: u64,
@@ -731,7 +724,7 @@ impl KvAccounting {
 /// optionally, every multiple of a spacing, all at or below `end`. `end` is
 /// the last position and the context the per-token parts keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResumePositions {
+pub struct ResumePositions {
     end: u64,
     explicit: [Option<u64>; 2],
     every: Option<u64>,
@@ -764,17 +757,17 @@ impl ResumePositions {
     }
 
     /// An entry resumable only at `at`, where a kept state sits.
-    pub(crate) fn at_state(at: u64) -> Self {
+    pub fn at_state(at: u64) -> Self {
         Self::new([Some(at), None], None, at)
     }
 
     /// Context tokens the entry keeps; also its last position.
-    pub(crate) fn end(&self) -> u64 {
+    pub fn end(&self) -> u64 {
         self.end
     }
 
     /// The largest position at or below `tokens`, or 0.
-    pub(crate) fn floor(&self, tokens: u64) -> u64 {
+    pub fn floor(&self, tokens: u64) -> u64 {
         let limit = tokens.min(self.end);
         let series = self.every.map_or(0, |spacing| limit / spacing * spacing);
         self.explicit
@@ -785,7 +778,7 @@ impl ResumePositions {
     }
 
     /// The same positions, cut at `last` (itself a position or 0).
-    pub(crate) fn truncated(&self, last: u64) -> Self {
+    pub fn truncated(&self, last: u64) -> Self {
         let keep = |point: Option<u64>| point.filter(|&p| p <= last);
         Self {
             end: last.min(self.end),
@@ -810,13 +803,13 @@ impl ResumePositions {
     }
 
     /// Number of distinct positions.
-    pub(crate) fn count(&self) -> u64 {
+    pub fn count(&self) -> u64 {
         self.series_count() + self.off_series().count() as u64
     }
 
     /// Tokens covered by the `tail`-token windows ending at each position,
     /// counted once where windows overlap.
-    pub(crate) fn window_tail_union(&self, tail: u64) -> u64 {
+    pub fn window_tail_union(&self, tail: u64) -> u64 {
         let gap_cover = |from: u64, to: u64| (to - from).min(tail);
         let Some(spacing) = self.every else {
             let mut previous = 0;
@@ -856,7 +849,7 @@ impl ResumePositions {
 /// Bytes one entry of `part` is charged: its `part_padding` when the options
 /// name it, else the engine's padded entry under `vllm` and the model's own
 /// under `none`.
-pub(super) fn charged_bytes_per_entry(part: &KvCachePart, options: &KvAccountingOptions) -> u64 {
+pub fn charged_bytes_per_entry(part: &KvCachePart, options: &KvAccountingOptions) -> u64 {
     let padded = part
         .overhead
         .padded_bytes_per_entry
@@ -884,7 +877,7 @@ pub(super) fn charged_bytes_per_entry(part: &KvCachePart, options: &KvAccounting
 /// state are null, and the previous step's state block is freed the step
 /// after a block boundary is crossed (`remove_skipped_blocks`). That one-step
 /// copy is left out of what a request holds.
-pub(super) fn state_copies(
+pub fn state_copies(
     part: &KvCachePart,
     layout: &KvCacheLayout,
     options: &KvAccountingOptions,

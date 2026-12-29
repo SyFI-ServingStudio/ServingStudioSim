@@ -77,6 +77,7 @@ common = { path = "simulator/common" }
 contract = { path = "simulator/contract" }
 kernel = { path = "simulator/kernel" }
 language = { path = "simulator/language" }
+ledger = { path = "simulator/ledger" }
 op = { path = "simulator/op" }
 model-shared = { path = "simulator/models/shared" }
 # One crate per model family. An edit in one rebuilds that crate and this one, not the layers below or the other models.
@@ -180,7 +181,7 @@ debug-assertions = true
 opt-level = 2
 
 [workspace]
-members = ["simulator/common", "simulator/contract", "simulator/cost-tree", "simulator/derive/*", "simulator/kernel", "simulator/language", "simulator/models/*/", "simulator/op", "simulator/testing", "analyzer/rust"]
+members = ["simulator/common", "simulator/contract", "simulator/cost-tree", "simulator/derive/*", "simulator/kernel", "simulator/language", "simulator/ledger", "simulator/models/*/", "simulator/op", "simulator/testing", "analyzer/rust"]
 # req-frontend declares its own workspace so it can also be built standalone.
 # Nested workspace roots are an error unless the outer one excludes them; the
 # path dependency above still resolves.

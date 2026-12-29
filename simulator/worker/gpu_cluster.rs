@@ -585,7 +585,7 @@ impl KvPoolFacts {
             capacity_units: accounting.capacity_units(),
             bytes_per_unit: accounting.bytes_per_unit(),
             kv_overhead: accounting.overhead(),
-            report: Arc::new(accounting.report(max_model_len)),
+            report: Arc::new(crate::worker::kv::kv_cache_report(accounting, max_model_len)),
             tiers: SharedTiersReports::default(),
         }
     }

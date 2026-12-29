@@ -1,0 +1,48 @@
+//! Which waiting request goes first, one policy per file or line.
+
+mod shortest;
+
+use common::Time;
+use ledger::{Key, ReqView};
+
+use super::Order;
+
+pub use shortest::{ShortestPrefill, ShortestWithDeadline};
+
+/// Arrival order. A retracted request returns to its old place, ahead of
+/// everything that arrived after it (vLLM).
+pub struct Fifo;
+
+impl Order for Fifo {
+    fn key(&self, r: &ReqView, _now: Time) -> Key {
+        (r.arrived_seq(), 0, 0)
+    }
+}
+
+/// The order requests joined the queue. A retracted request joins behind the
+/// rest (SGLang).
+pub struct QueueTime;
+
+impl Order for QueueTime {
+    fn key(&self, r: &ReqView, _now: Time) -> Key {
+        (r.queued_seq(), 0, 0)
+    }
+}
+
+/// The oldest conversation first.
+pub struct ConversationStart;
+
+impl Order for ConversationStart {
+    fn key(&self, r: &ReqView, _now: Time) -> Key {
+        (r.conversation_start().as_ns(), 0, 0)
+    }
+}
+
+/// The longest prefix found in memory now first.
+pub struct LongestPrefix;
+
+impl Order for LongestPrefix {
+    fn key(&self, r: &ReqView, _now: Time) -> Key {
+        (u64::MAX - u64::from(r.resume_at()), 0, 0)
+    }
+}

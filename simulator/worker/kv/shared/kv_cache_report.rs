@@ -135,135 +135,136 @@ pub struct KvRequestPartReport {
     pub one_copy_bytes: u64,
 }
 
-impl KvAccounting {
-    /// This pool's report at `max_model_len`. Resolves the layout a second
-    /// time under the other `kv_overhead` mode for the comparison, so build it
-    /// once per pool.
-    pub(crate) fn report(&self, max_model_len: Option<u32>) -> KvCacheReport {
-        let layout = self.layout();
-        let options = self.options();
-        let overhead = options.overhead;
-        let parts = layout
-            .pool_parts()
-            .map(|part| {
-                let charged_bytes_per_entry = charged_bytes_per_entry(part, options);
-                let (held_copies, align_copy) = match part.growth {
-                    KvGrowth::PerRequest => {
-                        let (copies, aligns) = state_copies(part, layout, options);
-                        (copies, Some(aligns))
-                    }
-                    KvGrowth::PerToken { .. } | KvGrowth::SlidingWindow { .. } => (1, None),
-                };
-                KvPartChargeReport {
-                    name: part.name,
-                    charged_bytes_per_entry,
-                    units_per_entry: charged_bytes_per_entry / self.bytes_per_unit(),
-                    held_copies,
-                    align_copy,
+/// `accounting`'s pool at `max_model_len`. Resolves the layout a second
+/// time under the other `kv_overhead` mode for the comparison, so build it
+/// once per pool.
+pub(crate) fn kv_cache_report(
+    accounting: &KvAccounting,
+    max_model_len: Option<u32>,
+) -> KvCacheReport {
+    let layout = accounting.layout();
+    let options = accounting.options();
+    let overhead = options.overhead;
+    let parts = layout
+        .pool_parts()
+        .map(|part| {
+            let charged_bytes_per_entry = charged_bytes_per_entry(part, options);
+            let (held_copies, align_copy) = match part.growth {
+                KvGrowth::PerRequest => {
+                    let (copies, aligns) = state_copies(part, layout, options);
+                    (copies, Some(aligns))
                 }
-            })
-            .collect();
-        let charged_fixed_device_bytes = match overhead {
-            KvOverhead::Vllm => layout.engine.fixed_device_bytes,
-            KvOverhead::None => 0,
-        };
+                KvGrowth::PerToken { .. } | KvGrowth::SlidingWindow { .. } => (1, None),
+            };
+            KvPartChargeReport {
+                name: part.name,
+                charged_bytes_per_entry,
+                units_per_entry: charged_bytes_per_entry / accounting.bytes_per_unit(),
+                held_copies,
+                align_copy,
+            }
+        })
+        .collect();
+    let charged_fixed_device_bytes = match overhead {
+        KvOverhead::Vllm => layout.engine.fixed_device_bytes,
+        KvOverhead::None => 0,
+    };
 
-        let other_kv_overhead = overhead.other();
-        let other = KvAccounting::resolve(
-            layout,
-            KvAccountingOptions {
-                overhead: other_kv_overhead,
-                ..options.clone()
-            },
-            self.budget_bytes(),
-        )
-        .ok()
-        .map(|other| {
-            let reserved_bytes = self.reserved_units() * self.bytes_per_unit();
-            other.reserving(reserved_bytes / other.bytes_per_unit())
-        });
-        let model_len = max_model_len.map(u64::from);
-        let grows_per_token = layout
-            .pool_parts()
-            .all(|part| matches!(part.growth, KvGrowth::PerToken { .. }));
+    let other_kv_overhead = overhead.other();
+    let other = KvAccounting::resolve(
+        layout,
+        KvAccountingOptions {
+            overhead: other_kv_overhead,
+            ..options.clone()
+        },
+        accounting.budget_bytes(),
+    )
+    .ok()
+    .map(|other| {
+        let reserved_bytes = accounting.reserved_units() * accounting.bytes_per_unit();
+        other.reserving(reserved_bytes / other.bytes_per_unit())
+    });
+    let model_len = max_model_len.map(u64::from);
+    let grows_per_token = layout
+        .pool_parts()
+        .all(|part| matches!(part.growth, KvGrowth::PerToken { .. }));
 
-        let shards = f64::from(self.attention_shards().max(1));
-        let request_parts: Vec<KvRequestPartReport> = model_len
-            .map(|len| {
-                let split = self.estimated_request_by_part(len);
-                debug_assert_eq!(
-                    split.iter().map(|part| part.units).sum::<u64>(),
-                    self.estimated_request_units(len),
-                    "the per-part split must sum to the estimate's charge"
-                );
-                layout
-                    .pool_parts()
-                    .zip(split)
-                    .map(|(part, held)| KvRequestPartReport {
-                        name: part.name,
-                        tokens_held: held.tokens_held,
-                        entries: held.entries,
-                        bytes: held.units * self.bytes_per_unit(),
-                        per_gpu_bytes: (held.units * self.bytes_per_unit()) as f64 / shards,
-                        one_copy_bytes: part.one_copy_bytes_at(len),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Intrinsic size and amplification; null with `request_parts` when
-        // `max_model_len` is unknown. Consumers read these rather than
-        // re-deriving them from the parts.
-        let one_copy_bytes: u64 = request_parts.iter().map(|part| part.one_copy_bytes).sum();
-        let partition_bytes: u64 = request_parts.iter().map(|part| part.bytes).sum();
-        let replicated_bytes: u64 = layout
-            .pool_parts()
-            .zip(&request_parts)
-            .map(|(part, held)| held.one_copy_bytes * u64::from(part.placement.replicas.max(1)))
-            .sum();
-        let held_bytes = (!request_parts.is_empty()).then_some(partition_bytes);
-        let over_one_copy =
-            |bytes: u64| (one_copy_bytes > 0).then(|| bytes as f64 / one_copy_bytes as f64);
+    let shards = f64::from(accounting.attention_shards().max(1));
+    let request_parts: Vec<KvRequestPartReport> = model_len
+        .map(|len| {
+            let split = accounting.estimated_request_by_part(len);
+            debug_assert_eq!(
+                split.iter().map(|part| part.units).sum::<u64>(),
+                accounting.estimated_request_units(len),
+                "the per-part split must sum to the estimate's charge"
+            );
+            layout
+                .pool_parts()
+                .zip(split)
+                .map(|(part, held)| KvRequestPartReport {
+                    name: part.name,
+                    tokens_held: held.tokens_held,
+                    entries: held.entries,
+                    bytes: held.units * accounting.bytes_per_unit(),
+                    per_gpu_bytes: (held.units * accounting.bytes_per_unit()) as f64 / shards,
+                    one_copy_bytes: part.one_copy_bytes_at(len),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Intrinsic size and amplification; null with `request_parts` when
+    // `max_model_len` is unknown. Consumers read these rather than
+    // re-deriving them from the parts.
+    let one_copy_bytes: u64 = request_parts.iter().map(|part| part.one_copy_bytes).sum();
+    let partition_bytes: u64 = request_parts.iter().map(|part| part.bytes).sum();
+    let replicated_bytes: u64 = layout
+        .pool_parts()
+        .zip(&request_parts)
+        .map(|(part, held)| held.one_copy_bytes * u64::from(part.placement.replicas.max(1)))
+        .sum();
+    let held_bytes = (!request_parts.is_empty()).then_some(partition_bytes);
+    let over_one_copy =
+        |bytes: u64| (one_copy_bytes > 0).then(|| bytes as f64 / one_copy_bytes as f64);
 
-        KvCacheReport {
-            attention_shards: self.attention_shards(),
-            layout: layout.clone(),
-            options: KvOptionsReport {
-                kv_overhead: overhead,
-                part_padding: options.part_padding.clone(),
-                prefix_caching: options.prefix_caching,
-                prefix_resume_points: self.resume_points(),
-                prefix_resume_interval_tokens: options.resume_interval,
-                max_in_flight_tokens: options.max_in_flight_tokens,
-            },
-            accounting: KvAccountingReport {
-                budget_bytes: self.budget_bytes(),
-                charged_fixed_device_bytes,
-                bytes_per_unit: self.bytes_per_unit(),
-                capacity_units: self.capacity_units(),
-                reserved_units: self.reserved_units(),
-                charged_block_tokens: self.block_tokens(),
-                parts,
-            },
-            result: KvCapacityReport {
-                max_model_len,
-                units_per_request_at_max_model_len: model_len
-                    .map(|len| self.estimated_request_units(len)),
-                admission_units_at_max_model_len: model_len.map(|len| self.needed_to_admit(len)),
-                request_parts,
-                one_copy_bytes_at_max_model_len: (one_copy_bytes > 0).then_some(one_copy_bytes),
-                bytes_at_max_model_len: held_bytes,
-                per_gpu_bytes_at_max_model_len: held_bytes.map(|bytes| bytes as f64 / shards),
-                replication_at_max_model_len: over_one_copy(replicated_bytes),
-                amplification_at_max_model_len: over_one_copy(partition_bytes),
-                max_concurrency_at_max_model_len: model_len.map(|len| self.concurrency_at(len)),
-                other_kv_overhead,
-                other_max_concurrency_at_max_model_len: other
-                    .zip(model_len)
-                    .map(|(other, len)| other.concurrency_at(len)),
-                capacity_tokens: grows_per_token
-                    .then(|| self.tokens_fitting(self.capacity_units())),
-            },
-        }
+    KvCacheReport {
+        attention_shards: accounting.attention_shards(),
+        layout: layout.clone(),
+        options: KvOptionsReport {
+            kv_overhead: overhead,
+            part_padding: options.part_padding.clone(),
+            prefix_caching: options.prefix_caching,
+            prefix_resume_points: accounting.resume_points(),
+            prefix_resume_interval_tokens: options.resume_interval,
+            max_in_flight_tokens: options.max_in_flight_tokens,
+        },
+        accounting: KvAccountingReport {
+            budget_bytes: accounting.budget_bytes(),
+            charged_fixed_device_bytes,
+            bytes_per_unit: accounting.bytes_per_unit(),
+            capacity_units: accounting.capacity_units(),
+            reserved_units: accounting.reserved_units(),
+            charged_block_tokens: accounting.block_tokens(),
+            parts,
+        },
+        result: KvCapacityReport {
+            max_model_len,
+            units_per_request_at_max_model_len: model_len
+                .map(|len| accounting.estimated_request_units(len)),
+            admission_units_at_max_model_len: model_len.map(|len| accounting.needed_to_admit(len)),
+            request_parts,
+            one_copy_bytes_at_max_model_len: (one_copy_bytes > 0).then_some(one_copy_bytes),
+            bytes_at_max_model_len: held_bytes,
+            per_gpu_bytes_at_max_model_len: held_bytes.map(|bytes| bytes as f64 / shards),
+            replication_at_max_model_len: over_one_copy(replicated_bytes),
+            amplification_at_max_model_len: over_one_copy(partition_bytes),
+            max_concurrency_at_max_model_len: model_len.map(|len| accounting.concurrency_at(len)),
+            other_kv_overhead,
+            other_max_concurrency_at_max_model_len: other
+                .zip(model_len)
+                .map(|(other, len)| other.concurrency_at(len)),
+            capacity_tokens: grows_per_token
+                .then(|| accounting.tokens_fitting(accounting.capacity_units())),
+        },
     }
 }
 
@@ -309,7 +310,7 @@ mod tests {
             ..KvAccountingOptions::default()
         };
         let accounting = KvAccounting::resolve(&hybrid_layout(), options, 1_000_000).unwrap();
-        let report = accounting.report(Some(100));
+        let report = kv_cache_report(&accounting, Some(100));
 
         assert_eq!(report.layout, hybrid_layout());
         assert_eq!(
@@ -370,7 +371,7 @@ mod tests {
         );
         assert_eq!(result.capacity_tokens, None);
 
-        let unknown = accounting.report(None).result;
+        let unknown = kv_cache_report(&accounting, None).result;
         assert_eq!(unknown.max_concurrency_at_max_model_len, None);
         assert_eq!(unknown.other_max_concurrency_at_max_model_len, None);
     }
@@ -392,9 +393,9 @@ mod tests {
         let accounting =
             KvAccounting::resolve(&layout, KvAccountingOptions::default(), 1_000_000).unwrap();
         // L + 2 * ceil(L / 4) <= 10_000 units holds up to L = 6666.
-        assert_eq!(accounting.report(None).result.capacity_tokens, Some(6_666));
+        assert_eq!(kv_cache_report(&accounting, None).result.capacity_tokens, Some(6_666));
 
-        let reserved = accounting.reserving(1_000).report(Some(1_000));
+        let reserved = kv_cache_report(&accounting.reserving(1_000), Some(1_000));
         assert_eq!(reserved.accounting.capacity_units, 9_000);
         assert_eq!(reserved.accounting.reserved_units, 1_000);
         // Both modes charge 1500 units per 1000-token request from 9000.
