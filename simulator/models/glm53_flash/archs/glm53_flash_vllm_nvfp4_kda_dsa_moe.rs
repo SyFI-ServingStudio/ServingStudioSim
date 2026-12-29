@@ -77,11 +77,8 @@ pub struct Glm53FlashVllmNvfp4KdaDsaMoe {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes`. The engine pads an iteration's
-    /// token count up to the next captured size, and every kernel outside
-    /// the attention graph break runs on the padded rows. Empty: no
-    /// padding (eager).
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes`. The engine pads an iteration's token count up to the next captured size, and every kernel outside
+    /// the attention graph break runs on the padded rows. `[]`: no padding (eager). Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     /// The two sparse-MLA layout copies of vLLM fork 3f667d7: the
     /// `q_concat` transpose copy of the absorbed query and the `masked_fill_`

@@ -99,6 +99,7 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "model_config": "model/config/minimax_m4.json",
                 "fp8": true,
                 "routing": "uniform",
+                "cudagraph_capture_sizes": [],
                 "hisparse_buffer_tokens": 8192,
                 "hisparse_gpus_per_node": 8,
                 "hisparse_miss_table": path.to_string_lossy(),
@@ -119,6 +120,7 @@ fn the_m4_tags_parse_their_hisparse_params() {
                 "model_config": "model/config/minimax_m4.json",
                 "fp8": true,
                 "routing": "uniform",
+                "cudagraph_capture_sizes": [],
             }))
             .unwrap();
         assert!(hisparse(&plain).is_none());

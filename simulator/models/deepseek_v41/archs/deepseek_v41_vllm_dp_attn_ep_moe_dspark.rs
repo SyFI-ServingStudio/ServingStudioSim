@@ -9,7 +9,6 @@ use serde::Deserialize;
 
 use super::{
     constants, deepinfer_engine, DEEPINFER_ONLY, dspark_draft, model_cfg, DeepseekV41Engine, ENGINES, vllm_bounded_replay,
-    default_deepseek_v41_cudagraph_capture_sizes,
     default_dspark_draft_tokens,
 };
 use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
@@ -64,12 +63,9 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     /// target rows and `max_num_seqs` draft requests.
     #[param(cache_key)]
     pub max_num_seqs: u32,
-    /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the
-    /// FULL verify and draft graphs' request counts derive from it at the
-    /// verify width. Omitted: vLLM's default list up to 2048. Empty: eager.
-    /// vLLM only; DeepInfer sizes its graphs from `max_num_seqs` and the
-    /// two graph intervals below.
-    #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
+    /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the FULL verify and draft graphs' request counts derive from it at the
+    /// verify width. `[]`: eager. DeepInfer takes only `[]` and sizes its graphs from `max_num_seqs` and the two graph intervals below.
+    /// Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     /// Serving engine, as for `deepseek_v41_vllm_dp_attn_ep_moe`. Under
     /// `deepinfer` the proposer is DeepInfer's DFlash (mtp/dflash.py).
@@ -177,7 +173,7 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
             )?,
             DeepseekV41Engine::Deepinfer => refuse_unread(
                 "DeepInfer sizes its graphs from max_num_seqs and the deepinfer_*graph_interval options",
-                &[("cudagraph_capture_sizes", self.cudagraph_capture_sizes != default_deepseek_v41_cudagraph_capture_sizes())],
+                &[("cudagraph_capture_sizes", !self.cudagraph_capture_sizes.is_empty())],
             )?,
         }
         let graph_interval = self.deepinfer_graph_interval.unwrap_or(DEEPINFER_GRAPH_INTERVAL);

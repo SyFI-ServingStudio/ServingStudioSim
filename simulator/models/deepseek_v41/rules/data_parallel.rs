@@ -507,35 +507,7 @@ pub(crate) fn normalize_dp_steps(
         })
         .collect();
     let lens: Vec<Vec<u32>> = steps.iter().map(|step| query_lens(step)).collect();
-    let modes: Vec<GraphMode> = lens
-        .iter()
-        .map(|lens| graphs.step_graph(lens, uniform_query_len).0)
-        .collect();
-    let tokens: Vec<u32> = lens.iter().map(|lens| lens.iter().sum()).collect();
-    let mode = if modes.contains(&GraphMode::Eager) {
-        GraphMode::Eager
-    } else if modes.iter().all(|&mode| mode == GraphMode::Full) {
-        GraphMode::Full
-    } else {
-        GraphMode::Piecewise
-    };
-    let busiest_tokens = tokens.iter().copied().max().unwrap_or(0);
-    let rows: Vec<u32> = match mode {
-        GraphMode::Eager => tokens,
-        GraphMode::Full => {
-            let requests = steps.iter().map(|s| s.request_count()).max().unwrap_or(1);
-            let padded = graphs
-                .full_decode_requests(requests, uniform_query_len)
-                .expect("every rank holds a FULL graph, so the busiest one does");
-            vec![padded * uniform_query_len; steps.len()]
-        }
-        GraphMode::Piecewise => {
-            let padded = graphs
-                .piecewise_rows(busiest_tokens)
-                .expect("no rank runs eager, so the busiest one fits a graph");
-            vec![padded; steps.len()]
-        }
-    };
+    let (mode, rows) = graphs.data_parallel_step(&lens, uniform_query_len);
     // MRV2 builds an idle rank's dummy batch with every row marked padding
     // (`InputBatch.make_dummy(..., is_padding=not is_profile)`): nothing it
     // runs is scheduled.

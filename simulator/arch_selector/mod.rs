@@ -10,6 +10,8 @@ mod deployment_tests;
 #[cfg(test)]
 mod kv_layout_tests;
 #[cfg(test)]
+mod test_selector;
+#[cfg(test)]
 mod weight_crosscheck;
 #[cfg(test)]
 mod past_grid_tests;

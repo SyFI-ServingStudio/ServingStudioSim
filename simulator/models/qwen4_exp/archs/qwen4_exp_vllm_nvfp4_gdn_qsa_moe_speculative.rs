@@ -77,11 +77,9 @@ pub struct Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). The graph
-    /// pieces run on the token count padded up to the next captured size;
-    /// a uniform verify step replays a FULL graph, so its eager breaks run
-    /// padded too. Empty: no padding (eager).
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). The graph pieces run on the token count padded up to the next captured size;
+    /// a uniform verify step replays a FULL graph, so its eager breaks run padded too. `[]`: no padding (eager). Required, so that leaving
+    /// it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 

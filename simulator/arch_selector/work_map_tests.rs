@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::arch_selector::build::builds_speculative_model;
 use crate::arch_selector::config::IterArchSel;
+use crate::arch_selector::test_selector::test_selector;
 use kernel::PerfApiBridge;
 use crate::arch_selector::programs;
 
@@ -38,20 +39,12 @@ struct Location {
     semantics: Vec<String>,
 }
 
-/// The selector a run parses: every param left out at its schema default. The calls do not depend on the experts' load, so an MoE
-/// arch that names no routing gets the synthetic even one.
+/// The selector a run parses. The calls do not depend on the experts' load.
 fn selector(tag: &str, model_config: &str, params: &Value) -> IterArchSel {
-    let schema = crate::commands::list_params::list_params();
-    let own = &schema["providers"]["arch"]["iter_wise"][tag]["params"];
-    let mut arch: Map<String, Value> = schema["arch_common"].as_array().unwrap().iter().chain(own.as_array().unwrap())
-        .filter_map(|param| Some((param["name"].as_str()?.to_string(), param.get("default")?.clone()))).collect();
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/config").join(model_config);
-    arch.extend([("type".into(), tag.into()), ("model_config".into(), config.to_str().unwrap().into())]);
-    if own.as_array().unwrap().iter().any(|param| param["name"] == "routing") {
-        arch.insert("routing".into(), "uniform".into());
-    }
-    arch.extend(params.as_object().unwrap().clone());
-    serde_json::from_value(Value::Object(arch)).unwrap_or_else(|error| panic!("{tag} {params}: {error}"))
+    let mut arch = json!({ "type": tag, "model_config": config });
+    arch.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    test_selector(&arch)
 }
 
 /// The deployment's calls and `map` cover each other. One map serves every variant of a family: `absent` are the prefixes of the

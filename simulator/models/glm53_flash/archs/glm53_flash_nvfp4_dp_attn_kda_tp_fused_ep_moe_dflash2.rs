@@ -99,8 +99,7 @@ pub struct Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes`, as for the DP graph.
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes`, as for the DP graph. `[]`: eager. Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     #[serde(default = "default_indexer_max_logits_mb")]
     #[param(default = 512, cache_key)]
@@ -211,6 +210,7 @@ mod tests {
                 "fp8": false,
                 "kda_tp_gpus": kda_tp_gpus,
                 "routing": "uniform",
+                "cudagraph_capture_sizes": [],
             })
         };
         let arch: Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2 = serde_json::from_value(params(3)).unwrap();

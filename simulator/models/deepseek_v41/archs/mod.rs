@@ -28,7 +28,6 @@ use crate::config::DeepseekV41ModelCfg;
 use crate::rules::data_parallel::DeepInferEngine;
 use crate::rules::dspark::DsparkCfg;
 use crate::rules::engram_fetch::EngramFetch;
-use crate::rules::vllm::vllm_default_cudagraph_capture_sizes;
 
 /// The `engine` choices ([`DeepseekV41Engine`]'s serde names).
 const ENGINES: [&str; 2] = ["vllm", "deepinfer"];
@@ -56,10 +55,6 @@ fn vllm_bounded_replay(engine: DeepseekV41Engine, param: Option<bool>) -> Result
             Ok(false)
         }
     }
-}
-
-fn default_deepseek_v41_cudagraph_capture_sizes() -> Vec<u32> {
-    vllm_default_cudagraph_capture_sizes(2048)
 }
 
 /// DeepSeek-V4.1-Flash's `dspark_block_size`.
@@ -139,7 +134,7 @@ mod tests {
     /// The error of the DP + DSpark arch with one param added.
     fn refusal(engine: &str, param: &str, value: Value) -> String {
         let mut arch = json!({ "model_config": config_file("deepseek_v41_flash.json"), "fp8": true, "routing": "uniform", "engine": engine,
-            "max_num_batched_tokens": 4096, "max_num_seqs": 64 });
+            "max_num_batched_tokens": 4096, "max_num_seqs": 64, "cudagraph_capture_sizes": [] });
         arch[param] = value;
         let arch: DeepseekV41VllmDpAttnEpMoeDspark = serde_json::from_value(arch).unwrap();
         arch.build("test".into(), "NVIDIA B200", &PerfApiBridge::structure_only()).map(|_| ()).unwrap_err().to_string()

@@ -1,5 +1,6 @@
 //! What models of different families share.
 
+pub mod cuda_graphs;
 pub mod dflash2_draft;
 pub mod dspark_draft;
 pub mod expert_exchange;

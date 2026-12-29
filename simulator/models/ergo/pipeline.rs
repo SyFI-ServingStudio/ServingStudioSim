@@ -10,6 +10,7 @@ use super::*;
 use crate::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
 use contract::kv_layout::PipelineKvShares;
 use kernel::{CostNode, CostTree, FlatCostNode};
+use model_shared::cuda_graphs::CudaGraphs;
 use model_shared::pipeline::{pp_indices, with_slot_offset};
 use crate::config::{ErgoBackends, ErgoModelCfg, KV_BLOCK_TOKENS, POOL0_NULL_BLOCK_BYTES_PER_GPU};
 use contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision};
@@ -53,7 +54,7 @@ impl Pipeline {
             gpu_name: pipeline.gpu_name,
             max_model_len: pipeline.max_model_len,
             max_batch_tokens: pipeline.max_batch_tokens,
-            cudagraph_capture_sizes: pipeline.cudagraph_capture_sizes,
+            graphs: pipeline.graphs,
             draft_tokens: 0,
             fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
             fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
@@ -224,7 +225,7 @@ pub struct ErgoPpParallel {
     pub gpu_name: String,
     pub max_model_len: u32,
     pub max_batch_tokens: u32,
-    pub cudagraph_capture_sizes: Vec<u32>,
+    pub graphs: CudaGraphs,
     pub backends: ErgoBackends,
 }
 

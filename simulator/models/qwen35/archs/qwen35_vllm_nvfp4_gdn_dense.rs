@@ -31,11 +31,9 @@ pub struct Qwen35VllmNvfp4GdnDense {
     #[serde(default = "default_max_model_len")]
     #[param(default = 131072, cache_key)]
     pub max_model_len: u32,
-    /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). The compiled
-    /// pieces run on the token count padded up to the next captured size;
-    /// a uniform decode replays a FULL graph, so the GDN core and decode
-    /// attention run padded too. Empty: no padding (eager).
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes` (FULL_AND_PIECEWISE). The compiled pieces run on the token count padded up to the next captured
+    /// size; a uniform decode replays a FULL graph, so the GDN core and decode attention run padded too. `[]`: no padding (eager).
+    /// Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 

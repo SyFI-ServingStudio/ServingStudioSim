@@ -11,7 +11,7 @@
 
 use contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
 use crate::config::ErgoParallel;
-use language::batch::{graph_padded_tokens, BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
+use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use model_shared::dspark_draft::{context_in_window, with_draft_rows};
 
 // ───── Batch names ─────
@@ -77,25 +77,31 @@ impl BatchRules {
         if groups.len() != expected {
             return Err(format!("expected {expected} DP group(s), got {}", groups.len()));
         }
-        let most_rows = groups.iter().map(|group| group.token_count).max().unwrap_or(0);
-        let groups = groups.into_iter().map(|group| self.group(group)).collect::<Result<Vec<_>, _>>()?;
-        if most_rows == 0 {
+        for group in &groups {
+            check_group(group, self.parallel.max_model_len)?;
+        }
+        if groups.iter().all(|group| group.token_count == 0) {
             return Err("an iteration must carry at least one token".into());
         }
-        let expert_rows = self.padded(most_rows).div_ceil(u32::from(self.parallel.tp_size));
+        // An idle group runs the engine's dummy batch, one uniform decode request, and pads with the others; none of its work is priced.
+        let verify_width = self.parallel.draft_tokens + 1;
+        let query_lens: Vec<Vec<u32>> = groups.iter().map(|group| {
+            let prefills = group.prefill_chunk_pairs.iter().map(|&(_, append)| append);
+            let lens: Vec<u32> = prefills.chain(group.decode_requests.iter().map(|request| request.query_len)).collect();
+            if lens.is_empty() { vec![verify_width] } else { lens }
+        }).collect();
+        let (_, padded_rows) = self.parallel.graphs.data_parallel_step(&query_lens, verify_width);
+        let busiest = padded_rows.iter().copied().max().unwrap_or(0);
+        let groups = groups.into_iter().zip(padded_rows).map(|(group, rows)| self.group(group, rows)).collect();
+        let expert_rows = busiest.div_ceil(u32::from(self.parallel.tp_size));
         let expert_rank = IterationBatch { token_count: expert_rows, padded_token_count: expert_rows, ..IterationBatch::default() };
         Ok(IterationBatch::from_rank_batches(groups).with_named_batch(EXPERT_RANK, expert_rank))
     }
 
-    fn padded(&self, rows: u32) -> u32 {
-        // A group with no rows runs nothing.
-        if rows == 0 { 0 } else { graph_padded_tokens(&self.parallel.cudagraph_capture_sizes, rows) }
-    }
-
-    /// One projection group's step: check it, turn short appends into decode, pad, then add the row counts and sub-batches the model uses.
-    fn group(&self, mut batch: IterationBatch) -> Result<IterationBatch, String> {
+    /// One projection group's step, padded to `padded_rows` unless it is idle: turn short appends into decode, then add the row counts and
+    /// sub-batches the model uses.
+    fn group(&self, mut batch: IterationBatch, padded_rows: u32) -> IterationBatch {
         let parallel = &self.parallel;
-        check_group(&batch, parallel.max_model_len)?;
         let ranks = u32::from(parallel.tp_size);
         let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
         let draft_context = context_in_window(&batch, self.draft_window);
@@ -104,7 +110,7 @@ impl BatchRules {
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
         batch.prefill_chunk_pairs = prefills;
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(parallel.draft_tokens + 1))));
-        batch.padded_token_count = self.padded(batch.token_count);
+        batch.padded_token_count = if batch.token_count == 0 { 0 } else { padded_rows };
 
         let rows = batch.padded_token_count;
         let shard_rows = rows.div_ceil(ranks);
@@ -136,7 +142,7 @@ impl BatchRules {
             .with_named_batch(DECODE_MAIN, launch(main))
             .with_named_batch(DECODE_LONGEST, launch(longest))
             .with_named_batch(DECODE_LONG, launch(long));
-        Ok(with_draft_rows(batch, draft_context, parallel.draft_tokens))
+        with_draft_rows(batch, draft_context, parallel.draft_tokens)
     }
 }
 
