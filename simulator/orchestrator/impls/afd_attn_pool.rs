@@ -54,7 +54,7 @@ use std::sync::Arc;
 use common::{IdMap, PoolId, RequestId, SharedRequests, Time, WorkerId};
 use contract::AttnLayerwiseModel;
 use crate::worker::{
-    build_afd_attention_worker, IterWorker, AttnWorkerEvent, AttnWorkerMsg, SlotAttentionWorker,
+    build_afd_attention_worker, AfdAttnWorker, AttnWorkerEvent, AttnWorkerMsg, SlotAttentionWorker,
     FfnPullSource, FfnTask, FfnTaskKind, FfnWorkerEvent, SharedGpuCluster, WorkerConfig,
 };
 
@@ -149,8 +149,8 @@ impl SlotSched {
     }
 }
 
-pub struct AfdAttnPoolController<M: AttnLayerwiseModel> {
-    workers: Vec<SlotAttentionWorker<M>>,
+pub struct AfdAttnPoolController<W: AfdAttnWorker> {
+    workers: Vec<W>,
     /// Hot wakeup filter, parallel to `workers` (same scheme as `simple_dp`).
     worker_wakeup_times: Vec<Time>,
     /// Layer count — the barrier flushes `Bridge{L}` for `L < num_layers - 1` and
@@ -161,7 +161,7 @@ pub struct AfdAttnPoolController<M: AttnLayerwiseModel> {
     req_worker: IdMap<RequestId, WorkerId>,
 }
 
-impl<M: AttnLayerwiseModel> AfdAttnPoolController<M> {
+impl<M: AttnLayerwiseModel> AfdAttnPoolController<SlotAttentionWorker<M>> {
     // ── Construction ──────────────────────────────────────────────────────────
     /// Build the attn pool's `num_workers` workers (one DP shard each), each handed
     /// the shared `cluster` so it self-registers its GPU block + comm group.
@@ -205,7 +205,9 @@ impl<M: AttnLayerwiseModel> AfdAttnPoolController<M> {
             req_worker: IdMap::default(),
         }
     }
+}
 
+impl<W: AfdAttnWorker> AfdAttnPoolController<W> {
     // ── Placement (called by the flow on arrival) ─────────────────────────────
 
     /// Pin a fresh request to the least-KV-loaded attn worker (KV locality, sticky for
@@ -583,7 +585,10 @@ mod tests {
     use crate::test_helpers::{prefilled_store, test_cluster, FakeAttn};
     use std::rc::Rc;
 
-    fn pool(num_workers: u16, store: SharedRequests) -> AfdAttnPoolController<FakeAttn> {
+    fn pool(
+        num_workers: u16,
+        store: SharedRequests,
+    ) -> AfdAttnPoolController<SlotAttentionWorker<FakeAttn>> {
         AfdAttnPoolController::new(
             num_workers,
             Arc::new(FakeAttn { ms: 1.0, layers: 2 }),
@@ -597,7 +602,11 @@ mod tests {
     }
 
     /// One drive step: tick the workers, then aggregate their events into ffn tasks.
-    fn step(p: &mut AfdAttnPoolController<FakeAttn>, now: Time, tasks: &mut Vec<FfnTask>) {
+    fn step(
+        p: &mut AfdAttnPoolController<SlotAttentionWorker<FakeAttn>>,
+        now: Time,
+        tasks: &mut Vec<FfnTask>,
+    ) {
         let mut events = Vec::new();
         p.tick_collect(now, &mut events);
         p.aggregate(&events, tasks);
@@ -617,7 +626,7 @@ mod tests {
     /// in — and are released from — `AwaitFlush`. `upstream` is the ffn task whose output
     /// feeds this layer (`Bootstrap → 0`, `Bridge{u} → u+1`). Returns the flushed tasks.
     fn run_layer(
-        p: &mut AfdAttnPoolController<FakeAttn>,
+        p: &mut AfdAttnPoolController<SlotAttentionWorker<FakeAttn>>,
         slot: usize,
         upstream: FfnTaskKind,
         t0: u64,
@@ -630,6 +639,45 @@ mod tests {
             p.aggregate(&events, &mut tasks);
         }
         tasks
+    }
+
+    /// A slot's input that arrives while another slot computes is pulled at
+    /// once, so its layer computes right after the running one.
+    #[test]
+    fn a_scatter_to_a_computing_worker_pulls_meanwhile() {
+        let store = prefilled_store(&[(0, 8, 4), (1, 8, 4)]);
+        let cluster = test_cluster();
+        cluster.borrow_mut().allocate(1, 0, 1, "test-gpu", "ffn");
+        let send_gid = cluster.borrow_mut().register_comm_group(0, 1, "ffn", 0);
+        let mut p = AfdAttnPoolController::new(
+            1,
+            Arc::new(FakeAttn { ms: 5.0, layers: 2 }),
+            store,
+            WorkerConfig::default(),
+            PoolId(0),
+            "test-gpu",
+            &cluster,
+            None,
+        );
+        p.admit(RequestId(0));
+        p.admit(RequestId(1));
+        let mut ready = Vec::new();
+        for ms in 0..20 {
+            let mut events = Vec::new();
+            p.tick_collect(Time::from_ms(f64::from(ms)), &mut events);
+            for event in &events {
+                if let AttnWorkerEvent::AttnLayerOutputsReady { slot, .. } = event {
+                    ready.push((*slot, ms));
+                }
+            }
+            p.aggregate(&events, &mut Vec::new());
+            match ms {
+                0 => p.scatter(0, FfnTaskKind::Bootstrap, send_gid, 4096),
+                3 => p.scatter(1, FfnTaskKind::Bootstrap, send_gid, 4096),
+                _ => {}
+            }
+        }
+        assert_eq!(ready, [(0, 7), (1, 12)]);
     }
 
     /// `admit` pins a request and the worker's `IterStart` aggregates into a single

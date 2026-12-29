@@ -31,7 +31,7 @@ pub use gpu_cluster::{
     ClusterNetwork, CostSource, GpuCluster, GpuInfo, KvSource, NvlPlacement, PdTransfer,
     SharedGpuCluster, TransferCost, TransferId,
 };
-pub use iter_worker::IterWorker;
+pub use iter_worker::{AfdAttnWorker, IterWorker};
 pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
 pub use types::{
     AttnWorkerEvent, AttnWorkerMsg, BatchFsmState, DecodeWriteback, FfnPullSource, FfnTask,

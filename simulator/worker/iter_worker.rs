@@ -9,7 +9,7 @@
 //! call. The trait therefore carries only per-tick driving methods.
 
 use common::{SessionInput, Time, WorkerId};
-use crate::worker::types::WorkerStatus;
+use crate::worker::types::{AttnWorkerEvent, AttnWorkerMsg, WorkerStatus};
 
 /// The surface L6 drives an iter-wise worker through each tick: read its id (for
 /// GPU inventory + placement), hand it work (`enqueue`), advance its FSM while
@@ -46,4 +46,11 @@ pub trait IterWorker {
     fn retained_prefix_tokens(&self, _session_input: SessionInput) -> u32 {
         0
     }
+}
+
+/// What the AFD attention pool needs beyond [`IterWorker`]: it places a new
+/// request on the worker whose KV will grow the least.
+pub trait AfdAttnWorker: IterWorker<Msg = AttnWorkerMsg, Event = AttnWorkerEvent> {
+    /// The KV this worker's admitted and queued requests grow to.
+    fn estimated_peak_kv(&self) -> u64;
 }

@@ -29,15 +29,15 @@ use crate::worker::{
 /// time it may progress.
 const NO_WAKEUP_TIME: Time = Time::from_ns(u64::MAX);
 
-pub struct AfdFfnPoolController<M: FfnLayerwiseModel> {
-    workers: Vec<BufferedFfnWorker<M>>,
+pub struct AfdFfnPoolController<W: IterWorker<Msg = FfnWorkerMsg, Event = FfnWorkerEvent>> {
+    workers: Vec<W>,
     /// Hot wakeup filter, parallel to `workers` (same scheme as `simple_dp`).
     worker_wakeup_times: Vec<Time>,
     /// Round-robin cursor for `submit` (tasks are independent; any worker can take one).
     rr_next: usize,
 }
 
-impl<M: FfnLayerwiseModel> AfdFfnPoolController<M> {
+impl<M: FfnLayerwiseModel> AfdFfnPoolController<BufferedFfnWorker<M>> {
     // ── Construction ──────────────────────────────────────────────────────────
     /// Build the ffn pool's `num_workers` workers, each handed the shared `cluster`
     /// so it self-registers its GPU block + comm group, plus the run's `cost_log_dir`
@@ -75,7 +75,9 @@ impl<M: FfnLayerwiseModel> AfdFfnPoolController<M> {
             rr_next: 0,
         }
     }
+}
 
+impl<W: IterWorker<Msg = FfnWorkerMsg, Event = FfnWorkerEvent>> AfdFfnPoolController<W> {
     // ── Outward API (called by the flow) ──────────────────────────────────────
 
     /// Route one aggregated task to a worker (round-robin) and make it
@@ -111,7 +113,7 @@ mod tests {
     use crate::worker::{FfnTaskKind, FfnWorkerEvent};
     use std::sync::Arc;
 
-    fn pool(store: SharedRequests) -> AfdFfnPoolController<FakeFfn> {
+    fn pool(store: SharedRequests) -> AfdFfnPoolController<BufferedFfnWorker<FakeFfn>> {
         AfdFfnPoolController::new(
             1,
             Arc::new(FakeFfn { ms: 1.0, layers: 2 }),

@@ -12,7 +12,7 @@ use common::{RequestId, Time, WorkerId};
 use contract::AttnLayerwiseModel;
 use crate::worker::admission::request_steps::{new_candidate, record_admission, LifecycleStages};
 use crate::worker::admission::{EnqueueSequence, PendingOrderPolicy, SessionStartOrder};
-use crate::worker::iter_worker::IterWorker;
+use crate::worker::iter_worker::{AfdAttnWorker, IterWorker};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{AttnWorkerEvent, AttnWorkerMsg, WorkerStatus};
 
@@ -62,10 +62,8 @@ impl<M: AttnLayerwiseModel> IterWorker for SlotAttentionWorker<M> {
     }
 }
 
-impl<M: AttnLayerwiseModel> SlotAttentionWorker<M> {
-    /// The KV this worker's admitted and queued requests grow to; the pool
-    /// places a new request where it is least.
-    pub fn estimated_peak_kv(&self) -> u64 {
+impl<M: AttnLayerwiseModel> AfdAttnWorker for SlotAttentionWorker<M> {
+    fn estimated_peak_kv(&self) -> u64 {
         self.pipeline.estimated_peak_kv() + self.queue.queued_kv_tokens()
     }
 }

@@ -69,10 +69,10 @@ trait IterWorker {
 timestamp. `None` means quiescent. Events are pushed into the L6-owned sink and
 carry their source worker id.
 
-The AFD pools hold their concrete workers. The attention pool also reads
-`SlotAttentionWorker::estimated_peak_kv` for sticky least-KV placement.
+The AFD attention pool also needs `AfdAttnWorker::estimated_peak_kv`, for sticky
+least-KV placement. The AFD FFN pool needs `IterWorker` alone.
 
-Construction remains outside the trait. L6 passes family-local
+Construction remains outside these traits. L6 passes family-local
 `build_*_worker` recipes; it does not select KV/admission/execution components
 itself.
 
