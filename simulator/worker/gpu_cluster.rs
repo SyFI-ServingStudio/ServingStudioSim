@@ -430,18 +430,14 @@ impl ClusterNetwork {
     /// same NICs but whose inter-node link was never measured), priced on that
     /// GPU's curve and labelled `<fabric>@<inter_gpu>` in the transfer log. The
     /// NVLink curve is always `gpu_name`'s.
-    ///
-    /// `max_intra_bytes`: the largest known message on one NVLink link, measured
-    /// as its own point when the curve's ladder stops short of it.
     pub fn profiled(
         name: &str,
         gpu_name: &str,
         inter_fabric: Fabric,
         inter_gpu: Option<&str>,
-        max_intra_bytes: Option<u64>,
         bridge: &PerfApiBridge,
     ) -> anyhow::Result<Self> {
-        let intra = Self::profiled_intra(name, gpu_name, max_intra_bytes, bridge)?;
+        let intra = Self::profiled_intra(name, gpu_name, bridge)?;
         let proxy = inter_gpu.filter(|proxy| *proxy != gpu_name);
         let curve_gpu = proxy.unwrap_or(gpu_name);
         let inter = P2pInterKernel::build(
@@ -468,13 +464,11 @@ impl ClusterNetwork {
     pub fn profiled_within_domain(
         name: &str,
         gpu_name: &str,
-        max_intra_bytes: Option<u64>,
         bridge: &PerfApiBridge,
     ) -> anyhow::Result<Self> {
         Ok(Self::within_domain(Self::profiled_intra(
             name,
             gpu_name,
-            max_intra_bytes,
             bridge,
         )?))
     }
@@ -482,7 +476,6 @@ impl ClusterNetwork {
     fn profiled_intra(
         name: &str,
         gpu_name: &str,
-        max_message_bytes: Option<u64>,
         bridge: &PerfApiBridge,
     ) -> anyhow::Result<CostSource> {
         let intra = P2pIntraKernel::build(
@@ -491,7 +484,6 @@ impl ClusterNetwork {
                 backends: vec!["nccl"],
                 gpu_name: gpu_name.to_string(),
                 fabric: Fabric::Nvlink,
-                max_message_bytes,
             },
             bridge,
         )

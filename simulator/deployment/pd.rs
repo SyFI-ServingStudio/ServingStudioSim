@@ -303,7 +303,6 @@ fn build_pipeline_prefill(
         kv_cache_layout,
         kv_shares,
         back_probe,
-        max_hop_bytes,
     } = {
         let _scope =
             bridge.with_backend_overrides(PREFILL_POOL_TAG, cfg.backends.get(PREFILL_POOL_TAG));
@@ -338,7 +337,6 @@ fn build_pipeline_prefill(
         "pd_kv_transfer",
         &dg.gpu,
         gpus,
-        max_hop_bytes,
         bridge,
     )?;
     let prefill_cfg = PpStagePoolConfig {
