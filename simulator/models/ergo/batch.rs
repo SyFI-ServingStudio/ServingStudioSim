@@ -85,35 +85,36 @@ impl BatchRules {
         if groups.iter().all(|group| group.token_count == 0) {
             return Err("an iteration must carry at least one token".into());
         }
-        // An idle group runs the engine's dummy batch, one uniform decode request, and pads with the others; none of its work is priced.
         let verify_width = self.parallel.draft_tokens + 1;
+        let groups: Vec<_> = groups.into_iter().map(|group| if group.token_count == 0 { IterationBatch::dummy_decode(verify_width) } else { group }).collect();
         let query_lens: Vec<Vec<u32>> = groups.iter().map(|group| {
             let prefills = group.prefill_chunk_pairs.iter().map(|&(_, append)| append);
-            let lens: Vec<u32> = prefills.chain(group.decode_requests.iter().map(|request| request.query_len)).collect();
-            if lens.is_empty() { vec![verify_width] } else { lens }
+            prefills.chain(group.decode_requests.iter().map(|request| request.query_len)).collect()
         }).collect();
         let (mode, padded_rows) = self.parallel.graphs.data_parallel_step(&query_lens, verify_width);
         let busiest = padded_rows.iter().copied().max().unwrap_or(0);
-        let busiest_routed = groups.iter().map(|group| group.token_count).max().unwrap_or(0);
+        // No row of a dummy batch, which has no request, goes to an expert.
+        let busiest_routed = groups.iter().filter(|group| group.request_count > 0).map(|group| group.token_count).max().unwrap_or(0);
         let groups = groups.into_iter().zip(padded_rows).map(|(group, rows)| self.group(group, rows, mode)).collect();
         let per_rank = |rows: u32| rows.div_ceil(u32::from(self.parallel.tp_size));
         let expert_rank = IterationBatch { token_count: per_rank(busiest_routed), padded_token_count: per_rank(busiest), ..IterationBatch::default() };
         Ok(IterationBatch::from_rank_batches(groups).with_named_batch(EXPERT_RANK, expert_rank))
     }
 
-    /// One projection group's step, padded to `padded_rows` unless it is idle: turn short appends into decode, then add the row counts and
+    /// One projection group's step, padded to `padded_rows`: turn short appends into decode, then add the row counts and
     /// sub-batches the model uses.
     fn group(&self, mut batch: IterationBatch, padded_rows: u32, mode: GraphMode) -> IterationBatch {
         let parallel = &self.parallel;
         let ranks = u32::from(parallel.tp_size);
-        let logits_rows = batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32;
+        // A dummy batch has rows but no request to sample.
+        let logits_rows = if batch.request_count == 0 { 0 } else { batch.decode_row_count() + batch.prefill_chunk_pairs.len() as u32 };
         let draft_context = context_in_window(&batch, self.draft_window);
 
         // Short appends run as decode and, like a decode request, take k + 1 rows of positions, so their context is at least that long.
         let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
         batch.prefill_chunk_pairs = prefills;
         batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(parallel.draft_tokens + 1))));
-        batch.padded_token_count = if batch.token_count == 0 { 0 } else { padded_rows };
+        batch.padded_token_count = padded_rows;
 
         let rows = batch.padded_token_count;
         let shard_rows = rows.div_ceil(ranks);
@@ -246,7 +247,7 @@ mod tests {
     /// 512 and 4096 tokens in a 2048-token window: (512 + 2048) / 2, plus the block.
     #[test]
     fn the_draft_reads_each_context_in_its_window() {
-        let batch = IterationBatch { decode_requests: vec![DecodeRequest::single(512), DecodeRequest::single(4096)], request_count: 2, ..IterationBatch::default() };
+        let batch = IterationBatch { token_count: 2, decode_requests: vec![DecodeRequest::single(512), DecodeRequest::single(4096)], request_count: 2, ..IterationBatch::default() };
         let batch = with_draft_rows(batch.clone(), context_in_window(&batch, 2048), 7, 8);
         assert_eq!(batch.resolve_row_count(RowCountSource::Named("draft_kv_len")), 1280 + 7);
         // Two requests over eight ranks: the busiest rank picks the tokens of one.

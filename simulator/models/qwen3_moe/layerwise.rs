@@ -243,7 +243,7 @@ impl UnisonQwen3FfnLayerwiseModel {
         -> LeafMetrics {
         assert_eq!(input.tokens_per_group.len(), usize::from(self.dp_groups), "{}: wrong number of groups", self.name);
         let groups = input.tokens_per_group.iter().map(|&token_count| IterationBatch { token_count, padded_token_count: token_count, ..Default::default() }).collect();
-        let batch = self.experts.with_expert_ranks(IterationBatch::from_rank_batches(groups));
+        let batch = self.experts.with_expert_ranks(IterationBatch::from_data_parallel_ranks(groups));
         match inputs {
             Some(inputs) => program.eval_with_inputs(&batch, slots, scratch, inputs),
             None => program.eval(&batch, slots, scratch),

@@ -622,7 +622,7 @@ impl UnisonGlm53FlashDpEpModel {
         check(&input.without_drafts(), self.dp_size, self.max_model_len, 0).unwrap_or_else(|reason| panic!("invalid GLM-5.3 DP input: {reason}"));
         let rank_batches = input.groups.iter()
             .map(|group| match group.batch_tokens {
-                0 => IterationBatch { token_count: 1, padded_token_count: 1, request_count: 0, decode_requests: vec![DecodeRequest::single(1)], ..IterationBatch::default() },
+                0 => IterationBatch::dummy_decode(1),
                 _ => IterationBatch::from_group(group).with_short_appends_as_decodes(),
             }.with_row_count(SCHEDULED_ROWS, group.batch_tokens))
             .collect();

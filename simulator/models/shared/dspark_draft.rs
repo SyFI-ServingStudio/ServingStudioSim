@@ -35,9 +35,11 @@ pub fn context_in_window(batch: &IterationBatch, sliding_window: u32) -> u64 {
 /// Adds a group's draft rows: draft_tokens per request, each reading its context in the window (the mean of [`context_in_window`]: L1
 /// takes one length) plus the block. Each of the group's `ranks` picks the tokens of its share of the requests.
 pub fn with_draft_rows(batch: IterationBatch, context_in_window: u64, draft_tokens: u32, ranks: u32) -> IterationBatch {
-    let query_rows = batch.request_count * draft_tokens;
-    let kv_len = if query_rows == 0 { 0 } else { (context_in_window / u64::from(batch.request_count)) as u32 + draft_tokens };
-    let own_requests = batch.request_count.div_ceil(ranks);
+    // An idle rank's dummy batch has rows and no request to sample; the engine drafts for its one dummy request.
+    let requests = if batch.token_count > 0 { batch.request_count.max(1) } else { 0 };
+    let query_rows = requests * draft_tokens;
+    let kv_len = if requests == 0 { 0 } else { (context_in_window / u64::from(requests)) as u32 + draft_tokens };
+    let own_requests = requests.div_ceil(ranks);
     batch
         .with_row_count("draft_query_rows", query_rows)
         .with_row_count("draft_kv_len", kv_len)

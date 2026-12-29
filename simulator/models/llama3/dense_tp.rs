@@ -14,11 +14,11 @@ use common::Fabric;
 use kernel::bridge::DType;
 use kernel::kernels::{AllReduceSpec, ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, KvCacheAppendSpec, RmsNormSpec, SiluAndMulSpec, SingleGemmSpec};
 use kernel::{BackendDefaults, BuildError, Dim, PerfApiBridge};
-use language::batch::RowCountSource;
+use language::batch::{BatchPredicate, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, Approximation, program, Extent, Tensor};
 use model_shared::gqa_blocks::{paged_kv_cache, GqaAttentionBlock, GqaShape, SwigluMlpBlock, RESIDUAL_NOT_ADDED};
-use model_shared::iterwise::{gqa_kv_cache_layout, one_batch_per_group, UnisonIterwiseModel};
+use model_shared::iterwise::{gqa_kv_cache_layout, one_batch_per_group, IdleRank, UnisonIterwiseModel};
 use op::{self, CommunicationGroup, GemmOutput};
 
 /// Deployment: default candidate backends of every kernel.
@@ -104,7 +104,11 @@ impl Llama3Dense {
                     // (SGLang `dp_attention.py`, `_dp_gather_via_all_reduce`).
                     groups => {
                         // A group's rows follow the rows of the groups before it; the start row is not recorded.
-                        let partial = dsl::per_rank_with_local_batch(groups, |_| attention_block.forward("attn_block", dsl::view_with_rows(hidden, RowCountSource::Tokens, "attn_block.group_rows")));
+                        // A group without requests has no rows in SGLang and launches nothing here.
+                        let has_tokens = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0).negated();
+                        let partial = dsl::per_rank_with_local_batch(groups, |_| dsl::when(&has_tokens, || {
+                            attention_block.forward("attn_block", dsl::view_with_rows(hidden, RowCountSource::Tokens, "attn_block.group_rows"))
+                        }));
                         dsl::one_rank_for_all("attention_group", partial[0], Approximation::Undefined("the all-reduce reads the rows of every DP group; only group 0's are read here"));
                         let all_rows = op::approximate_view("attn_block.rows_of_all_groups", partial[0], hidden.shape(), hidden.dtype(),
                             Approximation::Undefined("the buffer of every group's rows; zeroing it and copying this group's rows into it is not priced"));
@@ -133,7 +137,7 @@ pub fn build(model_name: String, model: &ModelCfg, parallel: &DenseTpParallel, b
     Ok(UnisonIterwiseModel {
         name: model_name,
         forward,
-        batch_rule: Box::new(|input| one_batch_per_group(input, 1)),
+        batch_rule: Box::new(|input| one_batch_per_group(input, 1, IdleRank::NoTokens)),
         kv_cache_layout: gqa_kv_cache_layout(model.num_layers, model.num_kv_heads.get(), model.head_dim.get(), model.kv_dtype, parallel.tp_size),
         weight_layout: None,
         gpus_per_replica: parallel.tp_size,
@@ -150,7 +154,6 @@ mod tests {
     use language::batch::IterationBatch;
     use contract::ArchGroupInput;
     use contract::UnifiedArchInput;
-    use language::batch::BatchPredicate;
 
     const GPU: &str = "NVIDIA H200";
 
