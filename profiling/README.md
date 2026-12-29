@@ -395,7 +395,7 @@ python -m launcher kernel-profile query         <table> --backend <b> [--spec '{
 python -m launcher kernel-profile count-missing <table> --backend <b> ...
 python -m launcher kernel-profile run           <table> --backend <b> [--force | --fresh] ...
 python -m launcher kernel-profile measure       <table> --backend <b> --spec '{...}' [--output-dir DIR] [--duration-s 10] [--telemetry-hz 20] [--no-clear-l2] [--cuda-graph]
-python -m launcher kernel-profile merge-db LEFT RIGHT --output MERGED [--report REPORT.json]
+python -m launcher kernel-profile merge-db LEFT RIGHT --output MERGED [--report REPORT.json] [--replace KIND/BACKEND]... [--drop-specs FILE]
 python -m launcher kernel-profile migrate-db DIR
 python -m launcher kernel-profile split-db LEGACY.db --output DIR [--json]
 python -m launcher kernel-profile audit-provenance [--db DIR] [--json]
@@ -438,6 +438,21 @@ is published: the command returns `1` and writes both versions to
 `<output>.merge-report.json` for explicit resolution. Surrogate `id` and
 insertion-only `created_at` do not create conflicts. Existing outputs are never
 overwritten, and there is deliberately no broad `--force` policy.
+
+`--replace KIND/BACKEND` is for a backend measured again, after its image or
+library changed: on every GPU RIGHT has rows of it for, RIGHT's rows take the
+place of all of LEFT's; other GPUs and backends merge as above. The merge is
+refused (nothing published, exit `1`) when RIGHT's rows of the group carry more
+than one version, or when RIGHT lacks a spec LEFT has. A version is the row's
+`backend_version` without a runner's `anchor=` note, plus `cuda_version`; rows
+that record no `backend_version` count as one version, so check those yourself.
+To give up a spec the new version cannot run, name it: `--drop-specs FILE` takes
+a JSON list in the form of the report's `missing_specs`, and an entry that is
+not missing is an error.
+
+The report's `mixed_versions` lists every group (kind, backend, GPU) of the
+result that holds more than one version, with row counts; `mixed_by_merge` marks
+those this merge added one to, which the command also prints.
 
 New measurements stamp a bare profiler commit only when `profiling/` is clean;
 staged, unstaged, or untracked profiler code produces `<sha>-dirty` instead.

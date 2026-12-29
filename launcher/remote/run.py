@@ -849,7 +849,15 @@ def _merge_profile_db(job_db: Path, report: Path) -> str:
             )
         replace_directory(merged, target)
     inserted = sum(table.inserted_rows for table in result.tables)
-    return f"{inserted} new row(s) merged into {target.relative_to(REPO_ROOT)}"
+    mixed = [
+        f"{group.kind}/{group.backend} on {group.gpu_name}"
+        for group in result.mixed_versions
+        if group.mixed_by_merge
+    ]
+    message = f"{inserted} new row(s) merged into {target.relative_to(REPO_ROOT)}"
+    if mixed:
+        message += f"; now of more than one version: {', '.join(mixed)} (see {report})"
+    return message
 
 
 def _fold_job_db(session: Session, job_id: str, output_dir: Path) -> tuple[str, bool]:
