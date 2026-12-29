@@ -6,6 +6,7 @@ use contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, 
 use kernel::CostManifestDoc;
 
 use crate::golden::Golden;
+use crate::limits::StepLimits;
 use crate::test_support::{contexts, group, section_evaluated, tree_from};
 
 pub fn batches() -> Vec<(&'static str, Vec<ArchGroupInput>)> {
@@ -47,19 +48,20 @@ fn compare_sections(golden: &mut Golden, context: &str, document: &CostManifestD
     }
 }
 
-/// Everything the attention side of an AFD deployment answers.
-pub fn compare_attention_side(golden: &mut Golden, context: &str, model: &dyn AttnLayerwiseModel) {
+/// Everything the attention side of an AFD deployment answers, on steps within `limits`.
+pub fn compare_attention_side(golden: &mut Golden, context: &str, model: &dyn AttnLayerwiseModel, limits: &StepLimits) {
     golden.check_answer(context, attention_answers(model));
     let document = model.cost_log_manifest();
     compare_sections(golden, context, &document);
     for (name, groups) in batches() {
+        limits.assert_admit(name, &groups[..1]);
         let batch = AttnArchInput { groups: groups[..1].to_vec() };
         golden.check(&format!("{context} {name}"),
             &section_evaluated(&document.sections[0].manifest, |slots, scratch, inputs| model.attn_cost_with_inputs(0, &batch, slots, scratch, inputs)));
     }
 }
 
-/// [`compare_attention_side`] of an FFN side.
+/// [`compare_attention_side`] of an FFN side, whose worker limits nothing.
 pub fn compare_ffn_side(golden: &mut Golden, context: &str, model: &dyn FfnLayerwiseModel) {
     golden.check_answer(context, ffn_answers(model));
     let document = model.cost_log_manifest();

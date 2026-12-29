@@ -55,7 +55,18 @@ Only when the numbers are meant to change, for example after a `profile.db` row 
 
 ## What is covered
 
-`simulator/arch_selector/deployment_tests.rs` builds models the way a run does and gives each the same few batches:
+`simulator/arch_selector/deployment_tests.rs` builds models the way a run does and gives each the same few batches, as much of
+each as one step of the deployment holds (`simulator/testing/limits.rs`):
+
+- tokens: the budget the arch is built for, else the largest `max_batch_tokens` of its presets' workers;
+- requests: the model's own cap and the workers' `pd_decode_rank_cap`;
+- context: the arch's `max_model_len`.
+
+Decodes come first, and the prompt chunks share the tokens they leave. A batch written by hand goes through `StepLimits::assert_admit`, which
+fails with the limit it exceeds. `deployments.py` writes the workers' limits to `deployments.json` (`worker_limits`); a deployment with a run that
+sets no limit has none.
+
+The files:
 
 - `<arch type>.json.zst`: every deployment under `presets/`, listed in `deployments.json` with the preset's `backends`.
 - `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp` and `ergo_vllm_mxfp4_tp_attn_ep_moe`: no preset uses them.
