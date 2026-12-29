@@ -283,7 +283,7 @@ impl ResidentPartitionState {
     /// A realized prefill enters resident decode state.
     ///
     /// This is the partition-local implementation of
-    /// `KvStore::commit_resident`. `prompt_tokens` places the request's resume
+    /// `KvCacheStore::commit_resident`. `prompt_tokens` places the request's resume
     /// positions, and so its soft checkpoints.
     pub(crate) fn begin_decode(
         &mut self,

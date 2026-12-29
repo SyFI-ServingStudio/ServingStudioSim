@@ -25,20 +25,14 @@
 //! It does not own membership, capacity, or batch composition. The lifecycle
 //! decides *whether* a partition runs decode; this decides *how far* it moves.
 
+use crate::worker::kv::KvCacheStore;
 use common::{AcceptanceProfile, DecodingStrategy, RequestId, Time};
 use contract::SpeculativeDecodeInput;
-use crate::worker::kv::IterWorkerKv;
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 use crate::worker::shared::context::WorkerContext;
 
 /// Per-iteration decode advancement, as a lifecycle sub-axis.
-///
-/// Parameterized by the store rather than method-generic: the capability every
-/// implementation needs — `IterWorkerKv` for decode membership plus its
-/// `KvStore` supertrait for `advance` — is nameable at the implementation
-/// boundary, so `ChunkedPrefillAdmission` carries `D` unbounded and states
-/// `D: DecodeCompletion<K>` on its `IterAdmission<K>` impl.
-pub trait DecodeCompletion<K: IterWorkerKv> {
+pub trait DecodeCompletion {
     /// Query rows the engine submits per resident decode request each
     /// iteration. Fixed for the worker's lifetime; the token budget and the
     /// L4 input lowering both read it.
@@ -55,7 +49,7 @@ pub trait DecodeCompletion<K: IterWorkerKv> {
     /// KV to match.
     fn complete_decodes(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         partition: PartitionId,
         context: &WorkerContext,
         completed: &mut Vec<RequestId>,
@@ -69,7 +63,7 @@ pub trait DecodeCompletion<K: IterWorkerKv> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SingleTokenDecodeCompletion;
 
-impl<K: IterWorkerKv> DecodeCompletion<K> for SingleTokenDecodeCompletion {
+impl DecodeCompletion for SingleTokenDecodeCompletion {
     fn query_tokens_per_request(&self) -> u32 {
         1
     }
@@ -80,7 +74,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SingleTokenDecodeCompletion {
 
     fn complete_decodes(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         partition: PartitionId,
         context: &WorkerContext,
         completed: &mut Vec<RequestId>,
@@ -89,14 +83,14 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SingleTokenDecodeCompletion {
     ) {
         {
             let mut store = context.requests.borrow_mut();
-            kv_store.visit_decode_members(partition, |request, _| {
+            for (request, _) in kv_store.decode_members(partition) {
                 let record = &mut store[request];
                 record.record_token(now, context.log_tokens());
                 if record.is_complete() {
                     context.stamp_stage(record, now, done_stage);
                     completed.push(request);
                 }
-            });
+            }
         }
         // Every member moved the same distance, so one whole-partition advance
         // is exact — no need to enumerate the membership a second time.
@@ -191,7 +185,7 @@ pub(crate) fn speculative_accepted_length(
     accepted.min(remaining_output_tokens).min(query_rows)
 }
 
-impl<K: IterWorkerKv> DecodeCompletion<K> for SpeculativeDecodeCompletion {
+impl DecodeCompletion for SpeculativeDecodeCompletion {
     fn query_tokens_per_request(&self) -> u32 {
         self.draft_tokens + 1
     }
@@ -202,7 +196,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SpeculativeDecodeCompletion {
 
     fn complete_decodes(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         partition: PartitionId,
         context: &WorkerContext,
         completed: &mut Vec<RequestId>,
@@ -214,7 +208,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SpeculativeDecodeCompletion {
         }
         {
             let mut store = context.requests.borrow_mut();
-            kv_store.visit_decode_members(partition, |request, resident_kv| {
+            for (request, resident_kv) in kv_store.decode_members(partition) {
                 let record = &mut store[request];
                 let accept_rate = match &record.request.definition.decoding {
                     DecodingStrategy::Speculative { accept_rate } => accept_rate,
@@ -271,7 +265,7 @@ impl<K: IterWorkerKv> DecodeCompletion<K> for SpeculativeDecodeCompletion {
                     context.stamp_stage(record, now, done_stage);
                     completed.push(request);
                 }
-            });
+            }
         }
         for accepted in 1..=self.draft_tokens + 1 {
             let request_ids = &self.request_buckets[accepted as usize];
@@ -334,7 +328,7 @@ mod tests {
 
     use common::{PoolId, SharedRequests, UnifiedStage, WorkerId};
     use crate::test_helpers::shared_with;
-    use crate::worker::kv::{KvAccounting, KvCacheStore, KvStore};
+    use crate::worker::kv::{KvAccounting, KvCacheStore};
 
     const DRAFT_TOKENS: u32 = 3;
     const MAX_MODEL_LEN: u32 = 4096;
@@ -425,7 +419,7 @@ mod tests {
         for id in 0..per_request.len() as u32 {
             let request = RequestId(id);
             let footprint = kv_store.footprint(request, 8, target_output_tokens);
-            KvStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
+            KvCacheStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
             kv_store.commit_resident(request, 0, 8, kv_decode_budget);
         }
         (kv_store, context_for(requests))
@@ -443,7 +437,7 @@ mod tests {
     /// They must agree: KV that outruns emission is exactly the silent
     /// over-allocation this policy exists to avoid.
     fn run_one_iteration(
-        policy: &mut impl DecodeCompletion<KvCacheStore>,
+        policy: &mut impl DecodeCompletion,
         kv_store: &mut KvCacheStore,
         context: &WorkerContext,
     ) -> (u32, u64) {
@@ -463,26 +457,26 @@ mod tests {
             .progress
             .output_tokens_emitted;
         let mut grown = 0;
-        kv_store.visit_decode_members(0, |request, current_kv| {
+        for (request, current_kv) in kv_store.decode_members(0) {
             if request == RequestId(0) {
                 grown = current_kv - 8;
             }
-        });
+        }
         (after - before, grown)
     }
 
     #[test]
     fn a_verify_window_is_wider_than_an_ordinary_decode_row() {
         assert_eq!(
-            DecodeCompletion::<KvCacheStore>::query_tokens_per_request(
-                &SingleTokenDecodeCompletion
-            ),
+            DecodeCompletion::query_tokens_per_request(&SingleTokenDecodeCompletion),
             1
         );
         assert_eq!(
-            DecodeCompletion::<KvCacheStore>::query_tokens_per_request(
-                &SpeculativeDecodeCompletion::new(DRAFT_TOKENS, MAX_MODEL_LEN, 0)
-            ),
+            DecodeCompletion::query_tokens_per_request(&SpeculativeDecodeCompletion::new(
+                DRAFT_TOKENS,
+                MAX_MODEL_LEN,
+                0
+            )),
             DRAFT_TOKENS + 1,
             "the engine verifies every draft plus the target's own position"
         );
@@ -516,10 +510,7 @@ mod tests {
         // Every draft would be accepted, but the clipped ones never ran.
         let (mut kv_store, context) = one_resident_decode(64, 63, uniform(1.0));
         let mut policy = SpeculativeDecodeCompletion::new(DRAFT_TOKENS, 11, 7);
-        assert_eq!(
-            DecodeCompletion::<KvCacheStore>::query_tokens_at(&policy, 8),
-            2
-        );
+        assert_eq!(DecodeCompletion::query_tokens_at(&policy, 8), 2);
         assert_eq!(
             run_one_iteration(&mut policy, &mut kv_store, &context),
             (2, 2)
@@ -591,7 +582,9 @@ mod tests {
         let store = context.requests.borrow();
         assert_eq!(store[RequestId(0)].progress.output_tokens_emitted, 2);
         let mut grown = 0;
-        kv_store.visit_decode_members(0, |_, current_kv| grown = current_kv - 8);
+        for (_, current_kv) in kv_store.decode_members(0) {
+            grown = current_kv - 8;
+        }
         assert_eq!(
             grown, 1,
             "KV must not grow past the tokens actually emitted"
@@ -616,7 +609,7 @@ mod tests {
         for id in 0..2u32 {
             let request = RequestId(id);
             let footprint = kv_store.footprint(request, 8, 64);
-            KvStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
+            KvCacheStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
             kv_store.commit_resident(request, 0, 8, 63);
         }
 
@@ -632,9 +625,9 @@ mod tests {
         );
 
         let mut grown = Vec::new();
-        kv_store.visit_decode_members(0, |request, current_kv| {
+        for (request, current_kv) in kv_store.decode_members(0) {
             grown.push((request, current_kv - 8))
-        });
+        }
         assert_eq!(
             grown,
             vec![
@@ -718,7 +711,7 @@ mod tests {
         let mut kv_store =
             KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(10_000), None);
         let footprint = kv_store.footprint(request, 8, 64);
-        KvStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
+        KvCacheStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
         kv_store.commit_resident(request, 0, 8, 64);
 
         let mut completed = Vec::new();
@@ -738,7 +731,9 @@ mod tests {
             1
         );
         let mut grown = 0;
-        kv_store.visit_decode_members(0, |_, current_kv| grown = current_kv - 8);
+        for (_, current_kv) in kv_store.decode_members(0) {
+            grown = current_kv - 8;
+        }
         assert_eq!(grown, 1);
     }
 }

@@ -5,11 +5,11 @@
 //! the selected head against KV capacity, reserves its full footprint, stamps
 //! `Prefill`, and hands admitted ids to the slot shell. A blocked head stays queued.
 
+use crate::worker::kv::KvCacheStore;
 use common::{AfdStage, RequestId, Time};
 use crate::worker::admission::{
     AdmissionCandidate, EnqueueSequence, PendingOrderPolicy, SlotPipelineAdmission,
 };
-use crate::worker::kv::PrefixKv;
 use crate::worker::shared::context::WorkerContext;
 
 pub struct FreshRequestSlotAdmission<P: PendingOrderPolicy> {
@@ -40,12 +40,16 @@ impl<P: PendingOrderPolicy> FreshRequestSlotAdmission<P> {
     }
 }
 
-impl<P, K> SlotPipelineAdmission<K> for FreshRequestSlotAdmission<P>
+impl<P> SlotPipelineAdmission for FreshRequestSlotAdmission<P>
 where
     P: PendingOrderPolicy,
-    K: PrefixKv,
 {
-    fn enqueue_fresh_request(&mut self, kv_store: &K, request: RequestId, context: &WorkerContext) {
+    fn enqueue_fresh_request(
+        &mut self,
+        kv_store: &KvCacheStore,
+        request: RequestId,
+        context: &WorkerContext,
+    ) {
         debug_assert!(
             !self.policy.contains(request),
             "AFD Admit is once-per-request; duplicate pending request {request:?}"
@@ -83,7 +87,7 @@ where
 
     fn reserve_fitting_requests<'a>(
         &'a mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) -> &'a [RequestId] {

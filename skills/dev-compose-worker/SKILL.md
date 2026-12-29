@@ -122,16 +122,14 @@ explicit.
 
 ### KV
 
-Keep `KvStore` as the common resource lifecycle:
+Every worker uses `KvCacheStore` directly:
 
 ```text
 footprint → fits → reserve → commit_resident → advance → release
 ```
 
-Expose family observations through the narrow capability traits
-`IterWorkerKv`, `SlotPipelineKv`, and `HandoffKv`. Add a capability bound to the
-concrete composition instead of adding a role enum or optional method to
-`KvStore`.
+Do not put a trait in front of it while it is the only store, and do not add a
+role enum to it.
 
 Keep these invariants:
 
@@ -142,9 +140,9 @@ Keep these invariants:
   reads layout parts, and `current_kv` stays context tokens for the L4 input;
 - live checkpoints and retained prefixes are the soft tier: evictable, never in
   `fits` or `kv_usage`;
-- input builders consume borrowed visitors/slices instead of cloning live
+- input builders consume borrowed iterators/slices instead of cloning live
   membership;
-- `KvStore` never constructs an L4 input.
+- `KvCacheStore` never constructs an L4 input.
 
 When adding or changing a ledger, trace one request through every lifecycle hop.
 At each hop name exactly one owner for the quantity. No owner means

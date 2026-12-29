@@ -21,8 +21,8 @@
 //! rank an engine with its own scheduler) supply the primitives through
 //! [`FillPrefillBudget`] and share [`FillPrefillBudget::fill_prefill`].
 
+use crate::worker::kv::KvCacheStore;
 use common::Time;
-use crate::worker::kv::ChunkedPrefillKv;
 use crate::worker::shared::context::WorkerContext;
 
 use super::policy::QueueAccess;
@@ -210,7 +210,7 @@ impl WorkAhead {
 }
 
 /// How a chunked-prefill lifecycle fills one partition's prefill budget.
-pub(super) trait FillPrefillBudget<K: ChunkedPrefillKv> {
+pub(super) trait FillPrefillBudget {
     /// Per-formation admission state the lifecycle threads through its
     /// fresh-prompt pass (whatever gates admission beyond budget and KV).
     type Step;
@@ -243,7 +243,7 @@ pub(super) trait FillPrefillBudget<K: ChunkedPrefillKv> {
     #[allow(clippy::too_many_arguments)]
     fn admit_fresh_prompts(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         partition: u16,
         step: &mut Self::Step,
@@ -256,7 +256,7 @@ pub(super) trait FillPrefillBudget<K: ChunkedPrefillKv> {
     /// tokens and the budget it took (`(0, 0)`: it cannot run now).
     fn schedule_started_chunk(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         partition: u16,
         candidate: AdmissionCandidate,
         budget: u32,
@@ -267,14 +267,14 @@ pub(super) trait FillPrefillBudget<K: ChunkedPrefillKv> {
     fn fill_prefill(
         &mut self,
         order: StartedOrder,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         partition: u16,
         step: &mut Self::Step,
         mut budget: u32,
         now: Time,
     ) {
-        let remaining_of = |kv_store: &K, candidate: &AdmissionCandidate| {
+        let remaining_of = |kv_store: &KvCacheStore, candidate: &AdmissionCandidate| {
             kv_store
                 .resolved_prefill_context(candidate.request_id)
                 .remaining_prefill_tokens()
@@ -460,14 +460,14 @@ pub(super) trait FillPrefillBudget<K: ChunkedPrefillKv> {
     /// is whether it found its context held.
     fn fill_prefill_by_class(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         partition: u16,
         step: &mut Self::Step,
         mut budget: u32,
         now: Time,
     ) {
-        let remaining_of = |kv_store: &K, candidate: &AdmissionCandidate| {
+        let remaining_of = |kv_store: &KvCacheStore, candidate: &AdmissionCandidate| {
             kv_store
                 .resolved_prefill_context(candidate.request_id)
                 .remaining_prefill_tokens()

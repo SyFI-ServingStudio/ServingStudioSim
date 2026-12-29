@@ -18,7 +18,7 @@
 
 use crate::worker::admission::chunked_prefill_admission::ChunkEndAlignment;
 use crate::worker::admission::microbatch_budget::{BudgetTally, MicrobatchBudget};
-use crate::worker::kv::{IterWorkerKv, ResolvedPrefillContext};
+use crate::worker::kv::{KvCacheStore, ResolvedPrefillContext};
 use crate::worker::shared::advance_scope::PartitionId;
 use common::Time;
 
@@ -70,17 +70,19 @@ impl MicrobatchSizing {
 
     /// Schedule every partition's ready decodes, one token each, out of its
     /// budget; returns what each partition has left for prefill.
-    pub(super) fn schedule_decodes<K: IterWorkerKv>(
+    pub(super) fn schedule_decodes(
         &self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
     ) -> Vec<u32> {
         (0..kv_store.num_partitions() as PartitionId)
             .map(|partition| {
                 let mut room = self.max_batch_tokens as usize;
                 if self.balance_decodes {
                     let mut resident = 0_usize;
-                    kv_store.visit_decode_members(partition, |_, _| resident += 1);
+                    for (_, _) in kv_store.decode_members(partition) {
+                        resident += 1;
+                    }
                     room = room.min(resident.div_ceil(usize::from(self.depth)));
                 }
                 let scheduled = lifecycle.schedule_ready_decodes(kv_store, partition, |_| {

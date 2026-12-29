@@ -325,7 +325,7 @@ pub struct TransferPlan {
 /// layer's QKV are the SAME slot-addressed message). An empty slot stays dormant at
 /// layer 0 (no `ReadyNotification`, no churn) until requests are admitted into it.
 /// L6 passes ids only — the worker reads the shared store for requested
-/// prompt/output work and durable token progress, while its `KvStore` tracks
+/// prompt/output work and durable token progress, while its `KvCacheStore` tracks
 /// runtime KV state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttnWorkerMsg {

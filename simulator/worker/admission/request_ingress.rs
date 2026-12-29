@@ -35,7 +35,7 @@
 //! reverse transfer. A session request that came through a pull and finishes
 //! decoding is not freed: its whole context (the prompt and every output but
 //! the last, with the round-end state) moves into the held ledger
-//! (`HandoffKv::hold`, still counted in the rank's capacity) and
+//! (`KvCacheStore::hold`, still counted in the rank's capacity) and
 //! `PdDecodeEvent::WritebackReady` asks the prefill that prefilled it to take
 //! it back. The rank writes it into the prefill's DRAM at once; until its
 //! `PdDecodeMsg::WritebackLanded` the context stays charged here, as the
@@ -48,7 +48,7 @@ use std::collections::{HashMap, VecDeque};
 
 use common::{PdStage, RequestId, Time, UnifiedStage, WorkerId};
 use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster, TransferId};
-use crate::worker::kv::{HandoffKv, IterWorkerKv, KvStore, PrefixKv, SharedKvAccounting};
+use crate::worker::kv::{KvCacheStore, KvFootprint, SharedKvAccounting};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{PdDecodeEvent, PdDecodeMsg, WorkerEventCommon, WorkerMsgCommon};
@@ -92,9 +92,9 @@ pub trait RequestIngress {
     fn cancel_handoff(&mut self, request: RequestId) -> bool;
     /// At a formation: put the landed pulls' requests into decode (pushed to
     /// `entered_decode`), then start the pulls whose footprint fits.
-    fn advance_handoffs<K: IterWorkerKv>(
+    fn advance_handoffs(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         events: &mut Vec<Self::Event>,
         entered_decode: &mut Vec<RequestId>,
@@ -104,9 +104,9 @@ pub trait RequestIngress {
     /// Release a request that finished decoding on `partition`: retain its
     /// context here as its session's prefix, or, with a write-back, hold it
     /// for the prefill to take back.
-    fn release_completed<K: PrefixKv + HandoffKv>(
+    fn release_completed(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         request: RequestId,
         partition: PartitionId,
@@ -118,7 +118,7 @@ pub trait RequestIngress {
     }
     /// The prefill took `request`'s write-back in at `at`: free the context
     /// held for it.
-    fn writeback_landed<K: HandoffKv>(&mut self, kv_store: &mut K, request: RequestId, at: Time) {
+    fn writeback_landed(&mut self, kv_store: &mut KvCacheStore, request: RequestId, at: Time) {
         let _ = (kv_store, request, at);
         unreachable!("only a hand-off ingress with a write-back holds a context for one")
     }
@@ -164,9 +164,9 @@ impl RequestIngress for LocalIngress {
         false
     }
 
-    fn advance_handoffs<K: IterWorkerKv>(
+    fn advance_handoffs(
         &mut self,
-        _kv_store: &mut K,
+        _kv_store: &mut KvCacheStore,
         _context: &WorkerContext,
         _events: &mut Vec<Self::Event>,
         _entered_decode: &mut Vec<RequestId>,
@@ -356,9 +356,9 @@ impl HandoffIngress {
         self
     }
 
-    fn land_pulls<K: KvStore>(
+    fn land_pulls(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         events: &mut Vec<PdDecodeEvent>,
         entered_decode: &mut Vec<RequestId>,
@@ -424,11 +424,11 @@ impl HandoffIngress {
     }
 
     /// The KV `handoff` needs on a rank: its context and its outputs left.
-    fn footprint_of<K: IterWorkerKv>(
-        kv_store: &K,
+    fn footprint_of(
+        kv_store: &KvCacheStore,
         context: &WorkerContext,
         handoff: &Handoff,
-    ) -> K::Footprint {
+    ) -> KvFootprint {
         let remaining = {
             let store = context.requests.borrow();
             let record = &store[handoff.request];
@@ -444,20 +444,20 @@ impl HandoffIngress {
     }
 
     /// Whether `partition` is below the rank cap (`pd_decode_rank_cap`).
-    fn rank_open<K: IterWorkerKv>(&self, kv_store: &K, partition: u16) -> bool {
+    fn rank_open(&self, kv_store: &KvCacheStore, partition: u16) -> bool {
         !self
             .rank_cap
             .is_some_and(|cap| kv_store.status_active(partition) >= cap)
     }
 
     /// Reserve `handoff`'s footprint on `partition` and start its pull.
-    fn begin_pull<K: IterWorkerKv>(
+    fn begin_pull(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         handoff: Handoff,
         partition: u16,
-        footprint: K::Footprint,
+        footprint: KvFootprint,
         now: Time,
     ) {
         kv_store.reserve(handoff.request, partition, footprint, now);
@@ -566,12 +566,7 @@ impl HandoffIngress {
         context.stamp_stage(&mut store[request], now, PdStage::Transfer as u16);
     }
 
-    fn start_pulls<K: IterWorkerKv>(
-        &mut self,
-        kv_store: &mut K,
-        context: &WorkerContext,
-        now: Time,
-    ) {
+    fn start_pulls(&mut self, kv_store: &mut KvCacheStore, context: &WorkerContext, now: Time) {
         if self.queue.per_worker() {
             return self.start_worker_pulls(kv_store, context, now);
         }
@@ -600,9 +595,9 @@ impl HandoffIngress {
 
     /// The per-worker queue: each hand-off, in arrival order, starts on the
     /// least-active open rank it fits (lowest rank on a tie).
-    fn start_worker_pulls<K: IterWorkerKv>(
+    fn start_worker_pulls(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) {
@@ -762,9 +757,9 @@ impl RequestIngress for HandoffIngress {
         false
     }
 
-    fn advance_handoffs<K: IterWorkerKv>(
+    fn advance_handoffs(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         events: &mut Vec<Self::Event>,
         entered_decode: &mut Vec<RequestId>,
@@ -788,9 +783,9 @@ impl RequestIngress for HandoffIngress {
     /// its context held (the prompt and every output but the last, whose KV
     /// was never computed) and asks its prefill to take it back; any other
     /// request is released as without one.
-    fn release_completed<K: PrefixKv + HandoffKv>(
+    fn release_completed(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         request: RequestId,
         partition: PartitionId,
@@ -826,7 +821,7 @@ impl RequestIngress for HandoffIngress {
         });
     }
 
-    fn writeback_landed<K: HandoffKv>(&mut self, kv_store: &mut K, request: RequestId, at: Time) {
+    fn writeback_landed(&mut self, kv_store: &mut KvCacheStore, request: RequestId, at: Time) {
         kv_store.drop_handoff(request, at);
     }
 }

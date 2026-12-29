@@ -87,13 +87,13 @@ itself.
 
 ## KV axis
 
-`KvStore` owns the common resource lifecycle:
+`KvCacheStore` owns the resource lifecycle every worker uses:
 
 ```text
 footprint → fits → reserve → commit_resident → advance → release
 ```
 
-`KvCacheStore` (`kv/kv_cache_store.rs`) is the only store. It owns:
+It is the only store (`kv/kv_cache_store.rs`). It owns:
 
 - one private `ResidentPartitionState` per independent KV partition;
 - the promised reservation ledger;
@@ -103,20 +103,15 @@ footprint → fits → reserve → commit_resident → advance → release
 - sticky request→partition ownership;
 - strict admission and KV sampling.
 
-Family capabilities expose only the views their cadence needs:
+Workers, admissions and input builders call it directly; there is no trait in
+front of it. A PD prefill (a `pd_prefill` worker or a pipeline head) moves a
+finished prompt's context from running to held with `hold`, still counted in
+capacity; `complete_handoff` releases it into the retained prefix (and, for a
+tiered store, writes it as a finished round); `drop_handoff` frees it.
 
-- `IterWorkerKv` — prefill admits and live decode membership.
-- `PrefixKv` — resolved resident/recomputed prefix work and retained-session release.
-- `SlotPipelineKv` — per-request current KV, reservation membership, and
-  projected peak.
-- `HandoffKv` — hold/complete/drop semantics for a PD prefill (a `pd_prefill`
-  worker or a pipeline head): `hold` moves a finished prompt's context from
-  running to held, still counted in capacity; `complete_handoff` releases it
-  into the retained prefix (and, for a tiered store, writes it as a finished
-  round); `drop_handoff` frees it.
-
-Iteration and slot input builders consume borrowed membership visitors/slices,
-so composition does not require cloning the live batch on the hot path.
+Iteration and slot input builders iterate over borrowed membership
+(`prefill_admits`, `decode_members`), so the live batch is never cloned on the
+hot path.
 
 The partition-local implementation is split by ownership: resident decode state
 and capacity live in `kv/shared/resident_partition.rs`, while
@@ -145,7 +140,7 @@ bytes: `padded`, `unpadded` or a byte count, other rules unchanged),
 arrival (resolved by every prefix-capable KV as a full hit on any partition,
 reserved and released with the request, never retained or evicted); or a
 session id plus its first trace arrival and declared reusable prefix. Admission asks
-`PrefixKv` to locate the best retained match before fallback placement, resolve
+`KvCacheStore` to locate the best retained match before fallback placement, resolve
 that partition's hit, gate the actual compute
 `fresh + declared - resident`, and reserve the post-prefill context
 `fresh + declared`.
@@ -209,7 +204,7 @@ partition's `TierChain` (`kv/shared/tier_chain.rs`) keeps one entry per session
 per tier in tier tokens (one GPU's per-token bytes, `TierBytes`; a pipeline's
 folds the stages' layouts, `TierBytes::of_pipeline`), written through or as the victim
 tier of the one above, LRU-evicted, and cut at admission when a victim entry
-outgrows what the request shares. `TieredPrefixKv` plans, starts, lands and
+outgrows what the request shares. `KvCacheStore` plans, starts, lands and
 restores reads (`kv/shared/tier_reads.rs`): a read holds its request's whole
 footprint on HBM until its landed context is put back just before admission.
 With `prefix_tier_loading_area` > 0 reads are staged: a loading area of
@@ -233,7 +228,7 @@ round through. Under late binding a stage's ranks share their tiers' space
 clock per tier across the ranks, and what a rank's last tier evicts moves to
 the sibling with the most room, the stage's older entries leaving first; a
 session's context moves between partitions at no cost
-(`SessionMigrationKv`, rows with reason `migrated`). A lone chain keeps its own
+(`KvCacheStore::migrate_session`, rows with reason `migrated`). A lone chain keeps its own
 clock. Tier entry changes are `prefix_cache_event` rows with `tier` set; the tiers'
 counters become the pool's `tiers` in `raw/kv_cache.json`, written when the
 store is dropped and rewritten after the run. Rules:
@@ -547,7 +542,7 @@ pipeline head) take the same scheduling options, all off by default (vLLM):
   (`FillPrefillBudget::fill_prefill_by_class`). `force_schedule_hits_first_when_at_risk`
   splits only while the pipeline head (or a `chunked_prefill` rank) finds a
   queued request's tier context at risk from the overdue misses' compute tokens
-  (`TieredPrefixKv::tier_sessions_at_risk`); without tiers it never splits.
+  (`KvCacheStore::tier_sessions_at_risk`); without tiers it never splits.
 
 On the pipeline head and on each `chunked_prefill` rank with host tiers (one
 shared lifecycle, `FreshReads` in `admission/fresh_reads.rs`), a fresh request whose context a tier
@@ -555,7 +550,7 @@ holds beyond HBM goes pending -> reading -> landed -> started; landed requests
 are offered first. `prefix_tier_max_read_wait_ms` with
 `prefix_tier_read_wait_policy` (`ReadWait`, `admission/read_wait.rs`) passes
 over or stops at a request whose read would wait too long for its channel. The
-shell wakes at each landing (`TieredPrefixKv::next_tier_landing`;
+shell wakes at each landing (`KvCacheStore::next_tier_landing`;
 `IterAdmission::next_read_landing` when every queued request is reading). A
 `chunked_prefill` rank with tiers or `external_decode` keeps sessions sticky:
 the rank retaining the session in HBM, else the session's last rank, else load. With
@@ -564,7 +559,7 @@ staged loading, `start_staged_reads` runs at the start of each fresh pass
 both loading areas are out of room; once HBM's is, only SSD reads can still
 start, so the rest of the pass walks the queues in place
 (`Deadline::visit_all_in_order`) and plans only requests whose tier hit can
-land in DRAM (`TieredPrefixKv::may_plan_dram_read`). Admission passes over a
+land in DRAM (`KvCacheStore::may_plan_dram_read`). Admission passes over a
 request until its read lands. The areas and their arithmetic stay in the KV store. With
 `external_decode` either lifecycle owns an `ExternalDecode` completion rule
 (`admission/external_decode.rs`): a request runs to its first token, and its
@@ -574,7 +569,7 @@ As the prefill pool of a `pd` deployment (`WorkerConfig::pd_handoff`, from
 `pd_release`) the pipeline head owns a `PdHandoff` rule instead
 (`admission/pd_handoff.rs`), the sibling whose decode runs in the simulation: a
 request whose prompt leaves the last stage with its first token and has outputs
-left is held (`HandoffKv::hold`, still counted in capacity) and emitted as
+left is held (`KvCacheStore::hold`, still counted in capacity) and emitted as
 `PipelineHeadEvent::PrefillDone` with its context tokens and each stage's
 slice of them (`StageHandoffBytes`, `kv/shared/handoff_bytes.rs`: every stage
 layout's one-copy model bytes at the context). The decode rank gathers the

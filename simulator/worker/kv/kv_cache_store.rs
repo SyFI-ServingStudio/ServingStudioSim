@@ -11,7 +11,7 @@
 //!
 //! ## Two tiers, one capacity
 //!
-//! | tier | contents | evictable | enters [`KvStore::fits`] |
+//! | tier | contents | evictable | enters [`KvCacheStore::fits`] |
 //! |---|---|---|---|
 //! | hard | resident, promised and held KV, including per-request state and sliding windows | no | yes |
 //! | soft | retained prefix entries; checkpoints live decodes have passed | yes | no |
@@ -51,10 +51,7 @@ use crate::worker::kv::shared::tier_chain::{
 use crate::worker::kv::shared::tier_reads::{
     ReadPhase, ReadRecord, SharedTiersReports, TierReads, TiersReport,
 };
-use crate::worker::kv::{
-    ChunkedPrefillKv, HandBack, HandoffKv, IterWorkerKv, KvStore, PrefixKv, ResolvedPrefillContext,
-    SessionMigrationKv, SlotPipelineKv, TierReadPlan, TieredPrefixKv,
-};
+use crate::worker::kv::{HandBack, ResolvedPrefillContext, TierReadPlan};
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 
 mod dsa_cp;
@@ -118,70 +115,6 @@ pub struct KvCacheStore {
     dsa_cp_copy: Option<dsa_cp::DsaCpCopyCharge>,
 }
 
-impl KvStore for KvCacheStore {
-    type Footprint = KvFootprint;
-
-    fn num_partitions(&self) -> usize {
-        KvCacheStore::num_partitions(self)
-    }
-
-    fn footprint(
-        &self,
-        request: RequestId,
-        post_prefill_context_tokens: u32,
-        remaining_output_tokens: u32,
-    ) -> Self::Footprint {
-        KvCacheStore::footprint(
-            self,
-            request,
-            post_prefill_context_tokens,
-            remaining_output_tokens,
-        )
-    }
-
-    fn fits(&self, partition: PartitionId, footprint: &Self::Footprint) -> bool {
-        KvCacheStore::fits(self, partition, footprint)
-    }
-
-    fn reserve(
-        &mut self,
-        request: RequestId,
-        partition: PartitionId,
-        footprint: Self::Footprint,
-        now: Time,
-    ) {
-        KvCacheStore::reserve(self, request, partition, footprint, now);
-    }
-
-    fn commit_resident(
-        &mut self,
-        request: RequestId,
-        partition: PartitionId,
-        post_prefill_context_tokens: u64,
-        remaining_output_tokens: u32,
-    ) {
-        KvCacheStore::commit_resident(
-            self,
-            request,
-            partition,
-            post_prefill_context_tokens,
-            remaining_output_tokens,
-        );
-    }
-
-    fn advance(&mut self, scope: AdvanceScope<'_>, steps: u32) {
-        KvCacheStore::advance(self, scope, steps);
-    }
-
-    fn release(&mut self, request: RequestId, partition: PartitionId) {
-        KvCacheStore::release(self, request, partition);
-    }
-
-    fn sample_submit(&mut self, partition: PartitionId, now: Time) {
-        KvCacheStore::sample_submit(self, partition, now);
-    }
-}
-
 impl KvCacheStore {
     /// The partition holding the most retained tokens of `session_input`'s
     /// prefix, and that count (ties go to the lower partition). Standalone and
@@ -241,32 +174,11 @@ fn cache_hit(
     source.map_or(own, |source| own.max(cache.peek(source, declared)))
 }
 
-impl IterWorkerKv for KvCacheStore {
-    fn drain_ready(&mut self) {
-        KvCacheStore::drain_ready(self);
-    }
-
-    fn clear_prefill_admits(&mut self, partition: PartitionId) {
-        KvCacheStore::clear_prefill_admits(self, partition);
-    }
-
-    fn has_live_decode(&self, partition: PartitionId) -> bool {
-        KvCacheStore::has_live_decode(self, partition)
-    }
-
-    fn live_decode_count(&self, partition: PartitionId) -> u32 {
-        KvCacheStore::live_decode_count(self, partition)
-    }
-
-    fn has_prefill_admit(&self, partition: PartitionId) -> bool {
-        KvCacheStore::has_prefill_admit(self, partition)
-    }
-
-    fn status_active(&self, partition: PartitionId) -> u32 {
-        KvCacheStore::status_active(self, partition)
-    }
-
-    fn kv_usage(&self, partition: PartitionId) -> f64 {
+impl KvCacheStore {
+    /// Fraction of the partition's KV capacity that running requests hold or
+    /// have reserved (retained prefix KV is reclaimable, so it does not count),
+    /// the analogue of vLLM's per-engine `kv_cache_usage`.
+    pub(crate) fn kv_usage(&self, partition: PartitionId) -> f64 {
         let partition_state = &self.partitions[partition as usize];
         let used = partition_state.resident_units()
             + self.ledger.partition_held_and_copies(partition)
@@ -282,77 +194,30 @@ impl IterWorkerKv for KvCacheStore {
         }
     }
 
-    fn release_external(&mut self, request: RequestId, current_kv: u64) -> Option<PartitionId> {
-        KvCacheStore::release_external(self, request, current_kv)
-    }
-
-    fn retained_prefix_tokens(&self, session_input: SessionInput) -> u32 {
+    /// Retained tokens of `session_input`'s prefix on this store's best
+    /// partition (0 when none): what pool-level session-affine placement reads.
+    pub(crate) fn retained_prefix_tokens(&self, session_input: SessionInput) -> u32 {
         self.retained_prefix(session_input)
             .map_or(0, |(_, tokens)| tokens)
     }
-
-    fn visit_prefill_admits(&self, partition: PartitionId, mut visitor: impl FnMut(RequestId)) {
-        for request in self.prefill_admits(partition) {
-            visitor(request);
-        }
-    }
-
-    fn visit_decode_members(
-        &self,
-        partition: PartitionId,
-        mut visitor: impl FnMut(RequestId, u64),
-    ) {
-        for (request, current_kv) in self.decode_members(partition) {
-            visitor(request, current_kv);
-        }
-    }
 }
 
-impl HandoffKv for KvCacheStore {
-    fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64) {
-        KvCacheStore::hold(self, partition, request, kv_tokens);
-    }
-
-    fn complete_handoff(&mut self, request: RequestId, now: Time) {
-        KvCacheStore::complete_handoff(self, request, now);
-    }
-
-    fn drop_handoff(&mut self, request: RequestId, now: Time) {
-        KvCacheStore::drop_handoff(self, request, now);
-    }
-
-    fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
-        KvCacheStore::writeback_round(self, request)
-    }
-
-    fn start_writeback(
-        &mut self,
-        partition: PartitionId,
-        request: RequestId,
-        round: HandBack,
-        tokens: u64,
-    ) {
-        KvCacheStore::start_writeback(self, partition, request, round, tokens);
-    }
-
-    fn session_resident_tokens(&self, partition: PartitionId, session_id: u32, limit: u64) -> u64 {
-        KvCacheStore::session_resident_tokens(self, partition, session_id, limit)
-    }
-
-    fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
-        KvCacheStore::restore_writeback(self, request, current, now);
-    }
-}
-
-impl ChunkedPrefillKv for KvCacheStore {
-    fn bounded_future_footprint(
+/// Chunked prefill.
+///
+/// Admission reserves one policy-defined waiting-request footprint, while it
+/// exposes one hard-capped chunk at a time to execution. Historical workers use
+/// the full request footprint. A bounded-future scheduler instead reserves the
+/// source-defined waiting-request estimate and checks physical allocation again
+/// immediately before every decode step.
+impl KvCacheStore {
+    pub(crate) fn bounded_future_footprint(
         &self,
         _request: RequestId,
         post_prefill_context_tokens: u32,
         remaining_output_tokens: u32,
         max_future_tokens: u32,
         page_size: u32,
-    ) -> Self::Footprint {
+    ) -> KvFootprint {
         let future_tokens = u64::from(remaining_output_tokens.min(max_future_tokens))
             .checked_add(u64::from(page_size))
             .expect("bounded-future KV footprint overflow");
@@ -365,10 +230,13 @@ impl ChunkedPrefillKv for KvCacheStore {
         }
     }
 
-    fn fits_bounded_future(
+    /// `decode_step_tokens` is how far each running decode advances in the
+    /// same step as this prefill, 0 when prefill steps run no decode; the
+    /// admission then also leaves room for that step.
+    pub(crate) fn fits_bounded_future(
         &self,
         partition: PartitionId,
-        footprint: &Self::Footprint,
+        footprint: &KvFootprint,
         max_future_tokens: u32,
         new_token_ratio: f64,
         decode_step_tokens: u32,
@@ -389,7 +257,10 @@ impl ChunkedPrefillKv for KvCacheStore {
         protected_units as f64 + running_future < partition_state.capacity_units() as f64
     }
 
-    fn prepare_next_decode(
+    /// Shortfall, in KV units, for the next decode step, after shrinking the
+    /// prefix cache. `step_tokens` is how far one decode can advance per step:
+    /// 1 for autoregressive decode, the verify width for a speculating engine.
+    pub(crate) fn prepare_next_decode(
         &mut self,
         partition: PartitionId,
         page_size: u32,
@@ -423,31 +294,27 @@ impl ChunkedPrefillKv for KvCacheStore {
         required.saturating_sub(available)
     }
 
-    fn visit_decode_states(
+    /// Live `(request, current_kv, remaining_decode)` triples.
+    pub(crate) fn decode_states(
         &self,
         partition: PartitionId,
-        mut visitor: impl FnMut(RequestId, u64, u32),
-    ) {
-        for (request, current_kv, remaining_decode) in
-            self.partitions[partition as usize].decode_states()
-        {
-            visitor(request, current_kv, remaining_decode);
-        }
+    ) -> impl Iterator<Item = (RequestId, u64, u32)> + '_ {
+        self.partitions[partition as usize].decode_states()
     }
 
-    fn reserve_chunked_prefill_context(
+    pub(crate) fn reserve_chunked_prefill_context(
         &mut self,
         request: RequestId,
         partition: PartitionId,
         resolved_prefill: ResolvedPrefillContext,
-        footprint: Self::Footprint,
+        footprint: KvFootprint,
         now: Time,
     ) {
         self.reserve_prefill_context(request, partition, resolved_prefill, footprint, now);
         self.ledger.promote_promise_to_chunked_prefill(request);
     }
 
-    fn schedule_prefill_chunk(
+    pub(crate) fn schedule_prefill_chunk(
         &mut self,
         request: RequestId,
         partition: PartitionId,
@@ -458,39 +325,22 @@ impl ChunkedPrefillKv for KvCacheStore {
         self.partitions[partition as usize].add_prefill_admit(request);
     }
 
-    fn complete_prefill_chunk(&mut self, request: RequestId) {
+    pub(crate) fn complete_prefill_chunk(&mut self, request: RequestId) {
         self.ledger.complete_prefill_chunk(request);
     }
 
-    fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId) {
+    /// Take back `request`'s chunk scheduled this formation on `partition`.
+    pub(crate) fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId) {
         self.ledger.unschedule_prefill_chunk(request);
         self.partitions[partition as usize].unschedule_prefill_admit(request);
     }
 
-    fn dsa_cp_copy_fits(
-        &self,
-        request: RequestId,
-        owner: PartitionId,
-        context_tokens: u32,
-    ) -> bool {
-        KvCacheStore::dsa_cp_copy_fits(self, request, owner, context_tokens)
-    }
-
-    fn set_dsa_cp_copy(
-        &mut self,
-        request: RequestId,
-        owner: PartitionId,
-        context_tokens: u32,
-        now: Time,
-    ) {
-        KvCacheStore::set_dsa_cp_copy(self, request, owner, context_tokens, now);
-    }
-
-    fn clear_dsa_cp_copy(&mut self, request: RequestId) {
+    /// Drop `request`'s DSA copies.
+    pub(crate) fn clear_dsa_cp_copy(&mut self, request: RequestId) {
         self.ledger.clear_cp_copy(request);
     }
 
-    fn finish_chunked_prefill(
+    pub(crate) fn finish_chunked_prefill(
         &mut self,
         request: RequestId,
         partition: PartitionId,
@@ -511,8 +361,18 @@ impl ChunkedPrefillKv for KvCacheStore {
     }
 }
 
-impl TieredPrefixKv for KvCacheStore {
-    fn reusable_prefix_tokens(
+/// Host DRAM/SSD tiers behind HBM, read when admission
+/// reaches a request, as vLLM's KV connector does (`WAITING_FOR_REMOTE_KVS`).
+/// The store decides what a read moves and how long it takes; admission only
+/// decides when to start one and when to admit its request. Without tiers no
+/// request needs a read. With a loading area (staged loading, not vLLM) reads
+/// go through loading areas the store keeps free, each landing queue in
+/// order: admission starts a read only while its area has room.
+impl KvCacheStore {
+    /// The longer of HBM's resident prefix and what `partition`'s tiers would
+    /// read back: what a cache-aware order of that partition ranks a request
+    /// by.
+    pub(crate) fn reusable_prefix_tokens(
         &self,
         partition: PartitionId,
         fresh_prompt_tokens: u32,
@@ -523,7 +383,9 @@ impl TieredPrefixKv for KvCacheStore {
             .map_or(resident, |(hit, _, _)| resident.max(hit.tokens as u32))
     }
 
-    fn plan_tier_read(
+    /// The read the request needs before admission: a tier holds more of its
+    /// declared prefix than `partition`'s HBM. `None`: admit it from HBM.
+    pub(crate) fn plan_tier_read(
         &self,
         partition: PartitionId,
         request: RequestId,
@@ -531,7 +393,7 @@ impl TieredPrefixKv for KvCacheStore {
         remaining_output_tokens: u32,
         session_input: SessionInput,
         now: Time,
-    ) -> Option<TierReadPlan<KvFootprint>> {
+    ) -> Option<TierReadPlan> {
         if session_input.session_id().is_none() {
             return None;
         }
@@ -599,23 +461,38 @@ impl TieredPrefixKv for KvCacheStore {
         })
     }
 
-    fn tier_sessions_at_risk(&self, partition: PartitionId, horizon: u64) -> Vec<u32> {
+    /// Sessions whose context `horizon` more tokens written into
+    /// `partition`'s tiers would evict from every tier holding it, the next
+    /// victims first (an LRU tier's stack distance to eviction). Empty
+    /// without tiers.
+    pub(crate) fn tier_sessions_at_risk(&self, partition: PartitionId, horizon: u64) -> Vec<u32> {
         self.tier_chains
             .get(partition as usize)
             .map_or_else(Vec::new, |chain| chain.sessions_at_risk(horizon))
     }
 
-    fn tiers_take_hbm_evictions(&self, partition: PartitionId) -> bool {
+    /// Whether HBM's evictions go to `partition`'s fastest tier (a victim
+    /// tier), so a context HBM holds survives HBM's own evictions.
+    pub(crate) fn tiers_take_hbm_evictions(&self, partition: PartitionId) -> bool {
         self.tier_chains
             .get(partition as usize)
             .is_some_and(TierChain::takes_hbm_evictions)
     }
 
-    fn stages_tier_reads(&self) -> bool {
+    /// Whether reads stage through loading areas.
+    pub(crate) fn stages_tier_reads(&self) -> bool {
         self.tier_chains.first().is_some_and(TierChain::is_staged)
     }
 
-    fn may_plan_dram_read(&self, partition: PartitionId, session_input: SessionInput) -> bool {
+    /// A cheap necessary condition for [`Self::plan_tier_read`] to plan a
+    /// staged read on DRAM's loading queue (an SSD read that hops on):
+    /// `false` means it plans none, or one on HBM's queue. Lets a loading
+    /// pass whose HBM queue has stopped skip the full plan. Default: it may.
+    pub(crate) fn may_plan_dram_read(
+        &self,
+        partition: PartitionId,
+        session_input: SessionInput,
+    ) -> bool {
         let SessionInput::Session {
             session_id,
             declared_prefix_tokens,
@@ -634,17 +511,23 @@ impl TieredPrefixKv for KvCacheStore {
                 .is_some_and(|(hit, _)| hit.tier == 1)
     }
 
-    fn has_loading_room(&self, partition: PartitionId, plan: &TierReadPlan<KvFootprint>) -> bool {
+    /// Staged loading: whether the planned read may start, in an area it
+    /// fits in or an empty one.
+    pub(crate) fn has_loading_room(&self, partition: PartitionId, plan: &TierReadPlan) -> bool {
         let staged = plan.staged.expect("a staged read");
         self.tier_chains[partition as usize].area_fits(staged.queue, staged)
     }
 
-    fn start_tier_read(
+    /// Start the planned read, holding its footprint until the context is
+    /// put back. A staged read takes its share of the loading area it lands
+    /// in first; one landing in DRAM holds nothing in HBM until it hops on,
+    /// in landing order, once HBM's area has room.
+    pub(crate) fn start_tier_read(
         &mut self,
         partition: PartitionId,
         request: RequestId,
         session_input: SessionInput,
-        plan: TierReadPlan<KvFootprint>,
+        plan: TierReadPlan,
         now: Time,
     ) {
         let session_id = session_input
@@ -710,11 +593,14 @@ impl TieredPrefixKv for KvCacheStore {
         self.log_tier_events(partition, request, now);
     }
 
-    fn next_tier_landing(&self) -> Option<Time> {
+    /// When the next read lands.
+    pub(crate) fn next_tier_landing(&self) -> Option<Time> {
         self.tier_reads.as_ref()?.next_landing()
     }
 
-    fn take_landed_reads(&mut self, now: Time) -> Vec<(RequestId, Time)> {
+    /// The requests whose reads landed in HBM by `now`, in landing order,
+    /// each with its landing time; then the hops that now fit start.
+    pub(crate) fn take_landed_reads(&mut self, now: Time) -> Vec<(RequestId, Time)> {
         let Some(reads) = self.tier_reads.as_mut() else {
             return Vec::new();
         };
@@ -734,7 +620,15 @@ impl TieredPrefixKv for KvCacheStore {
         landed
     }
 
-    fn restore_landed_read(&mut self, partition: PartitionId, request: RequestId, now: Time) {
+    /// Put a landed request's context back into HBM, ending its hold and
+    /// giving its share of HBM's loading area back, just before admission
+    /// resolves its prefix.
+    pub(crate) fn restore_landed_read(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        now: Time,
+    ) {
         self.ledger.take_held(request);
         let record = self
             .tier_reads
@@ -770,8 +664,21 @@ impl TieredPrefixKv for KvCacheStore {
     }
 }
 
-impl SessionMigrationKv for KvCacheStore {
-    fn session_home(&self, session_input: SessionInput) -> Option<PartitionId> {
+/// Session contexts moving between attention
+/// partitions at no cost (late binding across a pipeline stage's attention DP
+/// ranks, not vLLM).
+///
+/// A session's retained context — its HBM entry and its host-tier copies —
+/// is a soft-tier fact, not a request's KV: a request's own KV (a read's hold,
+/// an admitted reservation) never moves. Admission asks where a session's
+/// context lives ([`Self::session_home`]), what reading it back on another
+/// partition would take ([`Self::plan_tier_read_on`], pure), and moves it
+/// right before it reads or admits the request there
+/// ([`Self::migrate_session`]).
+impl KvCacheStore {
+    /// The partition whose HBM or tiers resume the most of `session_input`'s
+    /// prefix, the lower one on a tie; `None` when no partition holds any.
+    pub(crate) fn session_home(&self, session_input: SessionInput) -> Option<PartitionId> {
         let SessionInput::Session {
             session_id,
             declared_prefix_tokens,
@@ -802,7 +709,10 @@ impl SessionMigrationKv for KvCacheStore {
         best.map(|(partition, _)| partition)
     }
 
-    fn plan_tier_read_on(
+    /// The read [`KvCacheStore::plan_tier_read`] would plan on `target`
+    /// once the session's context moved there: the home partition's plan,
+    /// waiting on `target`'s channel. `None`: no read is needed anywhere.
+    pub(crate) fn plan_tier_read_on(
         &self,
         target: PartitionId,
         request: RequestId,
@@ -810,7 +720,7 @@ impl SessionMigrationKv for KvCacheStore {
         remaining_output_tokens: u32,
         session_input: SessionInput,
         now: Time,
-    ) -> Option<TierReadPlan<KvFootprint>> {
+    ) -> Option<TierReadPlan> {
         let home = self.session_home(session_input)?;
         let mut plan = self.plan_tier_read(
             home,
@@ -826,7 +736,12 @@ impl SessionMigrationKv for KvCacheStore {
         Some(plan)
     }
 
-    fn migrate_session(
+    /// Move the context other partitions hold for `session_input`'s session
+    /// (the retained HBM entry and its host-tier copies) to `to`, at no cost,
+    /// for `request`, which reads or is admitted there next; a cross-stream
+    /// prefix's source is copied, its entries staying in place. What the
+    /// move pushes out of `to` goes where any of `to`'s evictions would.
+    pub(crate) fn migrate_session(
         &mut self,
         request: RequestId,
         session_input: SessionInput,
@@ -867,13 +782,24 @@ impl SessionMigrationKv for KvCacheStore {
     }
 }
 
-impl PrefixKv for KvCacheStore {
-    fn retained_prefix_partition(&self, session_input: SessionInput) -> Option<PartitionId> {
+/// Prefix reuse.
+///
+/// Admission first obtains a pure plan, applies its token/KV gates, then reserves
+/// that exact plan. The simulator is single-threaded, so no cache mutation can
+/// occur between those two calls. Runtime hit/miss facts remain in this store.
+impl KvCacheStore {
+    /// Locate reusable retained prefix KV before admission applies its fallback
+    /// placement policy. Active requests are deliberately excluded because a
+    /// destructive cache ownership transfer does not permit inter-request sharing.
+    pub(crate) fn retained_prefix_partition(
+        &self,
+        session_input: SessionInput,
+    ) -> Option<PartitionId> {
         self.retained_prefix(session_input)
             .map(|(partition, _)| partition)
     }
 
-    fn preview_prefill_context(
+    pub(crate) fn preview_prefill_context(
         &self,
         partition: PartitionId,
         fresh_prompt_tokens: u32,
@@ -899,12 +825,12 @@ impl PrefixKv for KvCacheStore {
         ResolvedPrefillContext::new(session_input, resident_prefix_tokens, fresh_prompt_tokens)
     }
 
-    fn reserve_prefill_context(
+    pub(crate) fn reserve_prefill_context(
         &mut self,
         request: RequestId,
         partition: PartitionId,
         mut resolved_prefill: ResolvedPrefillContext,
-        footprint: Self::Footprint,
+        footprint: KvFootprint,
         now: Time,
     ) {
         if let Some(session_id) = resolved_prefill.session_id() {
@@ -976,17 +902,16 @@ impl PrefixKv for KvCacheStore {
         }
     }
 
-    fn resolved_prefill_context(&self, request: RequestId) -> ResolvedPrefillContext {
+    pub(crate) fn resolved_prefill_context(&self, request: RequestId) -> ResolvedPrefillContext {
         self.ledger
             .prefill_context(request)
             .expect("resolved prefill context must exist for an admitted fresh request")
     }
 
-    fn release_retaining_prefix(&mut self, request: RequestId, partition: PartitionId, now: Time) {
-        KvCacheStore::release_retaining_prefix(self, request, partition, now);
-    }
-
-    fn release_handing_back(
+    /// [`Self::release_retaining_prefix`] of a request whose decode runs
+    /// elsewhere: HBM retains its prompt's context, and what comes back is
+    /// for [`Self::hand_back_context`]; `None` for a standalone request.
+    pub(crate) fn release_handing_back(
         &mut self,
         request: RequestId,
         partition: PartitionId,
@@ -1001,7 +926,11 @@ impl PrefixKv for KvCacheStore {
         })
     }
 
-    fn hand_back_context(
+    /// The decode run elsewhere hands the context back after `output_tokens`
+    /// outputs: every output but the last, whose KV the next round computes,
+    /// extends the prompt's context in HBM, and host tiers are written the
+    /// whole round.
+    pub(crate) fn hand_back_context(
         &mut self,
         partition: PartitionId,
         hand_back: HandBack,
@@ -1045,6 +974,44 @@ impl PrefixKv for KvCacheStore {
             now,
         );
     }
+
+    /// How much of `session_input`'s declared prefix is resident *right now*,
+    /// wherever it lives. This is what a cache-aware pending order ranks by;
+    /// `declared_prefix_tokens` is only its upper bound. A session with no
+    /// retained partition has nothing to reuse and scores zero; a pinned prefix
+    /// is resident on every partition.
+    ///
+    /// Two hash lookups, no mutation — cheap enough for the admission hot path.
+    pub(crate) fn resident_prefix_tokens(
+        &self,
+        fresh_prompt_tokens: u32,
+        session_input: SessionInput,
+    ) -> u32 {
+        let partition = match session_input {
+            SessionInput::Standalone => return 0,
+            SessionInput::PinnedPrefix { .. } => 0,
+            SessionInput::Session { .. } => {
+                let Some(partition) = self.retained_prefix_partition(session_input) else {
+                    return 0;
+                };
+                partition
+            }
+        };
+        self.preview_prefill_context(partition, fresh_prompt_tokens, session_input)
+            .resident_prefix_tokens()
+    }
+
+    pub(crate) fn prefill_tokens_to_compute(&self, request: RequestId) -> u32 {
+        self.resolved_prefill_context(request)
+            .prefill_tokens_to_compute()
+    }
+
+    pub(crate) fn post_prefill_context_tokens(&self, request: RequestId) -> u64 {
+        u64::from(
+            self.resolved_prefill_context(request)
+                .post_prefill_context_tokens(),
+        )
+    }
 }
 
 /// A session request's round as it left HBM: where its prompt ended, the
@@ -1057,23 +1024,24 @@ struct FinishedRound {
     shared: u64,
 }
 
-impl SlotPipelineKv for KvCacheStore {
-    fn current_kv(&self, partition: PartitionId, request: RequestId) -> Option<u64> {
+/// What the layer-wise AFD attention pipeline reads.
+impl KvCacheStore {
+    pub(crate) fn current_kv(&self, partition: PartitionId, request: RequestId) -> Option<u64> {
         self.partitions[partition as usize].decode_current_kv(request)
     }
 
-    fn estimated_peak(&self, partition: PartitionId) -> u64 {
+    pub(crate) fn estimated_peak(&self, partition: PartitionId) -> u64 {
         self.partitions[partition as usize].projected_peak_units()
             + self.ledger.partition_promised(partition)
             + self.ledger.partition_held_and_copies(partition)
             + self.prefix_caches[partition as usize].used_units()
     }
 
-    fn has_reservation(&self, request: RequestId) -> bool {
+    pub(crate) fn has_reservation(&self, request: RequestId) -> bool {
         self.ledger.has_promise(request)
     }
 
-    fn request_kv_weight(&self, request: RequestId) -> u64 {
+    pub(crate) fn request_kv_weight(&self, request: RequestId) -> u64 {
         self.ledger
             .promised_charge(request)
             .or_else(|| {
@@ -1296,7 +1264,7 @@ impl KvCacheStore {
             let request = RequestId(100 + id);
             let footprint = kv_store.footprint(request, resolved.post_prefill_context_tokens(), 1);
             kv_store.reserve_prefill_context(request, 0, resolved, footprint, Time::ZERO);
-            PrefixKv::release_retaining_prefix(&mut kv_store, request, 0, Time::ZERO);
+            KvCacheStore::release_retaining_prefix(&mut kv_store, request, 0, Time::ZERO);
         }
         kv_store.prefix_caches[0].shrink_to(0);
         kv_store
@@ -1874,8 +1842,7 @@ impl KvCacheStore {
             - scheduled_chunked_prefills
     }
 
-    /// Borrowed views keep input construction and completion bookkeeping
-    /// allocation-equivalent to the pre-refactor worker.
+    /// This iteration's scheduled prefills.
     pub(crate) fn prefill_admits(
         &self,
         partition: PartitionId,
@@ -1883,6 +1850,7 @@ impl KvCacheStore {
         self.partitions[partition as usize].iter_prefill_admits()
     }
 
+    /// Live `(request, current_kv)` pairs.
     pub(crate) fn decode_members(
         &self,
         partition: PartitionId,
@@ -2450,7 +2418,7 @@ mod tests {
         session_input: SessionInput,
         fresh: u32,
         now: Time,
-    ) -> Option<TierReadPlan<KvFootprint>> {
+    ) -> Option<TierReadPlan> {
         kv_store.plan_tier_read(0, RequestId(id), fresh, 1, session_input, now)
     }
 

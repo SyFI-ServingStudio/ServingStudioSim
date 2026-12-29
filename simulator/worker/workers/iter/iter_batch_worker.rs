@@ -12,7 +12,7 @@ use crate::worker::execution::{
     IterModelExecution, SpeculativeIterExecution, UnifiedIterExecution,
 };
 use crate::worker::iter_worker::IterWorker;
-use crate::worker::kv::{IterWorkerKv, KvCacheStore};
+use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{
     BatchFsmState, IterBatchPlan, IterCursor, WorkerFsmState, WorkerStatus,
@@ -37,14 +37,13 @@ impl IterationFsm {
     }
 }
 
-pub struct IterBatchWorker<K, A, E>
+pub struct IterBatchWorker<A, E>
 where
-    K: IterWorkerKv,
-    A: IterAdmission<K>,
-    E: IterModelExecution<K>,
+    A: IterAdmission,
+    E: IterModelExecution,
 {
     context: WorkerContext,
-    kv_store: K,
+    kv_store: KvCacheStore,
     admission: A,
     execution: E,
     input: E::Input,
@@ -58,22 +57,18 @@ where
 /// concrete policy so the queue discipline stays a preset knob without fanning
 /// this alias — and every alias below it — out by one type per policy. The
 /// policy axis is still static: see `pending_policy_is_a_composition_axis_for_iter_lifecycles`.
-pub type BareboneWorker<M> = IterBatchWorker<
-    KvCacheStore,
-    LocalPrefillDecodeAdmission<PendingOrder>,
-    UnifiedIterExecution<M>,
->;
+pub type BareboneWorker<M> =
+    IterBatchWorker<LocalPrefillDecodeAdmission<PendingOrder>, UnifiedIterExecution<M>>;
 /// Multi-partition HP/DP recipe uses the same whole-iteration shell.
 pub type HpUnifiedWorker<M> = BareboneWorker<M>;
 pub type ChunkedPrefillWorker<M> =
-    IterBatchWorker<KvCacheStore, ChunkedPrefillAdmission<PendingOrder>, UnifiedIterExecution<M>>;
+    IterBatchWorker<ChunkedPrefillAdmission<PendingOrder>, UnifiedIterExecution<M>>;
 /// `ChunkedPrefillWorker` with a speculating decode engine. Two axes change
 /// together because they are two halves of one fact: the lifecycle's decode
 /// completion retires an accepted chain instead of one token, and the execution
 /// adapter submits the matching verify width to the model. KV, policy, and shell
 /// are unchanged — speculation is not a cadence.
 pub type SpeculativeWorker<M> = IterBatchWorker<
-    KvCacheStore,
     ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion>,
     SpeculativeIterExecution<M>,
 >;
@@ -82,22 +77,20 @@ pub type SpeculativeWorker<M> = IterBatchWorker<
 /// it speaks the PD decode protocol and decodes exactly as the colocated
 /// worker does.
 pub type PdSpeculativeDecodeWorker<M> = IterBatchWorker<
-    KvCacheStore,
     ChunkedPrefillAdmission<PendingOrder, SpeculativeDecodeCompletion, HandoffIngress>,
     SpeculativeIterExecution<M>,
 >;
 pub type PdPrefillWorker<M> =
-    IterBatchWorker<KvCacheStore, PrefillHandoffAdmission<PendingOrder>, UnifiedIterExecution<M>>;
+    IterBatchWorker<PrefillHandoffAdmission<PendingOrder>, UnifiedIterExecution<M>>;
 
-impl<K, A, E> IterBatchWorker<K, A, E>
+impl<A, E> IterBatchWorker<A, E>
 where
-    K: IterWorkerKv,
-    A: IterAdmission<K>,
-    E: IterModelExecution<K>,
+    A: IterAdmission,
+    E: IterModelExecution,
 {
     pub(super) fn from_components(
         context: WorkerContext,
-        kv_store: K,
+        kv_store: KvCacheStore,
         admission: A,
         execution: E,
     ) -> Self {
@@ -231,11 +224,10 @@ where
     }
 }
 
-impl<K, A, E> IterWorker for IterBatchWorker<K, A, E>
+impl<A, E> IterWorker for IterBatchWorker<A, E>
 where
-    K: IterWorkerKv,
-    A: IterAdmission<K>,
-    E: IterModelExecution<K>,
+    A: IterAdmission,
+    E: IterModelExecution,
 {
     type Msg = A::Msg;
     type Event = A::Event;
@@ -275,7 +267,7 @@ mod tests {
         ReadWait, ReadWaitPolicy, ShortestJobFirst, StartedOrder,
     };
     use crate::worker::config::{BoundedFutureKvAdmissionConfig, DpPlacement};
-    use crate::worker::kv::{PrefixCacheConfig, PrefixKv, TieredPrefixKv};
+    use crate::worker::kv::PrefixCacheConfig;
     use crate::worker::types::{WorkerConfig, WorkerEventCommon, WorkerMsgCommon};
     use crate::worker::workers::iter::{
         build_barebone_worker, build_chunked_prefill_worker, build_hp_worker,
@@ -288,28 +280,21 @@ mod tests {
     fn pending_policy_is_a_composition_axis_for_iter_lifecycles() {
         assert_iter_worker::<
             IterBatchWorker<
-                KvCacheStore,
                 LocalPrefillDecodeAdmission<FifoOrder>,
                 UnifiedIterExecution<FakeModel>,
             >,
         >();
         assert_iter_worker::<
             IterBatchWorker<
-                KvCacheStore,
                 LocalPrefillDecodeAdmission<ShortestJobFirst>,
                 UnifiedIterExecution<FakeModel>,
             >,
         >();
         assert_iter_worker::<
-            IterBatchWorker<
-                KvCacheStore,
-                PrefillHandoffAdmission<FifoOrder>,
-                UnifiedIterExecution<FakeModel>,
-            >,
+            IterBatchWorker<PrefillHandoffAdmission<FifoOrder>, UnifiedIterExecution<FakeModel>>,
         >();
         assert_iter_worker::<
             IterBatchWorker<
-                KvCacheStore,
                 PrefillHandoffAdmission<ShortestJobFirst>,
                 UnifiedIterExecution<FakeModel>,
             >,

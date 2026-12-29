@@ -3,8 +3,8 @@
 //! some, and decodes only when none can. The choice is for the whole
 //! microbatch, not for each rank as the single-worker `prefill_first` makes it.
 
+use crate::worker::kv::KvCacheStore;
 use crate::worker::admission::PendingOrderPolicy;
-use crate::worker::kv::{IterWorkerKv, SessionMigrationKv, TieredPrefixKv};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use common::Time;
@@ -13,23 +13,22 @@ use super::{Arrival, MicrobatchPlanner, PerRankQueues, PipelineLifecycle, Shared
 
 pub(crate) struct BatchPrefillFirst<Q>(pub(crate) Q);
 
-fn any_prefill<K: IterWorkerKv>(kv_store: &K) -> bool {
+fn any_prefill(kv_store: &KvCacheStore) -> bool {
     (0..kv_store.num_partitions() as PartitionId).any(|rank| kv_store.has_prefill_admit(rank))
 }
 
-impl<P, K> MicrobatchPlanner<K> for BatchPrefillFirst<PerRankQueues<P>>
+impl<P> MicrobatchPlanner for BatchPrefillFirst<PerRankQueues<P>>
 where
     P: PendingOrderPolicy,
-    K: TieredPrefixKv,
 {
-    fn accept(&mut self, kv_store: &K, arrival: Arrival) {
+    fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         self.0.accept(kv_store, arrival);
     }
 
     fn form(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) {
@@ -43,27 +42,26 @@ where
     }
 
     fn queued(&self) -> usize {
-        MicrobatchPlanner::<K>::queued(&self.0)
+        MicrobatchPlanner::queued(&self.0)
     }
 
     fn prefill_waiting(&self) -> bool {
-        MicrobatchPlanner::<K>::prefill_waiting(&self.0)
+        MicrobatchPlanner::prefill_waiting(&self.0)
     }
 }
 
-impl<P, K> MicrobatchPlanner<K> for BatchPrefillFirst<SharedQueue<P>>
+impl<P> MicrobatchPlanner for BatchPrefillFirst<SharedQueue<P>>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv,
 {
-    fn accept(&mut self, kv_store: &K, arrival: Arrival) {
+    fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         self.0.accept(kv_store, arrival);
     }
 
     fn form(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) {
@@ -77,10 +75,10 @@ where
     }
 
     fn queued(&self) -> usize {
-        MicrobatchPlanner::<K>::queued(&self.0)
+        MicrobatchPlanner::queued(&self.0)
     }
 
     fn prefill_waiting(&self) -> bool {
-        MicrobatchPlanner::<K>::prefill_waiting(&self.0)
+        MicrobatchPlanner::prefill_waiting(&self.0)
     }
 }

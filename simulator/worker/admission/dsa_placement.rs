@@ -25,10 +25,10 @@
 //! Does not own: the split over ranks (execution), the copy's bytes (KV) or
 //! its pricing (L4).
 
+use crate::worker::kv::KvCacheStore;
 use std::collections::HashMap;
 
 use common::{RequestId, Time};
-use crate::worker::kv::ChunkedPrefillKv;
 use crate::worker::types::{DsaCpPlanned, IterBatchPlan};
 
 use super::AdmissionCandidate;
@@ -80,9 +80,9 @@ impl DsaPlacement {
 
     /// Classify the filled chunks, plan broadcasts and copies, and apply the
     /// delay rule (module doc).
-    pub(crate) fn place<K: ChunkedPrefillKv>(
+    pub(crate) fn place(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         batch_plan: &mut IterBatchPlan,
         started_prefills: &mut [Vec<AdmissionCandidate>],
         now: Time,
@@ -91,7 +91,9 @@ impl DsaPlacement {
         let mut small = Vec::new();
         for partition in 0..num_partitions {
             let mut admits = Vec::new();
-            kv_store.visit_prefill_admits(partition, |request| admits.push(request));
+            for request in kv_store.prefill_admits(partition) {
+                admits.push(request);
+            }
             for request in admits {
                 let (prefix, append) = kv_store.resolved_prefill_context(request).active_chunk();
                 if append <= self.config.threshold_append {
@@ -158,9 +160,9 @@ impl DsaPlacement {
     }
 
     /// `request`'s chunk completed; `finished` when its prefill did.
-    pub(crate) fn complete_chunk<K: ChunkedPrefillKv>(
+    pub(crate) fn complete_chunk(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         request: RequestId,
         finished: bool,
     ) {
@@ -178,10 +180,12 @@ impl DsaPlacement {
     }
 }
 
-fn prefill_admit_count<K: ChunkedPrefillKv>(kv_store: &K, num_partitions: u16) -> usize {
+fn prefill_admit_count(kv_store: &KvCacheStore, num_partitions: u16) -> usize {
     let mut count = 0;
     for partition in 0..num_partitions {
-        kv_store.visit_prefill_admits(partition, |_| count += 1);
+        for _ in kv_store.prefill_admits(partition) {
+            count += 1;
+        }
     }
     count
 }
@@ -192,7 +196,7 @@ mod tests {
 
     use contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
     use common::SessionInput;
-    use crate::worker::kv::{KvAccounting, KvCacheStore, KvStore, PrefixKv};
+    use crate::worker::kv::{KvAccounting, KvCacheStore};
 
     const RANKS: u16 = 8;
 
@@ -353,7 +357,7 @@ mod tests {
     fn resident_decode(kv_store: &mut KvCacheStore, request: u32, partition: u16) {
         let request = RequestId(request);
         let footprint = kv_store.footprint(request, 100, 8);
-        KvStore::reserve(kv_store, request, partition, footprint, Time::ZERO);
+        KvCacheStore::reserve(kv_store, request, partition, footprint, Time::ZERO);
         kv_store.commit_resident(request, partition, 100, 8);
     }
 

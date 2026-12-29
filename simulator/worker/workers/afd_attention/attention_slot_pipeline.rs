@@ -5,10 +5,10 @@
 //! or L6 message dispatch. KV membership lives in `K`; layer input construction
 //! and cost evaluation live in `E`.
 
+use crate::worker::kv::KvCacheStore;
 use common::{IdMap, RequestId, Time};
 use crate::worker::execution::AttentionLayerExecution;
 use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
-use crate::worker::kv::{PrefixKv, SlotPipelineKv};
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::AttnWorkerEvent;
@@ -68,12 +68,11 @@ impl AttentionSlot {
     }
 }
 
-pub(super) struct AttentionSlotPipeline<K, E>
+pub(super) struct AttentionSlotPipeline<E>
 where
-    K: SlotPipelineKv + PrefixKv,
     E: AttentionLayerExecution,
 {
-    kv_store: K,
+    kv_store: KvCacheStore,
     execution: E,
     slots: [AttentionSlot; NUM_SLOTS],
     slot_inputs: [E::Input; NUM_SLOTS],
@@ -83,13 +82,12 @@ where
     num_layers: u16,
 }
 
-impl<K, E> AttentionSlotPipeline<K, E>
+impl<E> AttentionSlotPipeline<E>
 where
-    K: SlotPipelineKv + PrefixKv,
     E: AttentionLayerExecution,
 {
     pub(super) fn from_components(
-        kv_store: K,
+        kv_store: KvCacheStore,
         execution: E,
         cluster: SharedGpuCluster,
         receive_group_id: u16,
@@ -107,11 +105,11 @@ where
         }
     }
 
-    pub(super) fn kv_mut(&mut self) -> &mut K {
+    pub(super) fn kv_mut(&mut self) -> &mut KvCacheStore {
         &mut self.kv_store
     }
 
-    pub(super) fn kv(&self) -> &K {
+    pub(super) fn kv(&self) -> &KvCacheStore {
         &self.kv_store
     }
 

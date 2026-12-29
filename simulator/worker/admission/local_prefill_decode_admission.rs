@@ -9,7 +9,7 @@ use crate::worker::admission::{
     prefill_fits_budget, AdmissionCandidate, EnqueueSequence, IterAdmission, LoadBalance,
     PendingOrderPolicy,
 };
-use crate::worker::kv::{IterWorkerKv, PrefixKv, ResolvedPrefillContext};
+use crate::worker::kv::{KvCacheStore, KvFootprint, ResolvedPrefillContext};
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{IterBatchPlan, WorkerEventCommon, WorkerMsgCommon};
@@ -60,7 +60,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
 
     pub(crate) fn accept_message(
         &mut self,
-        kv_store: &impl PrefixKv,
+        kv_store: &KvCacheStore,
         msg: WorkerMsgCommon,
         context: &WorkerContext,
     ) {
@@ -98,7 +98,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
 
     pub(crate) fn form_batch(
         &mut self,
-        kv_store: &mut (impl IterWorkerKv + PrefixKv),
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) -> bool {
@@ -180,9 +180,9 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
     /// Retained session KV is a hard worker-local affinity. Round-robin is
     /// consulted only for a cold or evicted session, so a blocked cache owner
     /// waits instead of creating another copy on a different partition.
-    fn choose_prefill_partition<K: PrefixKv>(
+    fn choose_prefill_partition(
         &mut self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         session_input: SessionInput,
         num_partitions: usize,
     ) -> u16 {
@@ -191,13 +191,13 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
             .unwrap_or_else(|| self.balance.choose(num_partitions) as u16)
     }
 
-    fn admit<K: PrefixKv>(
+    fn admit(
         &self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         candidate: AdmissionCandidate,
         partition: u16,
-        reservation: PlannedReservation<K::Footprint>,
+        reservation: PlannedReservation<KvFootprint>,
         now: Time,
     ) {
         kv_store.reserve_prefill_context(
@@ -227,7 +227,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
 
     pub(crate) fn complete_iteration(
         &mut self,
-        kv_store: &mut (impl IterWorkerKv + PrefixKv),
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         events: &mut Vec<WorkerEventCommon>,
         now: Time,
@@ -237,14 +237,14 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
 
             {
                 let mut store = context.requests.borrow_mut();
-                kv_store.visit_decode_members(partition, |request, _| {
+                for (request, _) in kv_store.decode_members(partition) {
                     let record = &mut store[request];
                     record.record_token(now, context.log_tokens());
                     if record.is_complete() {
                         context.stamp_stage(record, now, UnifiedStage::Done as u16);
                         completed.push(request);
                     }
-                });
+                }
             }
 
             kv_store.advance(AdvanceScope::WholePartition(partition), 1);
@@ -252,7 +252,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
             let mut to_finalize = Vec::new();
             {
                 let mut store = context.requests.borrow_mut();
-                kv_store.visit_prefill_admits(partition, |request| {
+                for request in kv_store.prefill_admits(partition) {
                     let record = &mut store[request];
                     record.progress.prefill_tokens_processed =
                         kv_store.prefill_tokens_to_compute(request);
@@ -275,7 +275,7 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
                             remaining_output_tokens,
                         ));
                     }
-                });
+                }
             }
             for (request, post_prefill_context_tokens, remaining_output_tokens) in to_finalize {
                 kv_store.commit_resident(
@@ -309,21 +309,25 @@ impl<P: PendingOrderPolicy> LocalPrefillDecodeAdmission<P> {
     }
 }
 
-impl<P, K> IterAdmission<K> for LocalPrefillDecodeAdmission<P>
+impl<P> IterAdmission for LocalPrefillDecodeAdmission<P>
 where
     P: PendingOrderPolicy,
-    K: IterWorkerKv + PrefixKv,
 {
     type Msg = WorkerMsgCommon;
     type Event = WorkerEventCommon;
 
-    fn accept_message(&mut self, kv_store: &mut K, msg: Self::Msg, context: &WorkerContext) {
+    fn accept_message(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        msg: Self::Msg,
+        context: &WorkerContext,
+    ) {
         LocalPrefillDecodeAdmission::accept_message(self, &*kv_store, msg, context);
     }
 
     fn form_batch(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         batch_plan: &mut IterBatchPlan,
         _events: &mut Vec<Self::Event>,
@@ -335,7 +339,7 @@ where
 
     fn complete_iteration(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         _batch_plan: &IterBatchPlan,
         events: &mut Vec<Self::Event>,

@@ -1,7 +1,7 @@
 //! Request lifecycle and selection axis.
 
+use crate::worker::kv::KvCacheStore;
 use common::{RequestId, Time};
-use crate::worker::kv::KvStore;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 
@@ -50,17 +50,22 @@ pub use request_ingress::{HandoffIngress, HandoffQueue, HANDOFF_QUEUE_CHOICES};
 pub use started_order::StartedOrder;
 pub(crate) use token_budget::prefill_fits_budget;
 
-pub trait IterAdmission<K: KvStore> {
+pub trait IterAdmission {
     type Msg;
     type Event;
 
-    fn accept_message(&mut self, kv_store: &mut K, msg: Self::Msg, context: &WorkerContext);
+    fn accept_message(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        msg: Self::Msg,
+        context: &WorkerContext,
+    );
     /// Plan the next iteration into `batch_plan`; `false` when nothing runs.
     /// Formation is a step boundary, so it may emit protocol events too (a
     /// hand-off ingress acknowledges the pulls that landed).
     fn form_batch(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         batch_plan: &mut IterBatchPlan,
         events: &mut Vec<Self::Event>,
@@ -68,7 +73,7 @@ pub trait IterAdmission<K: KvStore> {
     ) -> bool;
     fn complete_iteration(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         batch_plan: &IterBatchPlan,
         events: &mut Vec<Self::Event>,
@@ -83,16 +88,21 @@ pub trait IterAdmission<K: KvStore> {
         0
     }
     /// When the next host-tier read lands.
-    fn next_read_landing(&self, _kv_store: &K) -> Option<Time> {
+    fn next_read_landing(&self, _kv_store: &KvCacheStore) -> Option<Time> {
         None
     }
 }
 
-pub trait SlotPipelineAdmission<K: KvStore> {
-    fn enqueue_fresh_request(&mut self, kv_store: &K, request: RequestId, context: &WorkerContext);
+pub trait SlotPipelineAdmission {
+    fn enqueue_fresh_request(
+        &mut self,
+        kv_store: &KvCacheStore,
+        request: RequestId,
+        context: &WorkerContext,
+    );
     fn reserve_fitting_requests<'a>(
         &'a mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) -> &'a [RequestId];

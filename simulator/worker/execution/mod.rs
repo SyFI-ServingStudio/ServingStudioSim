@@ -1,7 +1,7 @@
 //! Model input construction and cost-evaluation axis.
 
+use crate::worker::kv::KvCacheStore;
 use common::{SharedRequests, Time};
-use crate::worker::kv::{IterWorkerKv, PrefixKv, SlotPipelineKv};
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::types::IterBatchPlan;
 
@@ -16,12 +16,12 @@ pub use ffn_task_execution::FfnSectionExecutionAdapter;
 pub use speculative_iter_execution::SpeculativeIterExecution;
 pub use unified_iter_execution::UnifiedIterExecution;
 
-pub trait IterModelExecution<K: IterWorkerKv> {
+pub trait IterModelExecution {
     type Input: Default;
 
     fn build_iteration_input(
         &self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         requests: &SharedRequests,
         batch_plan: &IterBatchPlan,
         out: &mut Self::Input,
@@ -34,10 +34,10 @@ pub trait AttentionLayerExecution {
 
     fn num_layers(&self) -> u16;
     fn attn_to_ffn_bytes_per_token(&self) -> u64;
-    fn build_slot_input<K: SlotPipelineKv + PrefixKv>(
+    fn build_slot_input(
         &self,
         scope: AdvanceScope<'_>,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         requests: &SharedRequests,
         output: &mut Self::Input,
     ) -> u64;

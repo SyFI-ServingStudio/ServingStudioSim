@@ -32,7 +32,7 @@ mod per_rank_queues;
 mod shared_queue;
 mod sizing;
 
-use crate::worker::kv::{ChunkedPrefillKv, TieredPrefixKv};
+use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::IterBatchPlan;
 use common::{RequestId, SessionInput, Time};
@@ -46,8 +46,8 @@ pub(crate) use sizing::MicrobatchSizing;
 use super::AdmissionCandidate;
 
 /// The prefill tokens `prompts`, all admitted, have left to schedule.
-fn remaining_tokens<'a, K: ChunkedPrefillKv>(
-    kv_store: &K,
+fn remaining_tokens<'a>(
+    kv_store: &KvCacheStore,
     prompts: impl IntoIterator<Item = &'a AdmissionCandidate>,
 ) -> u64 {
     prompts
@@ -75,15 +75,15 @@ pub(crate) struct Arrival {
 /// has unscheduled prefill tokens, except one whose read or copy
 /// [`PipelineLifecycle`] is waiting for; one whose last chunk is scheduled is
 /// in neither.
-pub(crate) trait MicrobatchPlanner<K> {
-    fn accept(&mut self, kv_store: &K, arrival: Arrival);
+pub(crate) trait MicrobatchPlanner {
+    fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival);
     /// Form one microbatch: schedule prefill chunks into `kv_store` and
     /// decodes into `lifecycle`. Scheduling nothing leaves stage 0 idle until
     /// something changes.
     fn form(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     );
@@ -96,21 +96,18 @@ pub(crate) trait MicrobatchPlanner<K> {
 
 /// The admission of a pipeline head: the books, and the planner chosen for it.
 /// Whatever does not involve the planner, the head asks the books directly.
-pub struct PipelineAdmission<K> {
+pub struct PipelineAdmission {
     pub(crate) lifecycle: PipelineLifecycle,
-    planner: Box<dyn MicrobatchPlanner<K>>,
+    planner: Box<dyn MicrobatchPlanner>,
 }
 
-impl<K> PipelineAdmission<K> {
-    pub(crate) fn new(
-        lifecycle: PipelineLifecycle,
-        planner: Box<dyn MicrobatchPlanner<K>>,
-    ) -> Self {
+impl PipelineAdmission {
+    pub(crate) fn new(lifecycle: PipelineLifecycle, planner: Box<dyn MicrobatchPlanner>) -> Self {
         Self { lifecycle, planner }
     }
 
     #[cfg(test)]
-    pub(crate) fn replace_planner(&mut self, planner: Box<dyn MicrobatchPlanner<K>>) {
+    pub(crate) fn replace_planner(&mut self, planner: Box<dyn MicrobatchPlanner>) {
         self.planner = planner;
     }
 
@@ -125,10 +122,10 @@ impl<K> PipelineAdmission<K> {
     }
 }
 
-impl<K: TieredPrefixKv> PipelineAdmission<K> {
+impl PipelineAdmission {
     pub(crate) fn accept_request(
         &mut self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         request: RequestId,
         context: &WorkerContext,
     ) {
@@ -140,7 +137,7 @@ impl<K: TieredPrefixKv> PipelineAdmission<K> {
     /// decodes into `batch_plan`. `false` when nothing can run.
     pub(crate) fn form_microbatch(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         batch_plan: &mut IterBatchPlan,
         now: Time,

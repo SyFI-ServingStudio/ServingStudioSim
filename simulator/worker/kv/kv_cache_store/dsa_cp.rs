@@ -91,7 +91,9 @@ impl KvCacheStore {
         all & !(1u64 << owner)
     }
 
-    pub(super) fn dsa_cp_copy_fits(
+    /// Whether every rank but `owner` takes a DSA copy of `context_tokens`
+    /// for `request`, counting the copy it already holds.
+    pub(crate) fn dsa_cp_copy_fits(
         &self,
         request: RequestId,
         owner: PartitionId,
@@ -110,7 +112,10 @@ impl KvCacheStore {
             })
     }
 
-    pub(super) fn set_dsa_cp_copy(
+    /// Charge every rank but `owner` a DSA copy of `context_tokens` for
+    /// `request` (replacing its earlier copy), trimming what the copy pushes
+    /// out of each rank's prefix cache.
+    pub(crate) fn set_dsa_cp_copy(
         &mut self,
         request: RequestId,
         owner: PartitionId,
@@ -139,7 +144,6 @@ impl KvCacheStore {
 mod tests {
     use super::*;
     use contract::kv_layout::{KvCachePart, KvPrecision};
-    use crate::worker::kv::ChunkedPrefillKv;
 
     fn kv_part(name: &'static str, bytes: u64) -> KvCachePart {
         KvCachePart::per_token(name, bytes, KvPrecision::FP8_E4M3)
@@ -158,7 +162,7 @@ mod tests {
         let mut kv_store = store(0.0);
         let request = RequestId(7);
         assert!(kv_store.dsa_cp_copy_fits(request, 1, 300));
-        ChunkedPrefillKv::set_dsa_cp_copy(&mut kv_store, request, 1, 300, Time::ZERO);
+        KvCacheStore::set_dsa_cp_copy(&mut kv_store, request, 1, 300, Time::ZERO);
         // 300 copy units of 1000 held on ranks 0, 2, 3: 701 more do not fit
         // there, they do on the owner; the request's own copy is credited back.
         assert_eq!(kv_store.dsa_cp_copy_of(request), Some((0b1101, 300)));
@@ -166,12 +170,12 @@ mod tests {
         assert!(kv_store.fits_units(1, 1000, 0));
         assert!(kv_store.dsa_cp_copy_fits(request, 1, 1000));
         assert!(!kv_store.dsa_cp_copy_fits(RequestId(8), 1, 701));
-        ChunkedPrefillKv::set_dsa_cp_copy(&mut kv_store, request, 1, 500, Time::ZERO);
+        KvCacheStore::set_dsa_cp_copy(&mut kv_store, request, 1, 500, Time::ZERO);
         assert_eq!(kv_store.dsa_cp_copy_of(request), Some((0b1101, 500)));
         assert!(!kv_store.fits_units(0, 501, 0));
-        ChunkedPrefillKv::clear_dsa_cp_copy(&mut kv_store, request);
+        KvCacheStore::clear_dsa_cp_copy(&mut kv_store, request);
         assert!(kv_store.fits_units(0, 1000, 0));
-        ChunkedPrefillKv::set_dsa_cp_copy(&mut kv_store, request, 1, 200, Time::ZERO);
+        KvCacheStore::set_dsa_cp_copy(&mut kv_store, request, 1, 200, Time::ZERO);
         kv_store.release(request, 1);
         assert_eq!(kv_store.dsa_cp_copy_of(request), None);
         assert!(kv_store.fits_units(0, 1000, 0));
@@ -187,11 +191,11 @@ mod tests {
         assert!(!kv_store.fits_units(0, 801, 0));
         assert!(kv_store.dsa_cp_copy_fits(RequestId(1), 1, 1000));
         // A 150-unit copy uses 150 of the reserve: others still stop at 800.
-        ChunkedPrefillKv::set_dsa_cp_copy(&mut kv_store, RequestId(1), 1, 150, Time::ZERO);
+        KvCacheStore::set_dsa_cp_copy(&mut kv_store, RequestId(1), 1, 150, Time::ZERO);
         assert!(kv_store.fits_units(0, 800, 0));
         assert!(!kv_store.fits_units(0, 801, 0));
         // A copy past the reserve eats into the shared part.
-        ChunkedPrefillKv::set_dsa_cp_copy(&mut kv_store, RequestId(1), 1, 300, Time::ZERO);
+        KvCacheStore::set_dsa_cp_copy(&mut kv_store, RequestId(1), 1, 300, Time::ZERO);
         assert!(kv_store.fits_units(0, 700, 0));
         assert!(!kv_store.fits_units(0, 701, 0));
         // The owner holds no copy: its reserve stays whole.

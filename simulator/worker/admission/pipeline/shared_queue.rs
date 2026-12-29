@@ -8,6 +8,7 @@
 
 mod late_binding;
 
+use crate::worker::kv::KvCacheStore;
 use crate::worker::admission::fresh_reads::{AtHead, FreshQueue, FreshReads, FreshSource};
 use crate::worker::admission::policy::Queued;
 use crate::worker::admission::prefill_rank::Rank;
@@ -15,7 +16,6 @@ use crate::worker::admission::started_order::{
     Admitted, FillPrefillBudget, FreshGate, StartedOrder, WorkAhead,
 };
 use crate::worker::admission::{AdmissionCandidate, Deadline, EnqueueSequence, PendingOrderPolicy};
-use crate::worker::kv::SessionMigrationKv;
 use crate::worker::shared::context::WorkerContext;
 use common::{RequestId, Time};
 
@@ -69,9 +69,9 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
     /// Each rank's work its fill schedules ahead of a fresh request
     /// ([`WorkAhead`]): its started prompts, split by the force-schedule
     /// bound. Landed reads are back in the shared queue by now.
-    fn work_ahead<K: SessionMigrationKv>(
+    fn work_ahead(
         &self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) -> Vec<WorkAhead> {
@@ -99,10 +99,10 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
     /// Offer the queue's requests to the ranks within `budgets`, then, with
     /// the even rank split, cut every rank's budget to the least work a rank
     /// with work holds.
-    fn offer<K: SessionMigrationKv>(
+    fn offer(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         budgets: &mut [u32],
         now: Time,
@@ -131,7 +131,7 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
 
     /// Bring the queue up to `now`: requests past the force-schedule bound
     /// become overdue.
-    pub(super) fn refresh<K: SessionMigrationKv>(&mut self, kv_store: &K, now: Time) {
+    pub(super) fn refresh(&mut self, kv_store: &KvCacheStore, now: Time) {
         self.late.queue.promote(now, |candidate| {
             most_reusable_prefix_tokens(
                 kv_store,
@@ -144,10 +144,10 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
     /// Schedule every rank's prefill out of the tokens its budget has left
     /// (`budgets`): offer the queue's requests to the ranks, fill each rank, take
     /// back what no rank admitted, and start the reads the waiting requests need.
-    pub(super) fn schedule_prefill<K: SessionMigrationKv>(
+    pub(super) fn schedule_prefill(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         mut budgets: Vec<u32>,
         now: Time,
@@ -188,12 +188,11 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
     }
 }
 
-impl<P, K> MicrobatchPlanner<K> for SharedQueue<P>
+impl<P> MicrobatchPlanner for SharedQueue<P>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv,
 {
-    fn accept(&mut self, kv_store: &K, arrival: Arrival) {
+    fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         debug_assert_eq!(kv_store.num_partitions(), self.started.len());
         // No rank yet; the queue ranks it by the most any rank could reuse,
         // its context moving at no cost.
@@ -218,7 +217,7 @@ where
     fn form(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) {
@@ -236,10 +235,9 @@ where
     }
 }
 
-impl<P, K> FillPrefillBudget<K> for SharedQueue<P>
+impl<P> FillPrefillBudget for SharedQueue<P>
 where
     P: PendingOrderPolicy,
-    K: SessionMigrationKv,
 {
     type Step = PipelineLifecycle;
 
@@ -268,7 +266,7 @@ where
     /// host-tier read, if any, get planned.
     fn admit_fresh_prompts(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         rank: u16,
         lifecycle: &mut PipelineLifecycle,
@@ -379,7 +377,7 @@ where
 
     fn schedule_started_chunk(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         rank: u16,
         candidate: AdmissionCandidate,
         budget: u32,

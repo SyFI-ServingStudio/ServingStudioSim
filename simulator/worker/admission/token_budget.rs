@@ -3,7 +3,7 @@
 /// Reserve decode tokens first, then fill the remaining per-iteration budget
 /// with whole prefills. One over-budget head request is allowed when the
 /// partition has non-zero prefill budget and admitted no prefill yet, preventing
-/// starvation. KV capacity remains a separate `KvStore::fits` decision.
+/// starvation. KV capacity remains a separate `KvCacheStore::fits` decision.
 pub(crate) fn prefill_fits_budget(
     budget: u32,
     decode_tokens: u32,

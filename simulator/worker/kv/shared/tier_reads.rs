@@ -1,7 +1,7 @@
 //! Reads from host tiers in flight, and what each partition's admissions
 //! found where.
 //!
-//! A read starts when admission reaches its request (`TieredPrefixKv`), lands
+//! A read starts when admission reaches its request (`KvCacheStore`), lands
 //! when its tier's channel has moved it, and ends when admission puts its
 //! context back into HBM. A context put back but evicted again before its
 //! request is admitted is read again. A staged SSD read with a DRAM loading

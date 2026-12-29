@@ -1,4 +1,4 @@
-//! `PullDecodeWorker<K, E>` — the decode half of a PD deployment.
+//! `PullDecodeWorker<E>` — the decode half of a PD deployment.
 //!
 //! The shell owns two independent timelines: a serialized KV-pull pipeline and
 //! a whole-iteration decode FSM. It does not own KV membership or model input
@@ -18,7 +18,7 @@ use crate::worker::admission::LoadBalance;
 use crate::worker::execution::{IterModelExecution, UnifiedIterExecution};
 use crate::worker::gpu_cluster::{KvSource, SharedGpuCluster, TransferId};
 use crate::worker::iter_worker::IterWorker;
-use crate::worker::kv::{IterWorkerKv, KvCacheStore, SharedKvAccounting};
+use crate::worker::kv::{KvCacheStore, SharedKvAccounting};
 use crate::worker::shared::advance_scope::AdvanceScope;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{
@@ -59,13 +59,12 @@ struct DecodeIterationFsm {
     iteration: u32,
 }
 
-pub struct PullDecodeWorker<K, E>
+pub struct PullDecodeWorker<E>
 where
-    K: IterWorkerKv,
-    E: IterModelExecution<K>,
+    E: IterModelExecution,
 {
     context: WorkerContext,
-    kv_store: K,
+    kv_store: KvCacheStore,
     execution: E,
     input: E::Input,
     batch_plan: IterBatchPlan,
@@ -75,17 +74,16 @@ where
 }
 
 /// Compatibility name used by the existing L6 PD factory.
-pub type PdDecodeWorker<M> = PullDecodeWorker<KvCacheStore, UnifiedIterExecution<M>>;
+pub type PdDecodeWorker<M> = PullDecodeWorker<UnifiedIterExecution<M>>;
 
-impl<K, E> PullDecodeWorker<K, E>
+impl<E> PullDecodeWorker<E>
 where
-    K: IterWorkerKv,
-    E: IterModelExecution<K>,
+    E: IterModelExecution,
 {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_components(
         context: WorkerContext,
-        kv_store: K,
+        kv_store: KvCacheStore,
         execution: E,
         balance: LoadBalance,
         cluster: SharedGpuCluster,
@@ -122,10 +120,9 @@ where
     }
 }
 
-impl<K, E> IterWorker for PullDecodeWorker<K, E>
+impl<E> IterWorker for PullDecodeWorker<E>
 where
-    K: IterWorkerKv,
-    E: IterModelExecution<K>,
+    E: IterModelExecution,
 {
     type Msg = PdDecodeMsg;
     type Event = PdDecodeEvent;
@@ -170,10 +167,9 @@ where
     }
 }
 
-impl<K, E> PullDecodeWorker<K, E>
+impl<E> PullDecodeWorker<E>
 where
-    K: IterWorkerKv,
-    E: IterModelExecution<K>,
+    E: IterModelExecution,
 {
     /// Direct-admit test path: the request's prompt KV is already resident.
     fn on_msg_request(&mut self, request: RequestId) {
@@ -412,14 +408,14 @@ where
             let mut completed = Vec::new();
             {
                 let mut store = self.context.requests.borrow_mut();
-                self.kv_store.visit_decode_members(partition, |request, _| {
+                for (request, _) in self.kv_store.decode_members(partition) {
                     let record = &mut store[request];
                     record.record_token(now, self.context.log_tokens());
                     if record.is_complete() {
                         self.context.stamp_stage(record, now, PdStage::Done as u16);
                         completed.push(request);
                     }
-                });
+                }
             }
 
             self.kv_store

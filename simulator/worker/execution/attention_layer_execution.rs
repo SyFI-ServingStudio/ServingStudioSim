@@ -1,12 +1,12 @@
 //! Layer-wise attention input construction and cost evaluation for AFD workers.
 
+use crate::worker::kv::KvCacheStore;
 use std::sync::Arc;
 
 use common::{RequestId, SharedRequests, Time};
 use contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel};
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::AttentionLayerExecution;
-use crate::worker::kv::{PrefixKv, SlotPipelineKv};
 use crate::worker::shared::advance_scope::AdvanceScope;
 
 pub struct AttentionLayerExecutionAdapter<M: AttnLayerwiseModel> {
@@ -31,10 +31,10 @@ impl<M: AttnLayerwiseModel> AttentionLayerExecution for AttentionLayerExecutionA
         self.model.attn_to_ffn_bytes_per_token()
     }
 
-    fn build_slot_input<K: SlotPipelineKv + PrefixKv>(
+    fn build_slot_input(
         &self,
         scope: AdvanceScope<'_>,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         _requests: &SharedRequests,
         output: &mut Self::Input,
     ) -> u64 {

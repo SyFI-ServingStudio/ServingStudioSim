@@ -55,8 +55,7 @@ use crate::worker::admission::AdmissionCandidate;
 use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::SharedGpuCluster;
 use crate::worker::kv::{
-    BalancedRetention, ChunkedPrefillKv, HandoffKv, IterWorkerKv, ResolvedPrefillContext,
-    StageHandoffBytes, TieredPrefixKv,
+    BalancedRetention, KvCacheStore, KvFootprint, ResolvedPrefillContext, StageHandoffBytes,
 };
 use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
 use crate::worker::shared::back_stash::{BackEntry, BackStash};
@@ -340,20 +339,20 @@ impl PipelineLifecycle {
     /// Put a decode step of each of `partition`'s running requests that can
     /// take one now and that `choose` picks into the microbatch being formed;
     /// returns how many. One whose previous step has not returned sits out.
-    pub(super) fn schedule_ready_decodes<K: IterWorkerKv>(
+    pub(super) fn schedule_ready_decodes(
         &mut self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         partition: PartitionId,
         mut choose: impl FnMut(RequestId) -> bool,
     ) -> u32 {
         let in_flight = &self.in_flight_decodes;
         let scheduled = &mut self.scheduled_decodes[usize::from(partition)];
         let before = scheduled.len();
-        kv_store.visit_decode_members(partition, |request, _| {
+        for (request, _) in kv_store.decode_members(partition) {
             if !in_flight.contains(&request) && choose(request) {
                 scheduled.push(request);
             }
-        });
+        }
         (scheduled.len() - before) as u32
     }
 
@@ -370,14 +369,14 @@ impl PipelineLifecycle {
     /// [`Self::land_copies`] returns it, and until then has no chunk to schedule.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn admit<K: ChunkedPrefillKv>(
+    pub(super) fn admit(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         partition: PartitionId,
         candidate: AdmissionCandidate,
         resolved: ResolvedPrefillContext,
-        footprint: K::Footprint,
+        footprint: KvFootprint,
         now: Time,
     ) -> bool {
         kv_store.reserve_chunked_prefill_context(
@@ -435,7 +434,7 @@ impl PipelineLifecycle {
     }
 
     /// The prefill tokens of the hits whose pull has not landed.
-    pub(super) fn copying_tokens<K: ChunkedPrefillKv>(&self, kv_store: &K) -> u64 {
+    pub(super) fn copying_tokens(&self, kv_store: &KvCacheStore) -> u64 {
         self.copies.as_ref().map_or(0, |copies| {
             remaining_tokens(
                 kv_store,
@@ -473,17 +472,13 @@ impl PipelineLifecycle {
 
     /// Take in the host-tier reads landed by `now`; returns the latest landing,
     /// if any landed.
-    pub(crate) fn land_reads<K: TieredPrefixKv>(
-        &mut self,
-        kv_store: &mut K,
-        now: Time,
-    ) -> Option<Time> {
+    pub(crate) fn land_reads(&mut self, kv_store: &mut KvCacheStore, now: Time) -> Option<Time> {
         self.reads.land(kv_store, now)
     }
 
     /// Start forming a microbatch at `now`: land the reads, forget the last
     /// one's decodes.
-    pub(super) fn begin_microbatch<K: TieredPrefixKv>(&mut self, kv_store: &mut K, now: Time) {
+    pub(super) fn begin_microbatch(&mut self, kv_store: &mut KvCacheStore, now: Time) {
         self.land_reads(kv_store, now);
         for decodes in &mut self.scheduled_decodes {
             decodes.clear();
@@ -493,9 +488,9 @@ impl PipelineLifecycle {
     /// The planner is done: write the decodes and the back pass into
     /// `batch_plan`. `prefill_waiting`: the planner holds prompts it could
     /// still schedule. `false` when the microbatch carries nothing.
-    pub(super) fn finish_microbatch<K: IterWorkerKv>(
+    pub(super) fn finish_microbatch(
         &mut self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         batch_plan: &mut IterBatchPlan,
         prefill_waiting: bool,
     ) -> bool {
@@ -527,9 +522,9 @@ impl PipelineLifecycle {
         has_front || flushes
     }
 
-    pub(crate) fn commit_microbatch<K: ChunkedPrefillKv + HandoffKv>(
+    pub(crate) fn commit_microbatch(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         now: Time,
     ) -> MicrobatchTicket {
         let num_partitions = kv_store.num_partitions() as u16;
@@ -545,7 +540,7 @@ impl PipelineLifecycle {
             back.step += 1;
             ticket.back_requests = std::mem::take(&mut back.flushing);
             let (stash, step) = (&back.stash, back.step);
-            kv_store.visit_prefill_admits(PARTITION, |request| {
+            for request in kv_store.prefill_admits(PARTITION) {
                 let resolved = kv_store.resolved_prefill_context(request);
                 let (prefix, chunk) = resolved.active_chunk();
                 let finishes = chunk == resolved.remaining_prefill_tokens();
@@ -563,7 +558,7 @@ impl PipelineLifecycle {
                         step,
                     });
                 }
-            });
+            }
         }
         for &request in ticket.decodes.iter().flatten() {
             assert!(
@@ -572,14 +567,14 @@ impl PipelineLifecycle {
             );
         }
         for partition in 0..num_partitions {
-            kv_store.visit_prefill_admits(partition, |request| {
+            for request in kv_store.prefill_admits(partition) {
                 ticket.chunks.push(PrefillChunk {
                     partition,
                     request,
                     chunk_tokens: 0,
                     finishes_prefill: false,
                 });
-            });
+            }
         }
         for chunk in &mut ticket.chunks {
             chunk.chunk_tokens = kv_store
@@ -618,9 +613,9 @@ impl PipelineLifecycle {
         })
     }
 
-    pub(crate) fn complete_microbatch<K: ChunkedPrefillKv + HandoffKv>(
+    pub(crate) fn complete_microbatch(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         ticket: MicrobatchTicket,
         completed: &mut Vec<RequestId>,
@@ -770,9 +765,9 @@ impl PipelineLifecycle {
         }
     }
 
-    pub(crate) fn release_handoff<K: HandoffKv>(
+    pub(crate) fn release_handoff(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         request: RequestId,
         at: Time,
     ) {
@@ -789,9 +784,9 @@ impl PipelineLifecycle {
             .accept_writeback(writeback);
     }
 
-    pub(crate) fn advance_writebacks<K: HandoffKv>(
+    pub(crate) fn advance_writebacks(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         now: Time,
         done: &mut Vec<LandedWriteback>,
     ) {

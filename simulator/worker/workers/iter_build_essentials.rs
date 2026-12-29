@@ -288,7 +288,7 @@ pub(crate) fn prepare_iter_build_essentials(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::kv::{TierSpec, TierWrites, TieredPrefixKv};
+    use crate::worker::kv::{TierSpec, TierWrites};
 
     /// A one-partition store with a DRAM tier and a loading area of `area`,
     /// its tiers storing `state` bytes per context.

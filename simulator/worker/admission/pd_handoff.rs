@@ -5,7 +5,7 @@
 //! Here the decode side pulls the context first. A request whose prompt left
 //! the last stage with its first token, and has outputs left, is handed off:
 //! its context stays held on the pipeline (counted in capacity, no longer a
-//! running request, `HandoffKv::hold`) and a `PrefillDone` carries what the
+//! running request, `KvCacheStore::hold`) and a `PrefillDone` carries what the
 //! decode needs: the context tokens and each stage's slice of them
 //! ([`StageHandoffBytes`]). When the decode side's pull lands it releases the
 //! hold (`PipelineHeadMsg::ReleaseKv`), and the pipeline keeps the prompt's
@@ -19,7 +19,7 @@
 //! which prefilled it; the next round of the session comes back here (L6
 //! keeps sessions on their pipeline), so it hits prompt and outputs instead of
 //! the prompt alone. The rule remembers each handed-off session request's
-//! round (`HandoffKv::writeback_round`) and which request is each session's
+//! round (`KvCacheStore::writeback_round`) and which request is each session's
 //! latest. A decode's `DecodeWriteback` starts at its arrival: each stage's
 //! slice, from the same layout helper as the hand-off, is scattered from the
 //! decode rank to the stages' groups (`GpuCluster::submit_kv_writeback`, kind
@@ -29,7 +29,7 @@
 //! until the landing. At the landing the store puts the round into the head's
 //! DRAM tier, superseding the session's shorter copies, or drops it if a
 //! later round of the session has already been handed off
-//! (`HandoffKv::restore_writeback`); the head then acknowledges it
+//! (`KvCacheStore::restore_writeback`); the head then acknowledges it
 //! (`PipelineHeadEvent::WritebackLanded`) so the decode frees its copy. The
 //! DRAM write itself is not priced, as an HBM eviction's write into DRAM is
 //! not. `pd_release: retain` still keeps the prompt at the pull: a next round
@@ -37,7 +37,7 @@
 //!
 //! With `writeback_payload: delta` a write-back sends only what this head
 //! lacks: each stage's growth past the session's longest copy resident here
-//! when it starts (`HandoffKv::session_resident_tokens`: the prompt
+//! when it starts (`KvCacheStore::session_resident_tokens`: the prompt
 //! `pd_release: retain` kept, or a tier's entry), plus the per-request state
 //! ([`StageHandoffBytes::delta_bytes_at`]); with nothing resident, the whole
 //! context. That is what an append-only cache (per-token KV) needs; a cache
@@ -53,7 +53,7 @@ use std::rc::Rc;
 use common::{RequestId, Time, WorkerId};
 use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::{SharedGpuCluster, TransferId};
-use crate::worker::kv::{HandBack, HandoffKv, StageHandoffBytes};
+use crate::worker::kv::{HandBack, KvCacheStore, StageHandoffBytes};
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::types::DecodeWriteback;
 
@@ -194,9 +194,9 @@ impl PdHandoff {
     }
 
     /// Hold `request`'s `kv_tokens` of context for the decode side's pull.
-    pub(crate) fn hand_off<K: HandoffKv>(
+    pub(crate) fn hand_off(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         request: RequestId,
         partition: PartitionId,
         kv_tokens: u64,
@@ -222,7 +222,7 @@ impl PdHandoff {
     }
 
     /// The decode side pulled `request`'s context: release its hold.
-    pub(crate) fn release<K: HandoffKv>(&self, kv_store: &mut K, request: RequestId, at: Time) {
+    pub(crate) fn release(&self, kv_store: &mut KvCacheStore, request: RequestId, at: Time) {
         match self.release {
             PdRelease::Retain => kv_store.complete_handoff(request, at),
             PdRelease::Drop => kv_store.drop_handoff(request, at),
@@ -240,9 +240,9 @@ impl PdHandoff {
 
     /// Put back the write-backs landed by `now`, pushing each to `done`,
     /// then start the ones that arrived, each at its arrival.
-    pub(crate) fn advance_writebacks<K: HandoffKv>(
+    pub(crate) fn advance_writebacks(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         now: Time,
         done: &mut Vec<LandedWriteback>,
     ) {

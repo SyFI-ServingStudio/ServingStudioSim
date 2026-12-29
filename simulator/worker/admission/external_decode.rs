@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use common::{RequestId, TextGenerationDefinition, Time};
-use crate::worker::kv::{HandBack, PrefixKv};
+use crate::worker::kv::{HandBack, KvCacheStore};
 use crate::worker::shared::advance_scope::PartitionId;
 
 #[derive(Debug, Default)]
@@ -32,9 +32,9 @@ impl ExternalDecode {
 
     /// Release a request that reached its first token, keeping its prompt's
     /// context in HBM until the decode elsewhere hands it back.
-    pub(crate) fn release<K: PrefixKv>(
+    pub(crate) fn release(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         request: RequestId,
         partition: PartitionId,
         at: Time,
@@ -51,9 +51,9 @@ impl ExternalDecode {
 
     /// Hand back every context `partition` released since the last call, in
     /// release order.
-    pub(crate) fn hand_back<K: PrefixKv>(
+    pub(crate) fn hand_back(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         partition: PartitionId,
         at: Time,
     ) {

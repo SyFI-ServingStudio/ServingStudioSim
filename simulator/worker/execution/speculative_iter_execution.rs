@@ -21,6 +21,7 @@
 //! per-request widths. It does not own how far a request advances after the
 //! verify: that is the lifecycle's `DecodeCompletion`.
 
+use crate::worker::kv::KvCacheStore;
 use std::sync::Arc;
 
 use common::{DecodingStrategy, SharedRequests, Time};
@@ -31,7 +32,6 @@ use contract::{
 use crate::worker::admission::speculative_accepted_length;
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::IterModelExecution;
-use crate::worker::kv::{IterWorkerKv, PrefixKv};
 use crate::worker::types::IterBatchPlan;
 
 use super::dsa_cp_split::{contiguous_segments, water_fill_shares};
@@ -89,9 +89,9 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
         self
     }
 
-    fn build_input<K: IterWorkerKv + PrefixKv>(
+    fn build_input(
         &self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         requests: &SharedRequests,
         batch_plan: &IterBatchPlan,
         out: &mut SpeculativeArchInput,
@@ -106,17 +106,17 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
         for partition in 0..num_partitions as u16 {
             let group = &mut out.groups[partition as usize];
             group.clear();
-            kv_store.visit_prefill_admits(partition, |request| {
+            for request in kv_store.prefill_admits(partition) {
                 let resolved_prefill = kv_store.resolved_prefill_context(request);
                 let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
                 group
                     .prefill_chunk_pairs
                     .push((prefix_tokens, chunk_tokens));
                 group.prefill_tokens += chunk_tokens;
-            });
+            }
             if batch_plan.partition_runs_decode(partition) {
                 let request_store = requests.borrow();
-                kv_store.visit_decode_members(partition, |request, current_kv| {
+                for (request, current_kv) in kv_store.decode_members(partition) {
                     let record = &request_store[request];
                     // The batch this adapter bills must be the batch the
                     // lifecycle will advance. Both facts are asserted here so a
@@ -181,7 +181,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
                     });
                     group.decode_tokens += query_len;
                     group.total_kv_len += current_kv;
-                });
+                }
             }
             group.batch_tokens = group.prefill_tokens + group.decode_tokens;
         }
@@ -201,9 +201,9 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
     /// Lower the plan's context-parallel chunks: each chunk's index among its
     /// owner's prefill pairs and its water-filled segments over the ranks
     /// (`dsa_cp_split`).
-    fn split_dsa_cp<K: IterWorkerKv + PrefixKv>(
+    fn split_dsa_cp(
         &self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         batch_plan: &IterBatchPlan,
         out: &mut SpeculativeArchInput,
     ) {
@@ -213,12 +213,12 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
         let pair_index = |owner: u16, request| {
             let mut index = 0;
             let mut found = None;
-            kv_store.visit_prefill_admits(owner, |admit| {
+            for admit in kv_store.prefill_admits(owner) {
                 if admit == request {
                     found = Some(index);
                 }
                 index += 1;
-            });
+            }
             found.expect("a context-parallel chunk is one of its owner's prefill admits")
         };
         let chunks: Vec<(u16, u32, u32)> = batch_plan
@@ -306,16 +306,15 @@ impl<M: SpeculativeUnifiedModel> SpeculativeIterExecution<M> {
     }
 }
 
-impl<M, K> IterModelExecution<K> for SpeculativeIterExecution<M>
+impl<M> IterModelExecution for SpeculativeIterExecution<M>
 where
     M: SpeculativeUnifiedModel,
-    K: IterWorkerKv + PrefixKv,
 {
     type Input = SpeculativeArchInput;
 
     fn build_iteration_input(
         &self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         requests: &SharedRequests,
         batch_plan: &IterBatchPlan,
         out: &mut Self::Input,
@@ -335,7 +334,7 @@ mod tests {
     use common::{AcceptanceProfile, RequestId, SharedRequests, WorkerId};
     use crate::test_helpers::shared_with;
     use kernel::{CostManifest, CostManifestDoc, LeafMetrics};
-    use crate::worker::kv::{KvAccounting, KvCacheStore, KvStore};
+    use crate::worker::kv::{KvAccounting, KvCacheStore};
 
     const DRAFT_TOKENS: u32 = 3;
     const MAX_MODEL_LEN: u32 = 4096;
@@ -411,7 +410,7 @@ mod tests {
         for id in 0..count {
             let request = RequestId(id);
             let footprint = kv_store.footprint(request, context_tokens, 64);
-            KvStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
+            KvCacheStore::reserve(&mut kv_store, request, 0, footprint, Time::ZERO);
             kv_store.commit_resident(request, 0, context_tokens as u64, 64);
         }
         (kv_store, requests)

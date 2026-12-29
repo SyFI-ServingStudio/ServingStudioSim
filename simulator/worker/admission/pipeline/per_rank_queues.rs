@@ -12,20 +12,18 @@
 //! `Deadline`, a pass-through unless a bound is set. Under
 //! hits-first-when-at-risk the deadline's cost-class split is on while
 //! serving the overdue misses oldest first would evict a queued request's
-//! held tier context ([`TieredPrefixKv::tier_sessions_at_risk`]). A prompt
+//! held tier context ([`KvCacheStore::tier_sessions_at_risk`]). A prompt
 //! that has started and still has unscheduled prefill tokens stays in
 //! `started`, in start order, and keeps priority over fresh prompts unless the
 //! started order is shortest-remaining (`started_order.rs`).
 //!
-//! With host tiers behind HBM (`TieredPrefixKv`), a fresh request whose
+//! With host tiers behind HBM (`KvCacheStore`), a fresh request whose
 //! context a tier holds beyond HBM is read back before admission, as under
 //! vLLM's KV connector, or through loading areas under staged loading; the
 //! reading -> landed steps are shared with the whole-iteration chunked prefill
 //! (`fresh_reads.rs`).
-//!
-//! [`TieredPrefixKv`]: crate::worker::kv::TieredPrefixKv
-//! [`TieredPrefixKv::tier_sessions_at_risk`]: crate::worker::kv::TieredPrefixKv::tier_sessions_at_risk
 
+use crate::worker::kv::KvCacheStore;
 use std::collections::HashMap;
 
 use crate::worker::admission::fresh_reads::{
@@ -40,7 +38,6 @@ use crate::worker::admission::started_order::{
 use crate::worker::admission::{
     AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, PartitionLoad, PendingOrderPolicy,
 };
-use crate::worker::kv::TieredPrefixKv;
 use crate::worker::shared::advance_scope::PartitionId;
 use crate::worker::shared::context::WorkerContext;
 use common::{RequestId, SessionInput, Time};
@@ -103,11 +100,7 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
 
     /// The rank a new request goes to: its retained prefix's or sticky
     /// session's ([`affine_partition`]), else the balance policy's.
-    fn choose_rank<K: TieredPrefixKv>(
-        &mut self,
-        kv_store: &K,
-        session_input: SessionInput,
-    ) -> usize {
+    fn choose_rank(&mut self, kv_store: &KvCacheStore, session_input: SessionInput) -> usize {
         let rank = match affine_partition(kv_store, self.session_ranks.as_ref(), session_input) {
             Some(rank) => rank,
             None if !self.balance.needs_load() => self.balance.choose(self.ranks.len()),
@@ -136,10 +129,10 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
 
     /// Bring every rank up to `now`: requests past the force-schedule bound
     /// become overdue, and hits whose copies landed join the started prompts.
-    pub(super) fn refresh<K: TieredPrefixKv>(
+    pub(super) fn refresh(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         now: Time,
     ) {
         for (rank, prompts) in self.ranks.iter_mut().enumerate() {
@@ -166,10 +159,10 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
     }
 
     /// Schedule every rank's prefill out of the tokens its budget has `left`.
-    pub(super) fn schedule_prefill<K: TieredPrefixKv>(
+    pub(super) fn schedule_prefill(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         left: &[u32],
         now: Time,
@@ -200,12 +193,11 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
     }
 }
 
-impl<P, K> MicrobatchPlanner<K> for PerRankQueues<P>
+impl<P> MicrobatchPlanner for PerRankQueues<P>
 where
     P: PendingOrderPolicy,
-    K: TieredPrefixKv,
 {
-    fn accept(&mut self, kv_store: &K, arrival: Arrival) {
+    fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
         debug_assert_eq!(kv_store.num_partitions(), self.ranks.len());
         // Placement is frozen when the request enters the head.
         let rank = self.choose_rank(kv_store, arrival.session_input);
@@ -231,7 +223,7 @@ where
     fn form(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         now: Time,
     ) {
@@ -253,10 +245,9 @@ where
     }
 }
 
-impl<P, K> FillPrefillBudget<K> for PerRankQueues<P>
+impl<P> FillPrefillBudget for PerRankQueues<P>
 where
     P: PendingOrderPolicy,
-    K: TieredPrefixKv,
 {
     type Step = PipelineLifecycle;
 
@@ -284,7 +275,7 @@ where
 
     fn admit_fresh_prompts(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         rank: u16,
         lifecycle: &mut PipelineLifecycle,
@@ -385,7 +376,7 @@ where
 
     fn schedule_started_chunk(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         rank: u16,
         candidate: AdmissionCandidate,
         budget: u32,

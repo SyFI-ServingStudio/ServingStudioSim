@@ -1,10 +1,8 @@
 //! PD-prefill lifecycle: fresh request → local prefill → held KV handoff.
 
 use common::{PdStage, RequestId, Time};
-use crate::worker::admission::{
-    AdmissionCandidate, EnqueueSequence, IterAdmission, PendingOrderPolicy,
-};
-use crate::worker::kv::{HandoffKv, PrefixKv, ResolvedPrefillContext};
+use crate::worker::admission::{AdmissionCandidate, EnqueueSequence, IterAdmission, PendingOrderPolicy};
+use crate::worker::kv::{KvCacheStore, KvFootprint, ResolvedPrefillContext};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{IterBatchPlan, PdPrefillEvent, PdPrefillMsg};
 
@@ -29,13 +27,13 @@ impl<P: PendingOrderPolicy> PrefillHandoffAdmission<P> {
         }
     }
 
-    fn admit<K: PrefixKv>(
+    fn admit(
         &self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         candidate: AdmissionCandidate,
         resolved_prefill: ResolvedPrefillContext,
-        footprint: K::Footprint,
+        footprint: KvFootprint,
         now: Time,
     ) {
         let partition = 0;
@@ -64,15 +62,19 @@ impl<P: PendingOrderPolicy> PrefillHandoffAdmission<P> {
     }
 }
 
-impl<P, K> IterAdmission<K> for PrefillHandoffAdmission<P>
+impl<P> IterAdmission for PrefillHandoffAdmission<P>
 where
     P: PendingOrderPolicy,
-    K: HandoffKv + PrefixKv,
 {
     type Msg = PdPrefillMsg;
     type Event = PdPrefillEvent;
 
-    fn accept_message(&mut self, kv_store: &mut K, msg: Self::Msg, context: &WorkerContext) {
+    fn accept_message(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        msg: Self::Msg,
+        context: &WorkerContext,
+    ) {
         match msg {
             PdPrefillMsg::Request(request) => {
                 debug_assert!(
@@ -105,7 +107,7 @@ where
 
     fn form_batch(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         batch_plan: &mut IterBatchPlan,
         _events: &mut Vec<Self::Event>,
@@ -143,7 +145,7 @@ where
 
     fn complete_iteration(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         context: &WorkerContext,
         _batch_plan: &IterBatchPlan,
         events: &mut Vec<Self::Event>,
@@ -153,7 +155,7 @@ where
         self.transitions.clear();
         {
             let mut store = context.requests.borrow_mut();
-            kv_store.visit_prefill_admits(partition, |request| {
+            for request in kv_store.prefill_admits(partition) {
                 let record = &mut store[request];
                 record.progress.prefill_tokens_processed =
                     kv_store.prefill_tokens_to_compute(request);
@@ -170,7 +172,7 @@ where
                     } as u16,
                 );
                 self.transitions.push((request, kv_tokens, complete));
-            });
+            }
         }
 
         for &(request, kv_tokens, complete) in &self.transitions {

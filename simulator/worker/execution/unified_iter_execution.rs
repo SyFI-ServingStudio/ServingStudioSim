@@ -4,6 +4,7 @@
 //! from borrowed KV membership views, preserving the former worker's allocation
 //! shape instead of materializing intermediate request snapshots.
 
+use crate::worker::kv::KvCacheStore;
 use std::sync::Arc;
 
 use common::{SharedRequests, Time};
@@ -12,7 +13,6 @@ use contract::{
 };
 use crate::worker::cost_buffers::CostBuffers;
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
-use crate::worker::kv::{IterWorkerKv, PrefixKv};
 use crate::worker::types::IterBatchPlan;
 
 pub struct UnifiedIterExecution<M: IterwiseUnifiedModel> {
@@ -25,9 +25,9 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         Self { model, cost }
     }
 
-    fn build_input<K: IterWorkerKv + PrefixKv>(
+    fn build_input(
         &self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         _requests: &SharedRequests,
         batch_plan: &IterBatchPlan,
         out: &mut UnifiedArchInput,
@@ -42,7 +42,7 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
         for partition in 0..num_partitions as u16 {
             let group = &mut out.groups[partition as usize];
             group.clear();
-            kv_store.visit_prefill_admits(partition, |request| {
+            for request in kv_store.prefill_admits(partition) {
                 let resolved_prefill = kv_store.resolved_prefill_context(request);
                 let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
                 // The first chunk starts where the resident prefix ends.
@@ -60,14 +60,14 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
                     .prefill_chunk_pairs
                     .push((prefix_tokens, chunk_tokens));
                 group.prefill_tokens += chunk_tokens;
-            });
+            }
             if batch_plan.partition_runs_decode(partition) {
-                kv_store.visit_decode_members(partition, |request, current_kv| {
+                for (request, current_kv) in kv_store.decode_members(partition) {
                     if batch_plan.decode_member_runs(partition, request) {
                         group.decode_kv_lens.push(current_kv as u32);
                         group.total_kv_len += current_kv as u32;
                     }
-                });
+                }
             }
             group.decode_tokens = group.decode_kv_lens.len() as u32;
             group.batch_tokens = group.prefill_tokens + group.decode_tokens;
@@ -93,16 +93,15 @@ impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
     }
 }
 
-impl<M, K> IterModelExecution<K> for UnifiedIterExecution<M>
+impl<M> IterModelExecution for UnifiedIterExecution<M>
 where
     M: IterwiseUnifiedModel,
-    K: IterWorkerKv + PrefixKv,
 {
     type Input = UnifiedArchInput;
 
     fn build_iteration_input(
         &self,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         requests: &SharedRequests,
         batch_plan: &IterBatchPlan,
         out: &mut Self::Input,

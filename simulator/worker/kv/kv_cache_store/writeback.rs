@@ -18,7 +18,7 @@
 //! handed off) writes nothing.
 //!
 //! It lands on the partition that held the round, or, when late binding may
-//! have moved the session since (`SessionMigrationKv`), on the one that has
+//! have moved the session since (`KvCacheStore`), on the one that has
 //! the session now ([`KvCacheStore::session_rank`]), and then supersedes the
 //! shorter copies on every partition. That takes no transfer: the write-back
 //! is scattered to the stage's GPUs as a whole, whose ranks share the host's
@@ -28,7 +28,7 @@
 //!
 //! Its context is the prompt plus every output but the last, whose KV the
 //! next round computes, as an external decode's hand-back
-//! (`PrefixKv::hand_back_context`).
+//! (`KvCacheStore::hand_back_context`).
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -73,6 +73,10 @@ impl InboundWritebacks {
 }
 
 impl KvCacheStore {
+    /// The round a held session request's decode will write back: where its
+    /// prompt ended and what it shared with the session's previous context.
+    /// Read at the hand-off, while the store still knows its prefill; `None`
+    /// for a standalone request.
     pub(crate) fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
         let resolved = self.ledger.prefill_context(request)?;
         Some(HandBack {
@@ -115,7 +119,10 @@ impl KvCacheStore {
         }
     }
 
-    /// See `HandoffKv::session_resident_tokens`.
+    /// Context tokens of `session_id`'s longest copy resident on
+    /// `partition`, or where late binding has moved the session since (HBM's
+    /// retained prefix or a host tier's entry), at most `limit`: what a delta
+    /// write-back need not send.
     pub(crate) fn session_resident_tokens(
         &self,
         partition: PartitionId,
@@ -135,7 +142,10 @@ impl KvCacheStore {
         hbm.max(tier).min(limit)
     }
 
-    /// See `HandoffKv::start_writeback`.
+    /// Start `request`'s write-back of `round`, `tokens` context tokens on
+    /// their way to the DRAM tier. It holds nothing meanwhile (no HBM, no
+    /// loading area), so it never waits; once its transfer has landed,
+    /// [`Self::restore_writeback`] puts it in place.
     pub(crate) fn start_writeback(
         &mut self,
         partition: PartitionId,
@@ -153,6 +163,13 @@ impl KvCacheStore {
         );
     }
 
+    /// Put a landed write-back in place, on the partition that held it or
+    /// where late binding has moved the session since. If it is the session's
+    /// `current` round, it becomes the DRAM tier's entry for the session (DRAM making
+    /// room by evicting down the tier chain) and, once a tier keeps it,
+    /// supersedes every shorter copy of the session (HBM's retained prefix
+    /// and each tier's entry); otherwise (a later round has already left) it
+    /// is dropped.
     pub(crate) fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
         let writeback = self.writebacks.take(request);
         if !current {
@@ -259,10 +276,7 @@ mod tests {
     use crate::worker::kv::shared::kv_accounting::KvAccounting;
     use crate::worker::kv::shared::prefix_cache::PrefixCacheBudget;
     use crate::worker::kv::shared::tier_chain::{TierStateOptions, TierWrites};
-    use crate::worker::kv::{
-        ChunkedPrefillKv, PrefixCachePolicy, PrefixKv, SessionMigrationKv, TierBytes, TierSpec,
-        TieredPrefixKv,
-    };
+    use crate::worker::kv::{PrefixCachePolicy, TierBytes, TierSpec};
 
     fn t(ms: f64) -> Time {
         Time::from_ms(ms)

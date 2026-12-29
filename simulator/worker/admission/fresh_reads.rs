@@ -2,7 +2,7 @@
 //! pipeline head and the whole-iteration chunked prefill (one partition
 //! per attention DP rank).
 //!
-//! With host tiers behind HBM (`TieredPrefixKv`), a fresh request goes pending
+//! With host tiers behind HBM (`KvCacheStore`), a fresh request goes pending
 //! -> reading -> landed -> started, as under vLLM's KV connector: when
 //! admission reaches a request whose context its partition's tiers hold beyond
 //! HBM, its read starts if the whole request fits in HBM, holding that
@@ -31,13 +31,13 @@
 //! The lifecycle owns its partitions' queues (`Deadline`) and hands each call
 //! the one partition it works on; this module owns only the requests out of
 //! those queues and when their reads start. Every request ranks by
-//! [`TieredPrefixKv::reusable_prefix_tokens`], which is HBM's resident prefix
+//! [`KvCacheStore::reusable_prefix_tokens`], which is HBM's resident prefix
 //! without tiers.
 
 use std::collections::VecDeque;
 
 use common::{IdMap, RequestId, Time};
-use crate::worker::kv::{LoadingQueue, TierReadPlan, TieredPrefixKv};
+use crate::worker::kv::{KvCacheStore, LoadingQueue, TierReadPlan};
 use crate::worker::shared::advance_scope::PartitionId;
 
 use super::policy::{QueueAccess, Queued};
@@ -187,12 +187,12 @@ impl FreshReads {
 
     /// Start `read` for `candidate` on `partition` and hold the request, which
     /// its caller takes out of its queue, until the read lands.
-    fn start_read<K: TieredPrefixKv>(
+    fn start_read(
         &mut self,
         partition: PartitionId,
         candidate: AdmissionCandidate,
-        read: TierReadPlan<K::Footprint>,
-        kv_store: &mut K,
+        read: TierReadPlan,
+        kv_store: &mut KvCacheStore,
         now: Time,
     ) {
         kv_store.start_tier_read(
@@ -208,13 +208,13 @@ impl FreshReads {
 
     /// Late binding: [`Self::start_read`] from the shared queue, for a request
     /// that computes `compute_tokens` once admitted on `partition`.
-    pub(super) fn start_shared_read<K: TieredPrefixKv>(
+    pub(super) fn start_shared_read(
         &mut self,
         partition: PartitionId,
         candidate: AdmissionCandidate,
         compute_tokens: u32,
-        read: TierReadPlan<K::Footprint>,
-        kv_store: &mut K,
+        read: TierReadPlan,
+        kv_store: &mut KvCacheStore,
         now: Time,
     ) {
         self.start_read(partition, candidate, read, kv_store, now);
@@ -260,11 +260,11 @@ impl FreshReads {
     /// head is re-ranked by what HBM or a tier now holds. Landed reads come
     /// only with the pending order, or once an overdue-only pass is
     /// `unblocking` ([`Self::unblock_with_landed`]).
-    pub(super) fn peek<Q: FreshQueue, K: TieredPrefixKv>(
+    pub(super) fn peek<Q: FreshQueue>(
         &self,
         partition: PartitionId,
         queue: &mut Q,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         queues: QueueAccess,
         unblocking: bool,
     ) -> Option<(FreshSource, AdmissionCandidate)> {
@@ -354,12 +354,12 @@ impl FreshReads {
     /// then of the pending order, in order, while the loading area each lands
     /// in has room (module docs). The pass ends once both landing queues have
     /// stopped.
-    pub(super) fn start_staged_reads<P: PendingOrderPolicy, K: TieredPrefixKv>(
+    pub(super) fn start_staged_reads<P: PendingOrderPolicy>(
         &mut self,
         partition: PartitionId,
         policy: &mut Deadline<P>,
         policy_context: &mut P::Context,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         now: Time,
     ) {
         let (mut hbm_stopped, mut dram_stopped) = (false, false);
@@ -412,16 +412,16 @@ impl FreshReads {
 
     /// The rest of a loading pass whose HBM queue has stopped: only a read
     /// landing in DRAM (an SSD read) can still start, so walk the queues in
-    /// place, skipping by [`TieredPrefixKv::may_plan_dram_read`] every request
+    /// place, skipping by [`KvCacheStore::may_plan_dram_read`] every request
     /// that cannot plan one, instead of taking each out and putting it back.
     /// Starts and stops exactly where the taking walk would; requests that
     /// start no read keep their places. Returns `false`, starting nothing,
     /// under a queue order that cannot be walked in place.
-    fn start_dram_reads_in_place<P: PendingOrderPolicy, K: TieredPrefixKv>(
+    fn start_dram_reads_in_place<P: PendingOrderPolicy>(
         &mut self,
         partition: PartitionId,
         policy: &mut Deadline<P>,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         now: Time,
     ) -> bool {
         let mut started = Vec::new();
@@ -460,7 +460,7 @@ impl FreshReads {
 
     /// Move the reads landed by `now` from reading to their partition's
     /// landed queue; returns the latest landing.
-    pub(super) fn land<K: TieredPrefixKv>(&mut self, kv_store: &mut K, now: Time) -> Option<Time> {
+    pub(super) fn land(&mut self, kv_store: &mut KvCacheStore, now: Time) -> Option<Time> {
         let mut latest = None;
         for (request, ready) in kv_store.take_landed_reads(now) {
             let (partition, candidate) = self
@@ -481,11 +481,11 @@ impl FreshReads {
     /// whose partition's tiers hold more than HBM starts its read or is
     /// passed over (`passed_over` takes it), or stops admission.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn at_head<Q: FreshQueue, K: TieredPrefixKv>(
+    pub(super) fn at_head<Q: FreshQueue>(
         &mut self,
         partition: PartitionId,
         queue: &mut Q,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         source: FreshSource,
         candidate: AdmissionCandidate,
         passed_over: &mut Vec<(FreshSource, AdmissionCandidate)>,
@@ -555,10 +555,10 @@ impl FreshReads {
     /// horizon. A context is at risk if it evicts it from every tier holding
     /// it, its session's queued request resumes from it, and HBM does not
     /// hold it for a victim tier to take.
-    pub(super) fn held_context_at_risk<P: PendingOrderPolicy, K: TieredPrefixKv>(
+    pub(super) fn held_context_at_risk<P: PendingOrderPolicy>(
         partition: PartitionId,
         policy: &Deadline<P>,
-        kv_store: &K,
+        kv_store: &KvCacheStore,
         horizon: u64,
     ) -> bool {
         let victim_tier = kv_store.tiers_take_hbm_evictions(partition);
@@ -832,8 +832,8 @@ mod tests {
     #[test]
     fn a_landed_re_read_that_does_not_fit_lets_the_landed_reads_behind_it_go() {
         use crate::worker::kv::{
-            KvAccounting, KvCacheStore, PrefixCacheConfig, PrefixCachePolicy, PrefixKv, TierBytes,
-            TierSpec, TierStateOptions, TierWrites,
+            KvAccounting, KvCacheStore, PrefixCacheConfig, PrefixCachePolicy, TierBytes, TierSpec,
+            TierStateOptions, TierWrites,
         };
         let accounting = KvAccounting::tokens_for_test(9_100);
         // HBM retains nothing, so every context lives in DRAM only.

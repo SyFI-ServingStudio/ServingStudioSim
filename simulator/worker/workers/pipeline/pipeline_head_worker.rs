@@ -1,4 +1,4 @@
-//! `PipelineHeadWorker<K, E>` — stage 0 of a pipeline-parallel replica.
+//! `PipelineHeadWorker<E>` — stage 0 of a pipeline-parallel replica.
 //!
 //! Owns: request admission and KV for the whole pipeline, microbatch formation,
 //! stage 0's compute timeline, the in-flight window, and request completion.
@@ -59,7 +59,7 @@ use crate::worker::admission::{
 };
 use crate::worker::execution::{IterModelExecution, PipelineStageExecution};
 use crate::worker::iter_worker::IterWorker;
-use crate::worker::kv::{HandoffKv, TierBytes, TieredPrefixKv};
+use crate::worker::kv::{KvCacheStore, TierBytes};
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{
     DecodeWriteback, IterBatchPlan, PipelineHeadEvent, PipelineHeadMsg, PipelineMicrobatch,
@@ -83,14 +83,13 @@ struct ComputingMicrobatch {
     compute_end: Time,
 }
 
-pub struct PipelineHeadWorker<K, E>
+pub struct PipelineHeadWorker<E>
 where
-    K: TieredPrefixKv + HandoffKv,
-    E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
+    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
 {
     context: WorkerContext,
-    kv_store: K,
-    admission: PipelineAdmission<K>,
+    kv_store: KvCacheStore,
+    admission: PipelineAdmission,
     execution: E,
     layout: PipelineLayout,
     /// Communication group the next stage pulls stage 0's output from.
@@ -132,15 +131,14 @@ where
     landed_writebacks: Vec<LandedWriteback>,
 }
 
-impl<K, E> PipelineHeadWorker<K, E>
+impl<E> PipelineHeadWorker<E>
 where
-    K: TieredPrefixKv + HandoffKv,
-    E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
+    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
 {
     pub(super) fn from_components(
         context: WorkerContext,
-        kv_store: K,
-        admission: PipelineAdmission<K>,
+        kv_store: KvCacheStore,
+        admission: PipelineAdmission,
         execution: E,
         layout: PipelineLayout,
         send_gid: u16,
@@ -202,10 +200,9 @@ where
     }
 }
 
-impl<K, E> IterWorker for PipelineHeadWorker<K, E>
+impl<E> IterWorker for PipelineHeadWorker<E>
 where
-    K: TieredPrefixKv + HandoffKv,
-    E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
+    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
 {
     type Msg = PipelineHeadMsg;
     type Event = PipelineHeadEvent;
@@ -243,10 +240,9 @@ where
     }
 }
 
-impl<K, E> PipelineHeadWorker<K, E>
+impl<E> PipelineHeadWorker<E>
 where
-    K: TieredPrefixKv + HandoffKv,
-    E: IterModelExecution<K, Input = UnifiedArchInput> + PipelineStageExecution,
+    E: IterModelExecution<Input = UnifiedArchInput> + PipelineStageExecution,
 {
     fn on_msg_request(&mut self, request: RequestId) {
         self.admission
@@ -532,11 +528,10 @@ mod tests {
         PendingOrderKind, PrefillSplit, ReadWait, ReadWaitPolicy, StartedOrder,
     };
     use crate::worker::config::PdRelease;
-    use crate::worker::kv::{KvCacheStore, PrefixKv, TieredPrefixKv};
     use crate::worker::types::WorkerConfig;
     use crate::worker::workers::pipeline::{build_pipeline_head_worker, PipelineHead};
 
-    fn assert_planner<P: MicrobatchPlanner<KvCacheStore>>() {}
+    fn assert_planner<P: MicrobatchPlanner>() {}
 
     #[test]
     fn the_pending_order_is_a_type_axis_of_both_planners() {

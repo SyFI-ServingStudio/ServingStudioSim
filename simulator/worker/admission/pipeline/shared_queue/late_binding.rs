@@ -49,7 +49,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use common::{RequestId, SessionInput, SharedRequests, Time};
-use crate::worker::kv::{SessionMigrationKv, TierReadPlan, TieredPrefixKv};
+use crate::worker::kv::{KvCacheStore, KvFootprint, TierReadPlan};
 use crate::worker::shared::advance_scope::PartitionId;
 
 use crate::worker::admission::fresh_reads::{FreshQueue, FreshReads};
@@ -106,9 +106,9 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
     /// (module docs). `ranks` holds each rank's work ahead in `order`'s fill
     /// and gains what is offered; `budgets` are the ranks' prefill budgets
     /// this step.
-    pub(super) fn offer<K: SessionMigrationKv>(
+    pub(super) fn offer(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         ranks: &mut [WorkAhead],
         budgets: &[u32],
         order: StartedOrder,
@@ -189,10 +189,7 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
     }
 
     /// The shared queue's head, ranked by the most any rank could reuse.
-    fn peek<K: SessionMigrationKv>(
-        &mut self,
-        kv_store: &K,
-    ) -> Option<(AdmissionCandidate, Queued)> {
+    fn peek(&mut self, kv_store: &KvCacheStore) -> Option<(AdmissionCandidate, Queued)> {
         self.queue
             .peek_head(QueueAccess::All, &mut self.context, &mut |candidate| {
                 most_reusable_prefix_tokens(
@@ -239,9 +236,9 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
     /// never takes the space an earlier one waits for. One past the read-wait
     /// bound on every rank keeps its place (or stops the pass under
     /// [`ReadWaitPolicy::Block`]).
-    pub(super) fn prefetch_reads<K: SessionMigrationKv>(
+    pub(super) fn prefetch_reads(
         &mut self,
-        kv_store: &mut K,
+        kv_store: &mut KvCacheStore,
         reads: &mut FreshReads,
         num_ranks: usize,
         now: Time,
@@ -251,9 +248,8 @@ impl<P: PendingOrderPolicy> LateBinding<P> {
         for &(rank, compute) in self.pinned.values() {
             load[usize::from(rank)] += u64::from(compute);
         }
-        let past_wait = |plan: &TierReadPlan<K::Footprint>| {
-            read_wait.is_some_and(|wait| wait.exceeded(plan.queue_wait))
-        };
+        let past_wait =
+            |plan: &TierReadPlan| read_wait.is_some_and(|wait| wait.exceeded(plan.queue_wait));
         let mut kept = Vec::new();
         while let Some((candidate, from)) = self.peek(kv_store) {
             self.queue.take_head(from, &mut self.context);
@@ -402,8 +398,8 @@ impl FreshQueue for RankOffers {
 
 /// The most of `session_input`'s prefix any partition can reuse: how the
 /// shared queue ranks a request, its context moving at no cost.
-pub(super) fn most_reusable_prefix_tokens<K: TieredPrefixKv + ?Sized>(
-    kv_store: &K,
+pub(super) fn most_reusable_prefix_tokens(
+    kv_store: &KvCacheStore,
     fresh_prompt_tokens: u32,
     session_input: SessionInput,
 ) -> u32 {
@@ -417,8 +413,8 @@ pub(super) fn most_reusable_prefix_tokens<K: TieredPrefixKv + ?Sized>(
 
 /// What a ready request resolves to wherever it is admitted: its context
 /// moves along, so what HBM holds anywhere is resident.
-fn ready_context<K: TieredPrefixKv>(
-    kv_store: &K,
+fn ready_context(
+    kv_store: &KvCacheStore,
     candidate: &AdmissionCandidate,
 ) -> crate::worker::kv::ResolvedPrefillContext {
     kv_store.preview_prefill_context(
@@ -430,14 +426,11 @@ fn ready_context<K: TieredPrefixKv>(
     )
 }
 
-fn ready_compute_tokens<K: TieredPrefixKv>(kv_store: &K, candidate: &AdmissionCandidate) -> u32 {
+fn ready_compute_tokens(kv_store: &KvCacheStore, candidate: &AdmissionCandidate) -> u32 {
     ready_context(kv_store, candidate).remaining_prefill_tokens()
 }
 
-fn ready_footprint<K: TieredPrefixKv>(
-    kv_store: &K,
-    candidate: &AdmissionCandidate,
-) -> K::Footprint {
+fn ready_footprint(kv_store: &KvCacheStore, candidate: &AdmissionCandidate) -> KvFootprint {
     let resolved = ready_context(kv_store, candidate);
     kv_store.footprint(
         candidate.request_id,
@@ -453,12 +446,12 @@ fn compute_after_read(candidate: &AdmissionCandidate, hit_tokens: u64) -> u32 {
     context.saturating_sub(hit_tokens).max(1) as u32
 }
 
-fn plan_read<K: TieredPrefixKv>(
-    kv_store: &K,
+fn plan_read(
+    kv_store: &KvCacheStore,
     partition: PartitionId,
     candidate: &AdmissionCandidate,
     now: Time,
-) -> Option<TierReadPlan<K::Footprint>> {
+) -> Option<TierReadPlan> {
     kv_store.plan_tier_read(
         partition,
         candidate.request_id,
@@ -469,12 +462,12 @@ fn plan_read<K: TieredPrefixKv>(
     )
 }
 
-fn plan_read_on<K: SessionMigrationKv>(
-    kv_store: &K,
+fn plan_read_on(
+    kv_store: &KvCacheStore,
     target: PartitionId,
     candidate: &AdmissionCandidate,
     now: Time,
-) -> Option<TierReadPlan<K::Footprint>> {
+) -> Option<TierReadPlan> {
     kv_store.plan_tier_read_on(
         target,
         candidate.request_id,

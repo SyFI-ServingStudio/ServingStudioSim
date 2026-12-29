@@ -1,4 +1,4 @@
-//! `SlotAttentionWorker<K, A, E>` — production AFD-attention shell.
+//! `SlotAttentionWorker<A, E>` — production AFD-attention shell.
 //!
 //! The shell owns L6 message dispatch and combines a fresh-request admission
 //! ingress with the family-private `AttentionSlotPipeline`. The injected policy
@@ -16,39 +16,36 @@ use crate::worker::admission::{
 };
 use crate::worker::execution::{AttentionLayerExecution, AttentionLayerExecutionAdapter};
 use crate::worker::iter_worker::{AfdAttnWorker, IterWorker};
-use crate::worker::kv::{KvCacheStore, PrefixKv, SlotPipelineKv};
+use crate::worker::kv::KvCacheStore;
 use crate::worker::shared::context::WorkerContext;
 use crate::worker::types::{AttnWorkerEvent, AttnWorkerMsg, WorkerStatus};
 
 use super::attention_slot_pipeline::AttentionSlotPipeline;
 
-pub struct SlotAttentionWorker<K, A, E>
+pub struct SlotAttentionWorker<A, E>
 where
-    K: SlotPipelineKv + PrefixKv,
-    A: SlotPipelineAdmission<K>,
+    A: SlotPipelineAdmission,
     E: AttentionLayerExecution,
 {
     context: WorkerContext,
     admission: A,
-    pipeline: AttentionSlotPipeline<K, E>,
+    pipeline: AttentionSlotPipeline<E>,
 }
 
 /// Compatibility name retained at the L6 controller surface.
 pub type DisaggAttnWorker<M> = SlotAttentionWorker<
-    KvCacheStore,
     FreshRequestSlotAdmission<SessionStartOrder>,
     AttentionLayerExecutionAdapter<M>,
 >;
 
-impl<K, A, E> SlotAttentionWorker<K, A, E>
+impl<A, E> SlotAttentionWorker<A, E>
 where
-    K: SlotPipelineKv + PrefixKv,
-    A: SlotPipelineAdmission<K>,
+    A: SlotPipelineAdmission,
     E: AttentionLayerExecution,
 {
     pub(super) fn from_components(
         context: WorkerContext,
-        kv_store: K,
+        kv_store: KvCacheStore,
         admission: A,
         execution: E,
         cluster: crate::worker::gpu_cluster::SharedGpuCluster,
@@ -67,10 +64,9 @@ where
     }
 }
 
-impl<K, A, E> IterWorker for SlotAttentionWorker<K, A, E>
+impl<A, E> IterWorker for SlotAttentionWorker<A, E>
 where
-    K: SlotPipelineKv + PrefixKv,
-    A: SlotPipelineAdmission<K>,
+    A: SlotPipelineAdmission,
     E: AttentionLayerExecution,
 {
     type Msg = AttnWorkerMsg;
@@ -108,10 +104,9 @@ where
     }
 }
 
-impl<K, A, E> AfdAttnWorker for SlotAttentionWorker<K, A, E>
+impl<A, E> AfdAttnWorker for SlotAttentionWorker<A, E>
 where
-    K: SlotPipelineKv + PrefixKv,
-    A: SlotPipelineAdmission<K>,
+    A: SlotPipelineAdmission,
     E: AttentionLayerExecution,
 {
     fn estimated_peak_kv(&self) -> u64 {
@@ -119,10 +114,9 @@ where
     }
 }
 
-impl<K, A, E> SlotAttentionWorker<K, A, E>
+impl<A, E> SlotAttentionWorker<A, E>
 where
-    K: SlotPipelineKv + PrefixKv,
-    A: SlotPipelineAdmission<K>,
+    A: SlotPipelineAdmission,
     E: AttentionLayerExecution,
 {
     fn on_msg_admit(&mut self, request: RequestId) {
@@ -194,14 +188,12 @@ mod tests {
     fn pending_policy_is_a_composition_axis_for_afd_admission() {
         assert_afd_attn_worker::<
             SlotAttentionWorker<
-                KvCacheStore,
                 FreshRequestSlotAdmission<FifoOrder>,
                 AttentionLayerExecutionAdapter<FakeAttn>,
             >,
         >();
         assert_afd_attn_worker::<
             SlotAttentionWorker<
-                KvCacheStore,
                 FreshRequestSlotAdmission<ShortestJobFirst>,
                 AttentionLayerExecutionAdapter<FakeAttn>,
             >,

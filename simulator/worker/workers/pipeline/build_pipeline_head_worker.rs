@@ -17,7 +17,7 @@ use crate::worker::admission::{
 use crate::worker::config::DpPlacement;
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
-use crate::worker::kv::{BalancedRetention, KvCacheStore, RetainedScale, StageHandoffBytes};
+use crate::worker::kv::{BalancedRetention, RetainedScale, StageHandoffBytes};
 use crate::worker::shared::back_stash::{back_window, BackProbe, BackStash};
 use crate::worker::types::WorkerConfig;
 use crate::worker::workers::iter_build_essentials::{
@@ -166,7 +166,7 @@ pub(crate) fn build_pipeline_head_worker<M: IterwiseUnifiedModel>(
         Some(_) => StartedOrder::Ranked,
         None => config.started_order,
     };
-    let planner: Box<dyn MicrobatchPlanner<KvCacheStore>> = if late_binding {
+    let planner: Box<dyn MicrobatchPlanner> = if late_binding {
         assert!(
             config.back_batching.is_none() && balanced.is_none(),
             "late binding does not combine with back batching or balanced retention"
