@@ -98,10 +98,11 @@ def _time(monkeypatch, replay_ms, other_rank=None, joins=True):
     rests = []
     monkeypatch.setattr(_graph, "wait_for_full_clock", lambda: rests.append(len(barriers)))
     time_ms = _graph.collective_time_ms(torch, cuda.call if joins else None, group="g")
-    assert barriers == ["g"] * _graph._REPLAYS
+    assert barriers == ["g"] * 2 * _graph._REPLAYS
     # Once to connect, then after every call and as often alone, on every rank.
-    assert meetings == [False] + [True] * (_graph.GRAPH_CALLS + _graph.CALLS)
-    assert rests == [0]  # every rank waits for its own GPU before the ranks first meet
+    assert meetings == [False] + [True] * 2 * _graph.GRAPH_CALLS
+    # Every rank waits for its own GPU before the ranks meet for each of the two graphs.
+    assert rests == [0, _graph._REPLAYS]
     return time_ms
 
 
