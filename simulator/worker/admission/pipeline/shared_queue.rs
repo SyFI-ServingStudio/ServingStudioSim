@@ -6,6 +6,8 @@
 //! reads the waiting requests need. A request's session context moves to the
 //! rank that reads or admits it, at no cost.
 
+mod late_binding;
+
 use crate::worker::admission::fresh_reads::{AtHead, FreshQueue, FreshReads, FreshSource};
 use crate::worker::admission::policy::Queued;
 use crate::worker::admission::prefill_rank::Rank;
@@ -17,7 +19,7 @@ use crate::worker::kv::SessionMigrationKv;
 use crate::worker::shared::context::WorkerContext;
 use common::{RequestId, Time};
 
-use super::late_binding::{most_reusable_prefix_tokens, LateBinding};
+use self::late_binding::{most_reusable_prefix_tokens, LateBinding};
 use super::{remaining_tokens, Arrival, MicrobatchPlanner, MicrobatchSizing, PipelineLifecycle};
 
 pub(crate) struct SharedQueue<P: PendingOrderPolicy> {
@@ -25,7 +27,7 @@ pub(crate) struct SharedQueue<P: PendingOrderPolicy> {
     /// Per rank: prompts that have started and still have prefill tokens to
     /// schedule, in start order.
     started: Vec<Vec<AdmissionCandidate>>,
-    sizing: MicrobatchSizing,
+    pub(super) sizing: MicrobatchSizing,
     /// Order of started prompts against offered ones.
     started_order: StartedOrder,
     /// Cut every rank's prefill in a microbatch to the least work any rank
@@ -126,6 +128,65 @@ impl<P: PendingOrderPolicy> SharedQueue<P> {
             }
         }
     }
+
+    /// Bring the queue up to `now`: requests past the force-schedule bound
+    /// become overdue.
+    pub(super) fn refresh<K: SessionMigrationKv>(&mut self, kv_store: &K, now: Time) {
+        self.late.queue.promote(now, |candidate| {
+            most_reusable_prefix_tokens(
+                kv_store,
+                candidate.fresh_prompt_tokens,
+                candidate.session_input,
+            )
+        });
+    }
+
+    /// Schedule every rank's prefill out of the tokens its budget has `left`:
+    /// offer the queue's requests to the ranks, fill each rank, take back what
+    /// no rank admitted, and start the reads the waiting requests need.
+    pub(super) fn schedule_prefill<K: SessionMigrationKv>(
+        &mut self,
+        lifecycle: &mut PipelineLifecycle,
+        kv_store: &mut K,
+        context: &WorkerContext,
+        left: &[u32],
+        now: Time,
+    ) {
+        let ranks = self.started.len();
+        let has_late = self.late.queue.has_late();
+        let mut budgets = Vec::with_capacity(ranks);
+        for (rank, &left) in left.iter().enumerate() {
+            // What the rank holds in the pipeline, with its share of the
+            // queue, which serves every rank.
+            let round = || {
+                remaining_tokens(kv_store, &self.started[rank])
+                    + self
+                        .late
+                        .queue
+                        .queued_prompt_tokens()
+                        .div_ceil(ranks as u64)
+                    + lifecycle.in_flight_prefill_tokens(rank as u16)
+            };
+            budgets.push(self.sizing.prefill_budget(left, round, has_late, now));
+        }
+        self.offer(lifecycle, kv_store, context, &mut budgets, now);
+        for (rank, &budget) in budgets.iter().enumerate() {
+            self.fill_prefill(
+                self.started_order,
+                kv_store,
+                context,
+                rank as u16,
+                lifecycle,
+                budget,
+                now,
+            );
+        }
+        self.late.return_unadmitted();
+        // Staged loading does not combine with late binding (config).
+        debug_assert!(!kv_store.stages_tier_reads());
+        self.late
+            .prefetch_reads(kv_store, &mut lifecycle.reads, ranks, now);
+    }
 }
 
 impl<P, K> MicrobatchPlanner<K> for SharedQueue<P>
@@ -162,50 +223,9 @@ where
         context: &WorkerContext,
         now: Time,
     ) {
-        self.late.queue.promote(now, |candidate| {
-            most_reusable_prefix_tokens(
-                kv_store,
-                candidate.fresh_prompt_tokens,
-                candidate.session_input,
-            )
-        });
-        let ranks = self.started.len();
-        let has_late = self.late.queue.has_late();
-        let mut budgets = Vec::with_capacity(ranks);
-        for rank in 0..ranks {
-            let left = self
-                .sizing
-                .schedule_decodes(lifecycle, kv_store, rank as u16);
-            // What the rank holds in the pipeline, with its share of the
-            // queue, which serves every rank.
-            let round = || {
-                remaining_tokens(kv_store, &self.started[rank])
-                    + self
-                        .late
-                        .queue
-                        .queued_prompt_tokens()
-                        .div_ceil(ranks as u64)
-                    + lifecycle.in_flight_prefill_tokens(rank as u16)
-            };
-            budgets.push(self.sizing.prefill_budget(left, round, has_late, now));
-        }
-        self.offer(lifecycle, kv_store, context, &mut budgets, now);
-        for (rank, &budget) in budgets.iter().enumerate() {
-            self.fill_prefill(
-                self.started_order,
-                kv_store,
-                context,
-                rank as u16,
-                lifecycle,
-                budget,
-                now,
-            );
-        }
-        self.late.return_unadmitted();
-        // Staged loading does not combine with late binding (config).
-        debug_assert!(!kv_store.stages_tier_reads());
-        self.late
-            .prefetch_reads(kv_store, &mut lifecycle.reads, ranks, now);
+        self.refresh(kv_store, now);
+        let left = self.sizing.schedule_decodes(lifecycle, kv_store);
+        self.schedule_prefill(lifecycle, kv_store, context, &left, now);
     }
 
     fn queued(&self) -> usize {

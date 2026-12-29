@@ -68,26 +68,29 @@ impl MicrobatchSizing {
         }
     }
 
-    /// Schedule `partition`'s ready decodes, one token each, out of its
-    /// budget; returns what is left for prefill.
+    /// Schedule every partition's ready decodes, one token each, out of its
+    /// budget; returns what each partition has left for prefill.
     pub(super) fn schedule_decodes<K: IterWorkerKv>(
         &self,
         lifecycle: &mut PipelineLifecycle,
         kv_store: &K,
-        partition: PartitionId,
-    ) -> u32 {
-        let mut room = self.max_batch_tokens as usize;
-        if self.balance_decodes {
-            let mut resident = 0_usize;
-            kv_store.visit_decode_members(partition, |_, _| resident += 1);
-            room = room.min(resident.div_ceil(usize::from(self.depth)));
-        }
-        let scheduled = lifecycle.schedule_ready_decodes(kv_store, partition, |_| {
-            let takes = room > 0;
-            room -= usize::from(takes);
-            takes
-        });
-        self.max_batch_tokens - scheduled
+    ) -> Vec<u32> {
+        (0..kv_store.num_partitions() as PartitionId)
+            .map(|partition| {
+                let mut room = self.max_batch_tokens as usize;
+                if self.balance_decodes {
+                    let mut resident = 0_usize;
+                    kv_store.visit_decode_members(partition, |_, _| resident += 1);
+                    room = room.min(resident.div_ceil(usize::from(self.depth)));
+                }
+                let scheduled = lifecycle.schedule_ready_decodes(kv_store, partition, |_| {
+                    let takes = room > 0;
+                    room -= usize::from(takes);
+                    takes
+                });
+                self.max_batch_tokens - scheduled
+            })
+            .collect()
     }
 
     /// Cut the `left` tokens of a partition's budget to what the budget rule

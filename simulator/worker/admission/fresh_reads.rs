@@ -74,7 +74,7 @@ struct Landed {
 /// The fresh-request queue an admission pass draws from: a partition's own
 /// `Deadline` policy ([`PolicyQueue`]), or, under late binding, the requests a
 /// formation offered the partition out of the shared queue
-/// (`pipeline::late_binding::RankOffers`).
+/// (`pipeline::shared_queue`).
 pub(super) trait FreshQueue {
     /// Whether the queue has a force-schedule bound.
     fn has_bound(&self) -> bool;

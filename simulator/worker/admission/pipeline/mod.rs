@@ -12,18 +12,23 @@
 //! | [`PerRankQueues`] (`per_rank_queues.rs`, vLLM) | goes to one attention-DP rank's queue and stays there |
 //! | [`SharedQueue`] (`shared_queue.rs`, `dp_placement: late-binding`) | waits in one queue until a rank can run it |
 //!
-//! To add another, implement [`MicrobatchPlanner`] in its own file and choose
+//! Both form a microbatch in the same steps: bring the queue up to now, schedule
+//! the decodes, schedule every rank's prefill (`refresh`,
+//! [`MicrobatchSizing::schedule_decodes`], `schedule_prefill`). Another order of
+//! the steps is another planner over the same queue (`batch_prefill_first.rs`, a
+//! test); it does not copy how the queue places and admits.
+//!
+//! To add a planner, implement [`MicrobatchPlanner`] in its own file and choose
 //! it in `build_pipeline_head_worker`. The parts a planner may reuse are
 //! ordinary values and functions: [`MicrobatchSizing`] (budgets, decode cap,
 //! chunk length), `Deadline` (a queue), and
 //! `started_order::FillPrefillBudget::fill_prefill` (fill one rank's budget
 //! with started and queued prompts).
 
-mod late_binding;
+#[cfg(test)]
+pub(crate) mod batch_prefill_first;
 mod lifecycle;
 mod per_rank_queues;
-#[cfg(test)]
-pub(crate) mod prefill_first;
 mod shared_queue;
 mod sizing;
 

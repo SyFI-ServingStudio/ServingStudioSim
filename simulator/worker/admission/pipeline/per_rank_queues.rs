@@ -165,40 +165,38 @@ impl<P: PendingOrderPolicy> PerRankQueues<P> {
         }
     }
 
-    /// Schedule `rank`'s prefill out of the `left` tokens of its budget.
+    /// Schedule every rank's prefill out of the tokens its budget has `left`.
     pub(super) fn schedule_prefill<K: TieredPrefixKv>(
         &mut self,
         lifecycle: &mut PipelineLifecycle,
         kv_store: &mut K,
         context: &WorkerContext,
-        rank: PartitionId,
-        left: u32,
+        left: &[u32],
         now: Time,
     ) {
-        let RankPrompts { queue, started, .. } = &self.ranks[usize::from(rank)];
-        let round = || {
-            remaining_tokens(kv_store, started)
-                // Balanced retention is one-partition only.
-                + lifecycle.copying_tokens(kv_store)
-                + queue.queued_prompt_tokens()
-                + lifecycle.in_flight_prefill_tokens(rank)
-        };
-        let budget = self
-            .sizing
-            .prefill_budget(left, round, queue.has_late(), now);
-        self.fill_prefill(
-            self.started_order,
-            kv_store,
-            context,
-            rank,
-            lifecycle,
-            budget,
-            now,
-        );
-    }
-
-    pub(super) fn num_ranks(&self) -> PartitionId {
-        self.ranks.len() as PartitionId
+        for (rank, &left) in left.iter().enumerate() {
+            let RankPrompts { queue, started, .. } = &self.ranks[rank];
+            let rank = rank as PartitionId;
+            let round = || {
+                remaining_tokens(kv_store, started)
+                    // Balanced retention is one-partition only.
+                    + lifecycle.copying_tokens(kv_store)
+                    + queue.queued_prompt_tokens()
+                    + lifecycle.in_flight_prefill_tokens(rank)
+            };
+            let budget = self
+                .sizing
+                .prefill_budget(left, round, queue.has_late(), now);
+            self.fill_prefill(
+                self.started_order,
+                kv_store,
+                context,
+                rank,
+                lifecycle,
+                budget,
+                now,
+            );
+        }
     }
 }
 
@@ -238,12 +236,10 @@ where
         now: Time,
     ) {
         self.refresh(lifecycle, kv_store, now);
-        for rank in 0..self.num_ranks() {
-            // Running decodes first, as vLLM schedules its running queue
-            // before waiting prompts.
-            let left = self.sizing.schedule_decodes(lifecycle, kv_store, rank);
-            self.schedule_prefill(lifecycle, kv_store, context, rank, left, now);
-        }
+        // Running decodes first, as vLLM schedules its running queue before
+        // waiting prompts.
+        let left = self.sizing.schedule_decodes(lifecycle, kv_store);
+        self.schedule_prefill(lifecycle, kv_store, context, &left, now);
     }
 
     fn queued(&self) -> usize {

@@ -525,7 +525,7 @@ mod tests {
     use super::*;
     use common::{PoolId, SessionInput, SharedRequests, UnifiedStage};
     use crate::test_helpers::{shared_with, test_cluster, FakeModel};
-    use crate::worker::admission::pipeline::prefill_first::PrefillFirst;
+    use crate::worker::admission::pipeline::batch_prefill_first::BatchPrefillFirst;
     use crate::worker::admission::pipeline::{
         MicrobatchPlanner, MicrobatchSizing, PerRankQueues, SharedQueue,
     };
@@ -1082,24 +1082,37 @@ mod tests {
             .collect()
     }
 
-    /// A third way of scheduling is one planner file: the head, the books and
-    /// the KV store do not change (`admission/pipeline/prefill_first.rs`).
+    /// Another order of the same steps is a planner of its own, over either
+    /// kind of queue: the head, the lifecycle, the queues and the KV store do
+    /// not change (`admission/pipeline/batch_prefill_first.rs`).
     #[test]
     fn a_planner_alone_changes_what_each_microbatch_carries() {
+        // Each microbatch's prefill tokens and decode steps over the ranks.
         // Request 1 arrives when request 0 can take its decode step.
-        let rows = |prefill_first: bool| {
+        let rows = |config: WorkerConfig, prefill_first: bool| {
+            let late = config.dp_placement == crate::worker::config::DpPlacement::LateBinding;
             let store = shared_with(&[(0, 4, 2), (1, 8, 1)]);
-            let mut worker = head(Rc::clone(&store), 8, 1_000);
+            let mut worker = dp2_head(Rc::clone(&store), 2, config);
             if prefill_first {
-                let queues = PerRankQueues::new(
-                    vec![(Deadline::new(FifoOrder::default()), ())],
-                    MicrobatchSizing::new(8, MicrobatchBudget::default(), LAYOUT.depth, 0),
-                    StartedOrder::default(),
-                    LoadBalance::Single,
-                );
-                worker
-                    .admission
-                    .replace_planner(Box::new(PrefillFirst(queues)));
+                let queue = || Deadline::new(FifoOrder::default());
+                let sizing = MicrobatchSizing::new(8, MicrobatchBudget::default(), 2, 0);
+                let order = StartedOrder::default();
+                worker.admission.replace_planner(if late {
+                    Box::new(BatchPrefillFirst(SharedQueue::new(
+                        queue(),
+                        (),
+                        2,
+                        sizing,
+                        order,
+                    )))
+                } else {
+                    Box::new(BatchPrefillFirst(PerRankQueues::new(
+                        vec![(queue(), ()), (queue(), ())],
+                        sizing,
+                        order,
+                        LoadBalance::Single,
+                    )))
+                });
             }
             let mut events = Vec::new();
             worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
@@ -1111,14 +1124,33 @@ mod tests {
             worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
             run_until(&mut worker, at, Time::from_ms(10.0), &mut events);
             assert_eq!(completed(&events).len(), 2);
-            launched(&events)
+            events
                 .iter()
-                .zip(launched_decode_kv(&events))
-                .map(|(&(_, prefill, _), (_, decodes))| (prefill, decodes.len()))
+                .filter_map(|event| match event {
+                    PipelineHeadEvent::MicrobatchLaunched { microbatch, .. } => {
+                        let groups = &microbatch.input.groups;
+                        Some((
+                            groups.iter().map(|g| g.prefill_tokens).sum::<u32>(),
+                            groups.iter().map(|g| g.decode_kv_lens.len()).sum::<usize>(),
+                        ))
+                    }
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(rows(false), vec![(4, 0), (7, 1), (1, 0)]);
-        assert_eq!(rows(true), vec![(4, 0), (8, 0), (0, 1)]);
+        let config = || WorkerConfig {
+            max_batch_tokens: Some(8),
+            attn_kv_bytes: 1_000,
+            ..WorkerConfig::default()
+        };
+        // Request 1 is placed on the empty rank at arrival; from the shared
+        // queue it goes to rank 0, equal in prefill work ahead, where the
+        // decode step has taken one token.
+        assert_eq!(rows(config(), false), vec![(4, 0), (8, 1)]);
+        assert_eq!(rows(late(config()), false), vec![(4, 0), (7, 1), (1, 0)]);
+        let prefill_first = vec![(4, 0), (8, 0), (0, 1)];
+        assert_eq!(rows(config(), true), prefill_first);
+        assert_eq!(rows(late(config()), true), prefill_first);
     }
 
     #[test]
