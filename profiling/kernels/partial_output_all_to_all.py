@@ -24,11 +24,14 @@ class PartialOutputAllToAllArgs(KernelArgs):
     num_gpus: int = arg(unit="GPUs", doc="GPUs of one node that exchange blocks.")
     blocks_per_peer: int = arg(
         unit="blocks",
-        doc="Blocks each GPU sends to every GPU, itself included: query rows x heads of one owner.",
+        doc="Blocks each GPU sends to every GPU, itself included: the query rows of one owner.",
     )
-    value_elements: int = arg(unit="elements", doc="Value elements in one block: one head's width.")
+    value_elements: int = arg(
+        unit="elements", doc="Value elements in one block: one query row's heads x head width."
+    )
     stats_elements: int = arg(
-        unit="elements", doc="fp32 softmax statistics in one block; even and at least 2."
+        unit="elements",
+        doc="fp32 softmax statistics in one block: one per head; even and at least 2.",
     )
     value_dtype: DType = arg(doc="Element type of the values; bf16 is measured.")
     fabric: str = arg(doc="Interconnect label; the kernel requires nvlink.")
@@ -42,7 +45,7 @@ DOC = KernelDoc(
         "part and gets, for each query row and head, a partial output and the statistics to "
         "weight it by (such as the log-sum-exp of its scores). This exchange gives every "
         "GPU all partial outputs of the rows it owns; the weighted sum that follows is not "
-        "included. A single fp32 log-sum-exp per block still needs stats_elements = 2."
+        "included."
     ),
     category="Communication",
     formula=(
@@ -55,7 +58,11 @@ DOC = KernelDoc(
         "Every shape is checked bit for bit against a Torch reference before and after the "
         "timing, which runs without programmatic dependent launch. " + COLLECTIVE_METHOD
     ),
-    caveats=(),
+    caveats=(
+        "One block holds all heads of a query row. The kernel pads each block to 128-byte packets "
+        "and moves one block per channel at a time, so one block per head is slower for many "
+        "rows. For a single row it is less than 1 us faster (B300, 8 GPUs, 16 heads of 192).",
+    ),
     reference=None,
 )
 

@@ -16,9 +16,9 @@ pub struct PartialOutputAllToAllKernelConfig {
     pub backends: Vec<&'static str>,
     pub gpu_name: String,
     pub num_gpus: u32,
-    /// Value elements of one block: one head's width.
+    /// Value elements of one block: one query row's heads x head width.
     pub value_elements: Dim,
-    /// fp32 softmax statistics of one block.
+    /// fp32 softmax statistics of one block: one per head, rounded up to even.
     pub stats_elements: u32,
     #[compute_dtype]
     pub value_dtype: DType,
@@ -29,14 +29,11 @@ pub struct PartialOutputAllToAllKernelConfig {
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
 pub struct PartialOutputAllToAllKernelInput {
-    /// Blocks each rank sends every rank, itself included: query rows x heads.
+    /// Blocks each rank sends every rank, itself included: query rows.
     pub blocks_per_peer: u32,
 }
 
 pub struct PartialOutputAllToAllSpec;
-
-/// The smallest measured exchange; a smaller one costs the same launch.
-const MIN_BLOCKS: u32 = 16;
 
 impl KernelSpec for PartialOutputAllToAllSpec {
     type Config = PartialOutputAllToAllKernelConfig;
@@ -54,8 +51,8 @@ impl KernelSpec for PartialOutputAllToAllSpec {
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        let last = config.max_blocks_per_peer.max(MIN_BLOCKS).next_power_of_two();
-        let blocks = std::iter::successors(Some(MIN_BLOCKS), |blocks| blocks.checked_mul(2)).take_while(|&blocks| blocks <= last);
+        let last = config.max_blocks_per_peer.next_power_of_two();
+        let blocks = std::iter::successors(Some(1_u32), |blocks| blocks.checked_mul(2)).take_while(|&blocks| blocks <= last);
         SweepGrid::new(vec![blocks.map(f64::from).collect()])
     }
 

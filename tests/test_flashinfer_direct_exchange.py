@@ -19,8 +19,8 @@ _ROWS = {
 _BLOCKS = {
     "num_gpus": 8,
     "blocks_per_peer": 128,
-    "value_elements": 192,
-    "stats_elements": 2,
+    "value_elements": 3072,
+    "stats_elements": 16,
     "value_dtype": "bf16",
     "fabric": "nvlink",
 }
@@ -40,8 +40,8 @@ def test_mixed_comm_refuses_what_flashinfer_cannot_run(leg):
 
 def test_all_to_all_refuses_what_flashinfer_cannot_run():
     assert runner.spec_error(_BLOCKS, "all_to_all") is None
-    # One log-sum-exp per block has to be sent as two fp32 values.
-    assert "even" in runner.spec_error({**_BLOCKS, "stats_elements": 1}, "all_to_all")
+    # An odd number of log-sum-exps has to be sent with one unused.
+    assert "even" in runner.spec_error({**_BLOCKS, "stats_elements": 15}, "all_to_all")
     assert "16-byte" in runner.spec_error({**_BLOCKS, "value_elements": 100}, "all_to_all")
     assert "bf16" in runner.spec_error({**_BLOCKS, "value_dtype": "fp32"}, "all_to_all")
 
