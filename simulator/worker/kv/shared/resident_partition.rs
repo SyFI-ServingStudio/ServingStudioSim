@@ -381,14 +381,8 @@ impl ResidentPartitionState {
 /// Peak resident units from now until every live decode drains.
 ///
 /// Charge rises between decode-exit steps and drops when a decode finishes,
-/// so the peak lands at an exit step. Decodes are sorted by
-/// `remaining_decode`, then sampled at all exit steps for fewer than eight
-/// members or at the dense-front heuristic probes otherwise. This remains an
-/// O(n log n) heuristic guard when every charge is linear; otherwise each probe
-/// sums the surviving decodes' growth, O(n) per probe.
-///
-/// A departing decode releases its whole charge, so the prefix sums below run
-/// over charge, not `current_kv`.
+/// so the peak lands at an exit step ([`peak_over_exits`]). A departing decode
+/// releases its whole charge, not its `current_kv`.
 fn projected_peak<'a>(
     accounting: &KvAccounting,
     resident_units: u64,
@@ -423,61 +417,39 @@ fn projected_peak<'a>(
     )
 }
 
-/// The highest resident charge at the sampled decode exits: every decode
-/// still running at an exit adds `growth(still_running, exit_step)`, and every
-/// decode gone by then releases its charge. `key` gives an entry's exit step
-/// and charge.
+/// The highest resident charge at any decode exit: every decode still running
+/// at an exit adds `growth(still_running, exit_step)`, and every decode gone by
+/// then releases its charge. `key` gives an entry's exit step and charge.
+///
+/// `resident_units` is the entries' charge now. A decode never holds more than
+/// at its own exit, so once the decodes left would together not pass the peak
+/// even there, no later exit does and the walk ends.
 fn peak_over_exits<E>(
     resident_units: u64,
     mut entries: Vec<E>,
     key: impl Fn(&E) -> (u32, u64),
     growth: impl Fn(&[E], u32) -> u64,
 ) -> u64 {
-    if entries.is_empty() {
-        return resident_units;
-    }
-    entries.sort_by_key(|entry| key(entry).0);
-
-    let num_decodes = entries.len();
-    // `charge_prefix[count]` is the resident charge of the `count`
-    // soonest-finishing decodes.
-    let mut charge_prefix = Vec::with_capacity(num_decodes + 1);
-    charge_prefix.push(0u64);
-    for entry in &entries {
-        charge_prefix.push(charge_prefix.last().unwrap() + key(entry).1);
-    }
-
+    entries.sort_unstable_by_key(|entry| key(entry).0);
+    let at_own_exit = |entry: &E| {
+        let (exit_step, charge) = key(entry);
+        charge + growth(std::slice::from_ref(entry), exit_step)
+    };
+    let mut left_at_own_exits: u64 = entries.iter().map(at_own_exit).sum();
+    let mut left_now = resident_units;
     let mut peak = resident_units;
-    let mut last_exit_step: Option<u32> = None;
-    for index in sample_indices(num_decodes) {
-        let exit_step = key(&entries[index]).0;
-        if last_exit_step == Some(exit_step) {
-            continue;
+    let mut left = entries.as_slice();
+    while left_at_own_exits > peak {
+        let exit_step = key(&left[0]).0;
+        peak = peak.max(left_now + growth(left, exit_step));
+        let departing = left.partition_point(|entry| key(entry).0 == exit_step);
+        for entry in &left[..departing] {
+            left_now -= key(entry).1;
+            left_at_own_exits -= at_own_exit(entry);
         }
-        last_exit_step = Some(exit_step);
-        let departed = entries.partition_point(|entry| key(entry).0 < exit_step);
-        let added = growth(&entries[departed..], exit_step);
-        peak = peak.max(resident_units + added - charge_prefix[departed]);
+        left = &left[departing..];
     }
     peak
-}
-
-/// Exit-step indices used by [`projected_peak`].
-fn sample_indices(num_decodes: usize) -> Vec<usize> {
-    if num_decodes == 0 {
-        return Vec::new();
-    }
-    if num_decodes < 8 {
-        return (0..num_decodes).collect();
-    }
-    let mut indices: Vec<usize> = (0..8).collect();
-    for sample in 1..8 {
-        indices.push(sample * num_decodes / 8);
-    }
-    indices.push(num_decodes - 1);
-    indices.sort_unstable();
-    indices.dedup();
-    indices
 }
 
 #[cfg(test)]
@@ -624,6 +596,19 @@ mod tests {
         let accounting = KvAccounting::tokens_for_test(1000);
         let decodes = [decode(10, 2, 10), decode(20, 5, 20)];
         assert_eq!(projected_peak(&accounting, 30, decodes.iter()), 34);
+    }
+
+    /// Eight decodes leave together after one step and four one step apart from
+    /// step 100 on: the peak is at the first of those, whatever comes before.
+    #[test]
+    fn projected_peak_looks_at_every_exit() {
+        let accounting = KvAccounting::tokens_for_test(1000);
+        let decodes: Vec<_> = [1; 8]
+            .into_iter()
+            .chain(100..104)
+            .map(|remaining| decode(1, remaining, 1))
+            .collect();
+        assert_eq!(projected_peak(&accounting, 12, decodes.iter()), 404);
     }
 
     /// A 4-token window: a decode past its window adds nothing to it, so the
