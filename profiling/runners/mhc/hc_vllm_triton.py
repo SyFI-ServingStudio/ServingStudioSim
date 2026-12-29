@@ -22,6 +22,7 @@ from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerN
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.mhc import hc_reference as ref
 from profiling.runners.norm.gemma_rms_norm_reference import gemma_rms_norm_reference
+from profiling.runners.row_slices import row_slices
 
 # eps is a constexpr scalar of the launch; its value does not change the time.
 _EPS = 1e-6
@@ -92,11 +93,14 @@ def profile_grouped_rms_norm_vllm_triton(
 
     def build(torch: Any, hc_ops: Any, randn: Callable[..., Any]) -> Callable[[], Any]:
         x, weight = randn(num_tokens, width), randn(width, scale=0.1)
-        torch.testing.assert_close(
-            hc_ops.grouped_gemma_rmsnorm(x, weight, _EPS, num_groups),
-            gemma_rms_norm_reference(torch, x, weight, _EPS, num_groups),
-            **_TOL,
-        )
+        actual = hc_ops.grouped_gemma_rmsnorm(x, weight, _EPS, num_groups)
+        for rows in row_slices(num_tokens):
+            torch.testing.assert_close(
+                actual[rows],
+                gemma_rms_norm_reference(torch, x[rows], weight, _EPS, num_groups),
+                **_TOL,
+            )
+        del actual
         return lambda: hc_ops.grouped_gemma_rmsnorm(x, weight, _EPS, num_groups)
 
     return _measure(backend, build, _BF16 * (2 * num_tokens * width + width))

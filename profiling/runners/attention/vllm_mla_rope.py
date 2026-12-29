@@ -33,6 +33,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.row_slices import row_slices
 
 # Substring, not an exact name: inductor suffixes the fusion with a per-graph
 # counter (`..._view_4`, `..._view_7`), so the digits are not stable.
@@ -157,20 +158,23 @@ def _validate_against_reference(
     positions, query, key_pe = operands
     actual = compiled_block(positions, query, key_pe)
 
-    expected_pe, _ = rotary_emb.forward_native(
-        positions, query[..., qk_nope_head_dim:].clone(), key_pe.clone()
-    )
-    expected = torch.cat(
-        [query[..., :qk_nope_head_dim], expected_pe.reshape(query.shape[0], query.shape[1], -1)],
-        dim=-1,
-    )
-    if actual.shape != expected.shape:
+    if actual.shape != query.shape:
         raise KernelLaunchFailed(
-            f"compiled MLA rope returned {tuple(actual.shape)}, expected {tuple(expected.shape)}"
+            f"compiled MLA rope returned {tuple(actual.shape)}, expected {tuple(query.shape)}"
         )
-    difference = (actual.float() - expected.float()).abs().max().item()
-    scale = max(expected.float().abs().max().item(), 1.0)
-    if difference / scale > _REFERENCE_RELATIVE_TOLERANCE:
+    differences, scale = [], 1.0
+    for rows in row_slices(query.shape[0]):
+        expected_pe, _ = rotary_emb.forward_native(
+            positions[rows], query[rows, :, qk_nope_head_dim:].clone(), key_pe[rows].clone()
+        )
+        expected = torch.cat(
+            [query[rows, :, :qk_nope_head_dim], expected_pe.reshape(*query[rows].shape[:2], -1)],
+            dim=-1,
+        ).float()
+        differences.append((actual[rows].float() - expected).abs().max())
+        scale = max(scale, expected.abs().max().item())
+    difference = torch.stack(differences).max().item()
+    if not difference / scale <= _REFERENCE_RELATIVE_TOLERANCE:
         raise KernelLaunchFailed(
             f"compiled MLA rope deviates from the eager reference by {difference:.4g} "
             f"({difference / scale:.3%} of the reference's peak magnitude {scale:.4g})"

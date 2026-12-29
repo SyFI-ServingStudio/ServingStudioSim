@@ -25,6 +25,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.row_slices import row_slices
 
 
 def _grouped_gemm_logical_bytes(
@@ -181,12 +182,20 @@ def prepare_dense_fp8(torch: Any, m: int, n: int, k: int) -> DenseFp8Launch:
     # (use_ue8m0=False for SM90/Hopper). Blackwell takes UE8M0 scales; like
     # vLLM, they are packed into the kernel's layout before timing.
     deep_gemm, utils = load_deep_gemm()
-    a_bf16 = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     b_bf16 = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
     out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
 
     use_ue8m0 = torch.cuda.get_device_capability()[0] >= 10
-    a_fp8 = utils.per_token_cast_to_fp8(a_bf16, use_ue8m0=use_ue8m0)
+    # Every row has its own scales, so the slices join into the whole cast.
+    a_slices = [
+        utils.per_token_cast_to_fp8(
+            torch.randn(rows.stop - rows.start, k, device="cuda", dtype=torch.bfloat16),
+            use_ue8m0=use_ue8m0,
+        )
+        for rows in row_slices(m)
+    ]
+    a_fp8 = tuple(torch.cat(parts) for parts in zip(*a_slices, strict=True))
+    del a_slices
     b_fp8 = utils.per_block_cast_to_fp8(b_bf16, use_ue8m0=use_ue8m0)
     if use_ue8m0:
         layout = deep_gemm.transform_sf_into_required_layout

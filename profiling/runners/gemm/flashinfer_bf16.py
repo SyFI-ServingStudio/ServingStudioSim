@@ -34,6 +34,7 @@ from profiling.runners import tactic_labels
 from profiling.runners.autotune_cache import autotune_cached
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.row_slices import relative_frobenius_error
 
 # _can_use_flashinfer_cutedsl_bf16: k % 128 == 0; anything else falls back to F.linear.
 K_ALIGNMENT = 128
@@ -104,13 +105,15 @@ def profile_single_gemm_flashinfer_cutedsl_bf16(
             run_once()
         out = run_once()
         torch.cuda.synchronize()
-        ref = torch.nn.functional.linear(x.float(), weight.float())
-        err = ((out.float() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+        weight_fp32 = weight.float()
+        err = relative_frobenius_error(
+            out, lambda rows: torch.nn.functional.linear(x[rows].float(), weight_fp32)
+        )
         if not err <= REL_FROBENIUS_TOL:
             raise KernelLaunchFailed(
                 f"flashinfer_cutedsl_bf16 output mismatch: relative Frobenius error {err:.3e}"
             )
-        del out, ref
+        del out
 
         time_ms = Timer.cupti(run_once, warmup=3)
         energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
