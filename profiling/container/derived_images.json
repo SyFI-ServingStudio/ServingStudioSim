@@ -19,5 +19,13 @@
       "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/csrc/jit_kernels/impls/sm100_nvfp4_mega_moe_inference.hpp": "337c326267e4ccb1ff03ccad82632f280146b0d3471be819055ec17657f20506",
       "/opt/deepinfer-venv/lib/python3.12/site-packages/deep_gemm/csrc/apis/mega_moe_inference.hpp": "2009cb8deaa2eff23b35321f937dbc3f22c7d29007b81366cfc21ea7e0c21b15"
     }
+  },
+  "vllm_mixed_comm_env": {
+    "image": "localhost/vibesim-profiler-vllm:06bfcd935548ec9e-mixed-comm-sm103",
+    "base_env": "vllm_env",
+    "base_inputs": "06bfcd935548ec9e",
+    "files": {
+      "/usr/local/lib/python3.14/dist-packages/flashinfer/comm/mixed_comm.py": "ba776e902534074a8be76676ae15c7e3ef54d46ac4a404e09d8ff050a536e583"
+    }
   }
 }

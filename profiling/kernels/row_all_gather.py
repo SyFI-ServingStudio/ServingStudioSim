@@ -54,6 +54,9 @@ DOC = KernelDoc(
     caveats=(
         "Each group is measured alone on num_gpus GPUs; in serving, the other groups of the "
         "node run their gathers at the same time.",
+        "FlashInfer does not list B300 for MixedComm (flashinfer_mixed_comm_*). Its kernels compile "
+        "for sm_103a, and the derived image vllm_mixed_comm_env adds that GPU to the Python check. "
+        "On B300 the runner's comparison with Torch is the evidence that the output is right.",
     ),
     reference=None,
 )
@@ -151,7 +154,7 @@ register(
         kernel_kind=KIND,
         backend="flashinfer_mixed_comm_multicast",
         supports=BackendSupport(
-            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a"})
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a", "sm_103a"})
         ),
         runner_ref=RunnerRef(
             module_name="profiling.runners.comm.flashinfer_direct_exchange",
@@ -161,7 +164,7 @@ register(
         args_schema=RowAllGatherArgs,
         metric_family=MetricFamily.COMM,
         batch_outlier_policy=BatchOutlierPolicy(),
-        subprocess_env="vllm_env",
+        subprocess_env="vllm_mixed_comm_env",
         gpu_count_fn=lambda spec: int(spec["num_gpus"]),
         list_native=True,
         doc=BackendDoc(
@@ -182,7 +185,7 @@ register(
         kernel_kind=KIND,
         backend="flashinfer_mixed_comm_unicast",
         supports=BackendSupport(
-            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a"})
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a", "sm_103a"})
         ),
         runner_ref=RunnerRef(
             module_name="profiling.runners.comm.flashinfer_direct_exchange",
@@ -192,7 +195,7 @@ register(
         args_schema=RowAllGatherArgs,
         metric_family=MetricFamily.COMM,
         batch_outlier_policy=BatchOutlierPolicy(),
-        subprocess_env="vllm_env",
+        subprocess_env="vllm_mixed_comm_env",
         gpu_count_fn=lambda spec: int(spec["num_gpus"]),
         list_native=True,
         doc=BackendDoc(
