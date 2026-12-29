@@ -256,8 +256,8 @@ fn decode_context_parallel_sizes_each_exchange() {
         let rows = u32::div_ceil(bytes, 2 * 7168);
         assert!(call_inputs(&evaluated, call, "per_rank_tokens").iter().all(|ranks| *ranks == json!(vec![rows; 8])), "{call}");
     }
-    assert_every_layer_group(&evaluated, "partial_all_to_all", "blocks_per_peer", &[64 * 16]);
-    assert_eq!(call_configs(&evaluated.tree, "partial_all_to_all", &["value_elements", "stats_elements"]), json!([[192, 2]]));
+    assert_every_layer_group(&evaluated, "partial_all_to_all", "blocks_per_peer", &[64]);
+    assert_eq!(call_configs(&evaluated.tree, "partial_all_to_all", &["value_elements", "stats_elements"]), json!([[16 * 192, 16]]));
     // The merge of a row reads 8 ranks x 16 heads x 388 B and writes 16 heads x 192 B. It is priced on a copy of 1024 B in, 1024 B out.
     assert_eq!(call_configs(&evaluated.tree, "combine", &["input_bytes_per_token", "output_bytes_per_token"]), json!([[1024, 1024]]));
     assert_every_layer_group(&evaluated, "combine", "num_tokens", &[64 * (8 * 16 * 388 + 16 * 192) / 2048]);

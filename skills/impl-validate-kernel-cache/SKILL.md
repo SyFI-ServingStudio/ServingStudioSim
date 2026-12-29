@@ -94,8 +94,8 @@ uv run python tools/cache-fidelity-analyzer/cache_fidelity.py \
 
 ### Recipe B — domain / re-axis kernel (grid ≠ query space)
 
-When the cache is built over re-axed coordinates (e.g. `flashinfer_attn_prefill`
-caches over `(A=k+q/2, B=q)` but queries are physical `(prefix_len, append_len)`),
+When the cache is built over re-axed coordinates (e.g. `mega_moe` caches over
+the busiest rank's rows and two fill ratios but queries are physical row counts),
 `grid_axes` are NOT physical, so generic probe placement would emit wrong shapes.
 Write a thin caller (copy `flashinfer_attn_fidelity.py`):
 
@@ -186,7 +186,7 @@ longer uses.
 
 ## Reference
 
-- Worked example of the `(A,B)` re-axis:
-  `simulator/kernel/kernels/flashinfer_attn_prefill.rs`.
+- Worked example of a re-axis: `simulator/kernel/kernels/mega_moe.rs`
+  (`cache_coords`).
 - Kernel-query implementation: `simulator/commands/introspect.rs`; the registry +
   `infeasible_mask` / blanket `CacheProbe`: `simulator/kernel/kernels/engine.rs`.

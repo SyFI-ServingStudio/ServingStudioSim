@@ -7,34 +7,21 @@
 //! sweep coord, backend) to the on-wire `ArgsPayload`. The Python
 //! `FlashinferAttnPrefillArgs` dataclass owns the matching schema.
 //!
-//! **Cache dims are not the kernel params, and not the query interface.** A
-//! caller queries the kernel with the physical history-append shape
-//! `(prefix_len = k, append_len = q)` (`prefix_len == 0` is fresh prefill); the
-//! Python runner derives `q_len = append_len`, `kv_len = prefix_len + append_len`.
-//! But the *cache* is built over the re-axis `A = k + q/2`, `B = q`. Causal
-//! per-iteration work is `q·(k + q/2) = A·B`, which is *exactly* bilinear in
-//! `(A, B)` — so `Cache2DLinear` interp AND extrapolation carry no residual
-//! `q²/2` curvature. The Input's `SweepCoords` does the `(k,q) → (A,B)`
-//! projection, so the re-axis is invisible to callers.
-//! (See `[[attn-quadratic-interp-unsuitable]]` and
-//! `agent-trace/flashinfer_attn_prefill_reaxis.md`.)
+//! A launch is `(prefix_len, append_len)`: `append_len` new tokens after
+//! `prefix_len` cached ones (0 is a fresh prefill); the Python runner derives
+//! `q_len = append_len`, `kv_len = prefix_len + append_len`. Both are the grid's
+//! axes: every pair is a shape that exists, so no lookup reads a cell with a
+//! corner missing. The work `q * (k + q/2)` is linear in the prefix and
+//! quadratic in the append, which the append axis follows with points at most
+//! 1.5x apart above 128 tokens.
 //!
-//! `enumerate` maps each `(A,B)` grid cell back to the physical shape to profile
-//! (`append = B`, `prefix = A − B/2`). The `A < B/2` corner of the rectangular
-//! grid is physically unreachable (`A ≥ B/2` always); `infeasible_mask` strips
-//! those cells so the cache drops + renormalizes rather than fabricating data.
-//!
-//! `rect` is the non-causal sibling (`flashinfer_attn_rect.rs`); it has no `q²/2`
-//! triangle, so it keeps physical axes and does NOT use this re-axis.
-//!
-//! 2D note: two monotonic axes → `Cache2DLinear` + `grid.expand_2d`. See
-//! `kernel/sweep.rs`.
+//! `rect` is the non-causal sibling (`flashinfer_attn_rect.rs`).
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
-use crate::{Coords, Dim, KernelConfig, SweepCoords};
+use crate::{Dim, KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FlashinferAttnPrefillKernelConfig {
@@ -51,24 +38,10 @@ pub struct FlashinferAttnPrefillKernelConfig {
     pub o_dtype: DType,
 }
 
-/// External query schema is the physical history-append shape; a manual
-/// `SweepCoords` projects it to the `(A, B)` axes the cache is built on.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(SweepCoords, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FlashinferAttnPrefillKernelInput {
     pub prefix_len: u32,
     pub append_len: u32,
-}
-
-impl SweepCoords for FlashinferAttnPrefillKernelInput {
-    fn coords(&self) -> Coords {
-        // (k, q) → (k + q/2, q). `A` carries the causal triangle so `A·B` is the
-        // full per-iteration work with no quadratic residual for bilinear to miss.
-        let a = self.prefix_len as f64 + self.append_len as f64 / 2.0;
-        Coords::new([a, self.append_len as f64])
-    }
-    fn coord_field_names() -> &'static [&'static str] {
-        &["effective_kv_tokens", "append_len"]
-    }
 }
 
 pub struct FlashinferAttnPrefillSpec;
@@ -81,39 +54,24 @@ impl KernelSpec for FlashinferAttnPrefillSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        // Cache axes are (A, B), NOT physical (prefix, append):
-        //   A = prefix_len + append_len/2 — spans the feasible range (min q/2=64
-        //     at k=0, up to k_max + q_max/2) with headroom: pow2(6,16) = 64..65536.
-        //   B = append_len — a graduated ramp denser than pow2 in the low-q range,
-        //     then the log2 tail: 128-step to 1024, 256-step 1024..2048, 512-step
-        //     2048..4096, then pow2 to 32768. The dense segments bracket the mid-q
-        //     GPU efficiency troughs (fa3 utilization dips ~25% mid-cell, a
-        //     wave/CTA-quantization effect) that wide pow2 cells would overshoot.
         SweepGrid::new(vec![
-            Axis::pow2(6, 16),
+            Axis::chain([vec![0.0, 128.0, 512.0], Axis::pow2(10, 17)]),
+            // The time dips and rises between 512 and 4096 tokens as the work
+            // stops filling the GPU's blocks evenly.
             Axis::chain([
+                Axis::values([1, 8, 32, 64]),
                 Axis::arithmetic(128, 1024, 128),
                 Axis::arithmetic(1024, 2048, 256),
                 Axis::arithmetic(2048, 4096, 512),
-                Axis::pow2(7, 15),
+                Axis::values([
+                    6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072,
+                ]),
             ]),
         ])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        // The (A, B) re-axis above exists precisely so causal work is `A*B`, so
-        // the bilinear cross term is this kernel's physics and extends correctly.
         CacheKind::Cache2DLinear(Extrapolation::Product)
-    }
-
-    fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        // `A = k + q/2 >= q/2 = B/2` for any real shape, so the `A < B/2` corner
-        // of the rectangular (A,B) grid is physically unreachable. The build path
-        // strips these cells before profiling and slots a non-finite placeholder
-        // back, so the cache drops them and renormalizes over the feasible
-        // corners — rather than fabricating a clamped `k=0` time at a low-A node
-        // (which would bias fresh-prefill interp high).
-        grid.expand_2d(|a, b| a < b / 2.0)
     }
 
     fn enumerate(
@@ -121,13 +79,7 @@ impl KernelSpec for FlashinferAttnPrefillSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        grid.expand_2d(|a, b| {
-            // Map the (A,B) grid cell back to the physical shape to profile:
-            // append = B, prefix = A - B/2. Feasible cells have A >= B/2 so this
-            // is non-negative; the `.max(0.0)` is a guard for the infeasible
-            // A < B/2 cells, which `infeasible_mask` strips before profiling.
-            let append_len = b.round() as u32;
-            let prefix_len = (a - b / 2.0).max(0.0).round() as u32;
+        grid.expand_2d(|prefix_len, append_len| {
             ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_qo_heads", config.num_qo_heads.get())
@@ -136,8 +88,8 @@ impl KernelSpec for FlashinferAttnPrefillSpec {
                 .with("q_dtype", config.q_dtype.as_str())
                 .with("kv_dtype", config.kv_dtype.as_str())
                 .with("o_dtype", config.o_dtype.as_str())
-                .with("prefix_len", prefix_len)
-                .with("append_len", append_len)
+                .with("prefix_len", prefix_len as u32)
+                .with("append_len", append_len as u32)
         })
     }
 }
@@ -196,31 +148,11 @@ mod tests {
     }
 
     #[test]
-    fn input_coords_project_physical_k_q_to_a_b() {
-        // (k=2048, q=512) -> A = k + q/2 = 2304, B = q = 512.
-        let input = FlashinferAttnPrefillKernelInput {
-            prefix_len: 2048,
-            append_len: 512,
-        };
-        assert_eq!(&*input.coords(), &[2304.0, 512.0]);
-    }
-
-    #[test]
-    fn coord_field_names_label_the_cache_axes() {
-        assert_eq!(
-            FlashinferAttnPrefillKernelInput::coord_field_names(),
-            ["effective_kv_tokens", "append_len"]
-        );
-    }
-
-    #[test]
-    fn input_deserializes_from_json_for_kernel_query() {
-        // `kernel-query` deserializes a query point straight into the kernel's
-        // own Input (which `CacheProbe::eval_json` then evals); confirm the field
-        // names match what the harness sends, and the (A,B) projection runs.
+    fn the_axes_are_the_launch_itself() {
         let input: FlashinferAttnPrefillKernelInput =
             serde_json::from_str(r#"{"prefix_len":2048,"append_len":512}"#).unwrap();
-        assert_eq!(&*input.coords(), &[2304.0, 512.0]);
+        assert_eq!(&*input.coords(), &[2048.0, 512.0]);
+        assert_eq!(FlashinferAttnPrefillKernelInput::coord_field_names(), ["prefix_len", "append_len"]);
     }
 
     #[test]
@@ -250,43 +182,13 @@ mod tests {
     }
 
     #[test]
-    fn sweep_grid_is_a_b_axes_with_dense_low_q_segment() {
+    fn every_grid_cell_is_a_launch_that_exists() {
         let grid = FlashinferAttnPrefillSpec::sweep_grid(&config());
-        assert_eq!(grid.axes().len(), 2);
-        // A axis = pow2(6,16) = 64..65536 (11 points).
-        assert_eq!(grid.axes()[0][0], 64.0);
-        assert_eq!(*grid.axes()[0].last().unwrap(), 65536.0);
-        assert_eq!(grid.axes()[0].len(), 11);
-        // B axis = graduated ramp then log2 tail: 128-step to 1024 (8), 256-step
-        // 1024..2048 (+3: 1280,1536,1792,2048), 512-step 2048..4096 (+3:
-        // 2560,3072,3584,4096), pow2 tail (+3: 8192,16384,32768) = 19.
-        assert_eq!(grid.axes()[1][0], 128.0);
-        assert_eq!(*grid.axes()[1].last().unwrap(), 32768.0);
-        assert_eq!(grid.axes()[1].len(), 19);
-        // The dense points bracketing the mid-q efficiency troughs.
-        for q in [384.0, 640.0, 768.0, 896.0, 1280.0, 1792.0, 2560.0, 3584.0] {
-            assert!(grid.axes()[1].contains(&q), "B axis must include {q}");
-        }
-    }
-
-    #[test]
-    fn infeasible_mask_drops_a_lt_half_b_cells() {
-        let cfg = config();
-        let grid = FlashinferAttnPrefillSpec::sweep_grid(&cfg);
-        let mask = FlashinferAttnPrefillSpec::infeasible_mask(&cfg, &grid);
-        // One bool per (A,B) grid cell, row-major.
-        let (a_ax, b_ax) = (&grid.axes()[0], &grid.axes()[1]);
-        assert_eq!(mask.len(), a_ax.len() * b_ax.len());
-        // A cell is infeasible iff A < B/2 (prefix = A - B/2 would be negative).
-        for (i, &a) in a_ax.iter().enumerate() {
-            for (j, &b) in b_ax.iter().enumerate() {
-                assert_eq!(mask[i * b_ax.len() + j], a < b / 2.0, "A={a} B={b}");
-            }
-        }
-        // The low-A / high-B corner is masked, interior is feasible — so both the
-        // drop path and the profiled path are exercised.
-        assert!(mask.iter().any(|&m| m));
-        assert!(mask.iter().any(|&m| !m));
+        assert!(FlashinferAttnPrefillSpec::infeasible_mask(&config(), &grid).is_empty());
+        let (prefix, append) = (&grid.axes()[0], &grid.axes()[1]);
+        assert_eq!((prefix[0], prefix[prefix.len() - 1]), (0.0, 131072.0));
+        assert_eq!((append[0], append[append.len() - 1]), (1.0, 131072.0));
+        assert!(append.windows(2).filter(|pair| pair[0] > 128.0).all(|pair| pair[1] <= 1.5 * pair[0]));
     }
 
     #[test]
@@ -295,8 +197,6 @@ mod tests {
         let grid = FlashinferAttnPrefillSpec::sweep_grid(&cfg);
         let payloads = FlashinferAttnPrefillSpec::enumerate(&cfg, &grid, "fa2");
 
-        // 2D cartesian product of the two axes (incl. the infeasible cells, which
-        // the build path strips before profiling — enumerate stays full-grid).
         assert_eq!(payloads.len(), grid.axes()[0].len() * grid.axes()[1].len());
         let first = &payloads[0];
         let fields = first.fields();
@@ -313,9 +213,8 @@ mod tests {
         assert_eq!(fields.get("q_dtype"), Some(&Value::from("bf16")));
         assert_eq!(fields.get("kv_dtype"), Some(&Value::from("bf16")));
         assert_eq!(fields.get("o_dtype"), Some(&Value::from("bf16")));
-        // First cell is (A=64, B=128): prefix = round(64 - 64) = 0 (fresh prefill).
         assert_eq!(fields.get("prefix_len"), Some(&Value::from(0_u32)));
-        assert_eq!(fields.get("append_len"), Some(&Value::from(128_u32)));
+        assert_eq!(fields.get("append_len"), Some(&Value::from(1_u32)));
         assert_eq!(first.backend(), Some("fa2"));
     }
 }

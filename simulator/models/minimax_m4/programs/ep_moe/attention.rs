@@ -362,8 +362,7 @@ impl Msa2AttentionBlock {
         let partial_bytes = (heads.clone() * (self.cache.value_dim.clone() * 2_u32 + DType::Fp32.size_bytes())).get();
         let partial = self.with_width(attended, "partial_output", RowCountSource::PaddedTokens, partial_bytes, DType::Fp8E4m3,
             Approximation::Undefined("stands for one rank's heads of the partial output, bf16, and their fp32 log-sum-exp; the attention records only its FP8 output"));
-        // The kernel takes an even number of statistics: the log-sum-exp and one unused.
-        let received = op::partial_output_all_to_all("partial_all_to_all", partial, heads.clone(), self.cache.value_dim.clone(), 2, &deployment.row_group);
+        let received = op::partial_output_all_to_all("partial_all_to_all", partial, heads.clone(), self.cache.value_dim.clone(), &deployment.row_group);
         let received = self.with_width(received, "partials_of_all_ranks", RowCountSource::PaddedTokens, ranks * partial_bytes, DType::Fp8E4m3,
             Approximation::PriceOnly("the exchange before records what one rank sends; this is what it receives from all of them"));
         // L1 has no config this wide for the combine kernel: it is priced in units the size of one index-key state read or write.

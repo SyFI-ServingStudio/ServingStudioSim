@@ -113,7 +113,7 @@ pub(crate) fn peak_over_cells(cells: impl IntoIterator<Item = Metrics4>) -> Peak
 /// kernel states it because it follows from what its axes mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extrapolation {
-    /// The product of the axes *is* the work (`flashinfer_attn_prefill`'s `A = k + q/2, B = q`;
+    /// The product of the axes *is* the work (cached and new tokens of `flashinfer_attn_prefill`;
     /// requests, query and cache length of `flashinfer_attn_rect`): the overshoots multiply. Added,
     /// they priced `flashinfer_attn_rect` at 0.4x the measured time 4x past all three axes.
     Product,

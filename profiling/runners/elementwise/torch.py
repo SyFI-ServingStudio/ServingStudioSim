@@ -81,6 +81,9 @@ def prepare_elementwise(torch, input_size_bytes: int, output_size_bytes: int):
         # Fan-in reduce. `amax` keeps the uint8 output dtype (`sum` would
         # promote and silently change the write width), and dispatches to
         # the same `reduce_kernel` a framework-side reduction lands on.
+        # A narrowing map (an int32 compared into a bool) has the bytes of a
+        # four-way reduction, so the arguments cannot tell them apart and it is
+        # timed as one.
         fan_view = input_tensor.view(fan_in, output_size_bytes)
 
         def run_once():

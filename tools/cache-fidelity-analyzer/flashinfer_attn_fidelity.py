@@ -1,19 +1,10 @@
 """FlashInfer causal-prefill attention: the worked instance of the generic
 cache-fidelity harness (`cache_fidelity.py` in this folder).
 
-Why a dedicated caller (vs the generic CLI): the prefill cache is built over the
-re-axis `(A = prefix_len + append_len/2, B = append_len)`, so its `grid_axes`
-are NOT the physical query space. Generic probe placement (off `grid_axes`)
-would emit `(A,B)` points, not physical `(prefix_len, append_len)` shapes. So we
-place probes on a PHYSICAL reference grid here and hand them to `run_fidelity`;
-the kernel's `coords()` projection (Rust) and perf_api (physical specs) make the
-re-axis invisible to the generic core.
-
-This also adds attention-domain probe regions the generic sweeper can't know:
-the fresh-prefill diagonal (`prefix=0`, pure `q²/2` curvature), near-fresh
-(`k≪q`), and small/memory-bound shapes — where bilinear-in-(k,q) is weakest and
-the `(A,B)` re-axis earns its keep (see
-`agent-trace/flashinfer_attn_prefill_reaxis.md`).
+Why a dedicated caller (vs the generic CLI): it probes the shapes serving runs
+and the generic sweeper cannot know, where reading between points in
+`(prefix_len, append_len)` is weakest: fresh prefills (`prefix=0`, pure `q²/2`
+curvature), near-fresh ones (`k≪q`) and small, memory-bound shapes.
 
 Run from the repo root under uv:
 
@@ -37,10 +28,8 @@ _DTYPE_WIRE = {
     "float32": "fp32", "fp32": "fp32",
 }
 
-# PHYSICAL reference grid for probe placement only (NOT the kernel's (A,B) cache
-# grid). Probes are off-grid physical shapes placed at cell midpoints of these —
-# independent of the cache's axes. append mirrors the cache's dense low-q ramp so
-# probes densely sample the mid-q region (the GPU efficiency trough).
+# Reference grid for probe placement only: probes sit at its cell midpoints. Its
+# append points are close together where the time dips and rises (512 to 4096).
 _PREFIX_REF = [0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
 _APPEND_REF = [128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048,
                2560, 3072, 3584, 4096, 8192, 16384, 32768]
@@ -66,13 +55,13 @@ def load_dims(model_config: Path) -> dict:
 def attn_probes() -> list[tuple[tuple, str]]:
     """Physical off-grid probes `((prefix_len, append_len), region)` in
     `input_fields` order. Regions stress where causal-attention interp is
-    weakest: the fresh-prefill diagonal, near-fresh, small/memory-bound, interior
+    weakest: fresh prefills, near-fresh, small/memory-bound, interior
     cell midpoints, and beyond-grid extrapolation."""
     g = cf.geomean
     pre, app = _PREFIX_REF, _APPEND_REF
     probes: list[tuple[tuple, str]] = []
 
-    # fresh-prefill diagonal: prefix=0, append at each append-cell midpoint.
+    # fresh prefills: prefix=0, append at each append-cell midpoint.
     for j in range(len(app) - 1):
         probes.append(((0, round(g(app[j], app[j + 1]))), "fresh"))
 
@@ -90,8 +79,7 @@ def attn_probes() -> list[tuple[tuple, str]]:
     for p, q in ((192, 192), (300, 200), (64, 192)):
         probes.append(((p, q), "small"))
 
-    # extrapolation beyond the grid max on either axis (where the (A,B) re-axis
-    # matters most — the base raw-(k,q) cache biased low on the append axis here).
+    # beyond the reference grid on either axis.
     pmax, qmax = pre[-1], app[-1]
     for p, q in ((0, round(qmax * 1.5)), (0, qmax * 2),
                  (round(pmax * 1.5), 4096), (round(pmax * 1.5), round(qmax * 1.5))):

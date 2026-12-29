@@ -3,10 +3,7 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, BackendGrid, register_kernel};
-use crate::kernels::moe_ep_all_gather::{
-    canonical_tokens, collective_grid_with_totals, extra_total_off_the_zero_line,
-    runs_split, split_ratio_coords, split_ratio_grid, MoeEpCollectiveKernelInput,
-};
+use crate::kernels::moe_ep_all_gather::{fixed_exchange_coords, fixed_exchange_grid, collective_grid, runs_split, split_tokens, MoeEpCollectiveKernelInput};
 use crate::sweep::{Coords, SweepGrid};
 use crate::{Dim, KernelConfig};
 
@@ -66,22 +63,19 @@ impl KernelSpec for MoeEpReduceScatterSpec {
     }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
-        collective_grid_with_totals(config.max_total_tokens, &config.extra_total_tokens)
+        collective_grid(config.num_gpus, config.max_total_tokens, &config.extra_total_tokens)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
-        CacheKind::Cache2DLinear(Extrapolation::Sum)
+        CacheKind::Cache2DLinear(Extrapolation::Product)
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        grid.expand_2d(|total, ragged_max| {
-            canonical_tokens(config.num_gpus, total as u32, ragged_max as u32).is_none()
-                || extra_total_off_the_zero_line(total as u32, ragged_max as u32)
-        })
+        grid.expand_2d(|total, split| split_tokens(config.num_gpus, total, split).is_none())
     }
 
     fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
-        split_ratio_grid(
+        fixed_exchange_grid(
             backend,
             config.num_gpus,
             config.max_total_tokens,
@@ -90,8 +84,8 @@ impl KernelSpec for MoeEpReduceScatterSpec {
         )
     }
 
-    fn backend_coords(config: &Self::Config, kind_coords: &Coords) -> Coords {
-        split_ratio_coords(config.num_gpus, kind_coords)
+    fn backend_coords(_config: &Self::Config, kind_coords: &Coords) -> Coords {
+        fixed_exchange_coords(kind_coords)
     }
 
     fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
@@ -103,10 +97,9 @@ impl KernelSpec for MoeEpReduceScatterSpec {
         grid: &SweepGrid,
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
-        grid.expand_2d(|total, ragged_max| {
-            let per_rank_tokens =
-                canonical_tokens(config.num_gpus, total as u32, ragged_max as u32)
-                    .unwrap_or_else(|| vec![total as u32; config.num_gpus as usize]);
+        grid.expand_2d(|total, split| {
+            let per_rank_tokens = split_tokens(config.num_gpus, total, split)
+                .unwrap_or_else(|| vec![total as u32; config.num_gpus as usize]);
             spec(config, backend, per_rank_tokens)
         })
     }

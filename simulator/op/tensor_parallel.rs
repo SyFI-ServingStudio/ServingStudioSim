@@ -513,22 +513,24 @@ impl SingleKernelOp for DirectWriteAllGather {
 }
 
 /// Every rank sends each rank the partial attention outputs of heads heads for all rows of sent: per row and head a bf16 output of
-/// value_dim elements and stats_elements fp32 softmax statistics. Returns what one rank receives from one peer, with sent's shape.
-pub fn partial_output_all_to_all(name: &str, sent: Tensor, heads: Dim, value_dim: Dim, stats_elements: u32, group: &ExpertParallelGroup) -> Tensor {
+/// value_dim elements and one fp32 log-sum-exp. One block of the kernel is one row with all its heads at every size: a block per head is
+/// under 1 us faster for a single row and more than twice as slow for hundreds. Returns what one rank receives from one peer, with sent's
+/// shape.
+pub fn partial_output_all_to_all(name: &str, sent: Tensor, heads: Dim, value_dim: Dim, group: &ExpertParallelGroup) -> Tensor {
     let sent_info = dsl::tensor_info(sent);
     let description = PartialOutputAllToAll {
         config: PartialOutputAllToAllKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
             num_gpus: group.rank_count,
-            value_elements: value_dim,
-            stats_elements,
+            value_elements: heads.clone() * value_dim,
+            // The kernel takes an even number of statistics.
+            stats_elements: heads.get().next_multiple_of(2),
             value_dtype: DType::Bf16,
             fabric: group.fabric,
-            max_blocks_per_peer: group.max_total_tokens * heads.get(),
+            max_blocks_per_peer: group.max_total_tokens,
         },
         row_count_source: sent_info.row_count_source(),
-        heads: heads.get(),
     };
     let output = NewOutput { name: format!("{name}.output"), shape: sent_info.shape.clone(), dtype: sent_info.dtype };
     dsl::record_op(name, Box::new(description), vec![sent], vec![output], vec![])[0]
@@ -538,7 +540,6 @@ pub fn partial_output_all_to_all(name: &str, sent: Tensor, heads: Dim, value_dim
 struct PartialOutputAllToAll {
     config: PartialOutputAllToAllKernelConfig,
     row_count_source: RowCountSource,
-    heads: u32,
 }
 
 impl SingleKernelOp for PartialOutputAllToAll {
@@ -548,7 +549,7 @@ impl SingleKernelOp for PartialOutputAllToAll {
         &self.config
     }
     fn input(&self, batch: &IterationBatch) -> PartialOutputAllToAllKernelInput {
-        PartialOutputAllToAllKernelInput { blocks_per_peer: batch.resolve_row_count(self.row_count_source) * self.heads }
+        PartialOutputAllToAllKernelInput { blocks_per_peer: batch.resolve_row_count(self.row_count_source) }
     }
     fn launches(&self, batch: &IterationBatch) -> bool {
         batch.resolve_row_count(self.row_count_source) > 0
