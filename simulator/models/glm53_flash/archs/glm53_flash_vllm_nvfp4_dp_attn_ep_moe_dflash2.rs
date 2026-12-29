@@ -163,8 +163,7 @@ pub struct Glm53FlashVllmNvfp4DpAttnEpMoeDflash2 {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes`, as for the DP graph.
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes`, as for the DP graph. `[]`: eager. Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     /// The fork's two sparse-MLA layout copies; the DFlash2 fork is past
     /// vLLM 04730e8 and has none.

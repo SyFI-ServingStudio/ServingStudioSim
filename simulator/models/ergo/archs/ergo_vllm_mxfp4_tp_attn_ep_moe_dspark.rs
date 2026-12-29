@@ -1,6 +1,6 @@
 //! `type: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark`
 
-use model_shared::iterwise::sorted_capture_sizes;
+use model_shared::cuda_graphs::CudaGraphs;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -92,10 +92,13 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// Graph token sizes (piecewise prefill and FULL verify): rows pad up
-    /// to the next one. Empty: eager.
-    #[serde(default)]
-    pub cudagraph_capture_sizes: Vec<u32>,
+    /// vLLM `--compilation-config` `prefill_cudagraph_capture_token_sizes`: a step with prefill pads its tokens to the next size.
+    /// `[]`: such steps run without CUDA graphs. Required: a missing list would choose a price without saying so.
+    #[param(cache_key)]
+    pub prefill_cudagraph_capture_token_sizes: Vec<u32>,
+    /// `decode_cudagraph_capture_request_sizes`: a decode-only step pads its requests to the next size. `[]`: no CUDA graphs.
+    #[param(cache_key)]
+    pub decode_cudagraph_capture_request_sizes: Vec<u32>,
 }
 
 impl ErgoVllmMxfp4TpAttnEpMoeDspark {
@@ -125,7 +128,7 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             gpu_name: gpu.to_string(),
             max_model_len: self.max_model_len,
             max_batch_tokens: self.max_batch_tokens,
-            cudagraph_capture_sizes: sorted_capture_sizes(&self.cudagraph_capture_sizes),
+            graphs: CudaGraphs::from_split_sizes(&self.prefill_cudagraph_capture_token_sizes, &self.decode_cudagraph_capture_request_sizes, self.draft_tokens + 1),
             draft_tokens: self.draft_tokens,
             fused_ag_min_rows: self.fused_ag_min_rows,
             fused_rs_min_rows: self.fused_rs_min_rows,

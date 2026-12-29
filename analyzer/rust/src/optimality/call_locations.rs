@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use cost_tree::is_communication_kind;
 use serde::Deserialize;
 
 use crate::trace::manifest::ManifestDoc;
@@ -27,7 +28,6 @@ use crate::trace::manifest::ManifestDoc;
 use super::floors::{self, LayerStack};
 use super::location::{read_pool_specs, LocationMap, LocationRule};
 use super::pipeline::manifest_stage;
-use super::prepare::is_communication_kind;
 
 type WorkerKey = (String, u16);
 

@@ -43,6 +43,9 @@ pools:
         routing: popularity
         tp_size: 4
         type: minimax_m4_owner_attn_ep_moe_dspark
+        # No engine runs MiniMax-M4, so nothing says which CUDA graphs it would have. [] prices it eager, an
+        # assumption: an engine with graphs pads small decode batches, so they look cheaper here.
+        cudagraph_capture_sizes: []
       gpu: NVIDIA B300
       replicas: 1
       worker:

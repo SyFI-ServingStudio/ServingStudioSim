@@ -75,10 +75,8 @@ pub struct Glm53VllmNvfp4DpAttnEpMoeDflash2 {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM's CUDA-graph capture sizes, as for
-    /// `glm52_vllm_nvfp4_dp_attn_dsa_moe`: counted in tokens, so a
-    /// verify step pads its `requests * (draft_tokens + 1)` rows.
-    #[serde(default)]
+    /// vLLM's CUDA-graph capture sizes, as for `glm52_vllm_nvfp4_dp_attn_dsa_moe`: counted in tokens, so a verify step pads its `requests *
+    /// (draft_tokens + 1)` rows. `[]`: eager. Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     /// `measured_allgather` (vLLM's pynccl quantized all-gather +
     /// reduce-scatter), `fixed_pattern` (the fixed-pattern MNNVL

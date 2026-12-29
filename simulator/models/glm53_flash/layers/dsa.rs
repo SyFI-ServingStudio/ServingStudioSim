@@ -784,8 +784,8 @@ mod tests {
             let iteration = IterationBatch::from_group(&batch).with_short_appends_as_decodes();
             let (mut slots, mut scratch) = (Vec::new(), Vec::new());
             unison.eval(&iteration, &mut slots, &mut scratch);
-            let durations = language::compile::trace::mixed_durations(&unison, &iteration, &bridge, |_| 0.0);
-            assert!(durations.placeholder_reasons.is_empty(), "{:?}", durations.placeholder_reasons);
+            let durations = language::compile::trace::measured_durations(&unison, &iteration, &bridge);
+            assert!(durations.no_data_reasons.is_empty(), "{:?}", durations.no_data_reasons);
             for (index, (priced, listed)) in slots.iter().zip(&durations.slots).enumerate() {
                 assert_eq!(priced.m.time_ms, listed.m.time_ms, "{batch_name} {}", unison.tree().slots[index].name);
             }

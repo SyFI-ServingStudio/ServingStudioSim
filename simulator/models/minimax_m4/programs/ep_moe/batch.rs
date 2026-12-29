@@ -126,13 +126,15 @@ impl BatchRules {
         }
         let tensor_parallel_size = self.tensor_parallel_size();
         if parallel.attention == AttentionPlacement::RequestOwned {
-            let expert_ranks = steps.iter().map(|step| expert_rank(step.batch.padded_token_count)).collect();
+            let expert_ranks = steps.iter().map(|step| expert_rank(step.batch.token_count, step.batch.padded_token_count)).collect();
             let groups = into_chunks(steps, tensor_parallel_size as usize).into_iter().map(|owners| self.finish_group(merge_ranks(owners))).collect();
             return Ok(iteration(groups, expert_ranks));
         }
         let expert_ranks = steps.iter()
-            .flat_map(|step| std::iter::repeat_n(step.batch.padded_token_count.div_ceil(tensor_parallel_size), tensor_parallel_size as usize))
-            .map(expert_rank)
+            .flat_map(|step| {
+                let [routed, entered] = [step.batch.token_count, step.batch.padded_token_count].map(|rows| rows.div_ceil(tensor_parallel_size));
+                std::iter::repeat_n(expert_rank(routed, entered), tensor_parallel_size as usize)
+            })
             .collect();
         Ok(iteration(steps.into_iter().map(|step| self.finish_group(step)).collect(), expert_ranks))
     }
@@ -281,7 +283,7 @@ impl BatchRules {
             .map(|rank| {
                 let keys = rank.batch.prefill_chunk_pairs.iter()
                     .map(|&(prefix, append)| (prefix + append) / self.index_pool_tokens - prefix / self.index_pool_tokens).sum();
-                expert_rank(rank.batch.padded_token_count).with_row_count(name(INDEX_KEYS), keys)
+                expert_rank(rank.batch.token_count, rank.batch.padded_token_count).with_row_count(name(INDEX_KEYS), keys)
             })
             .collect();
         let groups = into_chunks(ranks, usize::from(parallel.tp_size)).into_iter().map(|ranks| self.finish_group(merge_ranks(ranks))).collect();
@@ -334,13 +336,15 @@ fn prefixes(tokens: &[u32]) -> IterationBatch {
     IterationBatch { prefill_chunk_pairs: tokens.iter().map(|&prefix| (prefix, 0)).collect(), ..IterationBatch::default() }
 }
 
-fn expert_rank(rows: u32) -> IterationBatch {
-    IterationBatch { token_count: rows, padded_token_count: rows, ..IterationBatch::default() }
+/// What one EP rank brings to the MoE: `entered` rows, of which `routed` go to experts (padding rows do not).
+fn expert_rank(routed: u32, entered: u32) -> IterationBatch {
+    IterationBatch { token_count: routed, padded_token_count: entered, ..IterationBatch::default() }
 }
 
 fn iteration(groups: Vec<IterationBatch>, expert_ranks: Vec<IterationBatch>) -> IterationBatch {
-    let busiest = expert_ranks.iter().map(|rank| rank.padded_token_count).max().unwrap_or(0);
-    let expert_ranks = IterationBatch { rank_batches: expert_ranks, ..expert_rank(busiest) };
+    let busiest = |rows: fn(&IterationBatch) -> u32| expert_ranks.iter().map(rows).max().unwrap_or(0);
+    let busiest_rank = expert_rank(busiest(|rank| rank.token_count), busiest(|rank| rank.padded_token_count));
+    let expert_ranks = IterationBatch { rank_batches: expert_ranks, ..busiest_rank };
     IterationBatch::from_rank_batches(groups).with_named_batch(EXPERT_RANKS, expert_ranks)
 }
 

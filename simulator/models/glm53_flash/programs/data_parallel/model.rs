@@ -249,8 +249,7 @@ impl DecoderLayerBlock {
         let (attention_inputs, results): (Vec<Tensor>, Vec<_>) = dsl::per_rank_with_local_batch(data_parallel_size, |rank| {
             let index = rank as usize;
             let (residual_stream, attention_input) = self.attention_input(residual_streams[index], previous_outputs.map(|outputs| outputs[index]));
-            // Attention is outside the CUDA graph and reads the rank's real rows (1 decode token on a dummy rank); its output is padded
-            // again.
+            // `Tokens`: the graph's rows when it replays the whole step, otherwise the rank's real ones (1 decode token on a dummy rank).
             let unpadded_attention_input = dsl::view_with_rows(attention_input, RowCountSource::Tokens, "attention_input");
             let attended = match self.attention_batch {
                 Some(batch) => dsl::on_batch(batch, || self.attend(unpadded_attention_input)),
@@ -628,7 +627,9 @@ impl UnisonGlm53FlashDpEpModel {
                 _ => IterationBatch::from_group(group).with_short_appends_as_decodes(),
             })
             .collect();
-        IterationBatch::from_rank_batches(coordinate_graphs(rank_batches, &self.cudagraph_capture_sizes))
+        let rank_batches = coordinate_graphs(rank_batches, &self.cudagraph_capture_sizes).into_iter()
+            .map(|rank_batch| if rank_batch.replays_full_graph { rank_batch.with_whole_graph_replay(1) } else { rank_batch });
+        IterationBatch::from_rank_batches(rank_batches.collect())
     }
 }
 
@@ -661,12 +662,17 @@ pub(super) fn verify_rank_batches(input: &SpeculativeArchInput, verify_width: u3
             rank_batch.with_row_count(SCHEDULED_ROWS, scheduled)
         })
         .collect();
+    // A whole graph needs a uniform step: only decode requests, all at the full width. A one-token append and a verify clipped at the model
+    // limit are not, although attention runs them at that width.
+    let uniform = input.groups.iter().all(|group| group.prefill_chunk_pairs.is_empty() && group.decode_requests.iter().all(|request| request.query_len == verify_width));
     coordinate_graphs(rank_batches, capture_sizes).into_iter().zip(&input.groups).zip(&work).enumerate()
         .map(|(rank, ((mut rank_batch, group), work))| {
-            // With a split chunk some rank runs prefill rows, so the full graph cannot be replayed.
-            rank_batch.replays_full_graph &= input.dsa_cp.is_empty();
-            let attention = own_attention_batch(work, group.decode_requests.iter().map(|request| request.kv_len), verify_width);
-            let mut attention = kda_verify_batch(IterationBatch { replays_full_graph: rank_batch.replays_full_graph, ..attention });
+            rank_batch.replays_full_graph &= uniform;
+            let mut attention = own_attention_batch(work, group.decode_requests.iter().map(|request| request.kv_len), verify_width);
+            if rank_batch.replays_full_graph {
+                attention = IterationBatch { padded_token_count: rank_batch.padded_token_count, ..attention }.with_whole_graph_replay(verify_width);
+            }
+            let mut attention = kda_verify_batch(attention);
             if context_parallel {
                 rank_batch = context_parallel::with_context_parallel(rank_batch, &attention, input, rank, work, verify_width);
                 attention = context_parallel::mark_own_kda_rows(attention, work, group.decode_requests.len());

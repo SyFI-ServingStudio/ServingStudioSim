@@ -6,11 +6,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use language::dsl::{self, TensorInfo, TensorKind};
 use crate::arch_selector::build::{build_iter_model, build_speculative_iter_model, builds_speculative_model};
-use crate::arch_selector::config::IterArchSel;
+use crate::arch_selector::test_selector::test_selector;
 use kernel::{DType, PerfApiBridge};
 
 /// Parameters that are no linear layer: norms, tables, vectors, and the matrices the engine computes from kv_b_proj. They stay bf16 or fp32.
@@ -30,18 +30,9 @@ struct Checkpoint {
     modules: &'static [Modules],
 }
 
-/// The declared weights of `arch`, with the dtype in the checkpoint. No dtype depends on the experts' load: an MoE arch gets the synthetic
-/// even one.
+/// The declared weights of `arch`, with the dtype in the checkpoint. No dtype depends on the experts' load or on CUDA graphs.
 fn declared(arch: &Value) -> Vec<(String, DType)> {
-    let schema = crate::commands::list_params::list_params();
-    let own = &schema["providers"]["arch"]["iter_wise"][arch["type"].as_str().unwrap()]["params"];
-    let params = [&schema["arch_common"], own].into_iter().filter_map(Value::as_array).flatten();
-    let mut selected: Map<String, Value> = params.filter_map(|param| Some((param["name"].as_str()?.to_string(), param.get("default")?.clone()))).collect();
-    if own.as_array().unwrap().iter().any(|param| param["name"] == "routing") {
-        selected.insert("routing".into(), "uniform".into());
-    }
-    selected.extend(arch.as_object().unwrap().clone());
-    let selector: IterArchSel = serde_json::from_value(Value::Object(selected)).unwrap();
+    let selector = test_selector(arch);
     let bridge = PerfApiBridge::structure_only();
     let tensors = dsl::recorded_tensors(|| {
         if builds_speculative_model(&selector) {

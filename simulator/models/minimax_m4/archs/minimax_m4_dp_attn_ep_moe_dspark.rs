@@ -73,8 +73,7 @@ pub struct MinimaxM4DpAttnEpMoeDspark {
     #[serde(default)]
     #[param(default = false, cache_key)]
     pub force_load_balance: bool,
-    /// Graph token sizes: rows pad up to the next one. Empty: no padding.
-    #[serde(default)]
+    /// Graph token sizes: rows pad up to the next one. `[]`: no padding. Required, so that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
     /// SGLang HiSparse KV offload of the MSA2 shared KV,
     /// enabled by setting `hisparse_buffer_tokens` (the per-request

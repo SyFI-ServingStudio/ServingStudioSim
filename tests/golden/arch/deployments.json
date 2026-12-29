@@ -1,6 +1,5 @@
 {
  "cudagraph_capture_sizes": {
-  "up_to_2048_175_sizes": [1, 2, 4, 6, 8, 12, 16, 18, 24, 32, 36, 40, 42, 48, 56, 60, 64, 66, 72, 80, 84, 88, 90, 96, 104, 108, 112, 114, 120, 128, 132, 136, 138, 144, 152, 156, 160, 162, 168, 176, 180, 184, 186, 192, 200, 204, 208, 210, 216, 224, 228, 232, 234, 240, 248, 252, 256, 258, 272, 276, 288, 304, 306, 320, 324, 336, 352, 354, 368, 372, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048],
   "up_to_200_29_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 100, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200],
   "up_to_2052_148_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048, 2052],
   "up_to_8192_531_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048, 2064, 2080, 2096, 2112, 2128, 2144, 2160, 2176, 2192, 2208, 2224, 2240, 2256, 2272, 2288, 2304, 2320, 2336, 2352, 2368, 2384, 2400, 2416, 2432, 2448, 2464, 2480, 2496, 2512, 2528, 2544, 2560, 2576, 2592, 2608, 2624, 2640, 2656, 2672, 2688, 2704, 2720, 2736, 2752, 2768, 2784, 2800, 2816, 2832, 2848, 2864, 2880, 2896, 2912, 2928, 2944, 2960, 2976, 2992, 3008, 3024, 3040, 3056, 3072, 3088, 3104, 3120, 3136, 3152, 3168, 3184, 3200, 3216, 3232, 3248, 3264, 3280, 3296, 3312, 3328, 3344, 3360, 3376, 3392, 3408, 3424, 3440, 3456, 3472, 3488, 3504, 3520, 3536, 3552, 3568, 3584, 3600, 3616, 3632, 3648, 3664, 3680, 3696, 3712, 3728, 3744, 3760, 3776, 3792, 3808, 3824, 3840, 3856, 3872, 3888, 3904, 3920, 3936, 3952, 3968, 3984, 4000, 4016, 4032, 4048, 4064, 4080, 4096, 4112, 4128, 4144, 4160, 4176, 4192, 4208, 4224, 4240, 4256, 4272, 4288, 4304, 4320, 4336, 4352, 4368, 4384, 4400, 4416, 4432, 4448, 4464, 4480, 4496, 4512, 4528, 4544, 4560, 4576, 4592, 4608, 4624, 4640, 4656, 4672, 4688, 4704, 4720, 4736, 4752, 4768, 4784, 4800, 4816, 4832, 4848, 4864, 4880, 4896, 4912, 4928, 4944, 4960, 4976, 4992, 5008, 5024, 5040, 5056, 5072, 5088, 5104, 5120, 5136, 5152, 5168, 5184, 5200, 5216, 5232, 5248, 5264, 5280, 5296, 5312, 5328, 5344, 5360, 5376, 5392, 5408, 5424, 5440, 5456, 5472, 5488, 5504, 5520, 5536, 5552, 5568, 5584, 5600, 5616, 5632, 5648, 5664, 5680, 5696, 5712, 5728, 5744, 5760, 5776, 5792, 5808, 5824, 5840, 5856, 5872, 5888, 5904, 5920, 5936, 5952, 5968, 5984, 6000, 6016, 6032, 6048, 6064, 6080, 6096, 6112, 6128, 6144, 6160, 6176, 6192, 6208, 6224, 6240, 6256, 6272, 6288, 6304, 6320, 6336, 6352, 6368, 6384, 6400, 6416, 6432, 6448, 6464, 6480, 6496, 6512, 6528, 6544, 6560, 6576, 6592, 6608, 6624, 6640, 6656, 6672, 6688, 6704, 6720, 6736, 6752, 6768, 6784, 6800, 6816, 6832, 6848, 6864, 6880, 6896, 6912, 6928, 6944, 6960, 6976, 6992, 7008, 7024, 7040, 7056, 7072, 7088, 7104, 7120, 7136, 7152, 7168, 7184, 7200, 7216, 7232, 7248, 7264, 7280, 7296, 7312, 7328, 7344, 7360, 7376, 7392, 7408, 7424, 7440, 7456, 7472, 7488, 7504, 7520, 7536, 7552, 7568, 7584, 7600, 7616, 7632, 7648, 7664, 7680, 7696, 7712, 7728, 7744, 7760, 7776, 7792, 7808, 7824, 7840, 7856, 7872, 7888, 7904, 7920, 7936, 7952, 7968, 7984, 8000, 8016, 8032, 8048, 8064, 8080, 8096, 8112, 8128, 8144, 8160, 8176, 8192],
@@ -8,6 +7,7 @@
   "up_to_8192_195_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048, 2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072, 3200, 3328, 3456, 3584, 3712, 3840, 3968, 4096, 4224, 4352, 4480, 4608, 4736, 4864, 4992, 5120, 5248, 5376, 5504, 5632, 5760, 5888, 6016, 6144, 6272, 6400, 6528, 6656, 6784, 6912, 7040, 7168, 7296, 7424, 7552, 7680, 7808, 7936, 8064, 8192],
   "up_to_4096_163_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048, 2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072, 3200, 3328, 3456, 3584, 3712, 3840, 3968, 4096],
   "up_to_2048_147_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048],
+  "up_to_8192_33_sizes": [128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 7936, 8192],
   "up_to_4096_19_sizes": [8, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 512, 1024, 2048, 4096],
   "up_to_4096_15_sizes": [8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096]
  },
@@ -16,6 +16,7 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "fp8": true,
     "max_num_batched_tokens": 2048,
     "max_num_seqs": 64,
@@ -30,6 +31,7 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "fp8": true,
     "max_num_batched_tokens": 2048,
     "max_num_seqs": 64,
@@ -44,6 +46,7 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
     "max_num_batched_tokens": 2048,
@@ -54,7 +57,22 @@
    },
    "presets": ["deepseek_v41_flash_b200_vllm_tp4_ep4.yaml"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dp4_ep4/diverse_100/20261120/manifest max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_model_len=131072 max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "deepseek_v41_vllm_dp_attn_ep_moe",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
+    "fp8": true,
+    "max_model_len": 131072,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
+    "model_config": "model/config/deepseek_v41_flash.json"
+   },
+   "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_chunked_prefill.yaml"]
+  },
+  "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_model_len=131072 max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dp4_ep4/diverse_100/20261120/manifest": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe",
@@ -69,10 +87,26 @@
    },
    "presets": ["alignment/dsv41_flash_b200_dp4_ep4"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe: max_num_batched_tokens=16384 max_num_seqs=124 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest max_model_len=1048576 engine=deepinfer num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=off": {
+  "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_model_len=131072 max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
+    "model_config": "model/config/deepseek_v41_flash.json",
+    "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
+    "max_model_len": 131072,
+    "routing": "corpus",
+    "token_corpus_file": "logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest.json"
+   },
+   "presets": ["deepseek_v41_flash_b200_vllm_dp4_ep4.yaml"]
+  },
+  "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=[] max_model_len=1048576 max_num_batched_tokens=16384 max_num_seqs=124 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest engine=deepinfer num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=off": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "deepseek_v41_vllm_dp_attn_ep_moe",
+    "cudagraph_capture_sizes": [],
     "fp8": true,
     "engine": "deepinfer",
     "num_redundant_experts": 32,
@@ -86,49 +120,6 @@
     "model_config": "model/config/deepseek_v41_flash.json"
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_chunked_prefill.yaml"]
-  },
-  "deepseek_v41_vllm_dp_attn_ep_moe: max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest max_model_len=131072": {
-   "gpu": "NVIDIA B200",
-   "arch": {
-    "type": "deepseek_v41_vllm_dp_attn_ep_moe",
-    "fp8": true,
-    "max_model_len": 131072,
-    "max_num_batched_tokens": 2048,
-    "max_num_seqs": 64,
-    "routing": "corpus",
-    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
-    "model_config": "model/config/deepseek_v41_flash.json"
-   },
-   "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_chunked_prefill.yaml"]
-  },
-  "deepseek_v41_vllm_dp_attn_ep_moe: max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest max_model_len=131072": {
-   "gpu": "NVIDIA B200",
-   "arch": {
-    "type": "deepseek_v41_vllm_dp_attn_ep_moe",
-    "model_config": "model/config/deepseek_v41_flash.json",
-    "fp8": true,
-    "max_num_batched_tokens": 2048,
-    "max_num_seqs": 64,
-    "max_model_len": 131072,
-    "routing": "corpus",
-    "token_corpus_file": "logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest.json"
-   },
-   "presets": ["deepseek_v41_flash_b200_vllm_dp4_ep4.yaml"]
-  },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_2048_175_sizes max_num_batched_tokens=2048 max_num_seqs=64 max_model_len=131072": {
-   "gpu": "NVIDIA B200",
-   "arch": {
-    "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
-    "model_config": "model/config/deepseek_v41_flash.json",
-    "fp8": true,
-    "routing": "corpus",
-    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
-    "cudagraph_capture_sizes": "up_to_2048_175_sizes",
-    "max_num_batched_tokens": 2048,
-    "max_num_seqs": 64,
-    "max_model_len": 131072
-   },
-   "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
   "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes max_num_batched_tokens=8192 max_num_seqs=128 max_model_len=131072": {
    "gpu": "NVIDIA B200",
@@ -164,21 +155,22 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
-    "routing": "corpus",
-    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
-    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "max_num_batched_tokens": 2048,
     "max_num_seqs": 64,
-    "max_model_len": 131072
+    "max_model_len": 131072,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json"
    },
-   "presets": ["alignment/dsv41_flash_b200_dspark"]
+   "presets": ["alignment/dsv41_flash_b200_dspark", "deepseek_v41_flash_b200_vllm_dp4_ep4_dspark.yaml", "public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative.yaml"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: max_num_batched_tokens=4096 max_num_seqs=64 max_model_len=1048576 engine=deepinfer num_redundant_experts=32 draft_num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=none deepinfer_graph_interval=32 force_load_balance=true sampler_top_p=true sampler_top_logprobs=5": {
+  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=[] max_num_batched_tokens=4096 max_num_seqs=64 max_model_len=1048576 engine=deepinfer num_redundant_experts=32 draft_num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=none deepinfer_graph_interval=32 force_load_balance=true sampler_top_p=true sampler_top_logprobs=5": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": [],
     "fp8": true,
     "max_model_len": 1048576,
     "routing": "corpus",
@@ -197,35 +189,6 @@
     "model_config": "model/config/deepseek_v41_flash.json"
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative.yaml"]
-  },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: max_num_batched_tokens=2048 max_num_seqs=64 max_model_len=131072": {
-   "gpu": "NVIDIA B200",
-   "arch": {
-    "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
-    "model_config": "model/config/deepseek_v41_flash.json",
-    "fp8": true,
-    "max_num_batched_tokens": 2048,
-    "max_num_seqs": 64,
-    "max_model_len": 131072,
-    "routing": "corpus",
-    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json"
-   },
-   "presets": ["deepseek_v41_flash_b200_vllm_dp4_ep4_dspark.yaml", "public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative.yaml"]
-  },
-  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_2048_175_sizes max_num_batched_tokens=2048 max_num_seqs=64": {
-   "gpu": "NVIDIA B200",
-   "arch": {
-    "type": "deepseek_v41_vllm_dspark",
-    "model_config": "model/config/deepseek_v41_flash.json",
-    "fp8": true,
-    "routing": "corpus",
-    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
-    "cudagraph_capture_sizes": "up_to_2048_175_sizes",
-    "max_num_batched_tokens": 2048,
-    "max_num_seqs": 64,
-    "max_model_len": 131072
-   },
-   "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
   "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes max_num_batched_tokens=8192 max_num_seqs=128": {
    "gpu": "NVIDIA B200",
@@ -261,21 +224,7 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dspark",
-    "model_config": "model/config/deepseek_v41_flash.json",
-    "fp8": true,
-    "routing": "corpus",
-    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_2048_147_sizes",
-    "max_num_batched_tokens": 2048,
-    "max_num_seqs": 64,
-    "max_model_len": 131072
-   },
-   "presets": ["alignment/dsv41_flash_b200_dspark"]
-  },
-  "deepseek_v41_vllm_dspark: max_num_batched_tokens=2048 max_num_seqs=64": {
-   "gpu": "NVIDIA B200",
-   "arch": {
-    "type": "deepseek_v41_vllm_dspark",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
     "max_num_batched_tokens": 2048,
@@ -284,12 +233,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json"
    },
-   "presets": ["deepseek_v41_flash_b200_vllm_tp4_ep4_dspark.yaml", "public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dspark_speculative.yaml"]
+   "presets": ["alignment/dsv41_flash_b200_dspark", "deepseek_v41_flash_b200_vllm_tp4_ep4_dspark.yaml", "public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dspark_speculative.yaml"]
   },
   "deepseek_v41_vllm_serial_streams: max_model_len=1048576": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_serial_streams",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "fp8": true,
     "max_num_batched_tokens": 2048,
     "max_num_seqs": 64,
@@ -304,6 +254,7 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_serial_streams",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "fp8": true,
     "max_num_batched_tokens": 2048,
     "max_num_seqs": 64,
@@ -364,6 +315,8 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
+    "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 8192],
+    "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64],
     "model_config": "model/config/ergo_mxfp4.json",
     "draft_config": "model/config/ergo_dspark.json",
     "routing": "corpus",
@@ -375,6 +328,8 @@
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
+    "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 8192],
+    "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64],
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@e4bdbd1ecbea4b5b962b3a2b9f5a5da6e235de2b/ergo_mxfp4/vllm_dspark_k8/diverse_100/capture/20261202/manifest.json",
     "model_config": "model/config/ergo_mxfp4.json"
@@ -3425,10 +3380,11 @@
    },
    "presets": ["public/GLM-5.3-Flash-NVFP4/glm53_flash_vllm_nvfp4_pp_kda_dsa_moe.yaml", "public_sim/GLM-5.3-Flash-NVFP4/glm53_flash_vllm_nvfp4_pp_kda_dsa_moe_pipeline_chunked_prefill.yaml"]
   },
-  "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe: pp_size=4 max_model_len=1048576 layer_partition=[12, 11, 11, 11] mla_layout_copies=false backends=pd": {
+  "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe: pp_size=4 max_model_len=1048576 cudagraph_capture_sizes=up_to_8192_33_sizes layer_partition=[12, 11, 11, 11] mla_layout_copies=false backends=pd": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe",
+    "cudagraph_capture_sizes": "up_to_8192_33_sizes",
     "layer_partition": [12, 11, 11, 11],
     "max_model_len": 1048576,
     "mla_layout_copies": false,
@@ -3741,10 +3697,11 @@
    },
    "presets": ["glm53_flash_pd_b200.yaml"]
   },
-  "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe: pp_size=4 max_model_len=1048576 layer_partition=[12, 11, 11, 11] mla_layout_copies=false backends=pp": {
+  "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe: pp_size=4 max_model_len=1048576 cudagraph_capture_sizes=up_to_8192_33_sizes layer_partition=[12, 11, 11, 11] mla_layout_copies=false backends=pp": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe",
+    "cudagraph_capture_sizes": "up_to_8192_33_sizes",
     "model_config": "model/config/glm53_flash_nvfp4.json",
     "pp_size": 4,
     "layer_partition": [12, 11, 11, 11],
@@ -4058,10 +4015,11 @@
    },
    "presets": ["tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.yaml"]
   },
-  "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe: pp_size=4 max_model_len=1048576 layer_partition=[12, 11, 11, 11] mla_layout_copies=false": {
+  "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe: pp_size=4 max_model_len=1048576 cudagraph_capture_sizes=up_to_8192_33_sizes layer_partition=[12, 11, 11, 11] mla_layout_copies=false": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "glm53_flash_vllm_nvfp4_pp_kda_dsa_moe",
+    "cudagraph_capture_sizes": "up_to_8192_33_sizes",
     "model_config": "model/config/glm53_flash_nvfp4.json",
     "pp_size": 4,
     "layer_partition": [12, 11, 11, 11],
@@ -4400,7 +4358,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth_ep64/agentx_dp8_ep64_r64_k0.yaml", "minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k0.yaml"]
   },
@@ -4414,7 +4373,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth_ep64/agentx_dp8_ep64_r64_k1chain.yaml", "minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k1chain.yaml"]
   },
@@ -4428,7 +4388,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth_ep64/agentx_dp8_ep64_r64_k2chain.yaml", "minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k2chain.yaml"]
   },
@@ -4442,7 +4403,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth_ep64/agentx_dp8_ep64_r64_k3chain.yaml", "minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k3chain.yaml"]
   },
@@ -4456,7 +4418,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth_ep64/agentx_dp8_ep64_r64_k4chain.yaml", "minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k4chain.yaml"]
   },
@@ -4470,7 +4433,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth_ep64/agentx_dp8_ep64_r64_k5chain.yaml", "minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k5chain.yaml"]
   },
@@ -4484,7 +4448,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth_ep64/agentx_dp8_ep64_r64_k6chain.yaml", "minimax_m4_study/decode_depth_ep64/v31_dp8_ep64_r64_k6chain.yaml"]
   },
@@ -4498,7 +4463,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_ep64/agentx_ep64_m1024.yaml", "minimax_m4_study/colo_ep64/v31_ep64_m1024.yaml"]
   },
@@ -4512,7 +4478,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_ep64/agentx_ep64_m2048.yaml", "minimax_m4_study/colo_ep64/v31_ep64_m2048.yaml"]
   },
@@ -4526,7 +4493,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_ep64/agentx_ep64_m256.yaml", "minimax_m4_study/colo_ep64/v31_ep64_m256.yaml"]
   },
@@ -4540,7 +4508,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_ep64/agentx_ep64_m384.yaml", "minimax_m4_study/colo_ep64/v31_ep64_m384.yaml"]
   },
@@ -4554,7 +4523,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_ep64/agentx_ep64_m4096.yaml", "minimax_m4_study/colo_ep64/v31_ep64_m4096.yaml"]
   },
@@ -4568,7 +4538,8 @@
     "model_config": "model/config/minimax_m4.json",
     "num_redundant_experts": 64,
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_ep64/agentx_ep64_m512.yaml", "minimax_m4_study/colo_ep64/v31_ep64_m512.yaml"]
   },
@@ -4576,6 +4547,7 @@
    "gpu": "NVIDIA B300",
    "arch": {
     "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": [],
     "model_config": "model/config/minimax_m4.json",
     "fp8": true,
     "dp_size": 64,
@@ -4593,7 +4565,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/pflay_agentx_dp8_m8192.yaml", "minimax_m4_study/colo/pflay_v31_dp8_m8192.yaml", "minimax_m4_study/prefill/agentx_dp8.yaml", "minimax_m4_study/prefill/v31w300_dp8.yaml"]
   },
@@ -4605,7 +4578,8 @@
     "max_batch_tokens": 2048,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_dp8_m2048.yaml", "minimax_m4_study/colo/iso_v31_dp8_m2048.yaml", "minimax_m4_study/colo/rr_agentx_dp8_m2048.yaml", "minimax_m4_study/colo/rr_v31_dp8_m2048.yaml", "minimax_m4_study/colo_ep64/agentx_dp8_m2048.yaml", "minimax_m4_study/colo_ep64/v31_dp8_m2048.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_dp8_fixed.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_dp8_fixed_wb.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_dp8_late.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_dp8_late_wb.yaml"]
   },
@@ -4617,7 +4591,8 @@
     "max_batch_tokens": 512,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_dp8_m512.yaml", "minimax_m4_study/colo/iso_v31_dp8_m512.yaml"]
   },
@@ -4628,7 +4603,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_dp_attn_ep_moe_dspark"
+    "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode/agentx_dp8_k7.yaml", "minimax_m4_study/decode/v31_dp8_k7.yaml", "minimax_m4_study/decode_kvinf/agentx_dp8_k7.yaml", "minimax_m4_study/decode_kvinf/v31_dp8_k7.yaml"]
   },
@@ -4636,6 +4612,7 @@
    "gpu": "NVIDIA B300",
    "arch": {
     "type": "minimax_m4_dp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": [],
     "model_config": "model/config/minimax_m4.json",
     "fp8": true,
     "routing": "uniform"
@@ -4681,7 +4658,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode/agentx_dcp8_batch_k7.yaml", "minimax_m4_study/decode/v31_dcp8_batch_k7.yaml", "minimax_m4_study/decode_kvinf/agentx_dcp8_batch_k7.yaml", "minimax_m4_study/decode_kvinf/v31_dcp8_batch_k7.yaml"]
   },
@@ -4696,7 +4674,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/pflay_agentx_owner_g4_m8192.yaml", "minimax_m4_study/colo/pflay_v31_owner_g4_m8192.yaml", "minimax_m4_study/decode_depth/agentx_owner_g4_k0.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k0.yaml", "minimax_m4_study/prefill/agentx_owner_g4.yaml", "minimax_m4_study/prefill/v31w300_owner_g4.yaml"]
   },
@@ -4711,7 +4690,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g4_k1chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k1chain.yaml"]
   },
@@ -4726,7 +4706,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g4_k2chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k2chain.yaml"]
   },
@@ -4741,7 +4722,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g4_k3chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k3chain.yaml"]
   },
@@ -4756,7 +4738,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g4_k4chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k4chain.yaml"]
   },
@@ -4771,7 +4754,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g4_k5chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k5chain.yaml"]
   },
@@ -4786,7 +4770,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g4_k6chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k6chain.yaml"]
   },
@@ -4801,7 +4786,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_owner_g4_m1024.yaml", "minimax_m4_study/colo/iso_v31_owner_g4_m1024.yaml", "minimax_m4_study/colo/rr_agentx_owner_g4_m1024.yaml", "minimax_m4_study/colo/rr_v31_owner_g4_m1024.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g4_m1024.yaml", "minimax_m4_study/colo_ep64/v31_owner_g4_m1024.yaml", "minimax_m4_study/colo_mbt/iso_agentx_owner_g4_m1024.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g4_m1024.yaml"]
   },
@@ -4816,7 +4802,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_mbt/iso_agentx_owner_g4_m128.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g4_m128.yaml"]
   },
@@ -4831,7 +4818,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/alt_agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo/alt_v31_owner_g4_m2048.yaml", "minimax_m4_study/colo/iso_agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo/iso_v31_owner_g4_m2048.yaml", "minimax_m4_study/colo/rr_agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo/rr_v31_owner_g4_m2048.yaml", "minimax_m4_study/colo/seed74_agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo/seed74_v31_owner_g4_m2048.yaml", "minimax_m4_study/colo/seed75_agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo/seed75_v31_owner_g4_m2048.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo_ep64/v31_owner_g4_m2048.yaml", "minimax_m4_study/colo_mbt/iso_agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g4_m2048.yaml", "minimax_m4_study/colo_real/real_agentx_owner_g4_m2048.yaml", "minimax_m4_study/colo_real/real_v31_owner_g4_m2048.yaml"]
   },
@@ -4846,7 +4834,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_mbt/iso_agentx_owner_g4_m256.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g4_m256.yaml"]
   },
@@ -4861,7 +4850,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_mbt/iso_agentx_owner_g4_m384.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g4_m384.yaml"]
   },
@@ -4876,7 +4866,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_owner_g4_m4096.yaml", "minimax_m4_study/colo/iso_v31_owner_g4_m4096.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g4_m4096.yaml", "minimax_m4_study/colo_ep64/v31_owner_g4_m4096.yaml"]
   },
@@ -4891,7 +4882,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_owner_g4_m512.yaml", "minimax_m4_study/colo/iso_v31_owner_g4_m512.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g4_m512.yaml", "minimax_m4_study/colo_ep64/v31_owner_g4_m512.yaml", "minimax_m4_study/colo_mbt/iso_agentx_owner_g4_m512.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g4_m512.yaml", "minimax_m4_study/colo_real/real_agentx_owner_g4_m512.yaml", "minimax_m4_study/colo_real/real_v31_owner_g4_m512.yaml"]
   },
@@ -4905,7 +4897,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 4,
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_ep64/agentx_owner_g4_m8192.yaml", "minimax_m4_study/colo_ep64/v31_owner_g4_m8192.yaml", "minimax_m4_study/decode/agentx_owner_g4_k7.yaml", "minimax_m4_study/decode/v31_owner_g4_k7.yaml", "minimax_m4_study/decode_depth/agentx_owner_g4_k7chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g4_k7chain.yaml", "minimax_m4_study/decode_kvinf/agentx_owner_g4_k7.yaml", "minimax_m4_study/decode_kvinf/v31_owner_g4_k7.yaml"]
   },
@@ -4917,7 +4910,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/pflay_agentx_owner_g8_m8192.yaml", "minimax_m4_study/colo/pflay_v31_owner_g8_m8192.yaml", "minimax_m4_study/decode_depth/agentx_owner_g8_k0.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k0.yaml", "minimax_m4_study/prefill/agentx_owner_g8.yaml", "minimax_m4_study/prefill/v31w300_owner_g8.yaml"]
   },
@@ -4929,7 +4923,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g8_k1chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k1chain.yaml"]
   },
@@ -4941,7 +4936,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g8_k2chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k2chain.yaml"]
   },
@@ -4953,7 +4949,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g8_k3chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k3chain.yaml"]
   },
@@ -4965,7 +4962,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g8_k4chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k4chain.yaml"]
   },
@@ -4977,7 +4975,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g8_k5chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k5chain.yaml"]
   },
@@ -4989,7 +4988,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_owner_g8_k6chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k6chain.yaml"]
   },
@@ -5001,7 +5001,8 @@
     "max_batch_tokens": 1024,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_owner_g8_m1024.yaml", "minimax_m4_study/colo/iso_v31_owner_g8_m1024.yaml", "minimax_m4_study/colo/nosrpt_agentx_owner_g8_m1024.yaml", "minimax_m4_study/colo/nosrpt_v31_owner_g8_m1024.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g8_m1024.yaml", "minimax_m4_study/colo_ep64/v31_owner_g8_m1024.yaml", "minimax_m4_study/colo_mbt/iso_agentx_owner_g8_m1024.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g8_m1024.yaml"]
   },
@@ -5013,7 +5014,8 @@
     "max_batch_tokens": 128,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_mbt/iso_agentx_owner_g8_m128.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g8_m128.yaml"]
   },
@@ -5025,7 +5027,8 @@
     "max_batch_tokens": 2048,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/alt_agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo/alt_v31_owner_g8_m2048.yaml", "minimax_m4_study/colo/iso_agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo/iso_v31_owner_g8_m2048.yaml", "minimax_m4_study/colo/nosrpt_agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo/nosrpt_v31_owner_g8_m2048.yaml", "minimax_m4_study/colo/seed74_agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo/seed74_v31_owner_g8_m2048.yaml", "minimax_m4_study/colo/seed75_agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo/seed75_v31_owner_g8_m2048.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo_ep64/v31_owner_g8_m2048.yaml", "minimax_m4_study/colo_mbt/iso_agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g8_m2048.yaml", "minimax_m4_study/colo_real/real_agentx_owner_g8_m2048.yaml", "minimax_m4_study/colo_real/real_v31_owner_g8_m2048.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_owner_g8_fixed.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_owner_g8_fixed_wb.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_owner_g8_late.yaml", "minimax_m4_study/pd/v31w300_pp2dp4_owner_g8_late_wb.yaml"]
   },
@@ -5037,7 +5040,8 @@
     "max_batch_tokens": 256,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_mbt/iso_agentx_owner_g8_m256.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g8_m256.yaml"]
   },
@@ -5049,7 +5053,8 @@
     "max_batch_tokens": 384,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo_mbt/iso_agentx_owner_g8_m384.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g8_m384.yaml"]
   },
@@ -5061,7 +5066,8 @@
     "max_batch_tokens": 4096,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_owner_g8_m4096.yaml", "minimax_m4_study/colo/iso_v31_owner_g8_m4096.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g8_m4096.yaml", "minimax_m4_study/colo_ep64/v31_owner_g8_m4096.yaml"]
   },
@@ -5073,7 +5079,8 @@
     "max_batch_tokens": 512,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_owner_g8_m512.yaml", "minimax_m4_study/colo/iso_v31_owner_g8_m512.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g8_m512.yaml", "minimax_m4_study/colo_ep64/v31_owner_g8_m512.yaml", "minimax_m4_study/colo_mbt/iso_agentx_owner_g8_m512.yaml", "minimax_m4_study/colo_mbt/iso_v31_owner_g8_m512.yaml", "minimax_m4_study/colo_real/real_agentx_owner_g8_m512.yaml", "minimax_m4_study/colo_real/real_v31_owner_g8_m512.yaml"]
   },
@@ -5084,7 +5091,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_owner_attn_ep_moe_dspark"
+    "type": "minimax_m4_owner_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/colo/iso_agentx_owner_g8_m8192.yaml", "minimax_m4_study/colo/iso_v31_owner_g8_m8192.yaml", "minimax_m4_study/colo_ep64/agentx_owner_g8_m8192.yaml", "minimax_m4_study/colo_ep64/v31_owner_g8_m8192.yaml", "minimax_m4_study/decode/agentx_owner_g8_k7.yaml", "minimax_m4_study/decode/v31_owner_g8_k7.yaml", "minimax_m4_study/decode_depth/agentx_owner_g8_k7chain.yaml", "minimax_m4_study/decode_depth/v31_owner_g8_k7chain.yaml", "minimax_m4_study/decode_kvinf/agentx_owner_g8_k7.yaml", "minimax_m4_study/decode_kvinf/v31_owner_g8_k7.yaml"]
   },
@@ -5161,7 +5169,8 @@
     "indexer_split": "rows",
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/prefill/agentx_tp8.yaml", "minimax_m4_study/prefill/v31w300_tp8.yaml"]
   },
@@ -5173,7 +5182,8 @@
     "fp8": true,
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode/agentx_tp8_k7.yaml", "minimax_m4_study/decode/v31_tp8_k7.yaml", "minimax_m4_study/decode_kvinf/agentx_tp8_k7.yaml", "minimax_m4_study/decode_kvinf/v31_tp8_k7.yaml"]
   },
@@ -5187,7 +5197,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_ideal64_k0.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k0.yaml"]
   },
@@ -5201,7 +5212,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_ideal64_k1chain.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k1chain.yaml"]
   },
@@ -5215,7 +5227,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_ideal64_k2chain.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k2chain.yaml"]
   },
@@ -5229,7 +5242,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_ideal64_k3chain.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k3chain.yaml"]
   },
@@ -5243,7 +5257,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_ideal64_k4chain.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k4chain.yaml"]
   },
@@ -5257,7 +5272,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_ideal64_k5chain.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k5chain.yaml"]
   },
@@ -5271,7 +5287,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode_depth/agentx_ideal64_k6chain.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k6chain.yaml"]
   },
@@ -5284,7 +5301,8 @@
     "model_config": "model/config/minimax_m4.json",
     "routing": "popularity",
     "tp_size": 1,
-    "type": "minimax_m4_tp_attn_ep_moe_dspark"
+    "type": "minimax_m4_tp_attn_ep_moe_dspark",
+    "cudagraph_capture_sizes": []
    },
    "presets": ["minimax_m4_study/decode/agentx_ideal32_k7.yaml", "minimax_m4_study/decode/agentx_ideal64_k7.yaml", "minimax_m4_study/decode/agentx_ideal8_k7.yaml", "minimax_m4_study/decode/v31_ideal32_k7.yaml", "minimax_m4_study/decode/v31_ideal64_k7.yaml", "minimax_m4_study/decode/v31_ideal8_k7.yaml", "minimax_m4_study/decode_depth/agentx_ideal64_k7chain.yaml", "minimax_m4_study/decode_depth/v31_ideal64_k7chain.yaml"]
   },

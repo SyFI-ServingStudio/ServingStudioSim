@@ -7,7 +7,7 @@ use serde_json::json;
 use contract::{ArchGroupInput, IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use kernel::{BuildError, PerfApiBridge};
 use language::compile::LayerFolding;
-use model_testing::test_support::{group, iteration, Evaluated};
+use model_testing::test_support::{call_inputs, group, iteration, Evaluated};
 use model_shared::expert_exchange::ExpertExchange;
 use op::hisparse::{HisparseConfig, HisparsePrefill, MissTable, MissTableBuffer};
 
@@ -194,4 +194,25 @@ fn dflash2_accepts_only_full_width_verifies() {
     assert!(SpeculativeUnifiedModel::check_input(&model, &batch(1)).is_err());
     let evaluated = evaluate_speculative(&model, model.forward.tree().clone(), &batch(8));
     assert_eq!(evaluated.slots.len(), SpeculativeUnifiedModel::cost_log_manifest(&model).slots.len());
+}
+
+/// All ranks replay one graph. When each only decodes, attention runs the graph's rows on every rank, idle ones included; when one prefills,
+/// the search and the sparse attention run each rank's own rows, and the projections the graph's.
+#[test]
+fn attention_pads_with_the_graph_all_ranks_replay() {
+    let model = unison(&parallel(4), &PLAIN).unwrap();
+    let launched = |groups: &[ArchGroupInput], call: &str, field: &str| {
+        let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &iteration(4, groups));
+        let mut rows: Vec<u64> = call_inputs(&evaluated, call, field).iter().map(|rows| rows.as_u64().unwrap()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    };
+    let idle = || group(&[], &[]);
+    let decodes = [group(&[], &[3_000; 5]), group(&[], &[3_000; 2]), idle(), idle()];
+    assert_eq!(launched(&decodes, "attention.o_proj", "m"), [8]);
+    assert_eq!(launched(&decodes, "indexer.decode_logits", "batch_size"), [8]);
+    let one_prefills = [group(&[(0, 6)], &[]), group(&[], &[3_000; 2]), idle(), idle()];
+    assert_eq!(launched(&one_prefills, "attention.o_proj", "m"), [8]);
+    assert_eq!(launched(&one_prefills, "indexer.decode_logits", "batch_size"), [2]);
 }

@@ -128,7 +128,8 @@ impl Glm52AllToAll {
         // The attention block handles ranks with no rows itself.
         let residuals = dsl::per_rank_with_local_batch(self.exchange.ep_size, |rank| {
             let Hidden { sublayer_output, residual } = hidden[rank as usize];
-            dsl::on_batch(ATTENTION, || layer.attention.forward(sublayer_output, residual, &mut selected[rank as usize]))
+            let output = dsl::on_batch(ATTENTION, || layer.attention.forward(sublayer_output, residual, &mut selected[rank as usize]));
+            dsl::view_with_rows(output, RowCountSource::Tokens, "attention.sublayer_rows")
         });
         let normalize = |rank: usize| op::residual_rms_norm("post_attention_norm", residuals[rank], hidden[rank].residual, layer.post_attention_norm);
         let outputs = match &layer.feed_forward {

@@ -5,6 +5,7 @@ use super::*;
 use contract::{ArchGroupInput, SpeculativeArchGroupInput, SpeculativeDecodeInput};
 use crate::pipeline::ErgoPpParallel;
 use crate::config::{DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS, ErgoBackends};
+use model_shared::cuda_graphs::CudaGraphs;
 use kernel::routing::RoutingDistribution;
 use kernel::CostNode;
 use model_testing::test_support::{config_file, median_eval_us, median_us};
@@ -33,7 +34,7 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         gpu_name: "NVIDIA B200".to_string(),
         max_model_len: MAX_MODEL_LEN,
         max_batch_tokens: 8192,
-        cudagraph_capture_sizes: vec![],
+        graphs: CudaGraphs::default(),
         draft_tokens,
         fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
@@ -129,7 +130,7 @@ fn rejected_iterwise_inputs() -> Vec<UnifiedArchInput> {
 // ───────────────────────── Tests ─────────────────────────
 
 fn pipeline_parallel(pp_size: u16) -> ErgoPpParallel {
-    ErgoPpParallel { pp_size, gpu_name: "NVIDIA B200".into(), max_model_len: MAX_MODEL_LEN, max_batch_tokens: 8192, cudagraph_capture_sizes: vec![], backends: ErgoBackends::default() }
+    ErgoPpParallel { pp_size, gpu_name: "NVIDIA B200".into(), max_model_len: MAX_MODEL_LEN, max_batch_tokens: 8192, graphs: CudaGraphs::default(), backends: ErgoBackends::default() }
 }
 
 /// Each stage names its layers, and every stage and the whole refuse what one GPU does not run.

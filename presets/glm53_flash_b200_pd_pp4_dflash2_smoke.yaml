@@ -37,6 +37,11 @@ pools:
         replicas: 1
         arch:
           type: glm53_flash_vllm_nvfp4_pp_kda_dsa_moe
+          # Assumed: SSEngine's graphs, as presets/tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.yaml, whose
+          # prefill settings this pool takes. No engine ran this preset.
+          cudagraph_capture_sizes: [128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328,
+            3584, 3840, 4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680,
+            7936, 8192]
           model_config: model/config/glm53_flash_nvfp4.json
           fp8: false
           pp_size: 4

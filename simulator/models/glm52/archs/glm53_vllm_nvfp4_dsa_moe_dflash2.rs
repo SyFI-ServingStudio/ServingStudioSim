@@ -83,9 +83,8 @@ pub struct Glm53VllmNvfp4DsaMoeDflash2 {
     #[serde(default)]
     #[param(cache_key)]
     pub token_corpus_file: Option<String>,
-    /// vLLM `--cudagraph-capture-sizes`: rows outside attention launch at the
-    /// next captured size. Empty: eager (no padding).
-    #[serde(default)]
+    /// vLLM `--cudagraph-capture-sizes`: rows outside attention launch at the next captured size. `[]`: eager (no padding). Required, so
+    /// that leaving it out cannot choose a price.
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 

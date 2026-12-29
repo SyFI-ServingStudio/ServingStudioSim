@@ -4,6 +4,7 @@ use contract::UnifiedArchInput;
 use kernel::expert_demand::ExpertDemand;
 use kernel::BuildError;
 use anyhow::{ensure, Result};
+pub use model_shared::cuda_graphs::{CudaGraphs, GraphMode};
 use crate::config::{DeepseekV41AttentionEntry, DeepseekV41ModelCfg, ARCH_KIND};
 use crate::kv_layout::kv_cache_layout;
 
@@ -294,23 +295,10 @@ pub(crate) fn engine_rules(
     })
 }
 
-/// How vLLM's MRV2 runner launches a step (`v1/worker/gpu/cudagraph_utils.py`
-/// `CudaGraphManager.dispatch`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GraphMode {
-    /// A uniform decode batch replays the FULL graph of its padded request count.
-    Full,
-    /// Any other batch up to the capture limit replays the PIECEWISE graph of
-    /// its padded token count.
-    Piecewise,
-    /// Larger batches run eager at their own size.
-    Eager,
-}
-
 /// The token-keyed graph sizes vLLM captures by default for a
 /// `max_cudagraph_capture_size` of `max`: 1, 2, 4, then every 8 to 256 and
 /// every 16 above (the server log's `prefill_cudagraph_capture_token_sizes`
-/// at 2048). The selector default is this list at 2048.
+/// at 2048).
 pub fn vllm_default_cudagraph_capture_sizes(max: u32) -> Vec<u32> {
     [1, 2, 4]
         .into_iter()
@@ -320,114 +308,32 @@ pub fn vllm_default_cudagraph_capture_sizes(max: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The CUDA graphs vLLM's MRV2 runner captures for one deployment
-/// (`config/vllm.py` capture-size defaults, `config/compilation.py`
-/// `decode_cudagraph_capture_shapes`, `v1/worker/gpu/cudagraph_utils.py`
-/// `CudaGraphManager.dispatch`), derived from `--cudagraph-capture-sizes`,
-/// `--max-num-seqs` and the target's decode query lengths.
+/// [`CudaGraphs`] of one deployment, and the graphs of its bounded replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeepseekV41CudaGraphs {
-    /// PIECEWISE token sizes, ascending; the last one is the capture limit.
-    token_sizes: Vec<u32>,
+    graphs: CudaGraphs,
     max_num_seqs: u32,
-    /// Per decode query length, the FULL graphs' request counts, ascending.
-    decode: Vec<(u32, Vec<u32>)>,
+}
+
+impl std::ops::Deref for DeepseekV41CudaGraphs {
+    type Target = CudaGraphs;
+
+    fn deref(&self) -> &CudaGraphs {
+        &self.graphs
+    }
 }
 
 impl DeepseekV41CudaGraphs {
-    /// An empty `capture_sizes` captures nothing: every step runs eager.
+    /// From `--cudagraph-capture-sizes`; empty: every step runs eager.
     pub fn new(capture_sizes: &[u32], max_num_seqs: u32, decode_query_lens: &[u32]) -> Self {
-        let mut token_sizes: Vec<u32> = capture_sizes.iter().copied().filter(|&s| s > 0).collect();
-        token_sizes.sort_unstable();
-        token_sizes.dedup();
-        let max_tokens = token_sizes.last().copied().unwrap_or(0);
-        // `decode_cudagraph_capture_request_sizes`: the request counts each
-        // query length rounds the shared sizes up to, within the shared bound.
-        let mut request_sizes: Vec<u32> = token_sizes
-            .iter()
-            .flat_map(|&s| {
-                decode_query_lens
-                    .iter()
-                    .filter(move |&&q| q > 0 && s.div_ceil(q) * q <= max_tokens)
-                    .map(move |&q| s.div_ceil(q).min(max_num_seqs))
-            })
-            .collect();
-        request_sizes.sort_unstable();
-        request_sizes.dedup();
-        // `decode_cudagraph_capture_shapes`: per query length up to the most
-        // requests it holds; the first size above the limit is captured at it.
-        let decode = decode_query_lens
-            .iter()
-            .filter(|&&q| q > 0)
-            .map(|&q| {
-                let limit = max_num_seqs.min(max_tokens / q);
-                let reachable = request_sizes.partition_point(|&n| n < limit) + 1;
-                let mut shapes: Vec<u32> = request_sizes
-                    .iter()
-                    .take(reachable)
-                    .map(|&n| n.min(limit))
-                    .filter(|_| limit >= 1)
-                    .collect();
-                shapes.dedup();
-                (q, shapes)
-            })
-            .collect();
         Self {
-            token_sizes,
+            graphs: CudaGraphs::from_shared_sizes(capture_sizes, max_num_seqs, decode_query_lens),
             max_num_seqs,
-            decode,
         }
-    }
-
-    /// The largest PIECEWISE graph (0 when nothing is captured).
-    pub fn max_tokens(&self) -> u32 {
-        self.token_sizes.last().copied().unwrap_or(0)
     }
 
     pub fn max_num_seqs(&self) -> u32 {
         self.max_num_seqs
-    }
-
-    /// The PIECEWISE graph a batch of `tokens` pads to, `None` past the limit.
-    pub fn piecewise_rows(&self, tokens: u32) -> Option<u32> {
-        let index = self.token_sizes.partition_point(|&s| s < tokens);
-        self.token_sizes.get(index).copied()
-    }
-
-    /// The FULL decode graphs' request counts for query length `q`.
-    pub fn decode_request_sizes(&self, q: u32) -> &[u32] {
-        self.decode
-            .iter()
-            .find(|(query_len, _)| *query_len == q)
-            .map_or(&[], |(_, sizes)| sizes.as_slice())
-    }
-
-    /// The padded request count of the FULL decode graph a uniform batch of
-    /// `requests` requests with `q` rows each replays (the smallest that holds
-    /// it), or `None` when none does.
-    pub fn full_decode_requests(&self, requests: u32, q: u32) -> Option<u32> {
-        if requests == 0 {
-            return None;
-        }
-        let sizes = self.decode_request_sizes(q);
-        sizes.get(sizes.partition_point(|&n| n < requests)).copied()
-    }
-
-    /// The graph a step of `query_lens` (one entry per request) launches and
-    /// the rows its dense spine runs. A step is a uniform decode when every
-    /// request has exactly `uniform_query_len` rows.
-    pub fn step_graph(&self, query_lens: &[u32], uniform_query_len: u32) -> (GraphMode, u32) {
-        let tokens: u32 = query_lens.iter().sum();
-        let requests = query_lens.len() as u32;
-        if query_lens.iter().all(|&q| q == uniform_query_len) {
-            if let Some(padded) = self.full_decode_requests(requests, uniform_query_len) {
-                return (GraphMode::Full, padded * uniform_query_len);
-            }
-        }
-        match self.piecewise_rows(tokens) {
-            Some(rows) if tokens > 0 => (GraphMode::Piecewise, rows),
-            _ => (GraphMode::Eager, tokens),
-        }
     }
 
     /// The rows a replay batch of `kept` tokens runs at
@@ -623,13 +529,19 @@ pub(crate) fn layer_input(
         .map(|&(q, _)| q)
         .sum::<u32>()
         .min(rows);
+    let mut decode = decode.to_vec();
+    if let (true, Some(&(width, _))) = (full_graph, decode.first()) {
+        // A FULL graph pads with whole requests, and attention runs them too: a replayed launch keeps its captured size. Their context is
+        // empty in the engine; here one token, as in a dummy batch.
+        decode.resize((rows / width) as usize, (width, width + 1));
+    }
     LayerInput {
         rows,
         scheduled_rows,
         attention: DeepseekV41AttentionInput {
             num_tokens: rows,
             prefill_query_context_pairs: prefill,
-            decode_kv_lens: decode_rows(decode),
+            decode_kv_lens: decode_rows(&decode),
             // The attention aux stream exists only outside breakable capture
             // (`utils/multi_stream_utils.py`), i.e. in FULL graphs.
             aux_stream_live: full_graph && rows > 0,

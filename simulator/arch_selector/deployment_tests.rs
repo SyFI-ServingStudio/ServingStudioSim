@@ -170,8 +170,7 @@ fn check_pipeline(golden: &mut Golden, name: &str, pipeline: &programs::UnisonPi
     golden.check_answer(&format!("{name} pipeline"), json!({
         "kv_cache_layout": pipeline.kv_cache_layout,
         "kv_shares": format!("{:?}", pipeline.kv_shares),
-        // The golden files have none for Ergo; `simulator/models/ergo/tests.rs` holds that number.
-        "activation_bytes_per_token": (!name.starts_with("ergo")).then_some(pipeline.activation_bytes_per_token),
+        "activation_bytes_per_token": pipeline.activation_bytes_per_token,
         "stages": pipeline.stages.iter().map(|stage| iterwise_answers(&**stage)).collect::<Vec<_>>(),
         "send_bytes": pipeline.stages.iter().map(|stage| steps.iter().map(|(batch, step)| (batch.to_string(), json!(stage.pipeline_send_bytes(step)))).collect::<Map<_, _>>()).collect::<Vec<_>>(),
     }));

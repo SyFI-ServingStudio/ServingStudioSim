@@ -138,7 +138,7 @@ enum Cmd {
     TraceFormats,
     /// Write the timeline of a Unison training step as Chrome trace JSON (for
     /// Perfetto) to `--output`, scheduled by stream, and print a JSON summary. A
-    /// slot has its measured time if profile.db has it, else a placeholder. Needs
+    /// slot has its measured time if profile.db has it, else "no data" and no time. Needs
     /// Python perf_api (PYO3_PYTHON, libpython's LD_LIBRARY_PATH, PYTHONPATH).
     UnisonTrace(simulator::commands::trace_case::TraceCase),
     /// Export a Unison program's execution IR for one iteration (tensors, calls,
