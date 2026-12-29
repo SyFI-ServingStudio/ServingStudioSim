@@ -12,7 +12,9 @@ of the slowest rank's time per call.
   apart, and a barrier outside the graph leaves that inside the timed calls. The untimed
   call cannot stand in for it: a root that only sends does not wait for the others, starts
   its clock early and then stalls on them (one row gathered from one of 8 GPUs read
-  10-129 us over four runs; 10 us both times with the all-reduce).
+  10-129 us over four runs; 10 us both times with the all-reduce). After the all-reduce
+  the first kernels of 8 B200s start within 6-7 us, also when the hosts launch 3.5 ms
+  apart; without it, 100-140 us and 3.5 ms.
 * The events sit in the graph, so neither the launch nor the replay is timed. One
   event pair costs a few microseconds and ticks in about 2 us, hence ``CALLS`` calls
   between them.
@@ -31,6 +33,8 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from functools import lru_cache
+
+from profiling.profilers.board import wait_for_full_clock
 
 GRAPH_CALLS = 24
 CALLS = GRAPH_CALLS - 1
@@ -67,6 +71,8 @@ def collective_time_ms(torch, run_once: Callable[[], None] | None, group=None) -
             for _ in range(CALLS):
                 run_once()
         end.record()
+    # Each rank waits for its own GPU; the first barrier then holds them all.
+    wait_for_full_clock()
     samples = [0.0] * _REPLAYS
     for replay in range(_REPLAYS):
         # A sending root never waits for its receivers, so it could run replays ahead.

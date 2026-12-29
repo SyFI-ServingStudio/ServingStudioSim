@@ -92,9 +92,12 @@ def _time(monkeypatch, replay_ms, other_rank=None, joins=True):
     torch.tensor = lambda values, dtype, device: _Tensor(values)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    rests = []
+    monkeypatch.setattr(_graph, "wait_for_full_clock", lambda: rests.append(len(barriers)))
     time_ms = _graph.collective_time_ms(torch, cuda.call if joins else None, group="g")
     assert barriers == ["g"] * _graph._REPLAYS
     assert meetings == [False, True]  # once to connect, once in the graph, on every rank
+    assert rests == [0]  # every rank waits for its own GPU before the ranks first meet
     return time_ms
 
 

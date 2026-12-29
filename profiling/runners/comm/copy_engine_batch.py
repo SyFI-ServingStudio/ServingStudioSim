@@ -25,6 +25,7 @@ import ctypes
 import mmap
 import time
 
+from profiling.profilers.board import wait_for_full_clock
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import CommMetrics, RunnerResult
 
@@ -311,6 +312,9 @@ def _measure(
     torch.cuda.set_device(pools.issuer)
     stream = pools.stream
     handle = stream.cuda_stream
+    wait_for_full_clock(pools.issuer)
+    if pools.route in PEER_ROUTES:
+        wait_for_full_clock(1 - pools.issuer)
     times: list[float] = []
     timed = 0.0
     rep = 0
