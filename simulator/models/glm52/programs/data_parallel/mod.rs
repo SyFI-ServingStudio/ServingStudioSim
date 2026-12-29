@@ -74,6 +74,8 @@ const HOST_COPY_STREAM: AsyncStream = AsyncStream::new("host_copy");
 struct ExpertInputs {
     /// Normalized activation [GRAPH_ROWS, hidden], read by the shared experts.
     normed: Tensor,
+    /// The shared experts' output in steps with many rows; None when MegaMoE holds them.
+    serial_shared: Option<Tensor>,
     quantized: Tensor,
     topk_weights: Tensor,
     topk_ids: Tensor,
@@ -207,17 +209,15 @@ impl Glm52DataParallel {
             let logits = moe.router_logits(normed);
             let logits = op::approximate_dtype("moe.router_scores", logits, DType::Fp32, Approximation::PriceOnly("the router scores in fp32; it is priced as a bf16 gemm"));
             let (topk_weights, topk_ids) = op::grouped_topk_select("moe.router_select", logits, self.score_bias, &moe.routing);
-            if !self.mega_moe {
-                dsl::when(&shared_experts_overlap().negated(), || moe.shared_experts.forward(normed));
-            }
-            ExpertInputs { normed, quantized: op::nvfp4_quant("moe.routed_input_quant", normed, NVFP4_GROUP, "linear_e4m3"), topk_weights, topk_ids }
+            let serial_shared = (!self.mega_moe).then(|| dsl::when(&shared_experts_overlap().negated(), || moe.shared_experts.forward(normed)));
+            ExpertInputs { normed, serial_shared, quantized: op::nvfp4_quant("moe.routed_input_quant", normed, NVFP4_GROUP, "linear_e4m3"), topk_weights, topk_ids }
         })
     }
 
-    /// Gather → routed experts of each EP rank → reduce-scatter, with each rank's shared experts beside it on the aux stream. Returns
-    /// each rank's routed output; adding the shared experts' output is not priced.
+    /// Gather → routed experts of each EP rank → reduce-scatter, with each rank's shared experts beside it on the aux stream; then each
+    /// rank adds the two.
     fn exchange_and_combine(&self, moe: &MoeWeights, inputs: &[ExpertInputs]) -> Vec<Tensor> {
-        let (shared_done, _) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.each_rank(|rank| {
+        let (shared_done, overlapped) = dsl::start_async(SHARED_EXPERTS_STREAM, || self.each_rank(|rank| {
             dsl::when(&has_rows(GRAPH_ROWS), || dsl::when(&shared_experts_overlap(), || moe.shared_experts.forward(inputs[rank as usize].normed)))
         }));
         let entered = |name: &str, value: fn(&ExpertInputs) -> Tensor| -> Vec<Tensor> {
@@ -234,7 +234,12 @@ impl Glm52DataParallel {
         });
         let routed = op::moe_ep_reduce_scatter("moe.combine", &partial, RowCountSource::PaddedTokens, &self.group);
         dsl::wait(shared_done);
-        routed
+        self.each_rank(|rank| dsl::when(&has_rows(GRAPH_ROWS), || {
+            let rank = rank as usize;
+            let serial = inputs[rank].serial_shared.expect("the shared experts run on their own");
+            let shared = dsl::select(&shared_experts_overlap(), overlapped[rank], serial, "moe.shared_output");
+            op::add("moe.add_shared", shared, with_rows(routed[rank], GRAPH_ROWS, "moe.routed_rows"))
+        }))
     }
 
     /// The exchange, the routed experts and the shared experts in one launch.

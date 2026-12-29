@@ -160,6 +160,15 @@ fn the_21_selecting_layers_admit_and_the_57_others_copy() {
     }
 }
 
+/// vLLM adds the shared experts' output to the routed one after the reduce-scatter, once per sparse layer and rank.
+#[test]
+fn every_rank_adds_the_shared_experts() {
+    let model = unison(&parallel(4), &PLAIN).unwrap();
+    let batch = iteration(4, &[group(&[], &[100; 5]), group(&[], &[]), group(&[], &[200]), group(&[], &[])]);
+    let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &batch);
+    assert_eq!(call_inputs(&evaluated, "moe.add_shared", "num_tokens"), vec![json!(8); 2 * 4], "layers that search and layers that reuse a selection");
+}
+
 /// MegaMoE is one launch per sparse layer that holds the exchange, the routed experts and the shared expert.
 #[test]
 fn mega_moe_leaves_no_other_expert_launch() {
