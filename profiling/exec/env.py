@@ -207,6 +207,14 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         additional_library_paths=(_VLLM_FORK_TORCH_LIB,),
         isolated_site_packages=True,
     ),
+    # DeepGEMM at the revision SSEngine pins, for the kernel form vLLM does not run
+    # and its own DeepGEMM no longer has. It exists only in the `vllm-deepgemm` image,
+    # so, as for deepinfer_env, this entry names the image's interpreter.
+    "vllm_deepgemm_e1f418c2_env": ProfileEnv(
+        "vllm_deepgemm_e1f418c2_env",
+        Path("/usr/bin/python3"),
+        isolated_site_packages=True,
+    ),
     # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the
     # DeepGEMM/DeepEP/FlashMLA/DeepSelect builds DeepInfer vendors. It exists only in its
     # image (DeepInfer publishes none and nothing installs it on a host), so this host
