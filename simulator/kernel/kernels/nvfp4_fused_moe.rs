@@ -176,6 +176,10 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
     /// of the other TRT-LLM backends at most [`routed_rows_per_call`].
     fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
         let num_tokens = spec.uint("num_tokens");
+        if let Some(most) = rows_per_expert(backend) {
+            let local = config.num_local_experts.get() as usize;
+            return spec.uints("per_expert_batches").iter().take(local).all(|&rows| rows <= most);
+        }
         match mxfp4_tokens_per_call(config, backend) {
             Some(most) => num_tokens <= u64::from(most),
             None => routed_rows_per_call(backend)
@@ -244,6 +248,12 @@ fn mxfp4_tokens_per_call(config: &Nvfp4FusedMoeKernelConfig, backend: &str) -> O
     backend.contains("_mxfp4").then(|| {
         ((65_535 - config.num_experts.get()) * 8 / config.top_k).clamp(1, 300_000)
     })
+}
+
+/// Most rows one expert may get in a call of the CuTe kernel: its launch table names an expert's 128-row block
+/// in 8 bits, and its router refuses more (`pfused_vendor/p_route.py`). `None` for the other backends.
+fn rows_per_expert(backend: &str) -> Option<u64> {
+    (backend == "cutedsl_routed_fused_fc1_fc2_sm100").then_some(256 * 128)
 }
 
 /// Most routed rows (tokens x top_k) TRT-LLM's batched GEMM runner was seen to
@@ -339,7 +349,11 @@ mod tests {
         assert!(runs(fp8, 8, 524_288) && !runs(fp8, 8, 1_048_576) && !runs(fp8, 10, 524_288));
         let nvfp4 = "flashinfer_trtllm_routed_sm100";
         assert!(runs(nvfp4, 10, 1_048_576) && runs(nvfp4, 16, 524_288) && !runs(nvfp4, 16, 1_048_576));
-        assert!(runs("cutedsl_routed_fused_fc1_fc2_sm100", 16, 1_048_576));
+        let cute = |largest: u64| {
+            let spec = ArgsPayload::new().with("num_tokens", 131_072u64).with("per_expert_batches", vec![1, largest]);
+            Nvfp4FusedMoeSpec::backend_runs(&config(), "cutedsl_routed_fused_fc1_fc2_sm100", &spec)
+        };
+        assert!(cute(32_768) && !cute(32_769));
     }
 
     #[test]

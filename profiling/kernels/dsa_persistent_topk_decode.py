@@ -74,7 +74,8 @@ DOC = KernelDoc(
         "each call and count every launch of the call, the workspace memset and"
         " the persistent kernel. A vllm_cuda, vllm_cuda_graph or vllm_cuda_cooperative time is the "
         "mean over 32 draws of the scores, each launched once; deep_select and flashinfer_gvr2 "
-        "are timed over every launch of their call with one draw. Operand construction and the output checks run "
+        "are timed over every launch of their call with one draw. Operand construction and "
+        "the output checks run "
         "before timing."
     ),
     caveats=(
@@ -84,7 +85,8 @@ DOC = KernelDoc(
         "up to 25% more. That is under 1% of a decode step, except 1.7% in GLM-5.2 with 8 "
         "requests of 6 rows at 262,144 keys.",
         "Above 64 rows and from 786,432 keys on, the sampled top-k often misses its cutoff and "
-        "rescans a whole row, about 9 times slower than the launch that does not. How often depends on the "
+        "rescans a whole row, about 9 times slower than the launch that does not. How "
+        "often depends on the "
         "scores: the mean differs up to 2.4x between the two distributions, either way. By KV "
         "capacity no deployment gets there unless its requests share a long prefix.",
         "Real steps of GLM-5.3-Flash, replayed on another vLLM build than the capture's, came out "

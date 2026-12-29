@@ -190,6 +190,15 @@ impl ArgsPayload {
             .unwrap_or_else(|| panic!("no unsigned integer argument {name} in {:?}", self.fields))
     }
 
+    /// The list of unsigned integers `name`, which every row of the kind has.
+    pub fn uints(&self, name: &str) -> Vec<u64> {
+        self.fields
+            .get(name)
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().map(Value::as_u64).collect())
+            .unwrap_or_else(|| panic!("no list of unsigned integers {name} in {:?}", self.fields))
+    }
+
     pub fn backend(&self) -> Option<&str> {
         self.fields.get("backend").and_then(Value::as_str)
     }
