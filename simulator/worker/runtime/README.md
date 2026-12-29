@@ -22,6 +22,8 @@ or prefix-cache log yet.
 4. The peak that running requests grow to is exact. The old worker samples it from 8 requests on and can miss it.
 5. A retained prefix always yields to what this step's decodes add and to the resume points of running requests. The old worker applies
    this only when a request starts or, for bounded reservations, when a decode allocates.
-6. An order that reads the prefix cache reads it when it decides. The old worker keeps the hit found on arrival and only lowers it.
+6. With a whole-output reservation, no more requests run on a rank than a step has rows, as vLLM requires of its configuration. The old
+   worker has no such limit.
+7. An order that reads the prefix cache reads it when it decides. The old worker keeps the hit found on arrival and only lowers it.
 
 `against_old.rs` runs random loads through both workers and compares every step; `speed.rs` times a step with long queues.

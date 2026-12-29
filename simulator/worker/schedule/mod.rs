@@ -34,7 +34,8 @@ pub use victim::{fewest_outputs, newest};
 pub type Schedule = fn(&mut Draft, &Rules);
 
 /// Which waiting request goes first: the smallest key. Equal keys keep the
-/// queue's order.
+/// queue's order. A shorter prefix in memory must not make the key smaller,
+/// because [`run_fresh`] reads a key again only when its request comes up.
 pub trait Order {
     fn key(&self, request: &ReqView, now: common::Time) -> Key;
 }
@@ -66,17 +67,23 @@ pub fn run_fresh(draft: &mut Draft, rank: Rank, rules: &Rules) -> usize {
     if draft.rows_left(rank) == 0 || draft.waiting(rank).is_empty() {
         return 0;
     }
-    let mut queue: std::collections::BinaryHeap<_> = draft
-        .waiting(rank)
-        .iter()
-        .map(|&id| {
-            let request = draft.view(id, rank);
-            let key = rules.order.key(&request, draft.now());
-            Reverse((key, request.queued_seq(), id))
-        })
-        .collect();
+    let place = |draft: &Draft, id| {
+        let request = draft.view(id, rank);
+        let key = rules.order.key(&request, draft.now());
+        Reverse((key, request.queued_seq(), id))
+    };
+    let waiting = draft.waiting(rank).iter();
+    let mut queue: std::collections::BinaryHeap<_> = waiting.map(|&id| place(draft, id)).collect();
     let mut ran = 0;
-    while let Some(Reverse((_, _, id))) = queue.pop() {
+    while let Some(first) = queue.pop() {
+        let Reverse((_, _, id)) = first;
+        // A start may have evicted this one's prefix. Within a step a prefix
+        // is only lost, so a request can only move back.
+        let now = place(draft, id);
+        if now < first {
+            queue.push(now);
+            continue;
+        }
         if run_chunk(draft, id, rank, rules).is_err() {
             break;
         }
@@ -91,6 +98,7 @@ fn run_chunk(draft: &mut Draft, id: RequestId, rank: Rank, rules: &Rules) -> Res
         request.resume_at(),
         request.prefill_left(),
         draft.rows_left(rank),
+        draft.rows_per_rank(),
     );
     draft.run(id, rank, rows)
 }

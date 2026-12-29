@@ -41,6 +41,7 @@ pub struct Progress {
 
 pub struct Ledger {
     pub(crate) accounting: Arc<KvAccounting>,
+    pub(crate) rows_per_rank: u32,
     pub(crate) requests: IdMap<RequestId, Request>,
     pub(crate) ranks: Vec<RankState>,
     pub(crate) unplaced: Vec<RequestId>,
@@ -50,9 +51,11 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// `rows_per_rank` is the most tokens a rank computes in one step;
     /// `cache_units` caps each rank's retained prefixes below its free memory.
     pub fn new(
         ranks: usize,
+        rows_per_rank: u32,
         accounting: Arc<KvAccounting>,
         cache_units: u64,
         evict_first: Score,
@@ -60,6 +63,7 @@ impl Ledger {
         assert!(ranks > 0, "a worker has at least one rank");
         Self {
             accounting,
+            rows_per_rank,
             requests: IdMap::default(),
             ranks: (0..ranks)
                 .map(|_| RankState::new(PrefixCache::new(cache_units, evict_first)))
@@ -106,6 +110,7 @@ impl Ledger {
         RankView {
             index: rank,
             accounting: &self.accounting,
+            rows_per_rank: self.rows_per_rank,
             requests: &self.requests,
             state: &self.ranks[rank],
             draft,
@@ -157,10 +162,9 @@ impl Ledger {
         &self,
         reserve: &dyn Reserve,
         now: Time,
-        rows_per_rank: u32,
         mut schedule: impl FnMut(&mut Draft),
     ) -> StepPlan {
-        Draft::decide(self, reserve, now, rows_per_rank, &mut schedule)
+        Draft::decide(self, reserve, now, &mut schedule)
     }
 
     pub fn commit(&mut self, plan: StepPlan, reserve: &mut dyn Reserve) -> Batch {

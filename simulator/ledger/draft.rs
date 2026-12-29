@@ -35,6 +35,7 @@ pub(crate) struct RankDraft {
     pub(crate) freed: u64,
     pub(crate) freed_checkpoints: u64,
     pub(crate) decode_rows: u32,
+    pub(crate) starts: usize,
     pub(crate) retracted: Vec<RequestId>,
     cache_freed: u64,
     /// Sessions taken by a request or evicted in this step.
@@ -71,7 +72,6 @@ impl<'a> Draft<'a> {
         ledger: &'a Ledger,
         reserve: &'a dyn Reserve,
         now: Time,
-        rows_per_rank: u32,
         schedule: &mut dyn FnMut(&mut Draft),
     ) -> StepPlan {
         let mut retracted: Vec<(Rank, RequestId)> = Vec::new();
@@ -82,7 +82,7 @@ impl<'a> Draft<'a> {
                 now,
                 ranks: vec![
                     RankDraft {
-                        rows_left: rows_per_rank,
+                        rows_left: ledger.rows_per_rank,
                         ..RankDraft::default()
                     };
                     ledger.ranks.len()
@@ -119,6 +119,11 @@ impl<'a> Draft<'a> {
 
     pub fn ranks(&self) -> std::ops::Range<Rank> {
         0..self.ranks.len()
+    }
+
+    /// Rows a rank may compute in one step.
+    pub fn rows_per_rank(&self) -> u32 {
+        self.ledger.rows_per_rank
     }
 
     /// Rows this rank may still compute in this step.
@@ -237,8 +242,8 @@ impl<'a> Draft<'a> {
     }
 
     /// Free a decoding request's KV; it waits again, keeping what it emitted.
-    /// If it is already in this step, the whole step is decided again without
-    /// it, because later choices relied on it.
+    /// If it is already in this step, or its rank already evicted a prefix, the
+    /// whole step is decided again without it: those choices relied on it.
     pub fn retract(&mut self, id: RequestId) {
         if self.restarting {
             return;
@@ -253,7 +258,9 @@ impl<'a> Draft<'a> {
         let rank = request.rank.expect("a decoding request has a rank");
         assert!(!self.ranks[rank].retracted.contains(&id), "retracted twice");
         self.free_retracted(rank, id);
-        self.restarting = self.chosen.contains_key(&id);
+        // Evictions made without the memory it frees may not be needed.
+        let evicted = self.plan.evict.iter().any(|evicted| evicted.rank == rank);
+        self.restarting = evicted || self.chosen.contains_key(&id);
     }
 
     /// Decide again at `at` even if nothing else happens.
@@ -401,6 +408,7 @@ impl<'a> Draft<'a> {
         }
         if let Some(start) = &effect.start {
             draft.promised += start.units;
+            draft.starts += 1;
         }
         if effect.phase == Phase::Decoding {
             draft.decode_rows += 1;

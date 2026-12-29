@@ -67,6 +67,7 @@ pub trait Reserve {
 pub struct RankView<'a> {
     pub(crate) index: crate::Rank,
     pub(crate) accounting: &'a KvAccounting,
+    pub(crate) rows_per_rank: u32,
     pub(crate) requests: &'a IdMap<RequestId, Request>,
     pub(crate) state: &'a RankState,
     pub(crate) draft: &'a RankDraft,
@@ -88,6 +89,11 @@ impl<'a> RankView<'a> {
 
     pub fn accounting(&self) -> &'a KvAccounting {
         self.accounting
+    }
+
+    /// Rows a rank may compute in one step.
+    pub fn rows_per_rank(&self) -> u32 {
+        self.rows_per_rank
     }
 
     pub fn capacity_units(&self) -> u64 {
@@ -127,9 +133,9 @@ impl<'a> RankView<'a> {
         self.state.waiting.len()
     }
 
-    /// Requests started and not finished.
+    /// Requests started and neither finished nor retracted.
     pub fn active(&self) -> usize {
-        self.state.started.len() + self.state.decoding.len()
+        self.state.started.len() + self.draft.starts + self.running().count()
     }
 
     /// Decoding requests that were not retracted, in the order they entered.

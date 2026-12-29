@@ -28,6 +28,7 @@ use super::place::Place;
 
 /// Everything about a worker that is a choice.
 pub struct Policy {
+    pub rows_per_rank: u32,
     pub schedule: Schedule,
     pub rules: Rules,
     pub reserve: Box<dyn Reserve>,
@@ -76,16 +77,14 @@ impl Policy {
             }
         };
         Ok(Self {
+            rows_per_rank,
             schedule: match config.batch_policy {
                 BatchPolicy::Mix => mixed,
                 BatchPolicy::SeparatePrefillPriority => prefill_first,
             },
             rules: Rules {
                 order,
-                budget: Budget {
-                    rows_per_rank,
-                    cut_every,
-                },
+                budget: Budget { cut_every },
                 victim,
             },
             reserve,
@@ -265,6 +264,7 @@ pub fn build_local_worker<M: IterwiseUnifiedModel>(
         model,
         ledger: Ledger::new(
             ranks,
+            policy.rows_per_rank,
             accounting,
             retained.max_retained_units,
             policy.evict_first,

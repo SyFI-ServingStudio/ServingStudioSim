@@ -3,7 +3,7 @@
 
 use common::{RequestId, SessionInput, Time};
 use ledger::kv_accounting::KvAccounting;
-use ledger::{Arrival, Batch, Blocked, Draft, Ledger, Progress, Reserve, StepPlan};
+use ledger::{Arrival, Batch, Blocked, Draft, Ledger, Progress, RankView, Reserve, StepPlan};
 
 use crate::worker::cache::least_recent;
 use crate::worker::schedule::{
@@ -22,13 +22,10 @@ struct Bench {
     now: Time,
 }
 
-fn rules(rows: u32, order: impl Order + 'static, victim: Victim) -> Rules {
+fn rules(order: impl Order + 'static, victim: Victim) -> Rules {
     Rules {
         order: Box::new(order),
-        budget: Budget {
-            rows_per_rank: rows,
-            cut_every: None,
-        },
+        budget: Budget { cut_every: None },
         victim,
     }
 }
@@ -37,9 +34,9 @@ impl Bench {
     fn new(ranks: usize, capacity: u64, rows: u32, schedule: Schedule) -> Self {
         let accounting = KvAccounting::tokens_for_test(capacity);
         Self {
-            ledger: Ledger::new(ranks, accounting, NO_LIMIT, least_recent),
+            ledger: Ledger::new(ranks, rows, accounting, NO_LIMIT, least_recent),
             reserve: Box::new(WholeOutput),
-            rules: rules(rows, Fifo, newest),
+            rules: rules(Fifo, newest),
             schedule,
             now: Time::ZERO,
         }
@@ -76,8 +73,7 @@ impl Bench {
     }
 
     fn plan(&self) -> StepPlan {
-        let rows = self.rules.budget.rows_per_rank;
-        self.ledger.plan(&*self.reserve, self.now, rows, |draft| {
+        self.ledger.plan(&*self.reserve, self.now, |draft| {
             (self.schedule)(draft, &self.rules)
         })
     }
@@ -94,7 +90,7 @@ impl Bench {
 
     /// Run one step in which `run` alone decides.
     fn step_by(&mut self, run: impl FnMut(&mut Draft)) -> StepPlan {
-        let plan = self.ledger.plan(&*self.reserve, self.now, 1_000, run);
+        let plan = self.ledger.plan(&*self.reserve, self.now, run);
         let batch = self.commit(plan.clone());
         self.ledger.settle(batch);
         plan
@@ -192,7 +188,7 @@ fn decode_rows_stay_within_the_budget() {
 fn a_deadline_overrides_the_shortest_prompt() {
     let mut bench = Bench::new(1, 10_000, 1_000, mixed);
     let max_wait = Time::from_ms_u64(5);
-    bench.rules = rules(1_000, ShortestWithDeadline { max_wait }, newest);
+    bench.rules = rules(ShortestWithDeadline { max_wait }, newest);
     for (id, at, prompt) in [(0, 0, 100), (1, 6, 10), (2, 7, 1)] {
         bench.now = Time::from_ms_u64(at);
         bench.arrive(id, 0, prompt, 1);
@@ -244,10 +240,10 @@ fn a_start_counts_the_starts_before_it() {
 
 /// Request and rank chosen together, for the smallest batch on the fullest
 /// rank: no shared code needs to know that such a schedule exists.
-fn even_ranks(draft: &mut Draft, rules: &Rules) {
+fn even_ranks(draft: &mut Draft, _rules: &Rules) {
     let mut open: Vec<_> = draft.unplaced().to_vec();
     loop {
-        let rows = |draft: &Draft, rank| rules.budget.rows_per_rank - draft.rows_left(rank);
+        let rows = |draft: &Draft, rank| draft.rows_per_rank() - draft.rows_left(rank);
         let mut pairs: Vec<_> = open
             .iter()
             .flat_map(|&id| draft.ranks().map(move |rank| (id, rank)))
@@ -288,7 +284,7 @@ fn a_schedule_may_choose_the_request_and_its_rank_together() {
     };
     assert_eq!(setup(false).plan().prefill[0].rank, 0);
     let busy = setup(true);
-    let plan = busy.ledger.plan(&*busy.reserve, busy.now, 100, |draft| {
+    let plan = busy.ledger.plan(&*busy.reserve, busy.now, |draft| {
         draft.run(RequestId(1), 0, 10).unwrap();
         even_ranks(draft, &busy.rules);
     });
@@ -334,19 +330,113 @@ fn retracting_a_request_of_this_step_decides_the_step_again() {
     bench.arrive(2, 0, 45, 1);
     bench.arrive_with(3, Some(0), 1, 1, session(5, 40));
     let mut hits = Vec::new();
-    let plan = bench
-        .ledger
-        .plan(&*bench.reserve, bench.now, 1_000, |draft| {
-            let _ = draft.run(RequestId(1), 0, 1);
-            draft.run(RequestId(2), 0, 45).unwrap();
-            hits.push(draft.prefix_hit(RequestId(3), 0));
-            if !draft.retracted(0) {
-                draft.retract(RequestId(1));
-                assert_eq!(draft.run(RequestId(3), 0, 1), Err(Blocked::Restarting));
-            }
-        });
+    let plan = bench.ledger.plan(&*bench.reserve, bench.now, |draft| {
+        let _ = draft.run(RequestId(1), 0, 1);
+        draft.run(RequestId(2), 0, 45).unwrap();
+        hits.push(draft.prefix_hit(RequestId(3), 0));
+        if !draft.retracted(0) {
+            draft.retract(RequestId(1));
+            assert_eq!(draft.run(RequestId(3), 0, 1), Err(Blocked::Restarting));
+        }
+    });
     assert_eq!(hits, [0, 40]);
     assert!(plan.evict.is_empty() && plan.decode.is_empty());
+}
+
+/// A's start drops B's prefix, so C now has the longer one.
+#[test]
+fn longest_prefix_sees_what_this_step_evicted() {
+    let mut bench = Bench::new(1, 100, 1_000, mixed);
+    for (id, prompt) in [(1, 30), (2, 20)] {
+        bench.arrive_with(id, Some(0), prompt, 1, session(id, 0));
+        bench.step();
+    }
+    bench.rules.order = Box::new(LongestPrefix);
+    let pinned = SessionInput::PinnedPrefix { prefix_tokens: 40 };
+    bench.arrive_with(10, Some(0), 14, 1, pinned);
+    bench.arrive_with(11, Some(0), 1, 1, session(1, 30));
+    bench.arrive_with(12, Some(0), 1, 1, session(2, 20));
+    let plan = bench.plan();
+    let second = &plan.prefill[1];
+    assert_eq!((second.request.0, second.from, second.rows), (12, 20, 1));
+}
+
+/// What a reservation rule is told after each decision.
+struct Watch(std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>>);
+
+impl Reserve for Watch {
+    fn start_units(&self, accounting: &KvAccounting, prompt_end: u32, _output_left: u32) -> u64 {
+        accounting.footprint(u64::from(prompt_end), 1)
+    }
+    fn kept_for_running(&self, _rank: &RankView) -> u64 {
+        0
+    }
+    fn may_start(&self, _rank: &RankView, _units: u64) -> bool {
+        true
+    }
+    fn decided(&mut self, _index: usize, rank: &RankView) {
+        self.0.borrow_mut().push((rank.active(), rank.retracted()));
+    }
+}
+
+#[test]
+fn a_rule_sees_each_retraction_once() {
+    let seen = std::rc::Rc::default();
+    let mut bench = Bench::new(1, 100, 100, mixed);
+    bench.reserve = Box::new(Watch(std::rc::Rc::clone(&seen)));
+    bench.arrive(0, 0, 2, 10);
+    bench.arrive(1, 0, 2, 10);
+    bench.step();
+    bench.step_by(|draft| draft.retract(RequestId(1)));
+    assert_eq!(*seen.borrow(), [(2, 0), (1, 1)]);
+}
+
+/// The first row drops the prefix, then the second gives its own memory up:
+/// with that memory the prefix fits after all.
+#[test]
+fn a_retraction_takes_back_the_evictions_before_it() {
+    let mut bench = Bench::new(1, 13, 100, mixed);
+    bench.reserve = Box::new(BoundedFuture::new(1, 1, 0.7, 0.098, 600, 2));
+    bench.arrive_with(0, Some(0), 1, 1, session(1, 0));
+    bench.step();
+    bench.arrive(1, 0, 2, 10);
+    bench.arrive(2, 0, 2, 10);
+    for _ in 0..20 {
+        let (plan, _) = bench.step();
+        if !plan.retract.is_empty() {
+            assert_eq!(plan.retract, [RequestId(2)]);
+            assert!(plan.evict.is_empty(), "{plan:?}");
+            assert_eq!(bench.ledger.retained(0, 1, 1), 1);
+            return;
+        }
+    }
+    panic!("no retraction came");
+}
+
+/// More running requests than rows would leave some behind, and those keep
+/// their memory longer than the reservation counted on.
+#[test]
+fn a_whole_output_reservation_never_retracts() {
+    for schedule in [mixed as Schedule, prefill_first] {
+        for rows in 1..6 {
+            for capacity in 13..40 {
+                let mut bench = Bench::new(1, capacity, rows, schedule);
+                bench.arrive(0, 0, 1, 10);
+                for id in 1..12 {
+                    bench.arrive(id, 0, 1 + id * 7 % 4, 2 + id * 5 % 7);
+                }
+                for step in 0.. {
+                    let (plan, _) = bench.step();
+                    let case = format!("rows {rows}, capacity {capacity}, step {step}");
+                    assert!(plan.retract.is_empty(), "{case}");
+                    if bench.ledger.active() + bench.ledger.waiting() == 0 {
+                        break;
+                    }
+                    assert!(step < 1_000, "{case}: stuck");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -368,10 +458,8 @@ fn a_blocked_head_ends_the_search() {
     bench.arrive(2, 0, 1, 1);
     let rules = &bench.rules;
     let mut started = 0;
-    bench
-        .ledger
-        .plan(&*bench.reserve, bench.now, 1_000, |draft| {
-            started = run_fresh(draft, 0, rules);
-        });
+    bench.ledger.plan(&*bench.reserve, bench.now, |draft| {
+        started = run_fresh(draft, 0, rules);
+    });
     assert_eq!(started, 1);
 }

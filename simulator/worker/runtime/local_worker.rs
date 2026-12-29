@@ -73,8 +73,7 @@ impl<M: IterwiseUnifiedModel> LocalWorker<M> {
     }
 
     fn start(&mut self, now: Time) -> Option<Time> {
-        let rows = self.rules.budget.rows_per_rank;
-        let plan = self.ledger.plan(&*self.reserve, now, rows, |draft| {
+        let plan = self.ledger.plan(&*self.reserve, now, |draft| {
             (self.schedule)(draft, &self.rules)
         });
         record::record_plan(&self.context, &plan, now);
