@@ -23,7 +23,7 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceResidualRmsNormSpec, AllReduceSpec, DsaIndexCacheAppendSpec, DsaIndexerQRopeQuantSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec,
     DsaPersistentTopkDecodeSpec, DsaSparseMlaAttentionSpec, DsaSparseMlaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, GemmFp32OutputSpec, MlaCacheAppendSpec,
-    MlaRopeQuantizeFp8Spec, MoeFinalizeFuseSharedSpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, ResidualRmsNormSpec, RmsNormSpec, SingleGemmSpec,
+    MlaRopeQuantizeFp8Spec, MoeFinalizeFuseSharedSpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, ResidualRmsNormSpec, RmsNormSpec, SiluAndMulSpec, SingleGemmSpec,
 };
 use kernel::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
@@ -145,6 +145,7 @@ fn backend_defaults() -> BackendDefaults {
         .call("lm_head", &["torch_linear"])
         .kind::<GemmFp32OutputSpec>(&["sglang_router_auto"])
         .kind::<ElementwiseSpec>(&["triton"])
+        .kind::<SiluAndMulSpec>(&["sglang_cuda"])
         .kind::<MlaRopeQuantizeFp8Spec>(&["flashinfer"])
         .call("attention.q_absorb", &["torch_mla_q_absorb"])
         .call("attention.v_up", &["torch_mla_v_up"])
