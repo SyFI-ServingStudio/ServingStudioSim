@@ -4706,8 +4706,7 @@
    "type": "model",
    "role": "pre_fc_norm_embedding and pre_fc_norm_hidden: one Triton launch for both Gemma RMSNorms",
    "slot_suffixes": [
-    "mtp.embedding_norm",
-    "mtp.streams_norm"
+    "mtp.input_norms"
    ],
    "phase": "draft",
    "source_experiment": "20261013_1_qf_diverse100/profile_nsys (Slurm job 6613) + 20261013_2_qf_cases 01-20"

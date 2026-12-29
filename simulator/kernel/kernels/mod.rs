@@ -156,6 +156,7 @@ pub mod paged_attn_batch_prefill;
 pub mod paged_kv_cache_load;
 pub mod paged_kv_cache_store;
 pub mod paged_mqa_logits_metadata;
+pub mod paired_rms_norm;
 pub mod partial_output_all_to_all;
 pub mod ple_gate;
 pub mod ple_ngram_ids;
@@ -485,6 +486,7 @@ pub use qk_norm_rope_fp8_kv_write_pooled_index::{
     QkNormRopeFp8KvWritePooledIndexKernel, QkNormRopeFp8KvWritePooledIndexKernelConfig,
     QkNormRopeFp8KvWritePooledIndexKernelInput, QkNormRopeFp8KvWritePooledIndexSpec,
 };
+pub use paired_rms_norm::{PairedRmsNormKernel, PairedRmsNormKernelConfig, PairedRmsNormKernelInput, PairedRmsNormSpec};
 pub use grouped_rms_norm::{
     GroupedRmsNormKernel, GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec,
 };

@@ -310,7 +310,7 @@ tok = op("mtp.prelude.token_embedding", "model", "MTP embed_tokens row gather", 
 tok(GATHER, before_name=PRE_FC_NORMS)
 tok(ISEL, before_name=PRE_FC_NORMS)
 op("mtp.prelude.norms", "model", "pre_fc_norm_embedding and pre_fc_norm_hidden: one Triton launch for both Gemma RMSNorms",
-   ["mtp.embedding_norm", "mtp.streams_norm"], phase="draft", exclude_mtp=False)(PRE_FC_NORMS)
+   ["mtp.input_norms"], phase="draft", exclude_mtp=False)(PRE_FC_NORMS)
 fce = op("mtp.prelude.fc_embedding", "model", "fc_embedding BF16 GEMM (2560 -> 2560)", ["mtp.embedding_proj"],
          phase="draft", exclude_mtp=False)
 gemm(fce, "mtp.prelude.fc_embedding", after_name=PRE_FC_NORMS)
