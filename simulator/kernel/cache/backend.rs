@@ -95,14 +95,15 @@ impl BackendCache {
     /// 1.5). A cell without a shape takes the line between its nearest measured
     /// neighbours at the same first coordinate, or the only one there is. Every
     /// input the measured cells answer keeps that answer; the others read this
-    /// second fit, flagged `EXTRAPOLATED`.
+    /// second fit, flagged `EXTRAPOLATED`. A 1D grid has no such gap: its fit
+    /// joins the measured points on both sides of a dropped one.
     pub(crate) fn fill_gaps(
         &mut self,
         cache_kind: CacheKind,
         sweep_grid: &SweepGrid,
         samples: &[KernelMetrics],
     ) {
-        let xs = &sweep_grid.axes()[1];
+        let [_, xs] = sweep_grid.axes() else { return };
         let mut filled = samples.to_vec();
         for (line, out) in samples.chunks(xs.len()).zip(filled.chunks_mut(xs.len())) {
             for (j, cell) in out.iter_mut().enumerate().filter(|(_, cell)| !cell.is_finite()) {
@@ -490,6 +491,24 @@ mod tests {
             busbw_gbps: None,
             energy_j: 1.0,
         }
+    }
+
+    #[test]
+    fn a_line_with_unmeasured_sizes_keeps_its_fit() {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0, 3.0, 4.0]]);
+        let samples = [sample(1.0), KernelMetrics::non_finite(), sample(3.0), KernelMetrics::non_finite()];
+        let (mut cache, _) = BackendCache::fit(CacheKind::Cache1DLinear, &grid, &samples);
+        let read = |cache: &BackendCache| {
+            [1.5, 2.0, 6.0].map(|x| {
+                let leaf = cache.eval(&[x]);
+                (leaf.m.time_ms, leaf.coverage.contains(CoverageFlags::EXTRAPOLATED))
+            })
+        };
+        let before = read(&cache);
+        cache.fill_gaps(CacheKind::Cache1DLinear, &grid, &samples);
+        assert_eq!(read(&cache), before);
+        assert_eq!(before[1], (2.0, false));
+        assert!(before[2].1);
     }
 
     #[test]
