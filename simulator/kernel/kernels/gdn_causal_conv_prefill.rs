@@ -128,8 +128,10 @@ impl KernelSpec for GdnCausalConvPrefillSpec {
     /// launch start both rows include, `(1, 1)`. Checked on B200 with 24,576
     /// channels and an fp32 filter: 512 decode rows beside 4096 prefill tokens
     /// are 206 us here and 226-235 us in the layer (`profiling/program_exec`);
-    /// one sequence of 4608 tokens is 165. The rest is not in any row: a decode
-    /// sequence reads its stored state, a measured one starts from zero.
+    /// one sequence of 4608 tokens is 165. Most of the rest is not in any row: a
+    /// decode sequence reads its stored state, a measured one starts from zero.
+    /// The launch alone takes 202 us from zero and 219 with stored state, and
+    /// 161 and 165 with 128 decode rows.
     fn price(
         _config: &Self::Config,
         input: &Self::Input,
