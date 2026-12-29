@@ -109,22 +109,37 @@ impl FreshGate {
     /// Whether the pass may take a queued head with `remaining` prefill
     /// tokens; `pending`: it comes from the pending order. `head` is the
     /// queued head's rank in ranked mode.
-    pub(in crate::worker) fn admits(
-        self,
-        pending: bool,
-        remaining: u32,
-        head: Option<Rank>,
-    ) -> bool {
+    fn admits(self, pending: bool, remaining: u32, head: Option<Rank>) -> bool {
         if let Some(ranked) = self.ranked {
             return head.is_none_or(|rank| rank.key <= ranked.bound);
         }
         !pending || self.no_longer_than.is_none_or(|bound| remaining <= bound)
     }
 
+    /// The first chunk of a queued head with `remaining` prefill tokens, or
+    /// `None` when the pass stops at it: the gate does not admit it, no chunk
+    /// fits, or the pad rule refuses the chunk. `finished_now` prompts have
+    /// finished in this pass; `chunk` sizes the chunk, asked only of an
+    /// admitted head. `pending` and `head` as [`Self::admits`] takes them.
+    pub(in crate::worker) fn first_chunk(
+        self,
+        pending: bool,
+        remaining: u32,
+        head: Option<Rank>,
+        finished_now: u32,
+        chunk: impl FnOnce() -> u32,
+    ) -> Option<u32> {
+        if !self.admits(pending, remaining, head) {
+            return None;
+        }
+        let tokens = chunk();
+        (tokens > 0 && !self.pads_out(finished_now, tokens, remaining, head)).then_some(tokens)
+    }
+
     /// Whether the pad rule refuses a chunk of `chunk_tokens` out of
     /// `remaining` for a head of rank `head`, `finished_now` prompts into this
     /// pass.
-    pub(in crate::worker) fn pads_out(
+    fn pads_out(
         self,
         finished_now: u32,
         chunk_tokens: u32,

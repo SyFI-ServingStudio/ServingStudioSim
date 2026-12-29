@@ -265,13 +265,12 @@ where
             let remaining = resolved.remaining_prefill_tokens();
             let head_rank = queue.rank_from(source);
             let pending = source == FreshSource::Queued(Queued::Pending);
-            if !gate.admits(pending, remaining, head_rank) {
+            let chunk = gate.first_chunk(pending, remaining, head_rank, finished, || {
+                self.sizing.chunk_tokens(resolved, remaining_budget)
+            });
+            let Some(chunk_tokens) = chunk else {
                 break;
-            }
-            let chunk_tokens = self.sizing.chunk_tokens(resolved, remaining_budget);
-            if chunk_tokens == 0 || gate.pads_out(finished, chunk_tokens, remaining, head_rank) {
-                break;
-            }
+            };
             let footprint = kv_store.footprint(
                 candidate.request_id,
                 resolved.post_prefill_context_tokens(),

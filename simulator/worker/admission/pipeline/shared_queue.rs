@@ -309,17 +309,16 @@ where
                 candidate.fresh_prompt_tokens,
                 candidate.session_input,
             );
-            if !gate.admits(
+            let chunk = gate.first_chunk(
                 from == Queued::Pending,
                 resolved.remaining_prefill_tokens(),
                 None,
-            ) {
+                finished,
+                || self.sizing.chunk_tokens(resolved, remaining_budget),
+            );
+            let Some(mut chunk_tokens) = chunk else {
                 break;
-            }
-            let mut chunk_tokens = self.sizing.chunk_tokens(resolved, remaining_budget);
-            if chunk_tokens == 0 {
-                break;
-            }
+            };
             let footprint = kv_store.footprint(
                 candidate.request_id,
                 resolved.post_prefill_context_tokens(),

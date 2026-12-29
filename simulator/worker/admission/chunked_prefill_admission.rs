@@ -486,32 +486,26 @@ where
                 candidate.session_input,
             );
             let head_rank = queue.rank_from(source);
-            if !gate.admits(
-                source == FreshSource::Queued(Queued::Pending),
-                resolved_prefill.remaining_prefill_tokens(),
-                head_rank,
-            ) {
-                break;
-            }
             // A fresh prompt whose first chunk cannot end on a checkpoint
             // boundary within the budget stops admission (vLLM breaks its
             // waiting loop here rather than skipping ahead).
-            let chunk_tokens = self.budget.chunk_tokens(
-                resolved_prefill,
-                remaining_budget - drafting_slots,
-                self.chunk_end_alignment,
-                self.max_batch_tokens,
+            let chunk = gate.first_chunk(
+                source == FreshSource::Queued(Queued::Pending),
+                resolved_prefill.remaining_prefill_tokens(),
+                head_rank,
+                finished,
+                || {
+                    self.budget.chunk_tokens(
+                        resolved_prefill,
+                        remaining_budget - drafting_slots,
+                        self.chunk_end_alignment,
+                        self.max_batch_tokens,
+                    )
+                },
             );
-            if chunk_tokens == 0
-                || gate.pads_out(
-                    finished,
-                    chunk_tokens,
-                    resolved_prefill.remaining_prefill_tokens(),
-                    head_rank,
-                )
-            {
+            let Some(chunk_tokens) = chunk else {
                 break;
-            }
+            };
             let context_tokens = resolved_prefill.post_prefill_context_tokens();
             let footprint = match &self.bounded {
                 None => {

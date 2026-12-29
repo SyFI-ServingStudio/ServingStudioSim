@@ -481,18 +481,17 @@ impl FillPrefillBudget for Prompts {
             let remaining = resolved.remaining_prefill_tokens();
             let head_rank = queue.rank_from(source);
             let pending = source == FreshSource::Queued(Queued::Pending);
-            if !gate.admits(pending, remaining, head_rank) {
+            let chunk = gate.first_chunk(pending, remaining, head_rank, finished, || {
+                self.budget.chunk_tokens(
+                    resolved,
+                    left,
+                    self.chunk_end_alignment,
+                    self.max_batch_tokens,
+                )
+            });
+            let Some(tokens) = chunk else {
                 break;
-            }
-            let tokens = self.budget.chunk_tokens(
-                resolved,
-                left,
-                self.chunk_end_alignment,
-                self.max_batch_tokens,
-            );
-            if tokens == 0 || gate.pads_out(finished, tokens, remaining, head_rank) {
-                break;
-            }
+            };
             let context_tokens = resolved.post_prefill_context_tokens();
             let footprint = match &self.bounded {
                 Some(bounded) => bounded.footprint_if_fits(
