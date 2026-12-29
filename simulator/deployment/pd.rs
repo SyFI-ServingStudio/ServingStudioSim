@@ -233,6 +233,11 @@ fn build_pd(
         let (receiver, gpus) = (model.handoff_receiver_layout(), model.gpus_per_replica());
         pools.assemble(model, &receiver, gpus, build_pd_speculative_decode_worker)
     } else {
+        ensure!(
+            !dg.arch.is_pipeline(),
+            "pd: the decode pool runs no pipeline arch, got {:?}",
+            dg.arch
+        );
         let model = {
             let _scope = overrides();
             Arc::new(programs::iterwise(&dg.arch, &dg.gpu, MODEL_NAME, bridge)?)

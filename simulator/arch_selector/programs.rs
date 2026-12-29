@@ -123,14 +123,19 @@ pub fn pipeline(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
     })
 }
 
-/// A model with no pipeline-parallel form, as a pipeline of one stage. Fails for
-/// one whose cache the head of a pipeline does not keep: shared between its
+/// Fail for a model whose cache `worker` does not keep: shared between its
 /// attention ranks, or split with host memory.
-fn one_stage(model: Arc<dyn IterwiseUnifiedModel>) -> Result<UnisonPipeline> {
+pub fn ensure_plain_cache(model: &dyn IterwiseUnifiedModel, worker: &str) -> Result<()> {
     ensure!(
         model.prefix_redistribution() == PrefixRedistribution::None && model.kv_host_offload().is_none(),
-        "a pipeline worker keeps no prefix shared between attention ranks and no cache split with host memory"
+        "{worker} keeps no prefix shared between attention ranks and no cache split with host memory"
     );
+    Ok(())
+}
+
+/// A model with no pipeline-parallel form, as a pipeline of one stage.
+fn one_stage(model: Arc<dyn IterwiseUnifiedModel>) -> Result<UnisonPipeline> {
+    ensure_plain_cache(&*model, "a pipeline worker")?;
     let layout = model.kv_cache_layout();
     Ok(UnisonPipeline {
         kv_shares: PipelineKvShares::without_copies(vec![layout.clone()]),

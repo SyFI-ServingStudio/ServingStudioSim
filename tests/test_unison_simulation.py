@@ -446,6 +446,31 @@ def test_a_small_simulation_runs_and_is_attributed(name, sim_bin, analyzer, tmp_
             assert attributed == covered, (mode, ladder["key"])
 
 
+def _on_worker(tree: dict, deployment: str, worker: dict) -> dict:
+    """The arch of `tree`'s only pool, on another deployment and worker."""
+    ((group,),) = (pool["groups"] for pool in tree["pools"].values())
+    return {
+        "deployment": deployment,
+        "pools": {"main": {"groups": [{**group, "worker": worker}]}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "worker", "error"),
+    [
+        ("glm52_dp_hisparse_load_once", {"type": "whole_prompt"}, "split with host memory"),
+        ("ergo_pp1", {"type": "whole_prompt"}, "deployment `pp`"),
+        ("ergo_pp1", {"type": "chunked_prefill", "max_batch_tokens": 4096}, "deployment `pp`"),
+    ],
+)
+def test_a_worker_refuses_an_arch_it_does_not_serve(name, worker, error, sim_bin, tmp_path):
+    config = _config(_on_worker(CASES[name](), "unified", worker), tmp_path)
+    result = _simulator(config, tmp_path, "kv-cache")
+
+    assert result.returncode != 0
+    assert error in result.stderr
+
+
 def test_a_run_whose_log_cannot_be_written_fails(sim_bin, tmp_path):
     """It also publishes no summary, not even the one an earlier run left."""
     config = _config(CASES["ergo_tp8"](), tmp_path)

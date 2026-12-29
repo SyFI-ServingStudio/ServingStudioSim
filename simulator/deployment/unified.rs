@@ -88,6 +88,9 @@ impl Deployment for UnifiedDeployment {
             ));
         }
         let model = programs::iterwise(&g.arch, &gpu_name, MODEL_NAME, bridge)?;
+        if matches!(g.worker, IterWorkerSel::WholePrompt { .. }) {
+            programs::ensure_plain_cache(&*model, "unified: worker `whole_prompt`")?;
+        }
         assemble_iterwise_flow(
             Arc::new(model),
             store,
@@ -120,6 +123,10 @@ fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<(
     if let Some(draft_tokens) = arch.draft_tokens() {
         return ensure_speculative(worker, draft_tokens);
     }
+    ensure!(
+        !arch.is_pipeline(),
+        "unified: a pipeline arch runs its stages under deployment `pp`, got {arch:?}"
+    );
     match worker {
         IterWorkerSel::WholePrompt { .. } | IterWorkerSel::ChunkedPrefill { .. } => Ok(()),
         IterWorkerSel::Speculative { .. } => {
@@ -546,6 +553,19 @@ mod tests {
         }
         let error = ensure_worker(&arch, &speculative_worker(3)).unwrap_err();
         assert!(error.to_string().contains("draft_tokens"), "{error}");
+    }
+
+    #[test]
+    fn a_pipeline_arch_is_refused() {
+        let arch: IterArchSel = serde_yaml::from_str(
+            "{type: ergo_vllm_mxfp4_pp, model_config: m.json, fp8: false, routing: uniform, \
+             prefill_cudagraph_capture_token_sizes: [], decode_cudagraph_capture_request_sizes: []}",
+        )
+        .unwrap();
+        for worker in [whole_prompt_worker(), chunked_prefill_worker()] {
+            let error = ensure_worker(&arch, &worker).unwrap_err();
+            assert!(error.to_string().contains("pipeline arch"), "{error}");
+        }
     }
 
     #[test]

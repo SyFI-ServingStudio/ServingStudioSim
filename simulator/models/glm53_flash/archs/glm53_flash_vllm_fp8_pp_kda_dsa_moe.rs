@@ -136,4 +136,8 @@ impl ArchParams for Glm53FlashVllmFp8PpKdaDsaMoe {
     fn max_model_len(&self) -> Result<u32> {
         Ok(self.max_model_len)
     }
+
+    fn is_pipeline(&self) -> bool {
+        true
+    }
 }

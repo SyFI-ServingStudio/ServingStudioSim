@@ -179,6 +179,11 @@ impl IterArchSel {
         self.arch().draft_tokens()
     }
 
+    /// Whether this arch is split into pipeline stages (deployment `pp`, or the prefill pool of a `pd`).
+    pub fn is_pipeline(&self) -> bool {
+        self.arch().is_pipeline()
+    }
+
     /// The model identity/dims this arch operates on.
     pub fn model(&self) -> &ModelSpec {
         self.arch().model()

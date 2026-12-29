@@ -1352,6 +1352,8 @@ pub enum IterWorkerSel {
         /// unbounded (`u32::MAX` internally). (Distinct from
         /// `ChunkedPrefill::max_batch_tokens`, which is a hard cap that chunks
         /// prefills to fit; this budget is soft — one whole prefill may exceed it.)
+        /// The model's kernels are measured up to this budget, so the iteration of a
+        /// longer prompt is extrapolated (listed in `raw/lookup_warnings.json`).
         #[serde(default)]
         #[param(cache_key)]
         max_batch_tokens: Option<u32>,

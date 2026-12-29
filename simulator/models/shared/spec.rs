@@ -140,6 +140,11 @@ pub trait ArchParams {
     fn draft_tokens(&self) -> Option<u32> {
         None
     }
+
+    /// Whether it is split into pipeline stages, each with a worker of its own.
+    fn is_pipeline(&self) -> bool {
+        false
+    }
 }
 
 /// The error context of building an arch's model.

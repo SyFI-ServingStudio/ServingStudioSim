@@ -77,7 +77,9 @@ so its model build inputs keep their existing names.
 1. Take the single homogeneous group of the `main` pool (heterogeneous `groups`
    is parse-only).
 2. Check the pairing (`ensure_worker`): an arch without a draft takes
-   `WholePrompt` or `ChunkedPrefill`. An arch with a
+   `WholePrompt` or `ChunkedPrefill`. A pipeline arch is refused, and so is
+   `WholePrompt` for a model that shares prefixes between attention ranks or keeps
+   part of its cache in host memory (`programs::ensure_plain_cache`). An arch with a
    draft (`draft_tokens`) requires the `Speculative` worker with the same draft
    depth. PD worker tags belong to the `pd` deployment, and pipeline tags to
    `pp` or to a `pd` prefill pool.

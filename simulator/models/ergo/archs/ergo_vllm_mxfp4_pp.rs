@@ -96,4 +96,8 @@ impl ArchParams for ErgoVllmMxfp4Pp {
     fn max_model_len(&self) -> Result<u32> {
         Ok(self.max_model_len)
     }
+
+    fn is_pipeline(&self) -> bool {
+        true
+    }
 }

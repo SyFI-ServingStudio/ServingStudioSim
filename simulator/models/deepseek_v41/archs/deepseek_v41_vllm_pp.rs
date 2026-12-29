@@ -148,4 +148,8 @@ impl ArchParams for DeepseekV41VllmPp {
     fn max_model_len(&self) -> Result<u32> {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
     }
+
+    fn is_pipeline(&self) -> bool {
+        true
+    }
 }

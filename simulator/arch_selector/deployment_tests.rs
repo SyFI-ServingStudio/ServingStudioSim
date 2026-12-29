@@ -216,7 +216,7 @@ fn visit(name: &str, listed: &Deployment, bridge: &PerfApiBridge, golden: Option
     let Some(golden) = golden else { return };
     let limits = StepLimits { max_batch_tokens: budget, ..unbudgeted(selector.max_model_len().unwrap()) };
     check_iterwise(golden, name, &*model, &limits);
-    if is_pipeline(&selector) {
+    if selector.is_pipeline() {
         check_pipeline(golden, name, &programs::pipeline(&selector, gpu, &model_name, bridge).unwrap(), &limits);
     }
 }
@@ -224,11 +224,6 @@ fn visit(name: &str, listed: &Deployment, bridge: &PerfApiBridge, golden: Option
 /// A worker that runs whole prompts and one row a decode.
 fn unbudgeted(max_model_len: u32) -> StepLimits {
     StepLimits { max_batch_tokens: None, max_requests: None, max_model_len, rows_per_decode: 1, drafting_slots: 0 }
-}
-
-fn is_pipeline(selector: &IterArchSel) -> bool {
-    matches!(selector, IterArchSel::MinimaxM4Pp { .. } | IterArchSel::ErgoVllmMxfp4Pp { .. } | IterArchSel::Glm52VllmNvfp4PpDsaMoe { .. } | IterArchSel::DeepseekV41VllmPp { .. }
-        | IterArchSel::Glm53FlashVllmFp8PpKdaDsaMoe { .. } | IterArchSel::Glm53FlashVllmNvfp4PpKdaDsaMoe { .. })
 }
 
 /// Whether profile.db has every row the deployment reads, and a bridge to compare on.
