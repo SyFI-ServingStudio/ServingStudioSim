@@ -88,7 +88,10 @@ impl SharedQueue {
                 WorkAhead::new(steps, self.sizing.budget.most_per_prompt())
             })
             .collect();
-        self.late.offer(kv_store, &mut ranks, budgets, now);
+        let starts = (0..budgets.len() as u16)
+            .map(|rank| lifecycle.starts_left(kv_store, rank))
+            .collect();
+        self.late.offer(kv_store, &mut ranks, budgets, starts, now);
         let Some(min_tokens) = self.even_rank_split else {
             return;
         };
@@ -236,7 +239,7 @@ impl FillPrefillBudget for SharedQueue {
         let mut finished = 0;
         let mut remaining_budget = budget;
         let mut passed_over = Vec::new();
-        while remaining_budget > 0 {
+        while remaining_budget > 0 && lifecycle.starts_left(kv_store, rank) > 0 {
             let Some((candidate, from)) = offers.peek_fresh(gate.queues, &mut |_| {
                 unreachable!("the walk already ranked the offers")
             }) else {

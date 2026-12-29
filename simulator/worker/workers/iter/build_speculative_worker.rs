@@ -19,7 +19,7 @@ use common::{IdMap, PoolId, SharedRequests, WorkerId};
 use crate::log::PrefixCacheLogger;
 use crate::worker::admission::dsa_placement::DsaPlacement;
 use crate::worker::admission::external_decode::ExternalDecode;
-use crate::worker::admission::request_steps::LifecycleStages;
+use crate::worker::admission::request_steps::{running_cap, LifecycleStages};
 use crate::worker::admission::{
     BudgetTally, ChunkEndAlignment, EnqueueSequence, SpeculativeDecodeCompletion,
 };
@@ -186,11 +186,7 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         }
         None => kv_store,
     };
-    let max_running_requests = model.max_running_requests();
-    assert!(
-        max_running_requests != Some(0),
-        "a running-request cap must be positive"
-    );
+    let max_running_requests = running_cap(model.max_running_requests());
 
     let flow = SpeculativeFlow {
         context: essentials.context,

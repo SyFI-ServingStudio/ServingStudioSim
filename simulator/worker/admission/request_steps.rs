@@ -136,6 +136,24 @@ pub(in crate::worker) fn queue_new_request(
     ranks[rank].queue.push_arrived(candidate, arrival_time);
 }
 
+/// A model's running cap, checked: a cap of 0 would admit nothing, ever.
+pub(in crate::worker) fn running_cap(most: Option<u32>) -> Option<u32> {
+    assert!(most != Some(0), "a running-request cap must be positive");
+    most
+}
+
+/// How many more requests `rank` may start under the model's running cap.
+/// Every admitted request counts until it leaves (vLLM's `len(self.running)`).
+pub(in crate::worker) fn starts_left(
+    max_running_requests: Option<u32>,
+    kv_store: &KvCacheStore,
+    rank: u16,
+) -> u32 {
+    max_running_requests.map_or(u32::MAX, |most| {
+        most.saturating_sub(kv_store.status_active(rank))
+    })
+}
+
 /// Each rank's prefill budget: what its decodes, at `decode_tokens` each,
 /// leave of the batch cap, less if `rules` say so.
 pub(in crate::worker) fn prefill_budgets(

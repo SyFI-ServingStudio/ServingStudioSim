@@ -206,7 +206,7 @@ impl FillPrefillBudget for PerRankQueues {
         let mut finished = 0;
         let mut remaining_budget = budget;
         let mut pass = HeadPass::new(gate.queues);
-        while remaining_budget > 0 {
+        while remaining_budget > 0 && lifecycle.starts_left(kv_store, rank) > 0 {
             let Some((source, candidate)) = lifecycle
                 .reads
                 .next_admissible(rank, queue, kv_store, &mut pass, now)

@@ -80,6 +80,7 @@ pub(crate) struct FakeModel {
     pub ms: f64,
     pub dp_groups: u16,
     pub kv_layout: Option<contract::kv_layout::KvCacheLayout>,
+    pub max_running_requests: Option<u32>,
 }
 
 impl FakeModel {
@@ -88,6 +89,14 @@ impl FakeModel {
             ms,
             dp_groups: 1,
             kv_layout: None,
+            max_running_requests: None,
+        }
+    }
+
+    pub fn with_running_cap(ms: f64, most: u32) -> Self {
+        Self {
+            max_running_requests: Some(most),
+            ..Self::for_ms(ms)
         }
     }
 
@@ -100,6 +109,9 @@ impl FakeModel {
 }
 
 impl IterwiseUnifiedModel for FakeModel {
+    fn max_running_requests(&self) -> Option<u32> {
+        self.max_running_requests
+    }
     fn eval_iter(
         &self,
         batch: &UnifiedArchInput,

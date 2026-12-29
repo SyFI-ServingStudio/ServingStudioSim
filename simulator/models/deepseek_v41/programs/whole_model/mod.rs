@@ -710,6 +710,10 @@ impl DeepseekV41Model {
 }
 
 impl IterwiseUnifiedModel for DeepseekV41Model {
+    fn max_running_requests(&self) -> Option<u32> {
+        Some(self.rules.graphs.max_num_seqs())
+    }
+
     fn back_pass_window(&self) -> Option<u32> {
         self.deployment.data_parallel.and(self.deployment.replay).map(|rule| rule.window)
     }
@@ -774,6 +778,10 @@ impl DeepseekV41SpeculativeModel {
 }
 
 impl SpeculativeUnifiedModel for DeepseekV41SpeculativeModel {
+    fn max_running_requests(&self) -> Option<u32> {
+        Some(self.rules.graphs.max_num_seqs())
+    }
+
     fn check_input(&self, batch: &SpeculativeArchInput) -> Result<(), String> {
         self.rules.speculative_batch(batch).map(|_| ())
     }

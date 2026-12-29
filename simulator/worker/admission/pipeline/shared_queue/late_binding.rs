@@ -102,12 +102,13 @@ impl LateBinding {
     /// Walk the shared queue in its order and offer each request to a rank
     /// (module docs). `ranks` holds each rank's work ahead in its fill
     /// and gains what is offered; `budgets` are the ranks' prefill budgets
-    /// this step.
+    /// this step, and `starts` how many more requests each may run.
     pub(super) fn offer(
         &mut self,
         kv_store: &mut KvCacheStore,
         ranks: &mut [WorkAhead],
         budgets: &[u32],
+        mut starts: Vec<u32>,
         now: Time,
     ) {
         let num_ranks = budgets.len();
@@ -115,8 +116,8 @@ impl LateBinding {
         for offers in &mut self.offers {
             offers.after = after;
         }
-        let reaches = |ranks: &[WorkAhead], rank: usize, overdue: bool, compute: u32| {
-            ranks[rank].before(overdue, compute) < u64::from(budgets[rank])
+        let reaches = |ranks: &[WorkAhead], starts: &[u32], rank: usize, overdue, compute| {
+            starts[rank] > 0 && ranks[rank].before(overdue, compute) < u64::from(budgets[rank])
         };
         let mut blocked = false;
         loop {
@@ -135,7 +136,7 @@ impl LateBinding {
                     }
                 }
             };
-            if !(0..num_ranks).any(|rank| reaches(ranks, rank, overdue, compute)) {
+            if !(0..num_ranks).any(|rank| reaches(ranks, &starts, rank, overdue, compute)) {
                 break;
             }
             self.queue.take_head(from);
@@ -145,7 +146,7 @@ impl LateBinding {
                 // A landed read: its blocks are on `rank`, which takes it when
                 // its fill reaches it; it keeps its place otherwise.
                 let rank = usize::from(rank);
-                reaches(ranks, rank, overdue, compute).then_some(rank)
+                reaches(ranks, &starts, rank, overdue, compute).then_some(rank)
             } else if blocked || needs_read {
                 // Blocked: nothing after a request that fits nowhere takes
                 // space. Needing a read: the prefetch pass starts it.
@@ -158,7 +159,7 @@ impl LateBinding {
                 let holder = kv_store.retained_prefix_partition(candidate.session_input);
                 let target = (0..num_ranks)
                     .filter(|&rank| {
-                        reaches(ranks, rank, overdue, compute)
+                        reaches(ranks, &starts, rank, overdue, compute)
                             && kv_store.fits(rank as PartitionId, &footprint)
                     })
                     .min_by_key(|&rank| {
@@ -175,6 +176,7 @@ impl LateBinding {
                 self.kept.push((from, candidate));
                 continue;
             };
+            starts[rank] -= 1;
             ranks[rank].offer(overdue, compute);
             self.offers[rank].entries.push_back((from, candidate));
         }

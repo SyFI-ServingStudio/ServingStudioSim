@@ -7,6 +7,7 @@ use std::sync::Arc;
 use common::{PoolId, SharedRequests, WorkerId};
 use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::log::PrefixCacheLogger;
+use crate::worker::admission::request_steps::running_cap;
 use crate::worker::admission::{EnqueueSequence, LoadBalance, PendingOrder};
 use crate::worker::execution::UnifiedIterExecution;
 use crate::worker::gpu_cluster::SharedGpuCluster;
@@ -60,6 +61,7 @@ pub(crate) fn build_whole_prompt_worker<M: IterwiseUnifiedModel>(
         prefix_cache_logger,
     );
 
+    let max_running_requests = running_cap(model.max_running_requests());
     WholePromptWorker {
         context: essentials.context,
         kv_store,
@@ -68,6 +70,7 @@ pub(crate) fn build_whole_prompt_worker<M: IterwiseUnifiedModel>(
         enqueue_sequence: EnqueueSequence::default(),
         balance,
         max_batch_tokens: config.max_batch_tokens.unwrap_or(u32::MAX),
+        max_running_requests,
         batch_plan: IterBatchPlan::default(),
         input: UnifiedArchInput::default(),
         iterations: 0,

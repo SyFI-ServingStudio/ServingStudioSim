@@ -23,6 +23,7 @@ use std::sync::Arc;
 use common::{IdMap, PoolId, SharedRequests, WorkerId};
 use contract::{IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput};
 use crate::log::PrefixCacheLogger;
+use crate::worker::admission::request_steps::running_cap;
 use crate::worker::admission::back_batching::BackBatching;
 use crate::worker::admission::external_decode::ExternalDecode;
 use crate::worker::admission::{BudgetTally, ChunkEndAlignment, EnqueueSequence};
@@ -123,6 +124,8 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
         ))
     });
 
+    let max_running_requests = running_cap(model.max_running_requests());
+
     ChunkedPrefillWorker {
         context: essentials.context,
         kv_store,
@@ -139,6 +142,7 @@ pub(crate) fn build_chunked_prefill_worker<M: IterwiseUnifiedModel>(
                 BatchPolicy::Mix => 1,
                 BatchPolicy::SeparatePrefillPriority => 0,
             },
+            max_running_requests,
             prefilling: IdMap::default(),
         },
         placement: session_placement(&config, num_partitions),

@@ -12,7 +12,7 @@
 use common::{SessionInput, Time, WorkerId};
 use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use crate::worker::admission::request_steps::{
-    finish_prefill, new_candidate, record_admission, record_chunk, LifecycleStages,
+    finish_prefill, starts_left, new_candidate, record_admission, record_chunk, LifecycleStages,
 };
 use crate::worker::admission::{
     advance_one_token, prefill_fits_budget, EnqueueSequence, LoadBalance, PendingOrder,
@@ -36,6 +36,9 @@ pub struct WholePromptWorker<M: IterwiseUnifiedModel> {
     /// Tokens one iteration may run on a partition; one longer prompt may
     /// still run alone beside the decodes.
     pub(super) max_batch_tokens: u32,
+    /// The most requests one partition runs at once
+    /// (`IterwiseUnifiedModel::max_running_requests`).
+    pub(super) max_running_requests: Option<u32>,
     pub(super) batch_plan: IterBatchPlan,
     pub(super) input: UnifiedArchInput,
     pub(super) iterations: u64,
@@ -75,6 +78,9 @@ impl<M: IterwiseUnifiedModel> WholePromptWorker<M> {
             .kv_store
             .retained_prefix_partition(candidate.session_input)
             .unwrap_or_else(|| self.balance.choose(started_tokens.len()) as u16);
+        if starts_left(self.max_running_requests, &self.kv_store, partition) == 0 {
+            return None;
+        }
         let resolved = self.kv_store.preview_prefill_context(
             partition,
             candidate.fresh_prompt_tokens,
@@ -452,6 +458,36 @@ mod tests {
             "test-gpu",
             test_cluster(),
         )
+    }
+
+    #[test]
+    fn the_models_running_cap_bounds_what_starts() {
+        let rows = [(0, 8, 3), (1, 8, 3), (2, 8, 3)];
+        let store = shared_with(&rows);
+        let mut worker = build_whole_prompt_worker(
+            WorkerId(0),
+            "main",
+            Arc::new(FakeModel::with_running_cap(1.0, 2)),
+            Rc::clone(&store),
+            WorkerConfig::default(),
+            None,
+            PoolId(0),
+            "test-gpu",
+            test_cluster(),
+        );
+        for (id, ..) in rows {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        let mut most = 0;
+        for tick in 0..40 {
+            worker.tick(Time::from_ms(f64::from(tick)), &mut Vec::new());
+            most = most.max(worker.kv_store.status_active(0));
+        }
+        assert_eq!(most, 2);
+        let store = store.borrow();
+        assert!(rows
+            .iter()
+            .all(|&(id, ..)| store[RequestId(id)].lifecycle.completed));
     }
 
     #[test]

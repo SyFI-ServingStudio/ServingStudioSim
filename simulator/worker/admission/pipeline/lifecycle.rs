@@ -48,7 +48,7 @@ use crate::worker::admission::pd_handoff::{
     EarlyHandoffNote, LandedWriteback, PdHandoff, PrefillHandoff,
 };
 use crate::worker::admission::read_wait::ReadWait;
-use crate::worker::admission::request_steps::LifecycleStages;
+use crate::worker::admission::request_steps::{starts_left, LifecycleStages};
 use crate::worker::admission::AdmissionCandidate;
 use crate::worker::config::{PdRelease, WritebackPayload};
 use crate::worker::gpu_cluster::SharedGpuCluster;
@@ -92,6 +92,9 @@ pub(crate) struct PipelineLifecycle {
     back: Option<PipelineBack>,
     /// Balanced retention: hits whose copy-engine pull has not landed.
     copies: Option<PrefixCopies>,
+    /// The most requests one rank runs at once, over every microbatch
+    /// (`IterwiseUnifiedModel::max_running_requests`).
+    max_running_requests: Option<u32>,
 }
 
 /// Hits waiting on their pull, and the pipeline's copy queue.
@@ -220,7 +223,17 @@ impl PipelineLifecycle {
             stages: LifecycleStages::UNIFIED,
             back: None,
             copies: None,
+            max_running_requests: None,
         }
+    }
+
+    pub(crate) fn with_max_running_requests(mut self, most: Option<u32>) -> Self {
+        self.max_running_requests = most;
+        self
+    }
+
+    pub(super) fn starts_left(&self, kv_store: &KvCacheStore, rank: PartitionId) -> u32 {
+        starts_left(self.max_running_requests, kv_store, rank)
     }
 
     /// Store retained contexts once over the stages and pull each hit's

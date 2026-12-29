@@ -253,6 +253,16 @@ pub trait IterwiseUnifiedModel: Send + Sync + 'static {
         None
     }
 
+    /// The most requests the engine runs at once on one attention DP rank,
+    /// prefilling or decoding, when the model fixes it: vLLM's
+    /// `max_num_seqs`, or a plan whose captured graphs and per-request state
+    /// slots hold that many. The worker admits no further request while that
+    /// many are running. `None`: only KV capacity and the batch token budget
+    /// bound it.
+    fn max_running_requests(&self) -> Option<u32> {
+        None
+    }
+
     /// Per-iter cost of the whole iteration (embedding → layers → lm_head) via the
     /// compiled CostTree path: stream each leaf's [`LeafMetrics`] into `slots`
     /// (the caller's reused buffer — cleared + refilled to the manifest length),
@@ -384,6 +394,9 @@ impl IterwiseUnifiedModel for Arc<dyn IterwiseUnifiedModel> {
     }
     fn back_pass_window(&self) -> Option<u32> {
         (**self).back_pass_window()
+    }
+    fn max_running_requests(&self) -> Option<u32> {
+        (**self).max_running_requests()
     }
     fn eval_iter(
         &self,
@@ -750,11 +763,12 @@ pub trait SpeculativeUnifiedModel: Send + Sync + 'static {
         0
     }
 
-    /// The most requests the engine runs at once, prefilling or decoding,
-    /// when the model fixes it: a plan whose captured graphs and per-request
-    /// state slots hold that many. The worker admits no further request
-    /// while that many are running. `None`: only KV capacity and the batch
-    /// token budget bound it.
+    /// The most requests the engine runs at once on one attention DP rank,
+    /// prefilling or decoding, when the model fixes it: vLLM's
+    /// `max_num_seqs`, or a plan whose captured graphs and per-request state
+    /// slots hold that many. The worker admits no further request while that
+    /// many are running. `None`: only KV capacity and the batch token budget
+    /// bound it.
     fn max_running_requests(&self) -> Option<u32> {
         None
     }

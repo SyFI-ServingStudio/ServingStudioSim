@@ -552,10 +552,18 @@ mod tests {
     }
 
     fn head_with(store: SharedRequests, config: WorkerConfig) -> PipelineHeadWorker<FakeModel> {
+        head_of(FakeModel::for_ms(1.0), store, config)
+    }
+
+    fn head_of(
+        model: FakeModel,
+        store: SharedRequests,
+        config: WorkerConfig,
+    ) -> PipelineHeadWorker<FakeModel> {
         build_pipeline_head_worker(
             WorkerId(0),
             "stage",
-            Arc::new(FakeModel::for_ms(1.0)),
+            Arc::new(model),
             LAYOUT,
             &kv_layout(),
             &contract::kv_layout::PipelineKvShares::without_copies(vec![kv_layout(); 2]),
@@ -635,6 +643,68 @@ mod tests {
             4
         );
         assert!(completed(&events).is_empty());
+    }
+
+    /// The running cap counts the requests of every microbatch in flight, not
+    /// those of the one being formed.
+    #[test]
+    fn the_models_running_cap_counts_requests_in_flight() {
+        let mut worker = head_of(
+            FakeModel::with_running_cap(1.0, 1),
+            shared_with(&[(0, 4, 1), (1, 4, 1)]),
+            WorkerConfig {
+                max_batch_tokens: Some(8),
+                attn_kv_bytes: 1_000,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        let mut events = Vec::new();
+        for step in 0..5 {
+            worker.tick(Time::from_ms(step as f64), &mut events);
+        }
+        assert_eq!(launched(&events), vec![(1, 4, Time::from_ms(1.0))]);
+        worker.enqueue(PipelineHeadMsg::MicrobatchExit {
+            microbatch: 1,
+            at: Time::from_ms(5.0),
+        });
+        for step in 5..8 {
+            worker.tick(Time::from_ms(step as f64), &mut events);
+        }
+        assert_eq!(completed(&events), vec![RequestId(0)]);
+        assert_eq!(launched(&events)[1..], [(2, 4, Time::from_ms(6.0))]);
+    }
+
+    /// With one queue for every rank, a rank at the cap is not offered a
+    /// request that a free rank could start.
+    #[test]
+    fn a_rank_at_the_running_cap_leaves_the_shared_queue_to_the_others() {
+        let model = FakeModel {
+            max_running_requests: Some(1),
+            ..FakeModel::with_dp_groups(1.0, 2)
+        };
+        let mut worker = head_of(
+            model,
+            shared_with(&[(0, 4, 1), (1, 4, 1)]),
+            WorkerConfig {
+                max_batch_tokens: Some(16),
+                attn_kv_bytes: 1_000,
+                dp_placement: crate::worker::config::DpPlacement::LateBinding,
+                ..WorkerConfig::default()
+            },
+        );
+        let mut events = Vec::new();
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(0)));
+        worker.tick(Time::ZERO, &mut events);
+        worker.enqueue(PipelineHeadMsg::Request(RequestId(1)));
+        for step in 1..4 {
+            worker.tick(Time::from_ms(step as f64), &mut events);
+        }
+        assert_eq!(
+            launched_rank_chunks(&events),
+            [[vec![4], vec![]], [vec![], vec![4]]]
+        );
     }
 
     #[test]

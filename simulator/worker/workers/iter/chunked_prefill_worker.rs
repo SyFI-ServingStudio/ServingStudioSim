@@ -30,8 +30,8 @@ use crate::worker::admission::external_decode::ExternalDecode;
 use crate::worker::admission::fresh_reads::{FreshReads, FreshSource, HeadPass};
 use crate::worker::admission::placement::SessionPlacement;
 use crate::worker::admission::request_steps::{
-    finish_prefill, make_decode_room, prefill_budgets, queue_new_request, record_admission,
-    record_chunk, refresh_queue, LifecycleStages, RankPrompts,
+    finish_prefill, make_decode_room, starts_left, prefill_budgets, queue_new_request,
+    record_admission, record_chunk, refresh_queue, LifecycleStages, RankPrompts,
 };
 use crate::worker::admission::started_order::{Admitted, FillPrefillBudget, FreshGate};
 use crate::worker::admission::{
@@ -63,6 +63,9 @@ pub(super) struct Prompts {
     pub(super) chunk_end_alignment: Option<ChunkEndAlignment>,
     /// Rows every running decode adds to an iteration that prefills.
     pub(super) decode_rows: u32,
+    /// The most requests one rank runs at once
+    /// (`IterwiseUnifiedModel::max_running_requests`).
+    pub(super) max_running_requests: Option<u32>,
     /// The admitted requests still prefilling, and whether each reprocesses a
     /// retracted one.
     pub(super) prefilling: IdMap<RequestId, bool>,
@@ -384,7 +387,7 @@ impl FillPrefillBudget for Prompts {
         let mut pass = HeadPass::new(gate.queues);
         let mut finished = 0;
         let mut left = budget;
-        while *admits && left > 0 {
+        while *admits && left > 0 && starts_left(self.max_running_requests, kv_store, rank) > 0 {
             let Some((source, candidate)) = self
                 .reads
                 .next_admissible(rank, queue, kv_store, &mut pass, now)
@@ -490,6 +493,33 @@ mod tests {
     use crate::worker::types::{WorkerConfig, WorkerEventCommon, WorkerMsgCommon};
     use crate::worker::workers::iter::build_chunked_prefill_worker;
     use crate::worker::{BatchPolicy, DecodeRetractionPolicy, KvAdmissionConfig};
+
+    #[test]
+    fn the_models_running_cap_bounds_what_starts() {
+        let rows = [(0, 20, 3), (1, 20, 3), (2, 20, 3), (3, 20, 1)];
+        let store = shared_with(&rows);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::with_running_cap(1.0, 2),
+            WorkerConfig {
+                max_batch_tokens: Some(48),
+                ..WorkerConfig::default()
+            },
+        );
+        for (id, ..) in rows {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        let mut most = 0;
+        for tick in 0..60 {
+            worker.tick(Time::from_ms(f64::from(tick)), &mut Vec::new());
+            most = most.max(worker.kv_store.status_active(0));
+        }
+        assert_eq!(most, 2);
+        let store = store.borrow();
+        assert!(rows
+            .iter()
+            .all(|&(id, ..)| store[RequestId(id)].lifecycle.completed));
+    }
 
     #[test]
     fn chunked_prefill_exposes_two_real_8192_token_iterations() {

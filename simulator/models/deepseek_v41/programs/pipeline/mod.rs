@@ -357,6 +357,10 @@ impl StageModel {
 }
 
 impl IterwiseUnifiedModel for StageModel {
+    fn max_running_requests(&self) -> Option<u32> {
+        Some(self.rules.graphs.max_num_seqs())
+    }
+
     fn back_pass_window(&self) -> Option<u32> {
         Some(self.window)
     }
