@@ -180,9 +180,11 @@ Three optional `KernelSpec` hooks (default no-ops, but load-bearing when needed)
   profiles through the base kind's facade.
 - **`infeasible_mask()`** — row-major mask (aligned with the grid / `enumerate`)
   of physically unreachable cells; their sample is forced non-finite at build so
-  the cache drops + renormalizes instead of fabricating a value. `flashinfer_attn_prefill`
-  is the shipped example: its `(A,B)` re-axis grid has an unreachable `A < B/2`
-  corner that the mask strips.
+  the cache leaves it out instead of fabricating a value. A lookup whose cell lacks
+  one corner of four reads the plane through the other three; one that lacks more
+  averages what is left and is flagged `EXTRAPOLATED`. Prefer axes whose every pair
+  is a shape that exists: `flashinfer_attn_prefill` sweeps `(prefix_len, append_len)`,
+  while `dsa_mqa_logits_prefill` (`num_queries <= num_keys`) needs the mask.
 - **`backend_runs()`** — whether one backend's code can run a grid cell (a
   shape bound the other backends lack, such as a 16-bit row count). A cell a
   backend cannot run is never profiled for it, and the hook is asked about an
