@@ -4,7 +4,6 @@
 
 pub mod frontend;
 pub mod report;
-pub mod repro;
 pub mod run;
 
 pub use frontend::{

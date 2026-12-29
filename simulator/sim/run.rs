@@ -4,11 +4,9 @@
 //! modeled state and clock; logger/cost writer threads sit outside that modeled
 //! loop.
 //!
-//! Deviation from L7 design §2.4: the `Flow` trait here takes `on_arrival(Request)`
-//! + `tick(now) -> Vec<OrchAction>` against a `SharedRequests` injected at
-//! construction (signed off in the L5/L6 batch), rather than threading
-//! `&mut RequestStore` per tick. The driver holds an `Rc::clone` of that store to
-//! read lifecycle state back for logging.
+//! The flow owns the request records: it inserts each arrival into the
+//! `SharedRequests` it was built with, and the driver reads the same store back
+//! for logging.
 
 use std::time::Instant;
 
@@ -29,8 +27,7 @@ const REQUEST_STATE_SNAPSHOT_INTERVAL_MS: f64 = 10_000.0;
 /// snapshot (completions, the admitted-id watermark, and the admitted requests'
 /// summed token progress) with the previous sample; it runs only after the trace
 /// is exhausted and once per sample, so the cadence bounds how fast a true stall
-/// is detected, not hot-loop cost. With `stuck_threshold` (60 s) below this
-/// interval, one sample window with no progress flags the deadlock.
+/// is detected, not hot-loop cost. One interval with no progress is a deadlock.
 const WATCHDOG_SAMPLE_MS: f64 = 100_000.0;
 
 /// Iteration-count gate shared by every periodic step in the tick loop
@@ -75,7 +72,8 @@ pub enum TerminationCause {
     /// `--duration-ms` reached with work still outstanding (default, no run_to_end).
     DurationReached,
     /// Trace exhausted but in-flight work made no progress (no completion,
-    /// admission, or processed token) for `stuck_threshold`.
+    /// admission, or processed token) for a whole
+    /// `WATCHDOG_SAMPLE_MS`.
     Stuck,
 }
 
@@ -120,8 +118,7 @@ impl RunSummary {
     }
 }
 
-/// Tick-loop knobs. `snapshot_dt` (the `request_state` cadence) is 10 s and
-/// `stuck_threshold` (no-progress budget) is 60 s; `tick_dt` is the caller-chosen
+/// Tick-loop knobs. `snapshot_dt` (the `request_state` cadence) is 10 s; `tick_dt` is the caller-chosen
 /// tick step (`WorkloadSpec::tick_dt_us`, default 100 µs — see `new`).
 #[derive(Clone, Copy, Debug)]
 pub struct TickCfg {
@@ -129,7 +126,6 @@ pub struct TickCfg {
     pub duration: Time,
     pub run_to_end: bool,
     pub snapshot_dt: Time,
-    pub stuck_threshold: Time,
 }
 
 impl TickCfg {
@@ -147,7 +143,6 @@ impl TickCfg {
             duration: Time::from_ms(duration_ms),
             run_to_end,
             snapshot_dt: Time::from_ms(REQUEST_STATE_SNAPSHOT_INTERVAL_MS),
-            stuck_threshold: Time::from_ms(60_000.0),
         }
     }
 }
@@ -164,8 +159,8 @@ pub fn run_sim(
 ) -> anyhow::Result<RunSummary> {
     let wall_start = Instant::now();
     let mut clock = Time::ZERO;
-    let mut prev_progress = Liveness::default();
-    let mut idle_for = Time::ZERO;
+    // `None` until the watchdog's first sample, which has nothing to compare to.
+    let mut prev_progress = None;
     // In-flight is the frontend's ledger (its emitted cursor − completions fed
     // back below), not a per-tick store scan (that scan was ~90% of runtime on
     // large backlogs). The run loop is a pure consumer: it forwards each
@@ -180,10 +175,9 @@ pub fn run_sim(
     // `tick_dt`, "every K ticks" and "every K·tick_dt of sim-time" are the same,
     // so the sim-time intervals (snapshot/heartbeat) become tick periods here.
     let ticks = |dt: Time| (dt.as_ns() / cfg.tick_dt.as_ns()).max(1);
-    let sample_dt = Time::from_ms(WATCHDOG_SAMPLE_MS);
     let mut snapshot = EveryN::new(ticks(cfg.snapshot_dt));
     let mut heartbeat = EveryN::new(ticks(Time::from_ms(HEARTBEAT_INTERVAL_MS)));
-    let mut watchdog = EveryN::new(ticks(sample_dt));
+    let mut watchdog = EveryN::new(ticks(Time::from_ms(WATCHDOG_SAMPLE_MS)));
 
     let cause = loop {
         // 1. Drain arrivals due by now → Flow inserts into the shared store.
@@ -250,16 +244,11 @@ pub fn run_sim(
         //     post-exhaustion, where Stuck can occur, and once per sample, so the
         //     store scan stays off the hot loop.
         if exhausted && in_flight > 0 && watchdog.fire() {
-            let progress = liveness(frontend.num_completed(), &store.borrow());
-            if progress != prev_progress {
-                prev_progress = progress;
-                idle_for = Time::ZERO;
-            } else {
-                idle_for = idle_for + sample_dt;
-                if idle_for >= cfg.stuck_threshold {
-                    break TerminationCause::Stuck;
-                }
+            let progress = Some(liveness(frontend.num_completed(), &store.borrow()));
+            if progress == prev_progress {
+                break TerminationCause::Stuck;
             }
+            prev_progress = progress;
         }
 
         // 4. Advance clock.
@@ -355,7 +344,7 @@ pub fn run_sim(
 /// over every admitted request, so it only changes when work is done; it is
 /// compared for change rather than growth because a retraction may roll a
 /// request's prefill progress back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Liveness {
     completed: u64,
     admitted: u64,
@@ -626,6 +615,62 @@ mod tests {
         assert_eq!(summary.cause, TerminationCause::DrainComplete);
         assert_eq!(summary.decode_tokens, 300);
         assert!(summary.sim_ms > WATCHDOG_SAMPLE_MS);
+    }
+
+    /// Holds each arrival for 5 ms before it completes it, as a worker that
+    /// waits to fill a batch, or for a tier read, starts nothing at first.
+    struct LateFlow {
+        store: SharedRequests,
+        waiting: Vec<RequestId>,
+        cluster: crate::worker::SharedGpuCluster,
+    }
+
+    impl Flow for LateFlow {
+        fn on_arrival(&mut self, req: common::Request) {
+            self.waiting.push(req.core.id);
+            self.store.borrow_mut().insert(req);
+        }
+
+        fn tick(&mut self, now: Time) -> Vec<OrchAction> {
+            if now < Time::from_ms(5.0) {
+                return Vec::new();
+            }
+            self.waiting
+                .drain(..)
+                .map(|req| OrchAction::Complete { req })
+                .collect()
+        }
+
+        fn cluster(&self) -> &crate::worker::SharedGpuCluster {
+            &self.cluster
+        }
+    }
+
+    /// Catches a watchdog whose first sample already counts as a stall: the
+    /// trace can be exhausted before any request has started.
+    #[test]
+    fn a_trace_exhausted_before_any_request_starts_is_not_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = write_trace(dir.path(), 1);
+        let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
+        let mut flow = LateFlow {
+            store: Rc::clone(&store),
+            waiting: Vec::new(),
+            cluster: Rc::new(RefCell::new(crate::worker::GpuCluster::new(
+                crate::worker::CostSource::analytic(1.0),
+            ))),
+        };
+        let mut frontend = TraceFrontend::load(
+            &[trace],
+            &InputFileSchema::text_generation_independent(),
+            ArrivalSchedule::trace_timed(1.0).unwrap(),
+            CapacityLimit::unlimited(),
+        )
+        .unwrap();
+        let mut logger = LoggerSession::open(dir.path(), false, false).unwrap();
+        let cfg = TickCfg::new(1000.0, true, 1000);
+        let summary = run_sim(&mut flow, &store, &mut frontend, &mut logger, &cfg).unwrap();
+        assert_eq!(summary.cause, TerminationCause::DrainComplete);
     }
 
     #[test]

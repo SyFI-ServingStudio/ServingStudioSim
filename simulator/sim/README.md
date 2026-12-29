@@ -140,9 +140,9 @@ Each tick, in order:
 4. **Termination check**: `DrainComplete` (trace exhausted + zero
    in-flight), `DurationReached` (`clock ≥ duration`, unless `run_to_end`), or
    `Stuck` (a watchdog: trace drained but no completion, admission, or
-   processed prefill/output token for `stuck_threshold`). The first two are
+   processed prefill/output token for a whole 100 s sample). The first two are
    O(1); the watchdog sums the admitted requests' token progress once per
-   100 s sample after the trace is exhausted, so a long decode tail with
+   sample after the trace is exhausted, so a long decode tail with
    nothing completing is progress, not a stall.
 5. **Advance** `clock += tick_dt`.
 
@@ -161,7 +161,7 @@ that aggregate row.
 
 ## `TickCfg` — the loop knobs
 
-`tick_dt` 100 µs, `snapshot_dt` 10 s, `stuck_threshold` 60 s. The 10 s snapshot
+`tick_dt` 100 µs, `snapshot_dt` 10 s. The 10 s snapshot
 cadence is the raw temporal resolution of segmented throughput. The 100 µs tick is
 a deliberate quantization choice: per-iteration/token work is `O(events)`, not
 `O(ticks)`, so a finer tick buys ~no accuracy for more iterations (the doc-comment
@@ -177,8 +177,6 @@ finished count, prefill/decode/total tokens and their throughput — all in
 `realtime_x` are the *simulator's own* speed (host-load dependent) — for
 trend/bench, never a tight assertion. `TerminationCause` records why the loop
 stopped.
-
-`repro/` is a stub for the reproducibility sidecar.
 
 ## How it's driven (the binary)
 
