@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 from profiling.db.registry import iter_kernel_profiler_specs
@@ -65,3 +67,23 @@ def test_each_backend_times_its_own_leg_and_never_nccl(monkeypatch):
         ),
         ("partial_output_all_to_all", "flashinfer_mnnvl"): ("all_to_all", None),
     }
+
+
+def test_every_leg_accepts_what_the_batch_runner_passes(monkeypatch):
+    # Defect: the legs kept two arguments the batch runner had stopped passing, so every
+    # backend failed at launch; only a GPU run would have shown it.
+    class Launcher:
+        def __init__(self, num_gpus, backend):
+            pass
+
+        def run(self, body, **kwargs):
+            inspect.signature(body).bind(rank=0, world_size=2, **kwargs)
+            return [{"time_ms": 1, "algbw_gbps": 1, "busbw_gbps": 1}]
+
+    monkeypatch.setattr(runner, "TorchMpLauncher", Launcher)
+    for leg, mode, spec in (
+        ("gather", "FUSED_OPT_WAITS_MC", _ROWS),
+        ("reduce_scatter", "FUSED_OPT_WAITS_UC", _ROWS),
+        ("all_to_all", None, _BLOCKS),
+    ):
+        assert [r.error for r in runner._run([spec], leg, mode)] == [None]

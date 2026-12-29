@@ -14,6 +14,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND = "partial_output_all_to_all"
 
@@ -51,9 +52,8 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "N calls captured in one CUDA graph and replayed back to back, without programmatic "
-        "dependent launch; CUDA-event time per call on each GPU, the slowest GPU kept. Every "
-        "shape is checked bit for bit against a Torch reference before and after the timing."
+        "Every shape is checked bit for bit against a Torch reference before and after the "
+        "timing, which runs without programmatic dependent launch. " + COLLECTIVE_METHOD
     ),
     caveats=(),
     reference=None,
