@@ -32,6 +32,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from profiling.profilers.copies import Copies
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -294,7 +295,8 @@ def _profile(
                 cache_.admit()
                 cache_.restore()
 
-        time_ms = Timer.cupti(launch, warmup=5, kernel_name=kernel_name)
+        restored = None if copies else Copies(left_out="gives the admission its input back")
+        time_ms = Timer.cupti(launch, warmup=5, kernel_name=kernel_name, copies=restored)
         energy_j = Energy.perf(launch, warmup=5, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{kernel_name} ran out of CUDA memory") from exc

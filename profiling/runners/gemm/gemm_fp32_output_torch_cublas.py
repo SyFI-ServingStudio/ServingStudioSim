@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -107,7 +108,8 @@ def profile_gemm_fp32_output_torch_cublas(
         launch = _prepare(torch, shape)
         _check_output(torch, launch)
         # A logical call may be one NvJet kernel or an ordered split-K pair.
-        time_ms = Timer.cupti(launch.run, warmup=5, kernel_name=None)
+        # At some shapes the call also fills a buffer with a memset.
+        time_ms = Timer.cupti(launch.run, warmup=5, kernel_name=None, copies=COUNT_COPIES)
         energy_j = Energy.perf(launch.run, warmup=5, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{_BACKEND} ran out of CUDA memory") from exc

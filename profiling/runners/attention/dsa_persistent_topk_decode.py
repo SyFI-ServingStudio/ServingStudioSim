@@ -507,7 +507,8 @@ def native_time_and_energy(
             return native_call(op, next(turn), top_k=top_k, max_seq_len=max_seq_len)
 
         torch.cuda.synchronize()
-        mean_ms = Timer.cupti(next_set, warmup=5, cycle=len(sets))
+        # The op fills its workspace first, with a memset of its own.
+        mean_ms = Timer.cupti(next_set, warmup=5, cycle=len(sets), copies=COUNT_COPIES)
         total_ms += mean_ms * len(sets)
         if first == 0:
             energy_j = Energy.perf(next_set, warmup=5, per_iter_time_ms=mean_ms)
