@@ -1,10 +1,8 @@
 //! `simple_dp` — a reusable DP pool controller plus the single-pool unified flow.
 //! L6a (`SimpleDpPoolController`) + L6b (`SimpleDpFlow`) live in one file because
-//! the deployment is tiny, but stay two structs (L6 design.md, "simple DP").
+//! the deployment is tiny, but stay two structs (`doc/detailed_design/L6.md`).
 
-use std::collections::HashMap;
-
-use common::{PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
+use common::{IdMap, PoolId, Request, RequestId, SessionInput, SharedRequests, Time, WorkerId};
 use crate::worker::{CostSource, GpuCluster, IterWorker, SharedGpuCluster, WorkerEventCommon};
 
 use super::super::{Flow, OrchAction, WorkerFactory};
@@ -14,7 +12,7 @@ use super::super::{Flow, OrchAction, WorkerFactory};
 /// carrying a typed timestamp.
 const NO_WAKEUP_TIME: Time = Time::from_ns(u64::MAX);
 
-// ── Configs & policy (simple_dp-specific; L6 design.md, "simple DP") ──────────
+// ── Configs & policy ──────────────────────────────────────────────────────────
 
 /// Worker placement within a DP pool.
 #[derive(Clone, Copy, Debug)]
@@ -30,10 +28,11 @@ pub enum DpPlacementPolicy {
 /// prefix cache goes back to the worker retaining the most of it (ties to the
 /// lower index). `retained_prefix_tokens` peeks HBM only, so `None` covers a
 /// cold or standalone session and one whose context left HBM (dropped, or
-/// evicted to that worker's own host tiers); the caller's second step (the
-/// session's last worker, [`SimpleDpPoolController::admit_session`]) or the
-/// load policy decides then.
-pub(crate) fn session_affine_worker(retained_tokens: impl IntoIterator<Item = u32>) -> Option<usize> {
+/// evicted to that worker's own host tiers); the caller's second step
+/// ([`session_home`]) or the load policy decides then.
+pub(crate) fn session_affine_worker(
+    retained_tokens: impl IntoIterator<Item = u32>,
+) -> Option<usize> {
     let mut best = None;
     let mut best_tokens = 0;
     for (idx, tokens) in retained_tokens.into_iter().enumerate() {
@@ -45,6 +44,16 @@ pub(crate) fn session_affine_worker(retained_tokens: impl IntoIterator<Item = u3
     best
 }
 
+/// Where a session with nothing in HBM goes back to: its last request's place
+/// in `homes`, or, on its first request, that of the session it borrows its
+/// prefix from. That is where a host tier may still hold the context.
+pub(crate) fn session_home(homes: &IdMap<u32, usize>, session: SessionInput) -> Option<usize> {
+    [session.session_id(), session.prefix_source()]
+        .into_iter()
+        .flatten()
+        .find_map(|session| homes.get(&session).copied())
+}
+
 /// Config for one DP pool — pure orchestration (which workers, how to place).
 /// The GPU facts each worker spans live behind its [`WorkerFactory`] and on the
 /// worker's paired model/arch contract, not here.
@@ -52,8 +61,8 @@ pub struct SimpleDpPoolConfig {
     pub pool: PoolId,
     pub num_workers: u16,
     pub placement: DpPlacementPolicy,
-    /// A session's request with no HBM-retained prefix anywhere goes to the
-    /// worker of its last request before the load policy
+    /// A session's request with no HBM-retained prefix anywhere goes to its
+    /// [`session_home`] before the load policy
     /// ([`SimpleDpPoolController::admit_session`]). Set when the workers keep
     /// per-worker host tiers or decode externally
     /// ([`crate::worker::WorkerConfig::sticky_sessions`], the in-worker
@@ -80,7 +89,7 @@ pub struct SimpleDpPoolController<W: IterWorker> {
     rr_next: usize,
     /// Each session's last worker (`SimpleDpPoolConfig::sticky_sessions`);
     /// `None`: not sticky.
-    session_workers: Option<HashMap<u32, usize>>,
+    session_workers: Option<IdMap<u32, usize>>,
 }
 
 impl<W: IterWorker> SimpleDpPoolController<W> {
@@ -104,7 +113,7 @@ impl<W: IterWorker> SimpleDpPoolController<W> {
             workers,
             placement: cfg.placement,
             rr_next: 0,
-            session_workers: cfg.sticky_sessions.then(HashMap::new),
+            session_workers: cfg.sticky_sessions.then(IdMap::default),
         }
     }
 
@@ -206,27 +215,19 @@ where
 
     /// [`Self::admit`] with session affinity first: the worker retaining the
     /// most of the session's prefix in HBM ([`session_affine_worker`]), else,
-    /// in a sticky pool, the worker of the session's last request (whose host
-    /// tiers may hold the context no other worker can read), else the load
-    /// policy. Workers that retain nothing across requests report 0; a
+    /// in a sticky pool, the session's last worker or its prefix source's
+    /// ([`session_home`]), else the load policy. Workers that retain nothing across requests report 0; a
     /// non-sticky pool then keeps the plain load policy.
     pub fn admit_session(&mut self, rid: RequestId, session: SessionInput) {
         let retained = self.workers.iter().map(|w| w.retained_prefix_tokens(session));
         let idx = session_affine_worker(retained)
-            .or_else(|| self.session_last_worker(session))
+            .or_else(|| session_home(self.session_workers.as_ref()?, session))
             .unwrap_or_else(|| self.choose_worker_idx());
         if let (Some(workers), Some(session_id)) = (&mut self.session_workers, session.session_id())
         {
             workers.insert(session_id, idx);
         }
         self.deliver(idx, W::Msg::from(rid));
-    }
-
-    /// A sticky pool's last worker for `session`; `None` when not sticky,
-    /// standalone, or the session's first request.
-    fn session_last_worker(&self, session: SessionInput) -> Option<usize> {
-        let session_id = session.session_id()?;
-        self.session_workers.as_ref()?.get(&session_id).copied()
     }
 }
 
@@ -365,7 +366,7 @@ mod tests {
     fn sticky_session_returns_to_its_last_worker_over_a_less_loaded_one() {
         for (sticky, expected) in [(true, vec![2, 0]), (false, vec![1, 1])] {
             let (mut flow, _store) = build_flow(2, DpPlacementPolicy::LeastQueued);
-            flow.dp_pool.session_workers = sticky.then(HashMap::new);
+            flow.dp_pool.session_workers = sticky.then(IdMap::default);
             flow.on_arrival(session_round(0, 7));
             assert_eq!(queued_per_worker(&flow), vec![1, 0]);
             flow.on_arrival(session_round(1, 7));
@@ -373,12 +374,31 @@ mod tests {
         }
     }
 
+    /// A session's first request that shares another session's prefix goes
+    /// where that session's host-tier copy is: no other worker can read it.
+    #[test]
+    fn a_borrowed_prefix_follows_its_source_session_in_a_sticky_pool() {
+        let (mut flow, _store) = build_flow(2, DpPlacementPolicy::LeastQueued);
+        flow.dp_pool.session_workers = Some(IdMap::default());
+        flow.on_arrival(session_round(0, 7));
+        let mut borrower = session_round(1, 8);
+        let SessionInput::Session { prefix_source, .. } = &mut borrower.definition.session else {
+            unreachable!()
+        };
+        *prefix_source = Some(common::PrefixSource {
+            session_id: 7,
+            own_prefix_tokens: 0,
+        });
+        flow.on_arrival(borrower);
+        assert_eq!(queued_per_worker(&flow), vec![2, 0]);
+    }
+
     /// Stickiness is per session and leaves standalone requests and new
     /// sessions to the load policy.
     #[test]
     fn sticky_pool_places_new_sessions_and_standalone_by_load() {
         let (mut flow, _store) = build_flow(2, DpPlacementPolicy::LeastQueued);
-        flow.dp_pool.session_workers = Some(HashMap::new());
+        flow.dp_pool.session_workers = Some(IdMap::default());
         flow.on_arrival(session_round(0, 7));
         flow.on_arrival(session_round(1, 8));
         assert_eq!(queued_per_worker(&flow), vec![1, 1]);

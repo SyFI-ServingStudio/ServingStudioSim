@@ -1,4 +1,4 @@
-//! Concrete deployment implementations. See L6 design.md.
+//! Concrete deployment implementations. See `doc/detailed_design/L6.md`.
 
 pub mod afd;
 pub mod afd_attn_pool;

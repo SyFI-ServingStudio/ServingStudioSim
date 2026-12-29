@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::super::{Flow, OrchAction};
-use super::simple_dp::session_affine_worker;
+use super::simple_dp::{session_affine_worker, session_home};
 
 /// The single pool of a `pp` deployment.
 pub const PP_STAGE_POOL: PoolId = PoolId(0);
@@ -228,7 +228,7 @@ where
     pub fn with_early_trigger(mut self, trigger: PdEarlyHandoff) -> Self {
         if let PdEarlyHandoff::AfterStage(stage) = trigger {
             assert!(
-                stage + 1 < self.depth,
+                stage < self.depth - 1,
                 "pd_early_handoff: after-stage:{stage} must precede the last stage (depth {})",
                 self.depth
             );
@@ -259,20 +259,12 @@ where
     /// The replica for a prompt of `prompt_tokens` tokens of `session_input`
     /// (see [`Self::admit`]).
     fn choose_replica(&mut self, prompt_tokens: u64, session_input: SessionInput) -> usize {
-        let session = session_input.session_id();
         let retained = self
             .replicas
             .iter()
             .map(|pipeline| pipeline.head.retained_prefix_tokens(session_input));
         session_affine_worker(retained)
-            // A session's first request with a cross-stream prefix follows
-            // its source session.
-            .or_else(|| {
-                [session, session_input.prefix_source()]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|session| self.session_replica.get(&session).copied())
-            })
+            .or_else(|| session_home(&self.session_replica, session_input))
             .unwrap_or_else(|| self.place(prompt_tokens))
     }
 

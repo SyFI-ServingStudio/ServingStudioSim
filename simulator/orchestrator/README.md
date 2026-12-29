@@ -81,7 +81,7 @@ only workers whose stored wakeup is due. Delivering a message always makes its
 worker due: its wakeup may be for a read or a pull. `admit_session` places a session's
 request on the worker whose HBM retains the most of its prefix, else, when the
 workers have host tiers or `external_decode` (`WorkerConfig::sticky_sessions`,
-`SimpleDpPoolConfig::sticky_sessions`), on the worker its last request went to,
+`SimpleDpPoolConfig::sticky_sessions`), on the worker its last request went to (its first follows the session it borrows its prefix from),
 since each worker's tiers are its own; else by the placement policy. It is the
 pool-level form of the in-worker rank rule.
 

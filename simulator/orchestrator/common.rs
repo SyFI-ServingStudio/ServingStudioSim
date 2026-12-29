@@ -1,7 +1,6 @@
 //! Shared L6 vocabulary (`OrchAction` / `PoolEvent`) + the worker-stamping infra
 //! (`UnifiedWorkerFactory`) used across deployment impls. Kept out of `mod.rs` so
-//! the module root holds only the `Flow` contract and the module wiring. See L6
-//! design.md §Organization rule (`common.rs # optional shared vocabulary`).
+//! the module root holds only the `Flow` contract and the module wiring.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -108,11 +107,17 @@ impl<M, W: IterWorker> UnifiedWorkerFactory<M, W> {
             build_fn,
         }
     }
+}
+
+impl<M, W: IterWorker> WorkerFactory<W> for UnifiedWorkerFactory<M, W> {
+    fn requests(&self) -> &SharedRequests {
+        &self.requests
+    }
 
     /// Stamp the `idx`th worker for `pool`, threading the shared `cluster` so the
     /// worker can self-register its GPU block (and, for PD workers, keep the
     /// handle for runtime transfers).
-    pub fn build(&self, idx: u16, pool: PoolId, cluster: &SharedGpuCluster) -> W {
+    fn build(&self, idx: u16, pool: PoolId, cluster: &SharedGpuCluster) -> W {
         (self.build_fn)(
             WorkerId(idx),
             self.pool_tag,
@@ -124,15 +129,5 @@ impl<M, W: IterWorker> UnifiedWorkerFactory<M, W> {
             &self.gpu_name,
             std::rc::Rc::clone(cluster),
         )
-    }
-}
-
-impl<M, W: IterWorker> WorkerFactory<W> for UnifiedWorkerFactory<M, W> {
-    fn requests(&self) -> &SharedRequests {
-        &self.requests
-    }
-
-    fn build(&self, idx: u16, pool: PoolId, cluster: &SharedGpuCluster) -> W {
-        UnifiedWorkerFactory::build(self, idx, pool, cluster)
     }
 }
