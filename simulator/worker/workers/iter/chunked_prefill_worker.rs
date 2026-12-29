@@ -690,6 +690,110 @@ mod tests {
             .collect()
     }
 
+    /// 4-token prompts with `outputs` each, all queued at 0 ms under a 4-token
+    /// budget with back batching: one prompt per 1 ms step. Returns the store
+    /// and the requests completed at each millisecond after `steps` of them.
+    fn back_batched_run(
+        outputs: &[u32],
+        flush: crate::worker::shared::back_stash::BackFlush,
+        attn_kv_bytes: u64,
+        steps: u32,
+    ) -> (SharedRequests, Vec<(u32, u32)>) {
+        use contract::kv_layout::{KvCacheLayout, KvCachePart, KvPrecision};
+        use crate::worker::shared::back_stash::{BackBatchingSpec, BackCap, BackRows};
+        let requests: Vec<(u32, u32, u32)> =
+            (0..).zip(outputs).map(|(id, &n)| (id, 4, n)).collect();
+        let store = shared_with(&requests);
+        let layout = KvCacheLayout::new()
+            .with_part(KvCachePart::per_token("kv", 2, KvPrecision::FP8_E4M3))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                2,
+                1,
+                KvPrecision::FP8_E4M3,
+            ));
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel {
+                kv_layout: Some(layout),
+                ..FakeModel::for_ms(1.0)
+            },
+            WorkerConfig {
+                max_batch_tokens: Some(4),
+                attn_kv_bytes,
+                back_batching: Some(BackBatchingSpec {
+                    flush,
+                    rows: BackRows::PromptTail,
+                    cap: BackCap::None,
+                }),
+                ..WorkerConfig::default()
+            },
+        );
+        for &(id, _, _) in &requests {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        let mut completed = Vec::new();
+        for ms in 0..=steps {
+            let mut events = Vec::new();
+            worker.tick(Time::from_ms(f64::from(ms)), &mut events);
+            completed.extend(events.iter().map(|event| {
+                let WorkerEventCommon::RequestComplete { req, .. } = event;
+                (ms, req.0)
+            }));
+        }
+        (store, completed)
+    }
+
+    fn first_token_ms(store: &SharedRequests, id: u32) -> Option<f64> {
+        store.borrow()[RequestId(id)]
+            .telemetry
+            .first_output_time
+            .map(|time| time.as_ms())
+    }
+
+    #[test]
+    fn a_back_pass_emits_the_waiting_prompt_and_the_one_that_just_finished() {
+        use crate::worker::shared::back_stash::BackFlush;
+        // Request 0 finishes its prompt at 1 ms and waits; the back pass of the
+        // second step carries it and request 1. One token each: both are done,
+        // the one that waited first.
+        let (store, completed) = back_batched_run(&[1, 1, 1, 1], BackFlush::Fixed(2), 1_000, 2);
+        assert_eq!(first_token_ms(&store, 0), Some(2.0));
+        assert_eq!(first_token_ms(&store, 1), Some(2.0));
+        assert_eq!(completed, [(2, 0), (2, 1)]);
+    }
+
+    #[test]
+    fn a_prompt_decodes_from_the_step_after_its_back_pass() {
+        use crate::worker::shared::back_stash::BackFlush;
+        let emitted = |steps| {
+            let (store, completed) =
+                back_batched_run(&[3, 3, 1, 1], BackFlush::Fixed(2), 1_000, steps);
+            let store = store.borrow();
+            let tokens = [0, 1].map(|id| store[RequestId(id)].progress.output_tokens_emitted);
+            (tokens, completed)
+        };
+        // Waiting, request 0 does not decode beside request 1's prompt.
+        assert_eq!(emitted(1), ([0, 0], vec![]));
+        assert_eq!(emitted(2), ([1, 1], vec![]));
+        assert_eq!(emitted(3), ([2, 2], vec![]));
+        assert_eq!(emitted(4).0, [3, 3]);
+        assert_eq!(emitted(4).1[..2], [(4, 0), (4, 1)]);
+    }
+
+    #[test]
+    fn a_back_pass_runs_alone_when_the_waiting_prompt_holds_the_kv() {
+        use crate::worker::shared::back_stash::BackFlush;
+        let first_token = |attn_kv_bytes| {
+            let (store, _) = back_batched_run(&[2, 2, 2], BackFlush::Fixed(16), attn_kv_bytes, 6);
+            first_token_ms(&store, 0)
+        };
+        // Room for every prompt: the back pass waits for the last one.
+        assert_eq!(first_token(1_000), Some(3.0));
+        // Room for one: no prompt can start, so it runs at once, by itself.
+        assert_eq!(first_token(20), Some(2.0));
+    }
+
     /// A 5000-token prompt queued at 0 ms behind one 1000-token prompt arriving
     /// every ms, each filling an iteration under shortest-prefill-first;
     /// returns the long prompt's prefill tokens processed after 8 iterations.
