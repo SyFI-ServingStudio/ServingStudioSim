@@ -221,6 +221,7 @@
       "mem_size_gb": 180,
       "mem_type": "HBM3e",
       "mem_bandwidth_gbps": 8000,
+      "l2_cache_mib": 126.5,
       "fp16_tflops": 2250,
       "fp8_tflops": 4500,
       "bf16_tflops": 2250,

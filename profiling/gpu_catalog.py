@@ -57,6 +57,8 @@ class GpuSpecResolution:
     matched_alias: str
     provenance: str = "catalog"
     mem_bandwidth_gbps: float | None = None
+    # torch.cuda.get_device_properties(0).L2_cache_size, read on that GPU.
+    l2_cache_mib: float | None = None
     fp16_tflops: float | None = None
     bf16_tflops: float | None = None
     fp8_tflops: float | None = None
@@ -136,6 +138,7 @@ def resolve_gpu_spec(name: str, root: Path | None = None) -> GpuSpecResolution |
             canonical_name=canonical,
             matched_alias=matched_alias,
             mem_bandwidth_gbps=_number(gpu, "mem_bandwidth_gbps"),
+            l2_cache_mib=_number(gpu, "l2_cache_mib"),
             fp16_tflops=_number(gpu, "fp16_tflops"),
             bf16_tflops=_number(gpu, "bf16_tflops"),
             fp8_tflops=_number(gpu, "fp8_tflops"),

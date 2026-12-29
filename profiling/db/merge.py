@@ -22,6 +22,7 @@ from typing import Any
 
 from profiling.db import layout
 from profiling.db.migrate import RETIRED_TABLES, SCHEMA_HASH, SCHEMA_VERSION
+from profiling.db.peak import refuse_new_rows_over_peak
 from profiling.db.split import split_profile_db
 from profiling.db.storage import LOOKUP_KEYS, NON_ARG_COLUMNS, RUN_COLUMNS, RUN_TABLE
 
@@ -180,6 +181,9 @@ def merge_profile_databases(
     right rows carry more than one version or lack a spec the left has. A spec
     to give up is named in ``drop_specs``, as the report's ``missing_specs``
     writes it.
+
+    A right row the left lacks is refused when its rate is past what the GPU can
+    reach (``profiling.db.peak``).
     """
 
     left_input = _existing_db(left_path, "left input")
@@ -226,6 +230,9 @@ def merge_profile_databases(
             only = left_file if left_file is not None else right_file
             assert only is not None
             rows = _validated_row_count(only, kind)
+            if right_file is not None and rows:
+                with closing(_connect_read_only(right_file)) as conn:
+                    refuse_new_rows_over_peak(None, conn, kind)
             shutil.copy2(only, target)
             table_stats.append(
                 TableMergeStats(
@@ -426,6 +433,9 @@ def _merge_files(
         _validate_compatible_metadata(
             _read_metadata(left_conn, left), _read_metadata(right_conn, right)
         )
+        if kind in _profile_tables(right_conn):
+            has_left = kind in _profile_tables(left_conn)
+            refuse_new_rows_over_peak(left_conn if has_left else None, right_conn, kind)
 
         with closing(sqlite3.connect(output)) as output_conn:
             output_conn.row_factory = sqlite3.Row
