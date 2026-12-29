@@ -8,22 +8,21 @@
 //! profiler/cache key, but is not a standard KV capability axis.
 //!
 //! A row `(B, L)` is B equal fresh sequences, and backends cover them with
-//! different launch shapes, which decides how a caller prices a ragged batch:
+//! different launch shapes:
 //!
 //! - `vllm_triton` (vLLM `causal_conv1d_fn`) runs the whole varlen batch in one
-//!   launch, program grid `Σ ceil(L_i / 8)`. Between sequences of 8 tokens and
-//!   up its cost tracks total tokens, so a caller that issues it once over T
-//!   tokens prices `(1, T)`. That is low when many one-token decode sequences
-//!   share the launch: each is a program of its own that also moves the
-//!   3-token state (512 decodes + a 4096-token prefill at 24,576 channels on
-//!   B200: 165 us priced, 226-235 us in the layer).
+//!   launch, program grid `Σ ceil(L_i / 8)`. A program costs its start plus its
+//!   tokens, so unequal sequences of 8 tokens and up cost what one sequence of
+//!   all their tokens does, and one-token decode sequences beside them add their
+//!   own programs ([`GdnCausalConvPrefillSpec::price`]).
 //! - `dao_channellast` (Dao-AILab causal-conv1d) has no varlen form that keeps
 //!   final states, so it launches once per sequence and its `(B, L)` row is B
-//!   launches. A ragged batch is the sum of `(1, L_i)` rows.
+//!   launches.
 //!
-//! [`launches_per_sequence`] is that distinction for callers.
+//! [`launches`] gives a batch's launches on a backend.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::cache::interp::LeafMetrics;
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
@@ -48,16 +47,30 @@ pub struct GdnCausalConvPrefillKernelConfig {
     pub weight_dtype: Option<DType>,
 }
 
-/// Physical caller input and physical `(B, L)` cache coordinates.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+/// The sequences of one varlen launch.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GdnCausalConvPrefillKernelInput {
-    pub batch_size: u32,
-    pub sequence_length: u32,
+    pub sequence_lengths: Vec<u32>,
+    /// Running requests in the same launch, each a sequence of one token (an
+    /// iteration with prefill and decode); absent when there are none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub decode_rows: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl SweepCoords for GdnCausalConvPrefillKernelInput {
+    /// Equal sequences are a row's own shape; others are placed at one sequence
+    /// of all the launch's tokens.
     fn coords(&self) -> Coords {
-        Coords::new([self.batch_size as f64, self.sequence_length as f64])
+        if let (0, Some(&first)) = (self.decode_rows, self.sequence_lengths.first()) {
+            if self.sequence_lengths.iter().all(|&length| length == first) {
+                return Coords::new([self.sequence_lengths.len() as f64, f64::from(first)]);
+            }
+        }
+        Coords::new([1.0, self.prefill_tokens() + f64::from(self.decode_rows)])
     }
 
     fn coord_field_names() -> &'static [&'static str] {
@@ -65,10 +78,30 @@ impl SweepCoords for GdnCausalConvPrefillKernelInput {
     }
 }
 
-/// Whether `backend` issues one launch per sequence, so a ragged batch is
-/// priced as the sum of its `(1, L_i)` rows rather than one varlen launch.
+impl GdnCausalConvPrefillKernelInput {
+    fn prefill_tokens(&self) -> f64 {
+        self.sequence_lengths.iter().map(|&length| f64::from(length)).sum()
+    }
+}
+
+/// Whether `backend` issues one launch per sequence.
 pub fn launches_per_sequence(backend: &str) -> bool {
     backend == "dao_channellast"
+}
+
+/// The launches that cover a batch: one varlen launch, or one per sequence
+/// (`per_sequence`, [`launches_per_sequence`]), where a row of one-token
+/// sequences already counts each one's launch.
+pub fn launches(per_sequence: bool, sequence_lengths: Vec<u32>, decode_rows: u32) -> Vec<GdnCausalConvPrefillKernelInput> {
+    let one = |sequence_lengths| GdnCausalConvPrefillKernelInput { sequence_lengths, decode_rows: 0 };
+    if sequence_lengths.is_empty() {
+        return Vec::new();
+    }
+    if !per_sequence {
+        return vec![GdnCausalConvPrefillKernelInput { sequence_lengths, decode_rows }];
+    }
+    let decode = (decode_rows > 0).then(|| one(vec![1; decode_rows as usize]));
+    decode.into_iter().chain(sequence_lengths.into_iter().map(|length| one(vec![length]))).collect()
 }
 
 pub struct GdnCausalConvPrefillSpec;
@@ -88,6 +121,31 @@ impl KernelSpec for GdnCausalConvPrefillSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache2DLinear(Extrapolation::Product)
+    }
+
+    /// A one-token decode sequence is a program of its own that loads and saves
+    /// the state, so decode rows cost their own row, `(decode_rows, 1)`, less the
+    /// launch start both rows include, `(1, 1)`. Checked on B200 with 24,576
+    /// channels and an fp32 filter: 512 decode rows beside 4096 prefill tokens
+    /// are 206 us here and 226-235 us in the layer (`profiling/program_exec`);
+    /// one sequence of 4608 tokens is 165. The rest is not in any row: a decode
+    /// sequence reads its stored state, a measured one starts from zero.
+    fn price(
+        _config: &Self::Config,
+        input: &Self::Input,
+        coords: &Coords,
+        point: &mut impl FnMut(&Coords) -> LeafMetrics,
+    ) -> LeafMetrics {
+        if input.decode_rows == 0 {
+            return point(coords);
+        }
+        let prefill = point(&Coords::new([1.0, input.prefill_tokens()]));
+        let start = point(&Coords::new([1.0, 1.0]));
+        let mut total = prefill;
+        total.add(point(&Coords::new([f64::from(input.decode_rows), 1.0])));
+        total.m.time_ms = (total.m.time_ms - start.m.time_ms).max(prefill.m.time_ms);
+        total.m.energy_j = (total.m.energy_j - start.m.energy_j).max(prefill.m.energy_j);
+        total
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -137,13 +195,14 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput,
+        launches, GdnCausalConvPrefillKernelConfig, GdnCausalConvPrefillKernelInput,
         GdnCausalConvPrefillSpec, MAX_TOTAL_TOKENS,
     };
     use crate::bridge::DType;
+    use crate::cache::interp::LeafMetrics;
     use crate::cache::{CacheKind, Extrapolation};
     use crate::kernels::engine::{KernelConfig, KernelSpec};
-    use crate::{SlotInput, SweepCoords};
+    use crate::{Coords, SlotInput, SweepCoords};
     use serde_json::Value;
 
     fn config() -> GdnCausalConvPrefillKernelConfig {
@@ -194,26 +253,45 @@ mod tests {
         assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
     }
 
-    #[test]
-    fn physical_input_serde_coords_names_and_slot_payload_are_exact() {
-        let input = GdnCausalConvPrefillKernelInput {
-            batch_size: 3,
-            sequence_length: 17,
-        };
+    fn launch(sequence_lengths: Vec<u32>, decode_rows: u32) -> GdnCausalConvPrefillKernelInput {
+        GdnCausalConvPrefillKernelInput { sequence_lengths, decode_rows }
+    }
 
-        assert_eq!(&*input.coords(), &[3.0, 17.0]);
-        assert_eq!(
-            GdnCausalConvPrefillKernelInput::coord_field_names(),
-            &["batch_size", "sequence_length"]
-        );
-        let slot: SlotInput = input.clone().into();
-        assert_eq!(
-            serde_json::to_value(slot).unwrap(),
-            serde_json::json!({"batch_size": 3, "sequence_length": 17})
-        );
-        let round_trip: GdnCausalConvPrefillKernelInput =
-            serde_json::from_value(serde_json::to_value(input).unwrap()).unwrap();
-        assert_eq!(&*round_trip.coords(), &[3.0, 17.0]);
+    #[test]
+    fn a_launch_is_its_own_row_when_equal_and_one_sequence_of_its_tokens_otherwise() {
+        assert_eq!(&*launch(vec![17; 3], 0).coords(), &[3.0, 17.0]);
+        assert_eq!(&*launch(vec![3, 65, 2], 0).coords(), &[1.0, 70.0]);
+        assert_eq!(&*launch(vec![65, 65], 4).coords(), &[1.0, 134.0]);
+        assert_eq!(GdnCausalConvPrefillKernelInput::coord_field_names(), &["batch_size", "sequence_length"]);
+        let slot: SlotInput = launch(vec![65], 4).into();
+        assert_eq!(serde_json::to_value(slot).unwrap(), serde_json::json!({"sequence_lengths": [65], "decode_rows": 4}));
+        assert_eq!(serde_json::to_value(launch(vec![65], 0)).unwrap(), serde_json::json!({"sequence_lengths": [65]}));
+    }
+
+    #[test]
+    fn a_per_sequence_backend_launches_each_sequence_and_a_varlen_one_once() {
+        assert_eq!(launches(false, vec![65, 3], 4), [launch(vec![65, 3], 4)]);
+        assert_eq!(launches(true, vec![65, 3], 4), [launch(vec![1; 4], 0), launch(vec![65], 0), launch(vec![3], 0)]);
+        // Decode rows join a prefill's launch; alone they are another kernel's.
+        assert!(launches(false, vec![], 4).is_empty() && launches(true, vec![], 4).is_empty());
+    }
+
+    #[test]
+    fn decode_rows_add_their_own_programs_to_the_prefills_launch() {
+        // Defect caught: decode rows priced as tokens of the prefill sequence.
+        let price = |input: GdnCausalConvPrefillKernelInput| {
+            let mut read = |at: &Coords| {
+                let mut leaf = LeafMetrics::ZERO;
+                // A start of 4, 2 a program, 1 a token.
+                leaf.m.time_ms = (4.0 + 2.0 * at[0] * (at[1] / 8.0).ceil() + at[0] * at[1]) as f32;
+                leaf
+            };
+            GdnCausalConvPrefillSpec::price(&config(), &input, &input.coords(), &mut read).m.time_ms
+        };
+        assert_eq!(price(launch(vec![64], 0)), 4.0 + 16.0 + 64.0);
+        // The start is in both rows and in the launch once; `(1, 1)` also holds one decode program.
+        assert_eq!(price(launch(vec![64], 32)), 4.0 + 16.0 + 64.0 + 31.0 * 3.0);
+        assert_eq!(price(launch(vec![40, 24], 32)), price(launch(vec![64], 32)));
     }
 
     #[test]

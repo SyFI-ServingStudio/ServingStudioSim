@@ -1,7 +1,8 @@
 //! The core kernels of Kimi Delta Attention → L1 `gdn_causal_conv_prefill` + `gdn_causal_conv_decode` (short convolution),
 //! `kda_chunk_prefill`, `kda_recurrent_decode`.
 
-use kernel::kernels::gdn_causal_conv_prefill::launches_per_sequence;
+use crate::compound::gdn_prefill::conv_launches_per_sequence;
+use kernel::kernels::gdn_causal_conv_prefill::launches;
 use kernel::kernels::kda_chunk_prefill::takes_beta_logits;
 use kernel::kernels::{
     GdnCausalConvDecodeKernel, GdnCausalConvDecodeKernelConfig, GdnCausalConvDecodeKernelInput, GdnCausalConvPrefillKernel,
@@ -14,12 +15,12 @@ use kernel::kernels::{
     KdaChunkPrefillSpec, KdaRecurrentDecodeSpec,
 };
 use kernel::bridge::DType;
-use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, GdnCausalConvPrefillLog, LeafMetrics, PerfApiBridge, Probe};
+use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::config_constants::ConfigConstants;
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::{OpMath, ShortConvMath};
-use crate::{eval_atomic_op, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
+use crate::{eval_atomic_op, sum_launches, BuiltOp, OpDescription, OperandNames, OpLaunches, SingleKernelOp};
 use language::workspace::{Workspace, WorkspaceQuery};
 
 /// (heads, head_dim) from the KDA recurrent state [rows, heads, head_dim, head_dim]. The KDA kernel configs take them from here
@@ -313,17 +314,7 @@ impl OpDescription for ShortConvOpDescription {
         decode_config.backends = backend_defaults.backends_for::<GdnCausalConvDecodeSpec>(call_name, decode_config.compute_dtype())?;
         let prefill_kernel = GdnCausalConvPrefillKernel::build(prefill_name.clone(), prefill_config, bridge)?;
         let decode_kernel = GdnCausalConvDecodeKernel::build(decode_name.clone(), decode_config, bridge)?;
-        // The candidate backends after overrides decide how prefill launches; a disagreement is an error.
-        let backends = prefill_kernel.config.backends().to_vec();
-        let per_sequence = launches_per_sequence(backends[0]);
-        if backends.iter().any(|backend| launches_per_sequence(backend) != per_sequence) {
-            return Err(BuildError::MixedBackendProperty {
-                kind: "gdn_causal_conv_prefill",
-                role: prefill_name,
-                backends,
-                property: "they launch once per sequence",
-            });
-        }
+        let per_sequence = conv_launches_per_sequence(&prefill_kernel, &prefill_name)?;
         Ok(Box::new(BuiltShortConvOp { prefill_name, prefill_kernel, decode_name, decode_kernel, per_sequence }))
     }
 }
@@ -336,6 +327,16 @@ struct BuiltShortConvOp {
     per_sequence: bool,
 }
 
+impl BuiltShortConvOp {
+    fn prefill_launches(&self, batch: &IterationBatch) -> Vec<GdnCausalConvPrefillKernelInput> {
+        launches(self.per_sequence, prefill_lengths(batch), self.decode_rows_in_prefill(batch))
+    }
+    /// The decode requests a prefill launch also handles: those of an iteration in which decode does not launch.
+    fn decode_rows_in_prefill(&self, batch: &IterationBatch) -> u32 {
+        if decode_runs(batch, self.per_sequence) { 0 } else { decode_count(batch) }
+    }
+}
+
 impl BuiltOp for BuiltShortConvOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         CostNode::Sum(vec![
@@ -344,21 +345,9 @@ impl BuiltOp for BuiltShortConvOp {
         ])
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let prefill_sequence_lengths = prefill_lengths(batch);
-        let has_prefill = !prefill_sequence_lengths.is_empty();
         let decode_request_count = decode_count(batch);
-        if self.per_sequence {
-            let mut metrics = LeafMetrics::ZERO;
-            if active {
-                for &sequence_length in &prefill_sequence_lengths {
-                    metrics.add_fanin(self.prefill_kernel.eval(&GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length }));
-                }
-            }
-            evaluator.push(metrics, || GdnCausalConvPrefillLog { sequence_lengths: prefill_sequence_lengths.clone(), decode_rows: 0 }.into());
-        } else {
-            let input = GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length: batch.token_count };
-            eval_atomic_op(&self.prefill_kernel, input, active && has_prefill, evaluator);
-        }
+        let metrics = if active { sum_launches(&self.prefill_kernel, self.prefill_launches(batch)) } else { LeafMetrics::ZERO };
+        evaluator.push(metrics, || GdnCausalConvPrefillKernelInput { sequence_lengths: prefill_lengths(batch), decode_rows: self.decode_rows_in_prefill(batch) }.into());
         let decode_active = active && decode_runs(batch, self.per_sequence);
         eval_atomic_op(&self.decode_kernel, GdnCausalConvDecodeKernelInput { batch_size: decode_request_count }, decode_active, evaluator);
     }
@@ -370,7 +359,7 @@ impl BuiltOp for BuiltShortConvOp {
     }
     /// A per-sequence prefill slot launches once per prefill sequence; otherwise it is one varlen launch that includes the decode rows.
     fn slot_launches(&self, batch: &IterationBatch, slot: usize) -> Option<OpLaunches> {
-        (slot == 0 && self.per_sequence).then(|| OpLaunches::of(prefill_lengths(batch).into_iter().map(|sequence_length| GdnCausalConvPrefillKernelInput { batch_size: 1, sequence_length })))
+        (slot == 0 && self.per_sequence).then(|| OpLaunches::of(self.prefill_launches(batch)))
     }
     /// Decode: vLLM `model_executor/layers/mamba/ops/causal_conv1d.py`, `causal_conv1d_update` updates in place.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
