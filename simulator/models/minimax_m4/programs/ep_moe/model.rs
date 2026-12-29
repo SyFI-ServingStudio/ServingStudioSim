@@ -280,15 +280,7 @@ impl MinimaxM4 {
         };
         dsl::when(&has_rows(LOGITS_ROWS), || {
             let logits = op::gemm("lm_head", dsl::view_with_rows(rows, LOGITS_ROWS, "logits_input"), head.lm_head.transposed(), GemmOutput::New);
-            let sharded = if has_tensor_parallel { op::elementwise("batch_sharded_all_to_all", &[logits], vec![logits.last_dim()], DType::Bf16) } else { logits };
-            let vocab = Dim::param("vocab", deployment.model.vocab_size);
-            let own_shape = vec![Extent::BatchRows(SAMPLED_ROWS), Extent::Fixed(vocab)];
-            let own_logits = if has_tensor_parallel {
-                op::approximate_view("own_logits", sharded, own_shape, DType::Bf16,
-                    Approximation::Undefined("batch_sharded_all_to_all turns [logit rows, vocab / tp] into [logit rows / tp, vocab]; it is recorded as a copy of its own rows"))
-            } else {
-                op::reshape("own_logits", sharded, own_shape)
-            };
+            let own_logits = op::all_to_all_as_all_reduce("batch_sharded_all_to_all", logits, SAMPLED_ROWS, deployment.group());
             // One int64 token id: two 4-byte columns.
             let sampled = op::elementwise("batch_sharded_sample", &[own_logits], vec![Dim::lit(2)], DType::Fp32);
             if !has_tensor_parallel {

@@ -148,7 +148,7 @@ impl BatchRules {
             .with_named_batch(DECODE_MAIN, launch(main))
             .with_named_batch(DECODE_LONGEST, launch(longest))
             .with_named_batch(DECODE_LONG, launch(long));
-        with_draft_rows(batch, draft_context, parallel.draft_tokens)
+        with_draft_rows(batch, draft_context, parallel.draft_tokens, ranks)
     }
 }
 
@@ -247,8 +247,10 @@ mod tests {
     #[test]
     fn the_draft_reads_each_context_in_its_window() {
         let batch = IterationBatch { decode_requests: vec![DecodeRequest::single(512), DecodeRequest::single(4096)], request_count: 2, ..IterationBatch::default() };
-        let batch = with_draft_rows(batch.clone(), context_in_window(&batch, 2048), 7);
+        let batch = with_draft_rows(batch.clone(), context_in_window(&batch, 2048), 7, 8);
         assert_eq!(batch.resolve_row_count(RowCountSource::Named("draft_kv_len")), 1280 + 7);
+        // Two requests over eight ranks: the busiest rank picks the tokens of one.
+        assert_eq!(batch.resolve_row_count(RowCountSource::Named("draft_own_query_rows")), 7);
     }
 
     #[test]

@@ -32,7 +32,7 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     AllReduceFusionSpec, AllReduceSpec, CuteGemmRsSpec, ElementwiseSpec, FlashinferAttnRectSpec, FusedAgGemmSpec, GemmFp32OutputSpec, KvCacheAppendSpec,
-    MegaMoeRelu2PostnormSpec, MoeEpReduceScatterSpec, MoeFusedTopkSpec, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillSpec, RmsNormSpec, RowAllGatherSpec,
+    MegaMoeRelu2PostnormSpec, MoeEpReduceScatterSpec, MoeFusedTopkSpec, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillSpec, ResidualRmsNormSpec, RmsNormSpec, RowAllGatherSpec,
     SandwichGatedResidualRmsNormSpec, SiluAndMulSpec, SingleGemmSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, LeafMetrics, PerfApiBridge, SlotInput};
@@ -55,6 +55,7 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
         .kind::<GemmFp32OutputSpec>(&backends.router_gemm)
         .kind::<ElementwiseSpec>(&backends.elementwise)
         .kind::<RmsNormSpec>(&backends.rms_norm)
+        .kind::<ResidualRmsNormSpec>(&backends.rms_norm)
         .kind::<SandwichGatedResidualRmsNormSpec>(&backends.sandwich_norm)
         .kind::<SiluAndMulSpec>(&backends.act)
         .kind::<RowAllGatherSpec>(&backends.sp_collective)
@@ -67,7 +68,9 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
         .kind::<MoeFusedTopkSpec>(&backends.topk)
         .kind::<MegaMoeRelu2PostnormSpec>(&backends.mega_moe)
         .kind::<FlashinferAttnRectSpec>(&backends.draft_attn)
-        .kind::<AllReduceSpec>(&backends.draft_ar_large);
+        .kind::<AllReduceSpec>(&backends.draft_ar_large)
+        // This shape is measured on the other build of the same kernel.
+        .call("moe_input_mxfp8", &["triton"]);
     if !backends.draft_ar_fusion.is_empty() {
         defaults = defaults.kind::<AllReduceFusionSpec>(&backends.draft_ar_fusion);
     }

@@ -189,7 +189,7 @@ impl BatchRules {
             None => batch.padded_token_count.div_ceil(tensor_parallel_size),
         };
         let sampled_requests = if logits_rows == 0 { 0 } else { batch.request_count.div_ceil(tensor_parallel_size).max(1) };
-        let batch = with_draft_rows(batch, draft_context, self.parallel.draft_tokens)
+        let batch = with_draft_rows(batch, draft_context, self.parallel.draft_tokens, tensor_parallel_size)
             .with_row_count(name(SHARD_ROWS), shard_rows)
             .with_row_count(name(EVEN_GROUP_ROWS), shard_rows * tensor_parallel_size)
             .with_row_count(name(LOGITS_ROWS), logits_rows)

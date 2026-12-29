@@ -107,8 +107,9 @@ impl MegaMoeBlock {
         // The logits are fp32; L1 measured the top-k only on bf16, so it is priced as that.
         let selected = op::moe_fused_topk("topk", logits, self.experts.experts_per_token, DType::Bf16);
         dsl::approximate_last_call(Approximation::PriceOnly("the logits are fp32; the top-k is only measured on bf16"));
-        // The shared expert reads the unquantized copy.
-        let quantized = op::approximate_dtype("moe_input_mxfp8", stream.hidden, DType::Mxfp8E4m3, Approximation::PriceOnly("the quantization to MXFP8 is not priced"));
+        // vLLM's `_prepare_megamoe_inputs_kernel` (`fused_moe/prepare_megamoe.py`) quantizes the input and repacks the top-k; the shared
+        // expert reads the unquantized rows.
+        let quantized = op::elementwise("moe_input_mxfp8", &[stream.hidden], vec![stream.hidden.last_dim()], DType::Mxfp8E4m3);
         let output = op::mega_moe_relu2_postnorm("mega_moe", quantized, stream.hidden, selected, self.experts_weight, self.output_norm,
             RowCountSource::Tokens, &self.shared, &self.experts);
         self.norm.forward("post_ffn_norm", GroupStream { hidden: output, ..stream })

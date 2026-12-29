@@ -72,6 +72,28 @@ pub fn all_gather_as_all_reduce(name: &str, shard: Tensor, group: CommunicationG
         .approximated(Approximation::PriceOnly("an all-gather, priced as an all-reduce of half the gathered bytes"))
 }
 
+/// Trades shards of the columns for shards of the rows: the ranks' [rows, shard] become [own_rows, shard·rank_count] on each rank. No
+/// `all_to_all` row exists, so it is priced as an all-reduce that sends as many bytes: a ring all-reduce sends its message twice, so the
+/// message is half the shard's bytes. With one rank it returns input.
+pub fn all_to_all_as_all_reduce(name: &str, shard: Tensor, own_rows: RowCountSource, group: CommunicationGroup) -> Tensor {
+    if group.rank_count == 1 {
+        return shard;
+    }
+    let shard_info = dsl::tensor_info(shard);
+    assert_eq!(shard_info.shape.len(), 2, "{name}: the shard must be [rows, width]");
+    let bytes_per_row = shard_info.bytes_per_row();
+    assert!(bytes_per_row.is_multiple_of(2), "{name}: {bytes_per_row} bytes per row cannot be halved");
+    let op_description = AllReduce {
+        config: AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric },
+        row_count_source: shard_info.row_count_source(),
+        bytes_per_row: bytes_per_row / 2,
+    };
+    let full_width = shard_info.last_fixed_dimension().clone() * group.rank_count;
+    let output = NewOutput { name: format!("{name}.output"), shape: vec![Extent::BatchRows(own_rows), Extent::Fixed(full_width)], dtype: shard_info.dtype };
+    dsl::record_op(name, Box::new(op_description), vec![shard], vec![output], vec![])[0]
+        .approximated(Approximation::Undefined("an all-to-all from column shards to row shards, priced as an all-reduce that sends as many bytes"))
+}
+
 /// Megatron's f (`copy_to_tensor_parallel_region`): identity in forward, recorded as an identity call and an alias; no launch, no
 /// allocation. Its backward is one TP all-reduce, which the component's backward writes explicitly (`all_reduce` on the input gradient).
 pub fn copy_to_tensor_parallel_region(name: &str, input: Tensor) -> Tensor {
