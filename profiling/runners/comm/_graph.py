@@ -73,7 +73,7 @@ def collective_time_ms(torch, run_once: Callable[[], None] | None, group=None) -
 
     with_call = _replay_ms(torch, dist, group, meet, run_once)
     alone = _replay_ms(torch, dist, group, meet, None)
-    samples = [(both - meet) / CALLS for both, meet in zip(with_call, alone, strict=True)]
+    samples = [(both - met) / CALLS for both, met in zip(with_call, alone, strict=True)]
     slowest = torch.tensor(samples[_DROPPED_REPLAYS:], dtype=torch.float64, device="cuda")
     dist.all_reduce(slowest, op=dist.ReduceOp.MAX, group=group)
     time_ms = float(slowest.median())
