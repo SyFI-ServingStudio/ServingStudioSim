@@ -1,4 +1,5 @@
 //! DeepSeek-V4.1-Flash: 40 mHC layers of sliding-window + compressed sparse MLA with a token indexer, MXFP4 MoE and two Engram layers.
+//! Follows the vLLM fork of its captures: 892da082, and a4109e37d for the DSpark deployments.
 //!
 //! From a config to its forward: `arch.type` → the file of that name in [`archs`] → a [`Deployment`](programs::whole_model::Deployment) or
 //! the [`Pipeline`](programs::pipeline::Pipeline) that its `build` makes → the one forward, `DeepseekV41` in [`programs::whole_model`].

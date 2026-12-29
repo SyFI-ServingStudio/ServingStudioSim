@@ -1,4 +1,5 @@
 //! Qwen3.8-27B-NVFP4 on vLLM, one GPU: Gated DeltaNet (GDN) layers alternate with output-gated GQA layers; every FFN is a dense MLP.
+//! Follows the vLLM fork of its captures, 892da082.
 //!
 //! Each norm kernel also adds up the pending terms (residual, attention output, MLP output), so layers pass on the terms not yet added.
 //! The GDN recurrence takes one of three paths: a pure decode batch is one packed launch; prefill runs the chunk delta rule; in a mixed

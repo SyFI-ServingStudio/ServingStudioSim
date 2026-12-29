@@ -1,4 +1,5 @@
 //! MiMo-V2's fp8 deployment on vLLM (TP = EP): global and sliding-window layers, with a dense MLP or an MoE that has only routed experts.
+//! Follows the vLLM fork of its captures, 892da082.
 //!
 //! Each sublayer's output is summed over the TP group, added to the residual and normalized for the next sublayer: one launch while the
 //! rows fit the fused kernel's limit, separate launches above it (vLLM's `allreduce_rms` pass). The embedding ends in the same boundary,
