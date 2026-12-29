@@ -20,6 +20,7 @@ from statistics import fmean, median, stdev
 from typing import Any, NamedTuple, cast
 
 from profiling.profilers.board import BoardWindow
+from profiling.profilers.copies import COUNT_COPIES, Copies
 
 try:
     import torch
@@ -67,6 +68,28 @@ class KernelRecord:
     start_ns: int
     end_ns: int
     duration_ns: int
+
+
+# Copies between host and device are issued by the host, not by the operation's kernels.
+_ON_DEVICE_COPIES = ("memcpy_DtoD", "memcpy_PtoP", "memset_Device")
+
+
+def _is_copy(record: KernelRecord) -> bool:
+    return record.name.startswith(("memcpy_", "memset_"))
+
+
+def _require_no_device_copies(records: list[KernelRecord]) -> None:
+    """Fail when a copy inside device memory is not declared: the time read would lack it."""
+    copies = [record for record in records if record.name in _ON_DEVICE_COPIES]
+    if copies:
+        copy_us = sum(record.duration_ns for record in copies) / 1e3
+        kernel_us = sum(r.duration_ns for r in records if not _is_copy(r)) / 1e3
+        raise RuntimeError(
+            f"the timed callable copies or fills device memory outside a kernel"
+            f" ({', '.join(sorted({record.name for record in copies}))}: {copy_us:.1f} us next"
+            f" to {kernel_us:.1f} us of kernels) and the runner does not say whether that counts:"
+            f" pass copies=COUNT_COPIES, or copies=Copies(left_out=REASON)"
+        )
 
 
 @dataclass(frozen=True)
@@ -343,6 +366,7 @@ def _prepare_launch_pattern(
                 launches_per_run=1,
                 clear_l2_before_run=False,
                 clear_l2_between_launches=False,
+                callable_alone=False,
             )
         )
         if not clear_records:
@@ -544,7 +568,7 @@ class CuptiKernelProfiler:
         *,
         device: int | str | Any = "cuda",
         clear_l2_bytes: int | None = None,
-        include_memcpy: bool = False,
+        copies: Copies | None = None,
     ) -> None:
         torch_mod = _require_torch()
         if not torch_mod.cuda.is_available():
@@ -555,8 +579,7 @@ class CuptiKernelProfiler:
             raise ValueError(f"Expected a CUDA device, got {self.device}")
 
         self._profiler = _get_extension().CuptiKernelActivityProfiler()
-        # Also record copy-engine memcpys (named ``memcpy_DtoD`` etc.) as launches.
-        self.include_memcpy = include_memcpy
+        self.copies = copies
         self.clear_l2_bytes = (
             default_l2_flush_bytes(self.device) if clear_l2_bytes is None else clear_l2_bytes
         )
@@ -595,6 +618,7 @@ class CuptiKernelProfiler:
         clear_l2_before_run: bool = True,
         clear_l2_between_launches: bool = True,
         board: BoardWindow | None = None,
+        callable_alone: bool | None = None,
     ) -> list[KernelRecord]:
         if launches_per_run <= 0:
             raise ValueError("launches_per_run must be positive")
@@ -602,7 +626,7 @@ class CuptiKernelProfiler:
         if clear_l2_before_run:
             self.clear_l2_cache()
 
-        self._profiler.start(include_memcpy=self.include_memcpy)
+        self._profiler.start()
         if board is not None:
             board.start()
         self._run_launch_burst(
@@ -615,7 +639,16 @@ class CuptiKernelProfiler:
         _require_torch().cuda.synchronize(self.device)
         if board is not None:
             board.drained()
-        return _records_from_dicts(self._profiler.stop())
+        records = _records_from_dicts(self._profiler.stop())
+        # The L2 clear makes a memset of its own, so only a window without it shows whether the
+        # callable copies. Every multi-launch capture is preceded by such a one-launch window.
+        if callable_alone is None:
+            callable_alone = launches_per_run == 1 or not clear_l2_between_launches
+        if self.copies is None and callable_alone:
+            _require_no_device_copies(records)
+        if self.copies == COUNT_COPIES:
+            return records
+        return [record for record in records if not _is_copy(record)]
 
     def profile(
         self,
@@ -1033,11 +1066,9 @@ def profile_kernel(
     clear_l2_between_launches: bool = True,
     kernel_name_contains: str | None = None,
     interval_union: bool = False,
-    include_memcpy: bool = False,
+    copies: Copies | None = None,
 ) -> KernelProfileSummary:
-    profiler = CuptiKernelProfiler(
-        device=device, clear_l2_bytes=clear_l2_bytes, include_memcpy=include_memcpy
-    )
+    profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=clear_l2_bytes, copies=copies)
     return profiler.profile(
         fn,
         num_warmup=num_warmup,
@@ -1066,11 +1097,9 @@ def profile_kernel_until_converged(
     clear_l2_between_launches: bool = True,
     kernel_name_contains: str | None = None,
     interval_union: bool = False,
-    include_memcpy: bool = False,
+    copies: Copies | None = None,
 ) -> KernelProfileSummary:
-    profiler = CuptiKernelProfiler(
-        device=device, clear_l2_bytes=clear_l2_bytes, include_memcpy=include_memcpy
-    )
+    profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=clear_l2_bytes, copies=copies)
     return profiler.profile_until_converged(
         fn,
         num_warmup=num_warmup,
@@ -1103,11 +1132,9 @@ def profile_kernel_for_duration(
     clear_l2_between_launches: bool = True,
     kernel_name_contains: str | None = None,
     interval_union: bool = False,
-    include_memcpy: bool = False,
+    copies: Copies | None = None,
 ) -> KernelProfileSummary:
-    profiler = CuptiKernelProfiler(
-        device=device, clear_l2_bytes=clear_l2_bytes, include_memcpy=include_memcpy
-    )
+    profiler = CuptiKernelProfiler(device=device, clear_l2_bytes=clear_l2_bytes, copies=copies)
     return profiler.profile_for_duration(
         fn,
         num_warmup=num_warmup,

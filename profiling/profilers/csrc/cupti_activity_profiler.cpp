@@ -36,7 +36,7 @@ std::string g_async_error;
 CUpti_ActivityKind g_enabled_activity_kind = CUPTI_ACTIVITY_KIND_INVALID;
 // Opt-in: also record memory copies (cudaMemcpyAsync device-to-device from a
 // contiguous Torch copy_ is a copy-engine record, not a kernel).
-bool g_memcpy_enabled = false;
+bool g_copies_enabled = false;
 
 std::string cupti_error_string(CUptiResult result) {
     const char* error_string = nullptr;
@@ -100,6 +100,22 @@ void record_memcpy_activity(const CUpti_ActivityMemcpy6& copy) {
     });
 }
 
+void record_memset_activity(const CUpti_ActivityMemset4& set) {
+    if (!g_capture_active) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_records_mutex);
+    g_records.push_back(KernelActivityRecord{
+        .name = set.memoryKind == CUPTI_ACTIVITY_MEMORY_KIND_DEVICE ? "memset_Device" : "memset_other",
+        .device_id = set.deviceId,
+        .stream_id = set.streamId,
+        .correlation_id = set.correlationId,
+        .start_ns = set.start,
+        .end_ns = set.end,
+    });
+}
+
 void CUPTIAPI buffer_requested(uint8_t** buffer, size_t* size, size_t* max_num_records) {
     void* raw_ptr = nullptr;
     if (posix_memalign(&raw_ptr, kActivityBufferAlign, kActivityBufferSize) != 0) {
@@ -128,6 +144,9 @@ void CUPTIAPI buffer_completed(CUcontext, uint32_t, uint8_t* buffer, size_t size
                 break;
             case CUPTI_ACTIVITY_KIND_MEMCPY:
                 record_memcpy_activity(*reinterpret_cast<const CUpti_ActivityMemcpy6*>(record));
+                break;
+            case CUPTI_ACTIVITY_KIND_MEMSET:
+                record_memset_activity(*reinterpret_cast<const CUpti_ActivityMemset4*>(record));
                 break;
             default:
                 break;
@@ -170,7 +189,7 @@ public:
         ensure_callbacks_registered();
     }
 
-    void start(bool include_memcpy) {
+    void start() {
         std::lock_guard<std::mutex> lock(g_records_mutex);
         if (g_capture_active) {
             throw std::runtime_error("CUPTI capture already active");
@@ -180,10 +199,9 @@ public:
         g_capture_active = true;
         CUPTI_CHECK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL));
         g_enabled_activity_kind = CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
-        if (include_memcpy) {
-            CUPTI_CHECK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY));
-            g_memcpy_enabled = true;
-        }
+        CUPTI_CHECK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY));
+        CUPTI_CHECK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMSET));
+        g_copies_enabled = true;
     }
 
     py::list stop() {
@@ -196,9 +214,10 @@ public:
             CUPTI_CHECK(cuptiActivityDisable(g_enabled_activity_kind));
             g_enabled_activity_kind = CUPTI_ACTIVITY_KIND_INVALID;
         }
-        if (g_memcpy_enabled) {
+        if (g_copies_enabled) {
             CUPTI_CHECK(cuptiActivityDisable(CUPTI_ACTIVITY_KIND_MEMCPY));
-            g_memcpy_enabled = false;
+            CUPTI_CHECK(cuptiActivityDisable(CUPTI_ACTIVITY_KIND_MEMSET));
+            g_copies_enabled = false;
         }
 
         std::vector<KernelActivityRecord> records;
@@ -237,6 +256,6 @@ public:
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<CuptiKernelActivityProfiler>(m, "CuptiKernelActivityProfiler")
         .def(py::init<>())
-        .def("start", &CuptiKernelActivityProfiler::start, py::arg("include_memcpy") = false)
+        .def("start", &CuptiKernelActivityProfiler::start)
         .def("stop", &CuptiKernelActivityProfiler::stop);
 }

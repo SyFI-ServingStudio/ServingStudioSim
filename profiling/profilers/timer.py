@@ -17,6 +17,7 @@ from profiling.profilers._duration import (
     warn_if_multi_gpu_duration_mode,
 )
 from profiling.profilers.board import wait_for_full_clock
+from profiling.profilers.copies import Copies
 from profiling.profilers.measure_context import get_measure_context
 from profiling.runners.exceptions import ProfilerNotImplemented
 
@@ -138,7 +139,7 @@ class Timer:
         clear_l2: bool = True,
         clear_l2_bytes: int | None = None,
         interval_union: bool = False,
-        include_memcpy: bool = False,
+        copies: Copies | None = None,
     ) -> float:
         """Return average kernel-only runtime in milliseconds using CUPTI.
 
@@ -161,8 +162,8 @@ class Timer:
         A callable that goes round ``cycle`` different inputs is launched a multiple of
         that many times, so that each input weighs the same in the mean.
         Pass ``rep`` for the fixed-count median-of-three path instead.
-        ``include_memcpy=True`` also counts copy-engine memcpy records (named
-        ``memcpy_DtoD`` etc.), for a callable whose work is a ``cudaMemcpyAsync``.
+        ``copies`` says whether the callable's memcpys and memsets count
+        (`profiling.profilers.copies`); one in device memory that is not declared is an error.
 
         When a ``MeasureContext`` is active (only ever set by ``python -m profiling
         measure``), this call is diverted to a sustained trend+telemetry capture
@@ -186,8 +187,8 @@ class Timer:
         duration_kwargs: dict[str, Any] = {"interval_union": True} if interval_union else {}
         if clear_l2_bytes is not None:
             duration_kwargs["clear_l2_bytes"] = clear_l2_bytes
-        if include_memcpy:
-            duration_kwargs["include_memcpy"] = True
+        if copies is not None:
+            duration_kwargs["copies"] = copies
 
         if rep is not None:
             if rep <= 0:

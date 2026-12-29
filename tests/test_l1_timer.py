@@ -768,3 +768,16 @@ def test_default_l2_flush_reads_torch_l2_cache_size(monkeypatch: pytest.MonkeyPa
     assert ckp.default_l2_flush_bytes(0) == 64 * mib
     monkeypatch.setattr(ckp, "_require_torch", lambda: fake_torch(SimpleNamespace()))
     assert ckp.default_l2_flush_bytes(0) == 64 * mib
+
+
+def test_a_copy_in_device_memory_must_be_declared():
+    from profiling.profilers.cupti_kernel_profiler import KernelRecord, _require_no_device_copies
+
+    def record(name, start):
+        return KernelRecord(name, 0, 7, start, start, start + 1000, 1000)
+
+    kernel = record("gemm", 0)
+    _require_no_device_copies([kernel, record("memcpy_HtoD", 2000)])
+    for name in ("memcpy_DtoD", "memset_Device"):
+        with pytest.raises(RuntimeError, match=rf"{name}: 1\.0 us next to 1\.0 us of kernels"):
+            _require_no_device_copies([kernel, record(name, 2000)])

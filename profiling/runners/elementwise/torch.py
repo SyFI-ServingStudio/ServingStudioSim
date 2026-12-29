@@ -33,6 +33,7 @@ this module is only ever imported in the profiling worker subprocess (via
 
 from __future__ import annotations
 
+from profiling.profilers.copies import COUNT_COPIES, Copies
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -145,8 +146,8 @@ def _copy_elements(input_size_bytes: int, output_size_bytes: int, realization: s
     return output_size_bytes // 2
 
 
-def _time_copy(run_once, output_size_bytes: int, *, include_memcpy: bool = False) -> ComputeMetrics:
-    time_ms = Timer.cupti(run_once, warmup=5, kernel_name=None, include_memcpy=include_memcpy)
+def _time_copy(run_once, output_size_bytes: int, *, copies: Copies | None = None) -> ComputeMetrics:
+    time_ms = Timer.cupti(run_once, warmup=5, kernel_name=None, copies=copies)
     energy_j = Energy.perf(run_once, warmup=5, per_iter_time_ms=time_ms)
     bytes_accessed = 2 * output_size_bytes
     bandwidth_gbps = (bytes_accessed / (time_ms / 1000.0)) / 1e9 if time_ms > 0 else 0.0
@@ -249,7 +250,7 @@ def profile_elementwise_cat(
         torch.cuda.synchronize()
         if not torch.equal(destination[:first_elements], first):
             raise AssertionError("cat wrote the wrong values")
-        return _time_copy(run_once, int(output_size_bytes), include_memcpy=True)
+        return _time_copy(run_once, int(output_size_bytes), copies=COUNT_COPIES)
     except RuntimeError as exc:
         raise KernelLaunchFailed(str(exc)) from exc
 
@@ -365,6 +366,6 @@ def profile_elementwise_memcpy(
         torch.cuda.synchronize()
         if not torch.equal(destination, source):
             raise AssertionError("copy_ wrote the wrong values")
-        return _time_copy(run_once, int(output_size_bytes), include_memcpy=True)
+        return _time_copy(run_once, int(output_size_bytes), copies=COUNT_COPIES)
     except RuntimeError as exc:
         raise KernelLaunchFailed(str(exc)) from exc

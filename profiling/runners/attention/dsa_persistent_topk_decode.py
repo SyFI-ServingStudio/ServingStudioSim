@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention._ragged_contexts import RAGGED_SHAPE, ragged_context_lens
@@ -601,7 +602,7 @@ def profile_dsa_persistent_topk_decode_torch(
             return _torch_composite(operands)
 
         # Rows no longer than top_k are only copied.
-        time_ms = Timer.cupti(kernel, warmup=5, include_memcpy=True)
+        time_ms = Timer.cupti(kernel, warmup=5, copies=COUNT_COPIES)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         # Logical traffic counts valid FP32 logits, one int32 length per row,
         # and all int32 output slots. It excludes padded columns, persistent

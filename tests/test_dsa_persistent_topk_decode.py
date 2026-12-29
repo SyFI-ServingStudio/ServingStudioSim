@@ -574,7 +574,7 @@ def test_profile_times_every_launch_and_returns_compute_metrics(monkeypatch) -> 
 
     calls = []
 
-    def fake_cupti(kernel, *, warmup, include_memcpy):
+    def fake_cupti(kernel, *, warmup, copies):
         calls.append(("timer", warmup, kernel()))
         return 0.5
 
