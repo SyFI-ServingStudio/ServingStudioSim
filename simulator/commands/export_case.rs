@@ -362,11 +362,11 @@ mod tests {
         let slot = ir["slots"].as_array().unwrap().iter().find(|slot| slot["kind"] == "nvfp4_fused_moe").unwrap();
         let mut config = slot["kernel_config"].clone();
         config["extra_token_points"] = json!([2, 3]);
-        let rows = (entry.rows)(config, None, &[json!({ "num_tokens": 512 }), json!({ "num_tokens": 300 }), json!({ "num_tokens": 100000 })]).unwrap();
+        let rows = (entry.rows)(config, None, &[json!({ "num_tokens": 512 }), json!({ "num_tokens": 300 }), json!({ "num_tokens": 2_000_000 })]).unwrap();
         let read = |index: usize| -> Vec<f64> {
             rows["inputs"][index]["rows"].as_array().unwrap().iter().map(|row| rows["rows"][row.as_u64().unwrap() as usize]["coords"][0].as_f64().unwrap()).collect()
         };
-        assert_eq!((read(0), read(1), read(2)), (vec![512.0], vec![256.0, 384.0], vec![65536.0]));
+        assert_eq!((read(0), read(1), read(2)), (vec![512.0], vec![256.0, 384.0], vec![1048576.0]));
         assert_eq!(rows["inputs"][2]["extrapolated"], true);
         assert_eq!(rows["inputs"][0]["extrapolated"], false);
     }
@@ -438,7 +438,8 @@ mod tests {
         let kind = |name: &str| find(&ir, name)["approximations"].as_array().unwrap().iter()
             .inspect(|mark| assert!(!mark["reason"].as_str().unwrap().is_empty()))
             .map(|mark| mark["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(kind("moe.shared_expert.act_and_mul"), ["price_only"]);
+        assert!(kind("moe.shared_expert.act_and_mul").is_empty());
+        assert_eq!(kind("dsa.glue.hidden_fp32_cast"), ["price_only"]);
         assert!(kind("dsa.q_concat").is_empty());
         assert!(kind("dsa.o_proj").is_empty());
     }

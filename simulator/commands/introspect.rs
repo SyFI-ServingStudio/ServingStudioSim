@@ -462,7 +462,7 @@ mod rows_tests {
         let report = rows(
             "single_gemm",
             config,
-            &[json!({"m": 64}), json!({"m": 100}), json!({"m": 1_000_000})],
+            &[json!({"m": 64}), json!({"m": 100}), json!({"m": 2_000_000})],
         );
         assert_eq!(report["swept"], json!(["m"]));
         assert_eq!(
