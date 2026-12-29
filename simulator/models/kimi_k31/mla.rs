@@ -11,7 +11,7 @@ use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, PagedIndexCache, Q
 use super::batch::{cooperative_topk, graph_topk, persistent_topk, shard_q, PREFILL_SHARE, PREFILL_TOKENS};
 use language::query_shard::SHARED_PREFILL_ROWS;
 
-const FP8_SCORING: Approximation = Approximation::PriceOnly("the query is MXFP4; only the scoring kernels of an fp8 query are measured");
+const FP8_SCORING: Approximation = Approximation::PriceOnly("the query is MXFP4; only the scoring kernels of an fp8 query are measured; about 0.2% of a decode step too low (an estimate from B200 rows)");
 const CACHE_BLOCK_SIZE: u32 = 64;
 
 /// vLLM `trtllm_gen_query_heads`: trtllm-gen's MLA does not accept head counts between 64 and 128, so they are zero-padded to 128.

@@ -229,6 +229,29 @@ impl IterationBatch {
         self.prefill_chunk_pairs.iter().map(|&(_, appended_tokens)| appended_tokens).sum()
     }
 
+    /// What a DP rank without requests runs while another rank has work: one decode request of `rows` rows, of which nothing is sampled
+    /// (vLLM `execute_dummy_batch`, `vllm/v1/worker/gpu_worker.py`). The engine marks its rows as padding, so no expert gets them.
+    pub fn dummy_decode(rows: u32) -> Self {
+        IterationBatch {
+            token_count: rows,
+            padded_token_count: rows,
+            decode_requests: vec![DecodeRequest { kv_len: rows, query_len: rows, committed_rows: rows }],
+            ..Default::default()
+        }
+    }
+
+    /// [`Self::from_rank_batches`] where the ranks without tokens run [`Self::dummy_decode`] of one row, as long as any rank has tokens.
+    /// The iteration's own token_count leaves the dummy rows out.
+    pub fn from_data_parallel_ranks(mut rank_batches: Vec<IterationBatch>) -> Self {
+        let token_count = rank_batches.iter().map(|rank_batch| rank_batch.token_count).sum();
+        if token_count > 0 {
+            for idle in rank_batches.iter_mut().filter(|rank_batch| rank_batch.token_count == 0) {
+                *idle = Self::dummy_decode(1);
+            }
+        }
+        IterationBatch { token_count, ..Self::from_rank_batches(rank_batches) }
+    }
+
     /// One iteration of DP attention. The deployment has already settled each rank's batch (padding, a dummy batch for an empty rank).
     /// token_count, padded_token_count and request_count are sums over the ranks; request lists are concatenated in rank order.
     pub fn from_rank_batches(rank_batches: Vec<IterationBatch>) -> Self {
@@ -408,6 +431,17 @@ impl BatchPredicate {
 mod tests {
     use super::*;
     use contract::SpeculativeDecodeInput;
+
+    /// An idle rank runs the engine's dummy request beside a busy one, and nothing when no rank has work.
+    #[test]
+    fn an_idle_data_parallel_rank_runs_one_dummy_decode() {
+        let rank = |token_count: u32| IterationBatch { token_count, padded_token_count: token_count, request_count: token_count, ..Default::default() };
+        let step = IterationBatch::from_data_parallel_ranks(vec![rank(8), rank(0)]);
+        assert_eq!((step.token_count, step.padded_token_count, step.request_count), (8, 9, 8));
+        assert_eq!((step.batch_for_rank(1).token_count, step.batch_for_rank(1).decode_kv_lens()), (1, vec![1]));
+        let idle = IterationBatch::from_data_parallel_ranks(vec![rank(0), rank(0)]);
+        assert_eq!((idle.padded_token_count, idle.decode_request_count()), (0, 0));
+    }
 
     #[test]
     fn graph_padding_rounds_up_to_the_next_captured_size() {
