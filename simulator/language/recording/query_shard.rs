@@ -86,13 +86,14 @@ impl QueryShardRule {
         ranks
     }
 
-    /// The prefill chunks one rank gets; all of them when `sharded` is false. Zigzag keeps a chunk's mean causal span
+    /// The prefill chunks one rank gets; all of them when `sharded` is false. A chunk that runs as a decode ([`Self::runs_as_decode`]) is
+    /// not sharded: every rank has all its rows. Zigzag keeps a chunk's mean causal span
     /// (`context − append/2`), so a rank's share equals one chunk of `q' = ceil(append / tp)` queries that ends at
     /// `context − append/2 + q'/2`.
     pub fn rank_share(&self, batch: &IterationBatch, sharded: bool) -> IterationBatch {
         let prefill_chunk_pairs: Vec<(u32, u32)> = batch.prefill_chunk_pairs.iter()
             .map(|&(prefix_tokens, appended_tokens)| {
-                if !sharded {
+                if !sharded || self.runs_as_decode(appended_tokens) {
                     return (prefix_tokens, appended_tokens);
                 }
                 share_of_chunk(prefix_tokens, appended_tokens, appended_tokens.div_ceil(self.tp_size))
@@ -133,7 +134,9 @@ fn share_of_chunk(prefix_tokens: u32, appended_tokens: u32, share: u32) -> (u32,
 /// real shares differ by a few rows. None when this iteration is not sharded.
 pub fn batch_of_rank(batch: &IterationBatch, rank: u32) -> Option<IterationBatch> {
     let rule = batch.query_shard?;
-    let mut rows_of_request = vec![0; batch.prefill_chunk_pairs.len()];
+    // A chunk that runs as a decode is whole on every rank.
+    let mut rows_of_request: Vec<u32> = batch.prefill_chunk_pairs.iter()
+        .map(|&(_, appended_tokens)| if rule.runs_as_decode(appended_tokens) { appended_tokens } else { 0 }).collect();
     for segment in rule.rows_by_rank(&batch.prefill_chunk_pairs).get(rank as usize)? {
         rows_of_request[segment.request as usize] += segment.rows;
     }
@@ -234,19 +237,31 @@ mod tests {
         assert!(!speculative.applies(&[(5000, 8), (2048, 1016)]));
     }
 
-    /// The ranks' real rows: neither equal nor bounded by the priced share, and without the requests that run as decodes.
+    /// The ranks' real rows: neither equal nor bounded by the priced share. A request that runs as a decode is whole on every rank.
     #[test]
     fn each_rank_launches_its_own_rows() {
         let priced = RULE.attach_share_and_rows(batch(vec![(4096, 1027), (0, 1)], 8));
         let ranks: Vec<IterationBatch> = (0..4).map(|rank| batch_of_rank(&priced, rank).unwrap()).collect();
-        assert_eq!(ranks.iter().map(|own| own.resolve_row_count(SHARED_PREFILL_ROWS)).collect::<Vec<_>>(), [257, 256, 258, 256]);
+        assert_eq!(ranks.iter().map(|own| own.resolve_row_count(SHARED_PREFILL_ROWS)).collect::<Vec<_>>(), [258, 257, 259, 257]);
         for own in &ranks {
             let share = own.step(crate::batch::BatchStep::Named(PREFILL_SHARE));
             assert_eq!(share.token_count, own.resolve_row_count(SHARED_PREFILL_ROWS));
-            assert_eq!(share.prefill_chunk_pairs.len(), 1, "the one-token request runs as a decode");
+            assert_eq!(share.prefill_chunk_pairs[1], (0, 1));
             assert_eq!(own.resolve_row_count(DECODE_AND_SHARED_ROWS), 8 + share.token_count);
         }
         assert!(batch_of_rank(&RULE.attach_share_and_rows(batch(vec![(0, 100)], 8)), 0).is_none());
+    }
+
+    /// 1024 sharded rows at TP4 are 256 per rank; the 4-row continuation, a decode for 7 draft tokens, stays whole.
+    #[test]
+    fn a_chunk_that_runs_as_a_decode_is_whole_in_every_share() {
+        let sharded = QueryShardRule { max_decode_rows: 8, ..RULE }.attach_share_and_rows(batch(vec![(2048, 1024), (5000, 4)], 0));
+        assert_eq!(sharded.resolve_row_count(SHARED_PREFILL_ROWS), 260);
+        for rank in 0..4 {
+            let own = batch_of_rank(&sharded, rank).unwrap();
+            assert_eq!(own.resolve_row_count(SHARED_PREFILL_ROWS), 260);
+            assert_eq!(own.step(crate::batch::BatchStep::Named(PREFILL_SHARE)).prefill_chunk_pairs[1], (5000, 4));
+        }
     }
 
     #[test]
