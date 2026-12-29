@@ -39,15 +39,15 @@ try:
     import triton
     import triton.language as tl
 
-    _TRITON_CONFIGS = [
-        triton.Config({"BLOCK_SIZE": 512}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 1024}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 2048}, num_warps=4),
-        triton.Config({"BLOCK_SIZE": 4096}, num_warps=8),
-        triton.Config({"BLOCK_SIZE": 8192}, num_warps=8),
-    ]
+    # One tile for every size. No engine launches this kernel, so there is no
+    # production choice to follow, and autotune's own choice differs between
+    # processes: on B200, 3.25 MiB copied took 2.79 or 3.53 us by the tile picked.
+    # Of 512 to 8192 bytes, this one is the fastest for equal input and output
+    # from 3 MiB up, and within 20% of the fastest at every other shape tried
+    # (128 KiB to 2 GiB out, 0 to 8 times that in).
+    _BLOCK_SIZE = 8192
+    _NUM_WARPS = 8
 
-    @triton.autotune(configs=_TRITON_CONFIGS, key=["INPUT_SIZE", "OUTPUT_SIZE"])
     @triton.jit
     def _elementwise_fan_kernel(
         input_ptr,
@@ -90,7 +90,6 @@ try:
             acc += values
         tl.store(output_ptr + offsets, acc.to(tl.uint8), mask=mask)
 
-    @triton.autotune(configs=_TRITON_CONFIGS, key=["OUTPUT_SIZE"])
     @triton.jit
     def _elementwise_zero_kernel(
         output_ptr,
@@ -148,14 +147,14 @@ class ElementwiseLaunch:
     def run(self) -> None:
         output_size_bytes = self.output_size_bytes
 
-        def grid(meta):
-            return (triton.cdiv(output_size_bytes, meta["BLOCK_SIZE"]),)
-
+        grid = (triton.cdiv(output_size_bytes, _BLOCK_SIZE),)
         if self.fan_in == 0:
             _elementwise_zero_kernel[grid](
                 self.output_tensor,
                 OUTPUT_SIZE=output_size_bytes,
                 USE_INT64=self.use_int64,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                num_warps=_NUM_WARPS,
             )
         else:
             _elementwise_fan_kernel[grid](
@@ -165,6 +164,8 @@ class ElementwiseLaunch:
                 OUTPUT_SIZE=output_size_bytes,
                 FAN_IN=self.fan_in,
                 USE_INT64=self.use_int64,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                num_warps=_NUM_WARPS,
             )
 
 
@@ -207,15 +208,7 @@ def profile_elementwise(
         launch = prepare_elementwise(torch, input_size_bytes, output_size_bytes)
         run_once = launch.run
 
-        # The @autotune'd Triton kernel benchmarks every config on its FIRST
-        # launch for a new (INPUT_SIZE, OUTPUT_SIZE) key. Those trial launches would
-        # otherwise fall inside the CUPTI capture window and be summed into the
-        # measured kernel time (~17x inflation: a shape is profiled once in a
-        # fresh subprocess, so every DB row was the polluted first call). Warm up
-        # so autotune resolves OUTSIDE the window — mirrors ref's warmup=100
-        # before its capture. Autotune caches after one launch; a few warmups are
-        # cheap insurance. (Other runners skip warmup safely because flashinfer /
-        # deepgemm kernels aren't Triton-autotuned.)
+        # The first launch compiles the kernel.
         time_ms = Timer.cupti(run_once, warmup=5, kernel_name=launch.kernel_name)
         energy_j = Energy.perf(
             run_once,
