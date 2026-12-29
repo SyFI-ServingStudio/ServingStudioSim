@@ -48,6 +48,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::arch_selector::build::{
     build_attn_model, build_ffn_model, build_iter_model, build_speculative_iter_model,
+    AFD_MODEL_NAME, UNIFIED_MODEL_NAME,
 };
 use contract::{
     ArchGroupInput, AttnArchInput, AttnLayerwiseModel, FfnArchInput, FfnLayerwiseModel,
@@ -66,12 +67,6 @@ use language::compile::listing;
 use language::workspace::WorkspaceParams;
 use crate::worker::CostBuffers;
 
-/// The AFD deployment's dotted-leaf prefix (see `deployment/afd.rs`). Predicting
-/// the attn / ffn arches under the same name makes a predicted manifest's leaf
-/// names match a real AFD run's, so the analyzer renders them identically.
-const AFD_MODEL_NAME: &str = "afd";
-/// The co-located unified run's leaf prefix, reused by the `iter` arch.
-const UNIFIED_MODEL_NAME: &str = "unified";
 /// All predict streams write under one writer/file tag; the building block is the
 /// per-row `section` field, NOT the pool tag (which only names pool/worker identity).
 const PREDICT_POOL_TAG: &str = "predict";
@@ -124,6 +119,17 @@ impl<'de> Deserialize<'de> for PredictArchSel {
             other => return Err(D::Error::unknown_field(other, &["iter", "speculative_iter", "attn", "ffn"])),
         }
         .map_err(D::Error::custom)
+    }
+}
+
+impl PredictArchSel {
+    /// The pool whose `backends` entry holds this arch's overrides.
+    fn pool(&self) -> &'static str {
+        match self {
+            Self::Iter(_) | Self::SpeculativeIter(_) => "main",
+            Self::Attn(_) => "attn",
+            Self::Ffn(_) => "ffn",
+        }
     }
 }
 
@@ -224,7 +230,13 @@ impl PredictGroup {
     fn into_arch_group(self, max_model_len: u32) -> Result<ArchGroupInput> {
         // decode source: exact list xor uniform shorthand xor neither.
         let decode_kv_lens = match (self.decode_kv_lens.is_empty(), self.decode_count) {
-            (false, None) => self.decode_kv_lens,
+            (_, None) => {
+                ensure!(
+                    self.average_decode_length.is_none(),
+                    "average_decode_length requires decode_count"
+                );
+                self.decode_kv_lens
+            }
             (true, Some(count)) => {
                 let avg = self
                     .average_decode_length
@@ -236,28 +248,28 @@ impl PredictGroup {
             (false, Some(_)) => {
                 bail!("group sets both decode_kv_lens and decode_count; use exactly one")
             }
-            (true, None) => Vec::new(), // prefill-only group
         };
         ensure_decode_requests(decode_kv_lens.len())?;
 
-        for &[prefix, append] in &self.prefill_chunk_pairs {
-            ensure_prefill_fits(prefix, append, max_model_len)?;
+        let mut prefill_chunk_pairs = Vec::with_capacity(self.prefill_chunk_pairs.len());
+        let mut prefill_tokens = 0_u32;
+        for [prefix, append] in self.prefill_chunk_pairs {
+            prefill_tokens = add_prefill(prefill_tokens, prefix, append, max_model_len)?;
+            prefill_chunk_pairs.push((prefix, append));
         }
         for &kv_len in &decode_kv_lens {
+            ensure!(kv_len > 0, "decode_kv_lens holds a 0: a decode attends to at least its own token");
             ensure_fits("decode KV length", kv_len, max_model_len)?;
         }
-        let prefill_chunk_pairs: Vec<(u32, u32)> = self
-            .prefill_chunk_pairs
-            .iter()
-            .map(|p| (p[0], p[1]))
-            .collect();
-        let prefill_tokens: u32 = prefill_chunk_pairs.iter().map(|(_, append)| *append).sum();
         let decode_tokens = decode_kv_lens.len() as u32;
         let total_kv: u64 = decode_kv_lens.iter().map(|&k| u64::from(k)).sum();
         let total_kv_len = u32::try_from(total_kv).context("decode KV sum overflows u32")?;
+        let batch_tokens = prefill_tokens
+            .checked_add(decode_tokens)
+            .context("batch token sum overflows u32")?;
 
         Ok(ArchGroupInput {
-            batch_tokens: prefill_tokens + decode_tokens,
+            batch_tokens,
             prefill_tokens,
             decode_tokens,
             prefill_chunk_pairs,
@@ -329,6 +341,12 @@ pub(crate) struct SpeculativePredictGroup {
     /// with it, and at least `draft_tokens + 1`.
     #[serde(default)]
     average_decode_length: Option<u32>,
+    /// Of each decode request's query rows, how many the verify accepts, one
+    /// entry per request in order: the target's own token plus the leading
+    /// accepted drafts, 1 to `query_len`. Left out, every draft is accepted.
+    /// Read by a model that folds the accepted rows into recurrent state.
+    #[serde(default)]
+    committed_rows: Vec<u32>,
 }
 
 impl SpeculativePredictGroup {
@@ -362,23 +380,28 @@ impl SpeculativePredictGroup {
             }
         };
         ensure_decode_requests(decode_requests.len())?;
+        let committed_rows = if self.committed_rows.is_empty() {
+            decode_requests.iter().map(|&[_, query_len]| query_len).collect()
+        } else {
+            self.committed_rows
+        };
+        ensure!(
+            committed_rows.len() == decode_requests.len(),
+            "committed_rows has {} entries for {} decode requests",
+            committed_rows.len(),
+            decode_requests.len()
+        );
         let mut group = SpeculativeArchGroupInput::default();
         for [prefix, append] in self.prefill_chunk_pairs {
-            ensure!(append > 0, "prefill append must be positive");
-            ensure_prefill_fits(prefix, append, max_model_len)?;
-            group.prefill_tokens = group
-                .prefill_tokens
-                .checked_add(append)
-                .context("prefill token sum overflows u32")?;
+            group.prefill_tokens = add_prefill(group.prefill_tokens, prefix, append, max_model_len)?;
             group.prefill_chunk_pairs.push((prefix, append));
         }
-        for [kv_len, query_len] in decode_requests {
+        for ([kv_len, query_len], committed_rows) in decode_requests.into_iter().zip(committed_rows) {
             ensure_fits("final verify KV length", kv_len, max_model_len)?;
-            // A case states no acceptance, so every row commits.
             let row = SpeculativeDecodeInput {
                 kv_len,
                 query_len,
-                committed_rows: query_len,
+                committed_rows,
             };
             row.check_verify_row(draft_tokens, max_model_len)
                 .map_err(|reason| anyhow!(reason))?;
@@ -418,8 +441,9 @@ fn ensure_fits(what: &str, context: u32, max_model_len: u32) -> Result<()> {
     Ok(())
 }
 
-/// [`ensure_fits`] for a prefill chunk: its prefix plus the tokens it appends.
-fn ensure_prefill_fits(prefix: u32, append: u32, max_model_len: u32) -> Result<()> {
+/// Check one `prefill_chunk_pairs` entry and add its tokens to `prefill_tokens`.
+fn add_prefill(prefill_tokens: u32, prefix: u32, append: u32, max_model_len: u32) -> Result<u32> {
+    ensure!(append > 0, "prefill_chunk_pairs [{prefix}, 0] computes no tokens");
     let context = prefix
         .checked_add(append)
         .context("prefill context overflows u32")?;
@@ -427,7 +451,10 @@ fn ensure_prefill_fits(prefix: u32, append: u32, max_model_len: u32) -> Result<(
         &format!("prefill context {prefix} + {append} ="),
         context,
         max_model_len,
-    )
+    )?;
+    prefill_tokens
+        .checked_add(append)
+        .context("prefill token sum overflows u32")
 }
 
 /// How `run_timing_predict` treats the cases once they are validated.
@@ -467,6 +494,8 @@ pub fn run_timing_predict(
     report_json: Option<&Path>,
 ) -> Result<()> {
     let cfg: PredictConfig = parse_config_file(config_path)?;
+    ensure!(cfg.listed_rank.is_none(), "listed_rank is read by unison-kernels only");
+    ensure!(cfg.moe_tile_tokens.is_none(), "moe_tile_tokens is read by unison-kernels only");
     if mode == PredictMode::DryRun {
         let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
         bridge.enable_dry_run();
@@ -617,9 +646,14 @@ fn predict_cases(
     // ffn takes [`FfnArchInput`] itself (token counts only), which rejects the
     // attention vocabulary the ffn cost never reads.
     let (mut slots, mut scratch) = (Vec::new(), Vec::new());
+    let pool = cfg.arch.pool();
+    if let Some(other) = cfg.backends.keys().find(|name| *name != pool) {
+        bail!("backends names pool {other}, but this arch runs in pool {pool}");
+    }
+    let overrides = cfg.backends.get(pool);
     Ok(match &cfg.arch {
         PredictArchSel::Iter(sel) => {
-            let _scope = bridge.with_backend_overrides("main", cfg.backends.get("main"));
+            let _scope = bridge.with_backend_overrides(pool, overrides);
             let model = build_iter_model(sel, &cfg.gpu, cfg.model_name(UNIFIED_MODEL_NAME), bridge)
                 .context("building the iter-wise arch model")?;
             let cases: Vec<PredictCase> = load_cases(&cfg.cases_file, config_path)?;
@@ -635,7 +669,7 @@ fn predict_cases(
             (case_count, model.gpus_per_replica())
         }
         PredictArchSel::SpeculativeIter(sel) => {
-            let _scope = bridge.with_backend_overrides("main", cfg.backends.get("main"));
+            let _scope = bridge.with_backend_overrides(pool, overrides);
             let (model, draft_tokens) = build_speculative_iter_model(
                 sel,
                 &cfg.gpu,
@@ -657,7 +691,7 @@ fn predict_cases(
             (case_count, model.gpus_per_replica())
         }
         PredictArchSel::Attn(sel) => {
-            let _scope = bridge.with_backend_overrides("attn", cfg.backends.get("attn"));
+            let _scope = bridge.with_backend_overrides(pool, overrides);
             let model = build_attn_model(sel, &cfg.gpu, cfg.model_name(AFD_MODEL_NAME), bridge)?;
             let cases: Vec<PredictCase> = load_cases(&cfg.cases_file, config_path)?;
             let inputs = attn_inputs(&*model, sel.max_model_len()?, cases)?;
@@ -672,7 +706,7 @@ fn predict_cases(
             (case_count, model.gpus_per_replica())
         }
         PredictArchSel::Ffn(sel) => {
-            let _scope = bridge.with_backend_overrides("ffn", cfg.backends.get("ffn"));
+            let _scope = bridge.with_backend_overrides(pool, overrides);
             let model = build_ffn_model(sel, &cfg.gpu, cfg.model_name(AFD_MODEL_NAME), bridge)?;
             let cases: Vec<FfnArchInput> = load_cases(&cfg.cases_file, config_path)?;
             check_ffn_cases(&*model, &cases)?;
@@ -832,6 +866,10 @@ fn attn_inputs(
         .into_iter()
         .enumerate()
         .map(|(idx, case)| {
+            ensure!(
+                case.redistributed_prefix_tokens.is_empty(),
+                "case {idx}: redistributed_prefix_tokens is not priced by an attn arch"
+            );
             let groups = case
                 .into_groups(expected_groups, max_model_len)
                 .with_context(|| format!("case {idx}"))?;
@@ -998,6 +1036,10 @@ fn check_ffn_cases(model: &dyn FfnLayerwiseModel, cases: &[FfnArchInput]) -> Res
             "ffn case {idx} has {} group(s) but the model expects {expected_groups} (num_dp_groups)",
             input.tokens_per_group.len(),
         );
+        ensure!(
+            input.tokens_per_group.iter().try_fold(0_u32, |sum, &tokens| sum.checked_add(tokens)).is_some_and(|sum| sum > 0),
+            "ffn case {idx}: tokens_per_group must sum to a u32 above 0"
+        );
     }
     Ok(())
 }
@@ -1080,6 +1122,22 @@ mod tests {
             serde_json::from_str(r#"{"decode_count": 2}"#).unwrap();
         let err = shorthand.into_arch_group(5, 8192).unwrap_err().to_string();
         assert!(err.contains("average_decode_length"), "got: {err}");
+    }
+
+    #[test]
+    fn a_case_can_state_the_rows_each_verify_accepts() {
+        let lower = |committed: &str| {
+            serde_json::from_str::<SpeculativePredictGroup>(&format!(
+                r#"{{"decode_requests": [[106, 6], [206, 6]], "committed_rows": {committed}}}"#
+            ))
+            .unwrap()
+            .into_arch_group(5, 8192)
+        };
+        let rows: Vec<u32> = lower("[1, 4]").unwrap().decode_requests.iter().map(|row| row.committed_rows).collect();
+        assert_eq!(rows, [1, 4]);
+        for wrong in ["[1]", "[1, 0]", "[1, 7]"] {
+            assert!(lower(wrong).unwrap_err().to_string().contains("committed_rows"), "{wrong}");
+        }
     }
 
     /// `decode_count` + `average_decode_length` is `decode_count` full-width
@@ -1265,6 +1323,45 @@ mod tests {
         assert_eq!(g.decode_kv_lens, vec![50, 50, 50, 50]);
         assert_eq!(g.total_kv_len, 200);
         assert_eq!(g.prefill_tokens, 0);
+    }
+
+    #[test]
+    fn a_field_that_would_not_be_priced_is_refused_by_name() {
+        let refused = |json: &str| group(json).into_arch_group(u32::MAX).unwrap_err().to_string();
+        assert_eq!(refused(r#"{"average_decode_length": 50}"#), "average_decode_length requires decode_count");
+        assert_eq!(
+            refused(r#"{"decode_kv_lens": [10], "average_decode_length": 50}"#),
+            "average_decode_length requires decode_count"
+        );
+        assert!(refused(r#"{"decode_kv_lens": [10, 0]}"#).contains("decode_kv_lens"));
+        assert!(refused(r#"{"prefill_chunk_pairs": [[8, 0]]}"#).contains("prefill_chunk_pairs"));
+        assert!(refused(r#"{"prefill_chunk_pairs": [[0, 4294967295], [0, 1]]}"#).contains("prefill token sum overflows"));
+        assert!(refused(r#"{"prefill_chunk_pairs": [[0, 4294967295]], "decode_kv_lens": [1]}"#).contains("batch token sum overflows"));
+    }
+
+    #[test]
+    fn an_attn_case_with_redistributed_prefixes_is_refused() {
+        struct OneLayer;
+        impl AttnLayerwiseModel for OneLayer {
+            fn num_layers(&self) -> u32 {
+                1
+            }
+            fn gpus_per_replica(&self) -> u16 {
+                1
+            }
+            fn attn_to_ffn_bytes_per_token(&self) -> u64 {
+                0
+            }
+            fn attn_cost(&self, _: usize, _: &AttnArchInput, _: &mut Vec<kernel::LeafMetrics>, _: &mut Vec<kernel::LeafMetrics>) -> kernel::LeafMetrics {
+                unreachable!("lowering prices nothing")
+            }
+            fn kv_cache_layout(&self) -> contract::kv_layout::KvCacheLayout {
+                unreachable!("lowering reads no layout")
+            }
+        }
+        let case = r#"[{"redistributed_prefix_tokens": [64], "groups": [{"decode_kv_lens": [10]}]}]"#;
+        let error = attn_inputs(&OneLayer, 8192, serde_json::from_str(case).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("redistributed_prefix_tokens"), "{error}");
     }
 
     #[test]

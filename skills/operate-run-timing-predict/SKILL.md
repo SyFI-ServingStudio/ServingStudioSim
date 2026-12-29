@@ -48,10 +48,15 @@ The cases file is a top-level JSON array:
   `decode_kv_lens` or `decode_count` plus `average_decode_length`.
 - `speculative_iter`: like `iter`, but decodes are exact `decode_requests`
   `[kv_len, query_len]` pairs or `decode_count` plus `average_decode_length`
-  (each request `[average_decode_length, draft_tokens + 1]`).
+  (each request `[average_decode_length, draft_tokens + 1]`). `committed_rows`
+  gives the rows each of those requests accepts, one entry per request; without
+  it every draft is accepted. The cost log does not record accepted rows, so a
+  case rebuilt from one lacks them. They move the price only of a model that
+  folds accepted rows into recurrent state (KDA).
 - `ffn`: each case contains `tokens_per_group`, one value per expected DP group.
 
-Do not mix exact decode lengths with the average-length shorthand. A group holds
+Every field is used or refused with its name in the error. Do not mix exact
+decode lengths with the average-length shorthand. A group holds
 at most 65536 decode requests in either form (`MAX_DECODE_REQUESTS`). The number of
 groups must match the selected architecture; use the validation error rather
 than guessing the parallel degree.
