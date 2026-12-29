@@ -33,14 +33,22 @@ def _measure(torch, dist, rank, world, spec, first_rank=0):
     if operation == "all_to_all":
         inputs = torch.cat([_block(torch, count, first_rank + rank, peer) for peer in range(world)])
         output = torch.empty_like(inputs)
-        run = lambda: dist.all_to_all_single(output, inputs)
+
+        def run() -> None:
+            dist.all_to_all_single(output, inputs)
+
     elif operation == "all_gather":
         inputs = _block(torch, count, first_rank + rank, 0)
         output = torch.empty(count * world, dtype=torch.uint8, device="cuda")
-        run = lambda: dist.all_gather_into_tensor(output, inputs)
+
+        def run() -> None:
+            dist.all_gather_into_tensor(output, inputs)
+
     else:
         output = _block(torch, count, first_rank + rank, 0)
-        run = lambda: dist.broadcast(output, src=0)
+
+        def run() -> None:
+            dist.broadcast(output, src=0)
 
     run()
     for peer, received in enumerate(output.split(count)):

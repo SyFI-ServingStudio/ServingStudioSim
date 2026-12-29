@@ -84,7 +84,10 @@ def spec_error(spec: dict[str, Any]) -> str | None:
     n = int(spec["n"])
     k = int(spec["k"])
     if m < num_gpus or m % num_gpus != 0:
-        return f"fused_ag_gemm requires m >= num_gpus and m % num_gpus == 0, got m={m}, num_gpus={num_gpus}"
+        return (
+            "fused_ag_gemm requires m >= num_gpus and m % num_gpus == 0, "
+            f"got m={m}, num_gpus={num_gpus}"
+        )
     if n < 1 or k < 1:
         return f"fused_ag_gemm requires positive n and k, got n={n}, k={k}"
     return None
