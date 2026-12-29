@@ -6,11 +6,11 @@ stream `main_slowdown` times; the one left runs at its original speed. The async
 table over the default stream's time alone, which grows with the rows: the larger the routed
 kernels, the less an aux kernel gets done beside them.
 
-`windows.json` holds the measurements: per stream, job and row count, the wall time (us, 10%
-trimmed mean) of one CUDA graph that replays the default stream's chain `p` times and the aux chain
-`q` times side by side, as "p,q". "1,0" and "0,1" are the chains alone, "1,1" is what a model layer
-runs. One B200, vLLM image kernels, shapes and expert loads of profile.db rows. Knots are fitted at
-KNOT_ROWS on every (1, q), "1,1" weighing three times; the other row counts check them.
+`windows.json` holds what `measure.py` measured: per stream, job and row count, the wall time (us,
+10% trimmed mean) of one CUDA graph that replays the default stream's chain `p` times and the aux
+chain `q` times side by side, as "p,q". "1,0" and "0,1" are the chains alone, "1,1" is what a model
+layer runs. One B200, vLLM image kernels, shapes and expert loads of profile.db rows. Knots are
+fitted at KNOT_ROWS on every (1, q), "1,1" weighing three times; the other row counts check them.
 
 With `--dp-ep8 OUT_DIR` it also fits the main slowdown of the GLM-5.3-Flash DP8 / EP8 kernel sets
 to ADDED_US, the time the shared expert adds to the whole MoE block on 8 GPUs, exchange included.
@@ -44,7 +44,8 @@ CORPUS = (
     "glm53_flash_fp8/vllm/balanced_c32/capture/20260924/manifest.json"
 )
 # Kernel set: (selector type, added us at ADDED_ROWS; one MoE block with the aux-stream shared
-# expert minus without, max over 8 ranks, 8x B200).
+# expert minus without, max over 8 ranks, 8x B200). They came from a program that ran vLLM's own
+# MoE block on 8 GPUs and is not in this repository, so they cannot be measured again from here.
 ADDED_US = {
     # NCCL exchange, shared expert uncapped: Slurm 21674, mean of 3 passes.
     "SHARED_EXPERTS_CONTENTION_DP_EP8": (

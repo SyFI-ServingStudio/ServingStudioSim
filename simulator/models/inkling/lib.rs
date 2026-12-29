@@ -35,7 +35,7 @@ const SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: u32 = 256;
 /// Small kernels launched per iteration for the global layers' log scaling factor (`compute_log_scaling_tau`).
 const LOG_SCALING_TAU_LAUNCHES: u32 = 7;
 /// The sink experts' aux stream against quantization and the routed experts. Measured with Inkling-Small's TP4 + EP4 kernels
-/// on one B200 at 1-256 rows (Slurm 33540, 33541; `model/stream_contention/fit.py`). Other splits use it too, unmeasured.
+/// on one B200 at 1-256 rows (Slurm 33540, 33541; `measure.py` and `fit.py` in `model/stream_contention/`). Other splits use it too, unmeasured.
 const SINK_STREAM: AsyncStream = AsyncStream::contended("sink_experts", &SINK_CONTENTION);
 static SINK_CONTENTION: StreamContention = StreamContention {
     main_slowdown: 1.105,

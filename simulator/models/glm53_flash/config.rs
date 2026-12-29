@@ -24,7 +24,7 @@ pub(crate) const CACHE_BLOCK_SIZE: u32 = 64;
 
 /// The aux-stream shared expert against the routed slice under tensor parallelism: gate, quantization and the fused MoE
 /// (72 of 288 experts). Measured with the FP8 kernels on one B200 at 1-256 rows (Slurm 33540, 33541;
-/// `model/stream_contention/fit.py`). The NVFP4 weights use it too, unmeasured.
+/// `measure.py` and `fit.py` in `model/stream_contention/`). The NVFP4 weights use it too, unmeasured.
 pub(crate) static SHARED_EXPERTS_CONTENTION_TP: StreamContention = StreamContention {
     main_slowdown: 1.03,
     async_slowdowns: Cow::Borrowed(&[(0.0369, 1.5), (0.0721, 3.55), (0.1331, 4.3), (0.217, 4.95), (0.3226, 7.55)]),
@@ -36,12 +36,12 @@ const DP_EP8_ASYNC_SLOWDOWNS: Cow<'static, [(f32, f32)]> =
     Cow::Borrowed(&[(0.0408, 2.15), (0.0637, 2.35), (0.0928, 3.15), (0.1127, 3.5), (0.1371, 4.35)]);
 
 /// The vLLM fork's kernels. The main slowdown is fitted to what the shared expert adds to the whole MoE block on 8 GPUs,
-/// exchange included (Slurm 21674).
+/// exchange included (Slurm 21674). The program of that run is not in this repository (`ADDED_US` in `fit.py`).
 pub(crate) static SHARED_EXPERTS_CONTENTION_DP_EP8: StreamContention =
     StreamContention { main_slowdown: 1.175, async_slowdowns: DP_EP8_ASYNC_SLOWDOWNS };
 
 /// The design's kernels: shared-expert GEMMs capped at 64 SMs, triggered exchange. The main slowdown is fitted the same
-/// way (Slurm 21728, 21710); the async slowdowns are the uncapped ones, unmeasured for this set.
+/// way (Slurm 21728, 21710, also without their program here); the async slowdowns are the uncapped ones, unmeasured for this set.
 pub(crate) static SHARED_EXPERTS_CONTENTION_DP_EP8_CAPPED: StreamContention =
     StreamContention { main_slowdown: 1.095, async_slowdowns: DP_EP8_ASYNC_SLOWDOWNS };
 
