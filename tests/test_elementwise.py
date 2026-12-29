@@ -89,18 +89,19 @@ def test_importing_kernel_module_does_not_eager_import_runner():
     assert completed.stdout.strip() == "False"
 
 
-def test_wide_offset_selection_covers_boundaries_and_partial_chunk_spans():
+def test_wide_offset_selection_covers_boundaries_and_whole_chunks():
     from profiling.runners.elementwise import triton as runner
 
     assert not runner._requires_int64_offsets(INT32_MAX, INT32_MAX)
     assert runner._requires_int64_offsets(INT32_MAX + 1, INT32_MAX + 1)
     assert not runner._requires_int64_offsets(1_800_000_000, 1_000_000_000)
-    # Both sizes fit signed int32, but the offsets of the partial second chunk
-    # run to 2.4 GB.
-    assert runner._fan_in(1_800_000_000, 1_200_000_000) == 2
+    # The rest past the last whole chunk is read by word, so no offset passes the input.
+    assert runner._fan_in(1_800_000_000, 1_200_000_000) == 1
+    assert runner._fan_in(2_400_000_000, 1_200_000_000) == 2
     assert runner._fan_in(1000, 4000) == 1
     assert runner._fan_in(0, 4000) == 0
-    assert runner._requires_int64_offsets(1_800_000_000, 1_200_000_000)
+    assert not runner._requires_int64_offsets(1_800_000_000, 1_200_000_000)
+    assert runner._requires_int64_offsets(2_400_000_000, 1_200_000_000)
     assert not runner._requires_int64_offsets(0, INT32_MAX)
     assert runner._requires_int64_offsets(0, INT32_MAX + 1)
 
@@ -120,7 +121,7 @@ class _FakeKernel:
     ("input_size", "output_size", "kernel_attr", "expected_use_int64"),
     [
         (1024, 1024, "_elementwise_fan_kernel", False),
-        (1_800_000_000, 1_200_000_000, "_elementwise_fan_kernel", True),
+        (2_400_000_000, 1_200_000_000, "_elementwise_fan_kernel", True),
         (0, INT32_MAX, "_elementwise_zero_kernel", False),
         (0, INT32_MAX + 1, "_elementwise_zero_kernel", True),
     ],
@@ -138,8 +139,11 @@ def test_profile_passes_offset_width_to_triton_launch(
     launches = []
     fake_torch = SimpleNamespace(
         uint8="uint8",
+        int32="int32",
         cuda=SimpleNamespace(is_available=lambda: True),
-        empty=lambda size, **kwargs: allocations.append((size, kwargs)) or object(),
+        empty=lambda size, **kwargs: (
+            allocations.append((size, kwargs)) or SimpleNamespace(view=lambda dtype: object())
+        ),
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setattr(runner, "_TRITON_IMPORT_ERROR", None)
@@ -157,11 +161,28 @@ def test_profile_passes_offset_width_to_triton_launch(
 
     metrics = runner.profile_elementwise(input_size, output_size)
 
-    assert [size for size, _ in allocations] == [output_size, input_size or 1]
+    assert [size for size, _ in allocations] == [output_size, input_size or 4]
     assert len(launches) == 2
     assert all(launch[2]["USE_INT64"] is expected_use_int64 for launch in launches)
     assert metrics.time_ms == 1.0
     assert metrics.energy_j == 0.25
+
+
+@pytest.mark.parametrize("extra", [4, 4096, 1_000_000])
+def test_input_past_the_last_whole_chunk_is_shared_by_every_program(monkeypatch, extra):
+    from profiling.runners.elementwise import triton as runner
+
+    launches = []
+    monkeypatch.setattr(runner, "_elementwise_fan_kernel", _FakeKernel(launches), raising=False)
+    fake_triton = SimpleNamespace(
+        cdiv=lambda a, b: -(-a // b), next_power_of_2=lambda n: 1 << (n - 1).bit_length()
+    )
+    monkeypatch.setattr(runner, "triton", fake_triton, raising=False)
+    output = 2_000_000
+    runner.ElementwiseLaunch(None, None, None, output + extra, output, 1, False).run()
+    ((programs,), (*_, each, left), settings) = launches[0]
+    assert each * programs + left == extra // 4
+    assert settings["FAN_IN"] == 1 and settings["REST_BLOCK"] >= each + (left > 0)
 
 
 @pytest.mark.parametrize(

@@ -42,10 +42,15 @@ try:
     @triton.jit
     def _elementwise_fan_kernel(
         input_ptr,
+        input_words_ptr,
         output_ptr,
+        rest_words_each,
+        rest_words_left,
         INPUT_SIZE: tl.constexpr,
         OUTPUT_SIZE: tl.constexpr,
         FAN_IN: tl.constexpr,
+        REST_START: tl.constexpr,
+        REST_BLOCK: tl.constexpr,
         USE_INT64: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
@@ -63,22 +68,31 @@ try:
             input_size = INPUT_SIZE
             offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offsets < OUTPUT_SIZE
+        # An input shorter than the output is read by the programs it reaches.
+        load_mask = offsets < input_size if INPUT_SIZE < OUTPUT_SIZE else mask
         acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
         for fan_idx in tl.range(0, FAN_IN):
             if USE_INT64:
                 fan_offset = fan_idx.to(tl.int64) * output_size
             else:
                 fan_offset = fan_idx * OUTPUT_SIZE
-            load_mask = mask
-            if INPUT_SIZE % OUTPUT_SIZE:
-                # The last chunk ends inside the output: read no byte past the input.
-                load_mask = mask & (fan_offset + offsets < input_size)
             values = tl.load(
                 input_ptr + fan_offset + offsets,
                 mask=load_mask,
                 other=0,
             ).to(tl.int32)
             acc += values
+        if REST_BLOCK > 0:
+            # The bytes past the last whole chunk, in equal shares and in the same pass,
+            # as a kernel reads a row's scale or mask beside the row. Their sum is
+            # stored nowhere (it is never the smallest int64), only kept from being
+            # optimized away.
+            words = tl.arange(0, REST_BLOCK)
+            first = REST_START + pid * rest_words_each + tl.minimum(pid, rest_words_left)
+            count = rest_words_each + (pid < rest_words_left).to(tl.int32)
+            rest = tl.load(input_words_ptr + first + words, mask=words < count, other=0)
+            total = tl.sum(rest.to(tl.int64))
+            tl.store(output_ptr, total.to(tl.uint8), mask=total == -(2**63))
         tl.store(output_ptr + offsets, acc.to(tl.uint8), mask=mask)
 
     @triton.jit
@@ -123,24 +137,24 @@ def _tile(fan_in: int) -> tuple[int, int]:
 
 
 def _fan_in(input_size_bytes: int, output_size_bytes: int) -> int:
-    """Output-sized chunks the input spans; the last may be partial."""
-    return -(-input_size_bytes // output_size_bytes)
+    """Whole output-sized chunks of the input; an input shorter than the output is one."""
+    return max(input_size_bytes // output_size_bytes, 1 if input_size_bytes else 0)
 
 
 def _requires_int64_offsets(input_size_bytes: int, output_size_bytes: int) -> bool:
     """Whether the launched buffers cross Triton's signed-int32 index range."""
-    # The offsets run over whole chunks, also where the last one is masked.
-    spanned = _fan_in(input_size_bytes, output_size_bytes) * output_size_bytes
-    return max(spanned, output_size_bytes) > _INT32_MAX
+    return max(input_size_bytes, output_size_bytes) > _INT32_MAX
 
 
 @dataclass(frozen=True)
 class ElementwiseLaunch:
     """One byte-level launch: ``input_tensor``, read as ``fan_in`` output-sized
-    chunks, into ``output_tensor`` (both uint8), or a zero fill when ``fan_in``
-    is 0. It reads and writes exactly the bytes asked for."""
+    chunks and the rest beside them, into ``output_tensor`` (both uint8), or a zero
+    fill without input. It reads and writes the bytes asked for; the rest is read in
+    4-byte words, at most 3 bytes more at each of its ends."""
 
     input_tensor: Any
+    input_words: Any
     output_tensor: Any
     input_size_bytes: int
     output_size_bytes: int
@@ -149,14 +163,14 @@ class ElementwiseLaunch:
 
     @property
     def kernel_name(self) -> str:
-        return _FAN_KERNEL_NAME if self.fan_in else _ZERO_KERNEL_NAME
+        return _FAN_KERNEL_NAME if self.input_size_bytes else _ZERO_KERNEL_NAME
 
     def run(self) -> None:
         output_size_bytes = self.output_size_bytes
 
         block_size, num_warps = _tile(self.fan_in)
         grid = (triton.cdiv(output_size_bytes, block_size),)
-        if self.fan_in == 0:
+        if self.input_size_bytes == 0:
             _elementwise_zero_kernel[grid](
                 self.output_tensor,
                 OUTPUT_SIZE=output_size_bytes,
@@ -165,12 +179,22 @@ class ElementwiseLaunch:
                 num_warps=num_warps,
             )
         else:
+            whole = self.fan_in * output_size_bytes
+            first_word = whole // 4
+            has_rest = whole < self.input_size_bytes
+            rest = triton.cdiv(self.input_size_bytes, 4) - first_word if has_rest else 0
+            each, left = divmod(rest, grid[0])
             _elementwise_fan_kernel[grid](
                 self.input_tensor,
+                self.input_words,
                 self.output_tensor,
+                each,
+                left,
                 INPUT_SIZE=self.input_size_bytes,
                 OUTPUT_SIZE=output_size_bytes,
                 FAN_IN=self.fan_in,
+                REST_START=first_word,
+                REST_BLOCK=triton.next_power_of_2(each + (left > 0)) if rest else 0,
                 USE_INT64=self.use_int64,
                 BLOCK_SIZE=block_size,
                 num_warps=num_warps,
@@ -185,9 +209,11 @@ def prepare_elementwise(
             "triton is required for the triton elementwise runner"
         ) from _TRITON_IMPORT_ERROR
     output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
-    input_tensor = torch.empty(input_size_bytes or 1, dtype=torch.uint8, device="cuda")
+    words = triton.cdiv(input_size_bytes or 1, 4)
+    input_tensor = torch.empty(4 * words, dtype=torch.uint8, device="cuda")
     return ElementwiseLaunch(
         input_tensor,
+        input_tensor.view(torch.int32),
         output_tensor,
         input_size_bytes,
         output_size_bytes,
