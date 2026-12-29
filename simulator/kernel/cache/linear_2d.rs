@@ -1,5 +1,5 @@
 use crate::bridge::KernelMetrics;
-use crate::cache::interp::{
+use crate::cache::interp::{blend_with_missing, 
     locate, CoverageFlags, LeafMetrics, Metrics4, MONOTONICITY_TOLERANCE,
 };
 use crate::cache::{
@@ -238,16 +238,8 @@ impl Cache2DLinear {
 
         // One of four corners missing: the edge of the shapes that exist (a
         // fresh prefill has as many queries as keys) cuts through this cell.
-        let inside = |t: f32| t > f32::EPSILON && t < 1.0 - f32::EPSILON;
-        let missing = |corner: &usize| corners[*corner].2.is_none();
-        if let (Some(gone), true, true) = ((0..4).find(missing), inside(t0), inside(t1)) {
-            let facing = 3 - gone;
-            if let (Some(facing_cell), Some(along0), Some(along1)) = (corners[facing].2, corners[facing ^ 2].2, corners[facing ^ 1].2) {
-                let s = if facing & 2 == 0 { t0 } else { 1.0 - t0 };
-                let t = if facing & 1 == 0 { t1 } else { 1.0 - t1 };
-                let (plane, past) = Metrics4::on_three_corners(facing_cell, along0, along1, s, t);
-                return Some((plane, outside || past));
-            }
+        if let Some((metrics, past)) = blend_with_missing(&corners.map(|(_, _, cell, weight)| (cell, weight))) {
+            return Some((metrics, outside || past));
         }
 
         // More corners were dropped. Blend the surviving
