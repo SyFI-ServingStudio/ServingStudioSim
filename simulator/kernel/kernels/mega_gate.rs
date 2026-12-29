@@ -26,7 +26,13 @@ pub struct MegaGateKernelConfig {
     /// Physical slots, redundant (EPLB) slots included, choices map to.
     pub num_physical_experts: u32,
     pub top_k: u32,
-    /// The model's router scoring function (`sqrtsoftplus`, `sigmoid`, ...).
+    /// The function that turns a router logit into a score. DeepGEMM has only
+    /// `sqrtsoftplus`: `csrc/apis/mega_gate.hpp:99` asserts it, and
+    /// `sm100_bf16_mega_gate.cuh` calls `sqrt_softplus` with no other branch
+    /// (the source in DeepInfer's profiler image). A model that scores with
+    /// `sigmoid` is priced with these rows. The GEMM, the top-k and the slot map
+    /// are the same, so the difference should be small; that is inferred, not
+    /// measured.
     pub scoring_func: String,
     #[compute_dtype]
     pub dtype: DType,
