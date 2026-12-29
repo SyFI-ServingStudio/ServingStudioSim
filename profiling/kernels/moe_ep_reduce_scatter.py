@@ -50,11 +50,10 @@ DOC = KernelDoc(
         "busbw = (num_gpus − 1) · largest shard bytes / time",
     ),
     default_metric="time_ms",
-    method=(
-        "Input tensors are built before timing. "
-        + COLLECTIVE_METHOD
-    ),
+    method=("Input tensors are built before timing. " + COLLECTIVE_METHOD),
     caveats=(
+        "vllm_pynccl follows the NCCL build: 2.32.3 (vLLM v0.36.0) picks its LL128 protocol at "
+        "4 to 12.6 MB on 8 B200, where 2.29.7 picked SIMPLE.",
         "Measured with NCCL_NVLS_ENABLE=0: NVLS multicast is unavailable on the profiling host.",
         "The reported bandwidth uses the largest output shard, rather than "
         "the total input tensor size.",
