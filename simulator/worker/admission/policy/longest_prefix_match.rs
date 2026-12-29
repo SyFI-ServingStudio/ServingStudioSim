@@ -13,8 +13,7 @@
 //! already been evicted and make the first reconciliation walk the queue. When
 //! the head's live value equals its cached key, it is a true maximum; when it is
 //! lower, the head is re-inserted at the corrected key and the check repeats.
-//! Each correction strictly lowers one key, so the work is O(1) amortized: one
-//! hash lookup in the common case.
+//! An unchanged head costs one hash lookup, a changed one also a heap update.
 //!
 //! **Another session's context (`SessionInput::prefix_source`, `lent`)** also
 //! grows, when that session finishes a round. No cached key bounds it, so every
