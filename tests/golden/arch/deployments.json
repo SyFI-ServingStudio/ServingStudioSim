@@ -4483,7 +4483,7 @@
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/glm53_nvfp4/vllm_dflash2_k7/diverse_100/capture/20260922/manifest.json",
     "cudagraph_capture_sizes": "up_to_2048_147_sizes",
     "expert_exchange": "mega_moe",
-    "dsa_topk_decode": "best_of_deep_select_measured",
+    "dsa_topk_decode": "best_of_deep_select",
     "draft_attention": "fa4_fp8_nosplit_from16",
     "draft_topk": "threshold_small_rows",
     "draft_context_kv_store": true,
