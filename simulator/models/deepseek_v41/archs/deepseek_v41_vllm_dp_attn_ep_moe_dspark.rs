@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::{
     constants, deepinfer_engine, dspark_draft, model_cfg, DeepseekV41Engine, ENGINES, default_decoder_swa_bounded_replay,
-    default_deepinfer_max_num_seqs, default_deepseek_v41_cudagraph_capture_sizes, default_deepseek_v41_max_num_batched_tokens,
+    default_deepseek_v41_cudagraph_capture_sizes,
     default_dspark_draft_tokens,
 };
 use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
@@ -58,9 +58,12 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     #[param(default = true, cache_key)]
     pub decoder_swa_bounded_replay: bool,
     /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
-    #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-    #[param(default = 2048, cache_key)]
+    #[param(cache_key)]
     pub max_num_batched_tokens: u32,
+    /// The engine's `max_num_seqs`, as for `deepseek_v41_vllm`. DeepInfer's largest graphs hold `max_num_seqs x (1 + draft_tokens)`
+    /// target rows and `max_num_seqs` draft requests.
+    #[param(cache_key)]
+    pub max_num_seqs: u32,
     /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the
     /// FULL verify and draft graphs' request counts derive from it at the
     /// verify width. Omitted: vLLM's default list up to 2048. Empty: eager.
@@ -91,12 +94,6 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     #[serde(default)]
     #[param(string, default = "uva", choices = ENGRAM_FETCH_CHOICES, cache_key)]
     pub engram_fetch: EngramFetch,
-    /// DeepInfer only: `max_num_seqs`; sizes the state slots and the
-    /// largest CUDA graphs (`max_num_seqs x (1 + draft_tokens)` target
-    /// rows, `max_num_seqs` draft requests).
-    #[serde(default = "default_deepinfer_max_num_seqs")]
-    #[param(default = 256, cache_key)]
-    pub deepinfer_max_num_seqs: u32,
     /// DeepInfer only: `DEEPINFER_CUDAGRAPH_BATCH_SIZE_INTERVAL` (default
     /// 8; DeepInfer's benchmark sets 32): the target graphs' row sizes.
     #[serde(default = "default_deepinfer_graph_interval")]
@@ -137,6 +134,7 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
             decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
             max_num_batched_tokens: self.max_num_batched_tokens,
+            max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
             deepinfer,
             dp_size: DP_SIZE,
@@ -179,7 +177,7 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
             self.engram_fetch,
             self.force_load_balance,
             0,
-            self.deepinfer_max_num_seqs,
+            self.max_num_seqs,
         )?;
         let dflash = DflashDeepInfer {
             draft_num_redundant_experts: self.draft_num_redundant_experts,
@@ -198,6 +196,10 @@ impl ArchParams for DeepseekV41VllmDpAttnEpMoeDspark {
 
     fn max_model_len(&self) -> Result<u32> {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
+    }
+
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_num_batched_tokens)
     }
 
     fn draft_tokens(&self) -> Option<u32> {

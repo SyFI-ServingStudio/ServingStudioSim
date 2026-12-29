@@ -16,6 +16,8 @@
    "arch": {
     "type": "deepseek_v41_vllm",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 1048576,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924/manifest.json",
@@ -28,6 +30,8 @@
    "arch": {
     "type": "deepseek_v41_vllm",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924/manifest.json",
@@ -41,26 +45,30 @@
     "type": "deepseek_v41_vllm",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072,
     "routing": "corpus",
     "token_corpus_file": "logs/20261106_0_dsv41_dspark_capture/profile_tp4ep4_corpus/token_corpus/manifest.json"
    },
    "presets": ["deepseek_v41_flash_b200_vllm_tp4_ep4.yaml"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes token_corpus_file=deepseek_v41_flash/vllm_dp4_ep4/diverse_100/20261120/manifest max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe: cudagraph_capture_sizes=up_to_2048_147_sizes max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dp4_ep4/diverse_100/20261120/manifest max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
     "cudagraph_capture_sizes": "up_to_2048_147_sizes",
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@fb58b1490e01341e0c42f5eea41823435285afdf/deepseek_v41_flash/vllm_dp4_ep4/diverse_100/capture/20261120/manifest.json",
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dp4_ep4"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe: token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest max_model_len=1048576 engine=deepinfer num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=off max_num_batched_tokens=16384": {
+  "deepseek_v41_vllm_dp_attn_ep_moe: max_num_batched_tokens=16384 max_num_seqs=124 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest max_model_len=1048576 engine=deepinfer num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=off": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe",
@@ -71,37 +79,42 @@
     "engram_fetch": "off",
     "max_model_len": 1048576,
     "max_num_batched_tokens": 16384,
+    "max_num_seqs": 124,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "model_config": "model/config/deepseek_v41_flash.json"
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_chunked_prefill.yaml"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe: token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe: max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=deepseek_v41_flash/vllm_dspark_k5/diverse_100/20261106/manifest max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe",
     "fp8": true,
     "max_model_len": 131072,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "model_config": "model/config/deepseek_v41_flash.json"
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_chunked_prefill.yaml"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe: token_corpus_file=logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe: max_num_batched_tokens=2048 max_num_seqs=64 token_corpus_file=logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072,
     "routing": "corpus",
     "token_corpus_file": "logs/20261106_0_dsv41_dspark_capture/profile_dp4ep4_corpus/token_corpus/manifest.json"
    },
    "presets": ["deepseek_v41_flash_b200_vllm_dp4_ep4.yaml"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_2048_175_sizes max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_2048_175_sizes max_num_batched_tokens=2048 max_num_seqs=64 max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
@@ -110,11 +123,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_2048_175_sizes",
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes max_num_batched_tokens=8192 max_num_seqs=128 max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
@@ -123,11 +138,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_8192_195_sizes",
+    "max_num_batched_tokens": 8192,
+    "max_num_seqs": 128,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_4096_163_sizes max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_4096_163_sizes max_num_batched_tokens=4096 max_num_seqs=32 max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
@@ -136,11 +153,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_4096_163_sizes",
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 32,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_2048_147_sizes max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: cudagraph_capture_sizes=up_to_2048_147_sizes max_num_batched_tokens=2048 max_num_seqs=64 max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
@@ -149,11 +168,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_2048_147_sizes",
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: max_model_len=1048576 engine=deepinfer num_redundant_experts=32 draft_num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=none max_num_batched_tokens=4096 deepinfer_max_num_seqs=64 deepinfer_graph_interval=32 force_load_balance=true sampler_top_p=true sampler_top_logprobs=5": {
+  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: max_num_batched_tokens=4096 max_num_seqs=64 max_model_len=1048576 engine=deepinfer num_redundant_experts=32 draft_num_redundant_experts=32 yoco_keep_tokens=140 engram_fetch=none deepinfer_graph_interval=32 force_load_balance=true sampler_top_p=true sampler_top_logprobs=5": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
@@ -167,7 +188,7 @@
     "yoco_keep_tokens": 140,
     "engram_fetch": "none",
     "max_num_batched_tokens": 4096,
-    "deepinfer_max_num_seqs": 64,
+    "max_num_seqs": 64,
     "deepinfer_graph_interval": 32,
     "force_load_balance": true,
     "sampler_top_p": true,
@@ -176,19 +197,21 @@
    },
    "presets": ["public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative.yaml"]
   },
-  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: max_model_len=131072": {
+  "deepseek_v41_vllm_dp_attn_ep_moe_dspark: max_num_batched_tokens=2048 max_num_seqs=64 max_model_len=131072": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json"
    },
    "presets": ["deepseek_v41_flash_b200_vllm_dp4_ep4_dspark.yaml", "public/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark.yaml", "public_sim/DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative.yaml"]
   },
-  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_2048_175_sizes": {
+  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_2048_175_sizes max_num_batched_tokens=2048 max_num_seqs=64": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dspark",
@@ -197,11 +220,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_2048_175_sizes",
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes": {
+  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_8192_195_sizes max_num_batched_tokens=8192 max_num_seqs=128": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dspark",
@@ -210,11 +235,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_8192_195_sizes",
+    "max_num_batched_tokens": 8192,
+    "max_num_seqs": 128,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_4096_163_sizes": {
+  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_4096_163_sizes max_num_batched_tokens=4096 max_num_seqs=32": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dspark",
@@ -223,11 +250,13 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_4096_163_sizes",
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 32,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_2048_147_sizes": {
+  "deepseek_v41_vllm_dspark: cudagraph_capture_sizes=up_to_2048_147_sizes max_num_batched_tokens=2048 max_num_seqs=64": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dspark",
@@ -236,16 +265,20 @@
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
     "cudagraph_capture_sizes": "up_to_2048_147_sizes",
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072
    },
    "presets": ["alignment/dsv41_flash_b200_dspark"]
   },
-  "deepseek_v41_vllm_dspark: only": {
+  "deepseek_v41_vllm_dspark: max_num_batched_tokens=2048 max_num_seqs=64": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "deepseek_v41_vllm_dspark",
     "model_config": "model/config/deepseek_v41_flash.json",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json"
@@ -257,6 +290,8 @@
    "arch": {
     "type": "deepseek_v41_vllm_serial_streams",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 1048576,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924/manifest.json",
@@ -269,6 +304,8 @@
    "arch": {
     "type": "deepseek_v41_vllm_serial_streams",
     "fp8": true,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 64,
     "max_model_len": 131072,
     "routing": "corpus",
     "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v41_flash/vllm/diverse_100/capture/20260924/manifest.json",
@@ -281,46 +318,35 @@
    "arch": {
     "type": "deepseek_v4_vllm",
     "fp8": true,
+    "max_num_batched_tokens": 8192,
     "routing": "popularity",
     "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v4_flash/vllm/shape_grid_128/capture/20260822/popularity.json",
     "model_config": "model/config/deepseek_v4_flash_0731.json"
    },
-   "step_tokens": 8192,
-   "presets": ["public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml"]
+   "presets": ["public/DeepSeek-V4-Flash-0731/deepseek_v4_vllm.yaml", "public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml"]
   },
   "deepseek_v4_vllm: routing=uniform": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "deepseek_v4_vllm",
     "fp8": true,
+    "max_num_batched_tokens": 8192,
     "routing": "uniform",
     "model_config": "model/config/deepseek_v4_flash_0731.json"
    },
-   "step_tokens": 8192,
-   "presets": ["public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml"]
+   "presets": ["public/DeepSeek-V4-Flash-0731/deepseek_v4_vllm.yaml", "public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_chunked_prefill.yaml"]
   },
-  "deepseek_v4_vllm_serial_streams: step_tokens=8192 routing=popularity expert_popularity_file=deepseek_v4_flash/vllm/shape_grid_128/20260822/popularity": {
+  "deepseek_v4_vllm_serial_streams: routing=popularity expert_popularity_file=deepseek_v4_flash/vllm/shape_grid_128/20260822/popularity": {
    "gpu": "NVIDIA H200",
    "arch": {
     "type": "deepseek_v4_vllm_serial_streams",
     "fp8": true,
+    "max_num_batched_tokens": 8192,
     "routing": "popularity",
     "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v4_flash/vllm/shape_grid_128/capture/20260822/popularity.json",
     "model_config": "model/config/deepseek_v4_flash_0731.json"
    },
-   "step_tokens": 8192,
-   "presets": ["public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml"]
-  },
-  "deepseek_v4_vllm_serial_streams: step_tokens=8192 routing=uniform": {
-   "gpu": "NVIDIA H200",
-   "arch": {
-    "type": "deepseek_v4_vllm_serial_streams",
-    "fp8": true,
-    "routing": "uniform",
-    "model_config": "model/config/deepseek_v4_flash_0731.json"
-   },
-   "step_tokens": 8192,
-   "presets": ["public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml"]
+   "presets": ["public/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams.yaml", "public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml"]
   },
   "deepseek_v4_vllm_serial_streams: routing=uniform": {
    "gpu": "NVIDIA H200",
@@ -328,9 +354,10 @@
     "type": "deepseek_v4_vllm_serial_streams",
     "routing": "uniform",
     "model_config": "model/config/deepseek_v4_flash_0731.json",
-    "fp8": true
+    "fp8": true,
+    "max_num_batched_tokens": 8192
    },
-   "presets": ["predict_deepseek_v4_vllm_serial.json"]
+   "presets": ["predict_deepseek_v4_vllm_serial.json", "public/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams.yaml", "public_sim/DeepSeek-V4-Flash-0731/deepseek_v4_vllm_serial_streams_chunked_prefill.yaml"]
   },
   "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark: draft_config=ergo_dspark": {
    "gpu": "NVIDIA B200",

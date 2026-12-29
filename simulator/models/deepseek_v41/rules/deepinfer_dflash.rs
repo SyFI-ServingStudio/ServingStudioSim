@@ -316,7 +316,7 @@ pub(crate) fn deepinfer_target_graph(
 mod tests {
     use super::*;
     use contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
-    use crate::rules::vllm::{vllm_default_cudagraph_capture_sizes, MAX_NUM_SEQS};
+    use crate::rules::vllm::vllm_default_cudagraph_capture_sizes;
 
     #[test]
     fn graph_sizes_follow_deepinfer() {
@@ -368,7 +368,7 @@ mod tests {
         let (target, ranks, draft) = normalize_dp_dspark_input(
             &DeepseekV41CudaGraphs::new(
                 &vllm_default_cudagraph_capture_sizes(2048),
-                MAX_NUM_SEQS,
+                64,
                 &[6],
             ),
             None,

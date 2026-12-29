@@ -34,8 +34,6 @@ struct Listed {
 struct Deployment {
     gpu: String,
     arch: Map<String, Value>,
-    /// The worker's `max_batch_tokens`, for the archs that size buffers by it.
-    step_tokens: Option<u32>,
     /// Backend overrides by role, whose names start with the model's.
     backends: Option<HashMap<String, Vec<String>>>,
     presets: Vec<String>,
@@ -193,7 +191,7 @@ fn visit(name: &str, listed: &Deployment, bridge: &PerfApiBridge, golden: Option
         }
         return;
     }
-    let model = programs::iterwise(&selector, listed.step_tokens, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    let model = programs::iterwise(&selector, gpu, &model_name, bridge).unwrap_or_else(|error| panic!("{name}: {error:#}"));
     let Some(golden) = golden else { return };
     let longest = selector.max_model_len().unwrap();
     check_iterwise(golden, name, &*model, longest);
@@ -266,7 +264,7 @@ fn compare_type(tag: &str) {
 /// Archs no preset uses, with their model config. The Ergo one also runs the fused collectives, which no preset turns on.
 fn unlisted() -> [(&'static str, Value); 3] {
     [
-        ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4 })),
+        ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64 })),
         ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform" })),
         ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "ep_fabric": "nvlink", "routing": "uniform", "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
     ]
@@ -278,7 +276,7 @@ fn without_a_preset() {
     for (model_config, params) in unlisted() {
         let mut arch = params.as_object().unwrap().clone();
         arch.insert("model_config".into(), local_file(&json!(model_config)));
-        let deployment = Deployment { gpu: "NVIDIA B200".into(), arch, step_tokens: None, backends: None, presets: Vec::new() };
+        let deployment = Deployment { gpu: "NVIDIA B200".into(), arch, backends: None, presets: Vec::new() };
         let tag = deployment.tag();
         let mut golden = open_golden(tag, &format!("deployments/{tag}"));
         compare(&mut golden, tag, &deployment);
@@ -304,7 +302,7 @@ fn archs_refuse_options_they_do_not_model() {
         let mut arch = preset.arch.clone();
         arch.retain(|name, _| !["expert_popularity_file", "token_corpus_file"].contains(&name.as_str()));
         arch.insert("routing".into(), json!("uniform"));
-        let mut deployment = Deployment { gpu: preset.gpu.clone(), arch, step_tokens: None, backends: None, presets: Vec::new() };
+        let mut deployment = Deployment { gpu: preset.gpu.clone(), arch, backends: None, presets: Vec::new() };
         let builds = |deployment: &Deployment| {
             let selector: IterArchSel = deployment.selector();
             if builds_speculative_model(&selector) {
@@ -408,7 +406,7 @@ const MINIMAX_M4_POPULARITY: &str = "model/expert_popularity/minimax_m4_borrowed
 fn minimax_m4_hisparse() {
     let mut golden = Golden::open("deployments/minimax_m4_hisparse");
     for (tag, draft_tokens) in ["minimax_m4_tp_attn_ep_moe_dspark", "minimax_m4_dp_attn_ep_moe_dspark", "minimax_m4_owner_attn_ep_moe_dspark"].into_iter().flat_map(|tag| [(tag, 7), (tag, 0)]) {
-        let mut deployment = Deployment { gpu: "NVIDIA B300".into(), arch: Map::new(), step_tokens: None, backends: None, presets: Vec::new() };
+        let mut deployment = Deployment { gpu: "NVIDIA B300".into(), arch: Map::new(), backends: None, presets: Vec::new() };
         for (param, value) in [("type", json!(tag)), ("model_config", local_file(&json!("model/config/minimax_m4.json"))), ("fp8", json!(true)), ("draft_tokens", json!(draft_tokens)), ("routing", json!("popularity")),
             ("expert_popularity_file", local_file(&json!(MINIMAX_M4_POPULARITY)))] {
             deployment.arch.insert(param.into(), value);

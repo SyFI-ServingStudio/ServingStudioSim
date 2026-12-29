@@ -21,7 +21,7 @@ pub fn build_iter_model(
     name: &str,
     bridge: &PerfApiBridge,
 ) -> Result<Arc<dyn IterwiseUnifiedModel>> {
-    programs::iterwise(sel, None, gpu, name, bridge)
+    programs::iterwise(sel, gpu, name, bridge)
 }
 
 /// [`build_iter_model`] of an arch that drafts, with its `draft_tokens`.

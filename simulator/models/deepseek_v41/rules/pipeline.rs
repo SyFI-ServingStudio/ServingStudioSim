@@ -6,7 +6,7 @@ use kernel::BuildError;
 use crate::{config, kv_layout};
 use crate::config::{DeepseekV41AttentionEntry, DeepseekV41ModelCfg};
 use crate::kv_layout::stage_kv_cache_layout;
-use crate::rules::{data_parallel, vllm};
+use crate::rules::data_parallel;
 use crate::rules::data_parallel::DeepInferEngine;
 use crate::rules::vllm::{BoundedReplay, DeepseekV41CudaGraphs};
 use model_shared::pipeline::pp_indices;
@@ -34,6 +34,7 @@ pub struct DeepseekV41VllmPpParallel {
     pub decoder_swa_bounded_replay: bool,
     /// `--max-num-batched-tokens` (the chunk size).
     pub max_num_batched_tokens: u32,
+    pub max_num_seqs: u32,
     /// `--cudagraph-capture-sizes` (PIECEWISE token sizes; empty = eager).
     pub cudagraph_capture_sizes: Vec<u32>,
     /// Per stage, the decoder layer ranges it holds, overriding
@@ -401,7 +402,7 @@ pub(crate) fn pipeline_rules(
     }
     let graphs = DeepseekV41CudaGraphs::new(
         &parallel.cudagraph_capture_sizes,
-        vllm::MAX_NUM_SEQS,
+        parallel.max_num_seqs,
         &[1],
     );
     let multi_range = lists.iter().any(|list| list.len() > 1);
@@ -522,6 +523,7 @@ mod tests {
             max_model_len: 1_048_576,
             decoder_swa_bounded_replay: true,
             max_num_batched_tokens: 8192,
+            max_num_seqs: 64,
             cudagraph_capture_sizes: Vec::new(),
             stage_layers: Vec::new(),
             cut_handoff: CutHandoff::V1,

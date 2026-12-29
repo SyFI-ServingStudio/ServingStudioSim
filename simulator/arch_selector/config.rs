@@ -182,6 +182,11 @@ impl IterArchSel {
         self.arch().draft_tokens()
     }
 
+    /// The step budget the arch is built for, when it is one of its parameters.
+    pub fn max_batch_tokens(&self) -> Option<u32> {
+        self.arch().max_batch_tokens()
+    }
+
     /// The model identity/dims this arch operates on.
     pub fn model(&self) -> &ModelSpec {
         self.arch().model()
@@ -727,9 +732,10 @@ mod iter_tests {
             "deepseek_v41_vllm_serial_streams",
             "deepseek_v41_vllm_dp_attn_ep_moe",
         ] {
-            assert_eq!(limit(arch, "deepseek_v41_flash", routed), 1_048_576);
+            let budget = r#","max_num_batched_tokens":2048,"max_num_seqs":64,"routing":"uniform""#;
+            assert_eq!(limit(arch, "deepseek_v41_flash", budget), 1_048_576);
             assert_eq!(
-                limit(arch, "deepseek_v41_flash", r#","max_model_len":131072,"routing":"uniform""#),
+                limit(arch, "deepseek_v41_flash", &format!(r#"{budget},"max_model_len":131072"#)),
                 131_072
             );
         }
@@ -746,7 +752,7 @@ mod iter_tests {
     #[test]
     fn deepseek_v41_refuses_a_max_model_len_past_its_positions() {
         let raw = format!(
-            r#"{{"type":"deepseek_v41_vllm","model_config":"{}","fp8":true,"max_model_len":1048577,"routing":"uniform"}}"#,
+            r#"{{"type":"deepseek_v41_vllm","model_config":"{}","fp8":true,"max_num_batched_tokens":2048,"max_num_seqs":64,"max_model_len":1048577,"routing":"uniform"}}"#,
             checked_in("deepseek_v41_flash")
         );
         let error = serde_json::from_str::<IterArchSel>(&raw)

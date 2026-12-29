@@ -4,7 +4,8 @@
       "type": "deepseek_v4_vllm_serial_streams",
       "routing": "uniform",
       "model_config": "model/config/deepseek_v4_flash_0731.json",
-      "fp8": true
+      "fp8": true,
+      "max_num_batched_tokens": 8192
     }
   },
   "gpu": "NVIDIA H200",

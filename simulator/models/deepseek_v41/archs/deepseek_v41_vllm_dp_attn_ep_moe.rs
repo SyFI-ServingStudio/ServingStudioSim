@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::{
     constants, deepinfer_engine, model_cfg, DeepseekV41Engine, ENGINES, default_decoder_swa_bounded_replay,
-    default_deepinfer_max_num_seqs, default_deepseek_v41_cudagraph_capture_sizes, default_deepseek_v41_max_num_batched_tokens,
+    default_deepseek_v41_cudagraph_capture_sizes,
 };
 use crate::programs::whole_model::{DeepseekV41Model, Deployment};
 use crate::rules::data_parallel::DeepseekV41VllmDpParallel;
@@ -54,9 +54,11 @@ pub struct DeepseekV41VllmDpAttnEpMoe {
     #[param(default = true, cache_key)]
     pub decoder_swa_bounded_replay: bool,
     /// vLLM `--max-num-batched-tokens` per rank, as for `deepseek_v41_vllm`.
-    #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-    #[param(default = 2048, cache_key)]
+    #[param(cache_key)]
     pub max_num_batched_tokens: u32,
+    /// The engine's `max_num_seqs`, as for `deepseek_v41_vllm`.
+    #[param(cache_key)]
+    pub max_num_seqs: u32,
     /// vLLM `--cudagraph-capture-sizes` per rank, as for
     /// `deepseek_v41_vllm`. Omitted: vLLM's default list up to 2048.
     /// Empty: eager.
@@ -85,12 +87,6 @@ pub struct DeepseekV41VllmDpAttnEpMoe {
     #[serde(default)]
     #[param(string, default = "uva", choices = ENGRAM_FETCH_CHOICES, cache_key)]
     pub engram_fetch: EngramFetch,
-    /// DeepInfer only: `max_num_seqs` (EngineArgs default 256). It sizes
-    /// the per-sequence state slots DeepInfer reserves out of the KV budget
-    /// (`cache_engine.py`), so it moves the token capacity.
-    #[serde(default = "default_deepinfer_max_num_seqs")]
-    #[param(default = 256, cache_key)]
-    pub deepinfer_max_num_seqs: u32,
     /// DP ranks per replica, which are also its EP group (2, 4 or 8; the
     /// captured deployment is 4). A pool of `replicas` such groups places
     /// sessions by prefix affinity like the PP replicas.
@@ -122,6 +118,7 @@ impl DeepseekV41VllmDpAttnEpMoe {
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
             decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
             max_num_batched_tokens: self.max_num_batched_tokens,
+            max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
             deepinfer: deepinfer_engine(
                 self.engine,
@@ -130,7 +127,7 @@ impl DeepseekV41VllmDpAttnEpMoe {
                 self.engram_fetch,
                 self.force_load_balance,
                 self.prefill_chunk_tokens,
-                self.deepinfer_max_num_seqs,
+                self.max_num_seqs,
             )?,
             dp_size: self.dp_size,
         };
@@ -158,5 +155,9 @@ impl ArchParams for DeepseekV41VllmDpAttnEpMoe {
 
     fn max_model_len(&self) -> Result<u32> {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
+    }
+
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_num_batched_tokens)
     }
 }

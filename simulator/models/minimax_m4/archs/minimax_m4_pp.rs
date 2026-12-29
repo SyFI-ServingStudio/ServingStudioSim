@@ -114,4 +114,8 @@ impl ArchParams for MinimaxM4Pp {
     fn max_model_len(&self) -> Result<u32> {
         Ok(self.max_model_len)
     }
+
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_batch_tokens)
+    }
 }

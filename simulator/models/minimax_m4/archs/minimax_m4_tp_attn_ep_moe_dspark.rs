@@ -214,6 +214,10 @@ impl ArchParams for MinimaxM4TpAttnEpMoeDspark {
         Ok(self.max_model_len)
     }
 
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_batch_tokens)
+    }
+
     /// With `draft_tokens` 0 it runs the target alone, on the chunked-prefill worker.
     fn draft_tokens(&self) -> Option<u32> {
         (self.draft_tokens > 0).then_some(self.draft_tokens)

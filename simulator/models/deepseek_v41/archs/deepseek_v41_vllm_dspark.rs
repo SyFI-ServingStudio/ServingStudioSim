@@ -8,8 +8,7 @@ use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{
-    constants, dspark_draft, model_cfg, default_decoder_swa_bounded_replay, default_deepseek_v41_cudagraph_capture_sizes,
-    default_deepseek_v41_max_num_batched_tokens, default_dspark_draft_tokens,
+    constants, dspark_draft, model_cfg, default_decoder_swa_bounded_replay, default_deepseek_v41_cudagraph_capture_sizes, default_dspark_draft_tokens,
 };
 use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
 use crate::rules::vllm::{resolve_max_model_len, DeepseekV41VllmParallel, EP_SIZE, TP_SIZE};
@@ -51,9 +50,11 @@ pub struct DeepseekV41VllmDspark {
     #[param(default = true, cache_key)]
     pub decoder_swa_bounded_replay: bool,
     /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
-    #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-    #[param(default = 2048, cache_key)]
+    #[param(cache_key)]
     pub max_num_batched_tokens: u32,
+    /// The engine's `max_num_seqs`, as for `deepseek_v41_vllm`.
+    #[param(cache_key)]
+    pub max_num_seqs: u32,
     /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`; the
     /// FULL verify and draft graphs' request counts derive from it at the
     /// verify width. Omitted: vLLM's default list up to 2048. Empty: eager.
@@ -72,6 +73,7 @@ impl DeepseekV41VllmDspark {
             decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
             max_num_batched_tokens: self.max_num_batched_tokens,
+            max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
         };
         let (dspark, draft_demand) = dspark_draft(&self.model, EP_SIZE as u16)?;
@@ -100,6 +102,10 @@ impl ArchParams for DeepseekV41VllmDspark {
 
     fn max_model_len(&self) -> Result<u32> {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
+    }
+
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_num_batched_tokens)
     }
 
     fn draft_tokens(&self) -> Option<u32> {

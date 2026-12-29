@@ -67,6 +67,7 @@ fn tensor(serialize_streams: bool, replay: bool, max_model_len: u32) -> Parallel
         decoder_swa_bounded_replay: replay,
         max_model_len,
         max_num_batched_tokens: 2048,
+        max_num_seqs: 64,
         cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
     })
 }
@@ -78,6 +79,7 @@ fn data(replay: bool, deepinfer: Option<DeepInferEngine>, fetch: EngramFetch) ->
         max_model_len: if is_deepinfer { 1_048_576 } else { 131_072 },
         decoder_swa_bounded_replay: replay,
         max_num_batched_tokens: if is_deepinfer { 16_384 } else { 2048 },
+        max_num_seqs: 64,
         cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
         deepinfer,
         dp_size: 4,

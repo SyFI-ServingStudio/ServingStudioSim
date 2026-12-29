@@ -65,7 +65,7 @@ fn assert_covers(map: &str, tag: &str, gpu: &str, model_config: &str, absent: &[
     let manifest = if builds_speculative_model(&selector) {
         programs::speculative(&selector, gpu, "unified", &bridge).unwrap_or_else(|error| panic!("{context}: {error:#}")).cost_log_manifest()
     } else {
-        programs::iterwise(&selector, None, gpu, "unified", &bridge).unwrap_or_else(|error| panic!("{context}: {error:#}")).cost_log_manifest()
+        programs::iterwise(&selector, gpu, "unified", &bridge).unwrap_or_else(|error| panic!("{context}: {error:#}")).cost_log_manifest()
     };
     assert_eq!(manifest.slots.len(), manifest.slot_origins.len(), "{context}");
 
@@ -303,14 +303,15 @@ fn ergo_calls_have_locations() {
 /// On the vLLM engine: DeepInfer's kernels are other calls, which no map lists.
 #[test]
 fn deepseek_v41_calls_have_locations() {
-    for (tag, absent, params) in [
-        ("deepseek_v41_vllm", &["dspark_"][..], json!({"fp8": true})),
-        ("deepseek_v41_vllm_serial_streams", &["dspark_"], json!({"fp8": true})),
-        ("deepseek_v41_vllm_dp_attn_ep_moe", &["dspark_"], json!({"fp8": true})),
-        ("deepseek_v41_vllm_pp", &["dspark_"], json!({"fp8": true, "pp_size": 4})),
-        ("deepseek_v41_vllm_dspark", &[], json!({"fp8": true})),
-        ("deepseek_v41_vllm_dp_attn_ep_moe_dspark", &[], json!({"fp8": true})),
+    for (tag, absent, mut params) in [
+        ("deepseek_v41_vllm", &["dspark_"][..], json!({})),
+        ("deepseek_v41_vllm_serial_streams", &["dspark_"], json!({})),
+        ("deepseek_v41_vllm_dp_attn_ep_moe", &["dspark_"], json!({})),
+        ("deepseek_v41_vllm_pp", &["dspark_"], json!({"pp_size": 4})),
+        ("deepseek_v41_vllm_dspark", &[], json!({})),
+        ("deepseek_v41_vllm_dp_attn_ep_moe_dspark", &[], json!({})),
     ] {
+        params.as_object_mut().unwrap().extend([("fp8".into(), json!(true)), ("max_num_batched_tokens".into(), json!(2048)), ("max_num_seqs".into(), json!(64))]);
         assert_covers("deepseek_v41", tag, B200, "deepseek_v41_flash.json", absent, params);
     }
 }

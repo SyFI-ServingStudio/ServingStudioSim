@@ -29,6 +29,7 @@ fn contiguous(partition: &[u32]) -> DeepseekV41VllmPpParallel {
         max_model_len: 1_048_576,
         decoder_swa_bounded_replay: true,
         max_num_batched_tokens: 8192,
+        max_num_seqs: 64,
         cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
         stage_layers: Vec::new(),
         cut_handoff: CutHandoff::V1,

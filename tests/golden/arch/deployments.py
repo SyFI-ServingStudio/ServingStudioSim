@@ -38,8 +38,6 @@ PRESETS = ROOT / "presets"
 LISTED = Path(__file__).with_name("deployments.json")
 # A file of the workload dataset in the local cache.
 CACHED = re.compile(r".*/datasets--UW-SyFI--servingstudio-workload/snapshots/(\w+)/(.+)")
-# The archs whose buffers are sized by the most tokens one step runs, which is a worker's setting.
-SIZED_BY_STEP = ("deepseek_v4_vllm", "deepseek_v4_vllm_serial_streams")
 
 
 def portable(value):
@@ -63,13 +61,11 @@ class Deployments:
         }
         self.found: dict[str, dict] = {}
 
-    def add(self, source: str, gpu: str, arch: dict, worker: dict | None = None, backends: dict | None = None) -> None:
+    def add(self, source: str, gpu: str, arch: dict, backends: dict | None = None) -> None:
         arch = {name: portable(value) for name, value in arch.items()}
         defaults = self.defaults[arch["type"]]
         kept = {name: value for name, value in arch.items() if defaults.get(name) != value}
         deployment = {"gpu": gpu, "arch": kept}
-        if arch["type"] in SIZED_BY_STEP and worker:
-            deployment["step_tokens"] = worker["max_batch_tokens"]
         if backends:
             # The keys start with the name the deployment gives its model.
             deployment["backends"] = backends
@@ -79,7 +75,7 @@ class Deployments:
     def add_run(self, source: str, run: dict) -> None:
         for role, pool in run["pools"].items():
             for group in pool["groups"]:
-                self.add(source, group["gpu"], group["arch"], group.get("worker"), (run.get("backends") or {}).get(role))
+                self.add(source, group["gpu"], group["arch"], (run.get("backends") or {}).get(role))
 
     def add_run_config(self, source: str, config: dict) -> None:
         config.pop("analyze_subjects", None)
@@ -103,15 +99,14 @@ class Deployments:
             members = public_preset.members(public_preset.load(path), self.registry)
             archs[path.parent.name, path.stem] = members
             for member in members:
-                if member["arch"]["type"] not in SIZED_BY_STEP:
-                    self.add(source, member["gpu"], resolve_hf_references(member["arch"]))
+                self.add(source, member["gpu"], resolve_hf_references(member["arch"]))
         for path in sim_preset.sim_preset_paths():
             source = str(path.relative_to(PRESETS))
             for member in sim_preset.members(sim_preset.load(path)):
                 for pool in member["pools"].values():
                     for arch in archs[path.parent.name, pool["arch_preset"]]:
                         if all(arch["labels"][name] == value for name, value in pool["arch_params"].items()):
-                            self.add(source, arch["gpu"], resolve_hf_references(arch["arch"]), pool["worker"])
+                            self.add(source, arch["gpu"], resolve_hf_references(arch["arch"]))
 
     def add_alignment(self) -> None:
         for campaign in sorted((PRESETS / "alignment").glob("*/campaign.yaml")):
@@ -137,7 +132,7 @@ class Deployments:
         named = {}
         for tag, entries in sorted(by_type.items()):
             flat = [
-                {"gpu": entry["gpu"], **{name: value for name, value in entry.items() if name == "step_tokens"}, **entry["arch"],
+                {"gpu": entry["gpu"], **entry["arch"],
                  **({"backends": next(iter(entry["backends"])).split(".")[0]} if "backends" in entry else {})}
                 for entry in entries
             ]

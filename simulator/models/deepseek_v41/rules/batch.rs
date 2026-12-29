@@ -18,7 +18,7 @@ use crate::rules::data_parallel::{DpStep, normalize_ranks};
 use crate::rules::deepinfer_dflash::normalize_dp_dspark_input;
 use crate::rules::dspark::{PlumbingShape, normalize_dspark_input};
 use crate::rules::vllm::{
-    BoundedReplay, DeepseekV41AttentionInput, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput, group_back_pairs, normalize_step, MAX_NUM_SEQS,
+    BoundedReplay, DeepseekV41AttentionInput, DeepseekV41CudaGraphs, DeepseekV41Step, LayerInput, NormalizedInput, group_back_pairs, normalize_step,
 };
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 
@@ -206,7 +206,7 @@ impl BatchRules {
             ("batch_capacity_rows", capacity),
             ("unfilled_rows", capacity.saturating_sub(shape.padded_tokens)),
             ("kv_slot_rows", (kv.swa + kv.full + kv.ring) * capacity),
-            ("sequence_slots", MAX_NUM_SEQS),
+            ("sequence_slots", self.graphs.max_num_seqs()),
             ("block_table_entries", block_table_entries),
         ]);
         batch

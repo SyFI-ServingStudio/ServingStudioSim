@@ -267,7 +267,7 @@ mod tests {
     use model_shared::spec::ModelSpec;
     use contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
     use crate::kv_layout::kv_groups;
-    use crate::rules::vllm::{vllm_default_cudagraph_capture_sizes, MAX_NUM_SEQS};
+    use crate::rules::vllm::vllm_default_cudagraph_capture_sizes;
 
     const CONFIG: &str = "deepseek_v41_flash.json";
 
@@ -349,7 +349,7 @@ mod tests {
     fn graphs() -> DeepseekV41CudaGraphs {
         DeepseekV41CudaGraphs::new(
             &vllm_default_cudagraph_capture_sizes(2048),
-            MAX_NUM_SEQS,
+            64,
             &[6],
         )
     }

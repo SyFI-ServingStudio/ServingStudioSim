@@ -202,7 +202,7 @@ impl Deployment {
         let mut deployment = Self::tensor_parallel(model, parallel, demand)?;
         deployment.geometry.engine = vllm_layout(true, parallel.serialize_streams);
         dspark::check_draft(dspark, draft_demand, draft_tokens)?;
-        deployment.graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, vllm::MAX_NUM_SEQS, &[draft_tokens + 1]);
+        deployment.graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, parallel.max_num_seqs, &[draft_tokens + 1]);
         deployment.kv_cache_layout = kv_layout::kv_cache_layout(model, parallel.tp_size, dspark.num_draft_layers);
         let draft = Geometry { model: draft_model(model, dspark), ..deployment.geometry.clone() };
         let moe = MoeExchange::TensorParallel { expert_ranks: parallel.ep_size, demand: draft_demand.clone() };
@@ -220,7 +220,7 @@ impl Deployment {
             // DeepInfer's own layout already holds every MTP layer's window.
             deployment.kv_cache_layout = kv_layout::kv_cache_layout(model, 1, dspark.num_draft_layers);
         }
-        let graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, vllm::MAX_NUM_SEQS, &[draft_tokens + 1]);
+        let graphs = DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, parallel.max_num_seqs, &[draft_tokens + 1]);
         let ranks = parallel.dp_size;
         let draft_cfg = draft_model(model, dspark);
         let mut draft = Geometry { model: draft_cfg.clone(), ..deployment.geometry.clone() };

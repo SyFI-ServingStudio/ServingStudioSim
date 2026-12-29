@@ -28,11 +28,14 @@ pub struct DeepseekV4VllmSerialStreams {
     #[serde(default)]
     #[param(cache_key)]
     pub expert_popularity_file: Option<String>,
+    /// vLLM `--max-num-batched-tokens`: the most tokens of a step, for which the engine sizes the mega MoE's buffer. The worker's
+    /// budget must be the same.
+    #[param(cache_key)]
+    pub max_num_batched_tokens: u32,
 }
 
 impl DeepseekV4VllmSerialStreams {
-    /// `step_tokens` is the most tokens the scheduler runs in a step (None: no chunking); it sizes the mega MoE's buffer.
-    pub fn build(&self, name: String, step_tokens: Option<u32>, gpu: &str, bridge: &PerfApiBridge) -> Result<DeepseekV4Model> {
+    pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<DeepseekV4Model> {
         let model = model_cfg(&self.model)?;
         let routing = resolve_routing_source(
             self.routing,
@@ -48,7 +51,7 @@ impl DeepseekV4VllmSerialStreams {
             nvl_num_gpu: EP_SIZE,
             gpu_name: gpu.to_string(),
             serialize_streams: true,
-            max_num_batched_tokens: step_tokens.unwrap_or(model.max_model_len),
+            max_num_batched_tokens: self.max_num_batched_tokens,
         };
         let deployment = Deployment::new(&model, &parallel, &routing)?.with_constants(constants(&self.model)?);
         DeepseekV4Model::build(&name, deployment, bridge).context(BUILD_CONTEXT)
@@ -62,5 +65,9 @@ impl ArchParams for DeepseekV4VllmSerialStreams {
 
     fn max_model_len(&self) -> Result<u32> {
         self.model.max_position_embeddings()
+    }
+
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_num_batched_tokens)
     }
 }

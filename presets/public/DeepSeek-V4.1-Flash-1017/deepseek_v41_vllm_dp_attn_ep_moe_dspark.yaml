@@ -29,7 +29,7 @@ arch:
   yoco_keep_tokens: ${yoco_keep_tokens}
   engram_fetch: ${engram_fetch}
   max_num_batched_tokens: ${max_num_batched_tokens}
-  deepinfer_max_num_seqs: ${deepinfer_max_num_seqs}
+  max_num_seqs: 64
   deepinfer_graph_interval: ${deepinfer_graph_interval}
   force_load_balance: ${deepinfer}
   sampler_top_p: ${deepinfer}
@@ -43,7 +43,6 @@ derived:
   engram_fetch: "'none' if engine == 'deepinfer' else 'uva'"
   max_model_len: "1048576 if engine == 'deepinfer' else 131072"
   max_num_batched_tokens: "4096 if engine == 'deepinfer' else 2048"
-  deepinfer_max_num_seqs: "64 if engine == 'deepinfer' else 256"
   deepinfer_graph_interval: "32 if engine == 'deepinfer' else 8"
   sampler_top_logprobs: "5 if engine == 'deepinfer' else 0"
 compound:

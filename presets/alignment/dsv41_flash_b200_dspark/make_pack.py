@@ -160,6 +160,8 @@ def variant(topo: str, chunk: int) -> dict:
                              "deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
         "draft_tokens": DRAFT,
         "cudagraph_capture_sizes": sizes,
+        "max_num_batched_tokens": chunk,
+        "max_num_seqs": seqs,
     }
     worker = {
         "type": "speculative",

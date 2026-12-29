@@ -45,6 +45,17 @@ pub fn build_flow(
     }
 }
 
+/// The worker's step budget is the one its arch is built for: the arch sizes buffers and picks kernels by it.
+fn ensure_step_budget(arch: &IterArchSel, worker: Option<u32>) -> anyhow::Result<()> {
+    let Some(built_for) = arch.max_batch_tokens() else { return Ok(()) };
+    ensure!(
+        worker == Some(built_for),
+        "the arch is built for steps of at most {built_for} tokens, but its worker runs {}; give both the same budget",
+        worker.map_or("whole prompts, without a budget".to_string(), |tokens| format!("up to {tokens} (max_batch_tokens)"))
+    );
+    Ok(())
+}
+
 /// One pool group's bound on the requests it serves: the pool's role, its
 /// arch's longest request, and a speculative worker's draft width (`None` for
 /// any other worker). `simulator dry-run --report-json` writes these under
@@ -204,6 +215,21 @@ pub trait Deployment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_runs_the_step_budget_its_arch_is_built_for() {
+        let arch = |extra: &str| serde_yaml::from_str::<IterArchSel>(&format!("{{model_config: model/config/deepseek_v41_flash.json, fp8: true, {extra}}}"));
+        // An arch that sizes its buffers by the budget has no default for it.
+        assert!(arch("type: deepseek_v41_vllm").is_err() && arch("type: deepseek_v4_vllm").is_err());
+        for tag in ["type: deepseek_v41_vllm, max_num_seqs: 64", "type: deepseek_v4_vllm"] {
+            let arch = arch(&format!("{tag}, max_num_batched_tokens: 4096")).unwrap();
+            assert!(ensure_step_budget(&arch, Some(4096)).is_ok());
+            assert!(ensure_step_budget(&arch, Some(8192)).is_err() && ensure_step_budget(&arch, None).is_err());
+        }
+        // No budget of its own: any worker.
+        let arch = arch("type: llama3_dense").unwrap();
+        assert!(ensure_step_budget(&arch, None).is_ok());
+    }
 
     const WORKLOAD: &str = "workload: { trace_files: [t.csv], input_file_format: \
         text-generation-independent, arrival_mode: trace_timed, duration_ms: 1000.0, run_to_end: true, request_rate: 1.0, \

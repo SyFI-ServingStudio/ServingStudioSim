@@ -6,6 +6,8 @@ gpu: NVIDIA B200
 arch:
   type: deepseek_v41_vllm_dspark
   fp8: true
+  max_num_batched_tokens: 2048
+  max_num_seqs: 64
   max_model_len: 131072
   draft_tokens: 5
   routing: ${routing}

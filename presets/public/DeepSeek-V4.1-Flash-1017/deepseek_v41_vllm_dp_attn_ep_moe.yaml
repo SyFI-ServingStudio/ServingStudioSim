@@ -6,7 +6,7 @@
 # - deepinfer: the DeepInfer engine with 32 redundant expert slots, as
 #   DeepInfer's own B200 bench ran it (deepinfer-cpu-engram/exp/logs/
 #   bench_off_true_16384.22968.log: num_extra_experts=32, yoco_clip=140,
-#   max_num_batched_tokens 16384, max_model_len unset, so the checkpoint's
+#   max_num_batched_tokens 16384, max_num_seqs 124, max_model_len unset, so the checkpoint's
 #   1048576) and the scheduler study simulated it (wt-dsv41-sched/logs/
 #   20261118_73_final_matrix/*_dp4_*.yaml). Its host and in-step GPU idle is
 #   the sim preset's worker gpu_time_multiplier, not part of the arch.
@@ -32,6 +32,7 @@ arch:
   engram_fetch: ${engram_fetch}
   max_model_len: ${max_model_len}
   max_num_batched_tokens: ${max_num_batched_tokens}
+  max_num_seqs: ${max_num_seqs}
   routing: ${routing}
   token_corpus_file: ${token_corpus_file}
 sweep:
@@ -42,6 +43,7 @@ derived:
   engram_fetch: "'off' if engine == 'deepinfer' else 'uva'"
   max_model_len: "1048576 if engine == 'deepinfer' else 131072"
   max_num_batched_tokens: "16384 if engine == 'deepinfer' else 2048"
+  max_num_seqs: "124 if engine == 'deepinfer' else 64"
 compound:
   workload:
     diverse_100:

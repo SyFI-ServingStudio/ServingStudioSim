@@ -65,6 +65,7 @@ fn data(replay: bool, fetch: EngramFetch, deepinfer: Option<(DeepInferEngine, De
         max_model_len: if is_deepinfer { 1_048_576 } else { 131_072 },
         decoder_swa_bounded_replay: replay,
         max_num_batched_tokens: if is_deepinfer { 4096 } else { 2048 },
+        max_num_seqs: 64,
         cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
         deepinfer: deepinfer.map(|(engine, _)| engine),
         dp_size: 4,
@@ -80,6 +81,7 @@ fn cases() -> Vec<Case> {
         decoder_swa_bounded_replay: replay,
         max_model_len: 131_072,
         max_num_batched_tokens: 2048,
+        max_num_seqs: 64,
         cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(2048),
     });
     // The public preset's DeepInfer settings: forced balance, no Engram, top_p, and 5 top logprobs.

@@ -132,11 +132,11 @@ impl Deployment for PdDeployment {
                  ergo_vllm_mxfp4_tp_attn_ep_moe→ergo_vllm_mxfp4_tp_attn_ep_moe"
             ),
         }
-        // Each side builds under its own pool's backend overrides. No wired
-        // pair sizes its kernels by the scheduler's chunk.
+        // Each side builds under its own pool's backend overrides. Neither
+        // worker has a step budget to compare with the arch's.
         let build = |pool: &str, group: &GroupSpec<IterArchSel, IterWorkerSel>| {
             let _scope = bridge.with_backend_overrides(pool, cfg.backends.get(pool));
-            programs::iterwise(&group.arch, None, &group.gpu, MODEL_NAME, bridge).map(Arc::new)
+            programs::iterwise(&group.arch, &group.gpu, MODEL_NAME, bridge).map(Arc::new)
         };
         let prefill_model = build("prefill", pg)?;
         let decode_model = build("decode", dg)?;
@@ -313,6 +313,7 @@ fn build_pipeline_prefill(
     let decode_model = {
         let _scope =
             bridge.with_backend_overrides(DECODE_POOL_TAG, cfg.backends.get(DECODE_POOL_TAG));
+        super::ensure_step_budget(&dg.arch, decode_wc.max_batch_tokens)?;
         Arc::new(programs::speculative(&dg.arch, &dg.gpu, MODEL_NAME, bridge)?)
     };
     // What crosses the wire is the stages' own cache; the decode must keep the

@@ -9,7 +9,6 @@ use serde::Deserialize;
 
 use super::{
     constants, model_cfg, default_decoder_swa_bounded_replay, default_deepseek_v41_cudagraph_capture_sizes,
-    default_deepseek_v41_max_num_batched_tokens,
 };
 use crate::programs::whole_model::{DeepseekV41Model, Deployment};
 use crate::rules::vllm::{resolve_max_model_len, DeepseekV41VllmParallel, EP_SIZE, TP_SIZE};
@@ -52,14 +51,18 @@ pub struct DeepseekV41Vllm {
     #[serde(default = "default_decoder_swa_bounded_replay")]
     #[param(default = true, cache_key)]
     pub decoder_swa_bounded_replay: bool,
-    /// vLLM `--max-num-batched-tokens` (the chunk size): the FlashMLA
-    /// prefill workspace identity of the mega attention.
-    #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-    #[param(default = 2048, cache_key)]
+    /// vLLM `--max-num-batched-tokens` (the chunk size): the most tokens of
+    /// a step, for which the engine sizes its buffers and the mega
+    /// attention's prefill workspace. The worker's budget must be the same.
+    #[param(cache_key)]
     pub max_num_batched_tokens: u32,
+    /// The engine's `max_num_seqs` (per rank under data parallelism): the largest request count of the FULL decode graphs. Under
+    /// DeepInfer also the per-sequence state slots it reserves out of the KV budget, so it moves the token capacity.
+    #[param(cache_key)]
+    pub max_num_seqs: u32,
     /// vLLM `--cudagraph-capture-sizes`: the PIECEWISE token sizes (the
     /// last one is the capture limit); the FULL decode graphs' request
-    /// counts derive from them and `max_num_seqs` 64 as vLLM's MRV2
+    /// counts derive from them and `max_num_seqs` as vLLM's MRV2
     /// runner does. Omitted: vLLM's default list up to 2048. Empty: eager.
     #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
     pub cudagraph_capture_sizes: Vec<u32>,
@@ -76,6 +79,7 @@ impl DeepseekV41Vllm {
             decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
             max_num_batched_tokens: self.max_num_batched_tokens,
+            max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
         };
         let source = ExpertDemandSource {
@@ -102,5 +106,9 @@ impl ArchParams for DeepseekV41Vllm {
 
     fn max_model_len(&self) -> Result<u32> {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
+    }
+
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_num_batched_tokens)
     }
 }

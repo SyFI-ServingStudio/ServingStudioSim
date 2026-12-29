@@ -101,13 +101,7 @@ impl Deployment for UnifiedDeployment {
                 build_speculative_worker,
             ));
         }
-        let model = programs::iterwise(
-            &g.arch,
-            chunk_tokens(&g.worker),
-            &gpu_name,
-            MODEL_NAME,
-            bridge,
-        )?;
+        let model = programs::iterwise(&g.arch, &gpu_name, MODEL_NAME, bridge)?;
         assemble_iterwise_flow(
             Arc::new(model),
             store,
@@ -123,8 +117,17 @@ impl Deployment for UnifiedDeployment {
 /// The model's dotted-leaf prefix for this deployment (e.g. `unified.embedding`).
 const MODEL_NAME: &str = "unified";
 
+/// The most tokens a step of `worker` runs; None when it runs each prompt whole.
+fn step_budget(worker: &IterWorkerSel) -> Option<u32> {
+    match worker {
+        IterWorkerSel::ChunkedPrefill { max_batch_tokens, .. } | IterWorkerSel::Speculative { max_batch_tokens, .. } => Some(*max_batch_tokens),
+        _ => None,
+    }
+}
+
 /// Check that `worker` is a recipe `arch` runs on.
 fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<()> {
+    super::ensure_step_budget(arch, step_budget(worker))?;
     if let Some(draft_tokens) = arch.draft_tokens() {
         return ensure_speculative(worker, draft_tokens);
     }
@@ -582,17 +585,6 @@ fn ensure_hp_unified(worker: &IterWorkerSel) -> anyhow::Result<()> {
         other => {
             bail!("unified: this DP-attention/MoE arch requires worker `hp_unified`, got {other:?}")
         }
-    }
-}
-
-/// The most tokens one step of `worker` runs: its chunk under chunked
-/// prefill; None for a worker that runs each prompt whole.
-fn chunk_tokens(worker: &IterWorkerSel) -> Option<u32> {
-    match worker {
-        IterWorkerSel::ChunkedPrefill {
-            max_batch_tokens, ..
-        } => Some(*max_batch_tokens),
-        _ => None,
     }
 }
 

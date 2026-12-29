@@ -30,6 +30,7 @@ fn parallel() -> DeepseekV41VllmDpParallel {
         max_model_len: 131_072,
         decoder_swa_bounded_replay: true,
         max_num_batched_tokens: 2048,
+        max_num_seqs: 64,
         cudagraph_capture_sizes: vllm_default_cudagraph_capture_sizes(2048),
         deepinfer: None,
         dp_size: DP_SIZE,

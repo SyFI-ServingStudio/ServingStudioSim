@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::{
     constants, deepinfer_engine, model_cfg, DeepseekV41Engine, ENGINES, default_decoder_swa_bounded_replay,
-    default_deepinfer_max_num_seqs, default_deepseek_v41_cudagraph_capture_sizes, default_deepseek_v41_max_num_batched_tokens,
+    default_deepseek_v41_cudagraph_capture_sizes,
 };
 use crate::programs::pipeline::Pipeline;
 use crate::rules::engram_fetch::{EngramFetch, ENGRAM_FETCH_CHOICES};
@@ -59,9 +59,11 @@ pub struct DeepseekV41VllmPp {
     #[param(default = true, cache_key)]
     pub decoder_swa_bounded_replay: bool,
     /// vLLM `--max-num-batched-tokens`, as for `deepseek_v41_vllm`.
-    #[serde(default = "default_deepseek_v41_max_num_batched_tokens")]
-    #[param(default = 2048, cache_key)]
+    #[param(cache_key)]
     pub max_num_batched_tokens: u32,
+    /// The engine's `max_num_seqs`, as for `deepseek_v41_vllm`.
+    #[param(cache_key)]
+    pub max_num_seqs: u32,
     /// vLLM `--cudagraph-capture-sizes`, as for `deepseek_v41_vllm`.
     /// Omitted: vLLM's default list up to 2048. Empty: eager.
     #[serde(default = "default_deepseek_v41_cudagraph_capture_sizes")]
@@ -94,12 +96,6 @@ pub struct DeepseekV41VllmPp {
     #[serde(default)]
     #[param(string, default = "uva", choices = ENGRAM_FETCH_CHOICES, cache_key)]
     pub engram_fetch: EngramFetch,
-    /// DeepInfer only: `max_num_seqs` (EngineArgs default 256). It sizes
-    /// the per-sequence state slots DeepInfer reserves out of the KV budget
-    /// (`cache_engine.py`), so it moves the token capacity.
-    #[serde(default = "default_deepinfer_max_num_seqs")]
-    #[param(default = 256, cache_key)]
-    pub deepinfer_max_num_seqs: u32,
 }
 
 impl DeepseekV41VllmPp {
@@ -112,6 +108,7 @@ impl DeepseekV41VllmPp {
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
             decoder_swa_bounded_replay: self.decoder_swa_bounded_replay,
             max_num_batched_tokens: self.max_num_batched_tokens,
+            max_num_seqs: self.max_num_seqs,
             cudagraph_capture_sizes: self.cudagraph_capture_sizes.clone(),
             stage_layers: parse_stage_layers(&self.stage_layers)?,
             cut_handoff: self.cut_handoff,
@@ -122,7 +119,7 @@ impl DeepseekV41VllmPp {
                 self.engram_fetch,
                 false,
                 0,
-                self.deepinfer_max_num_seqs,
+                self.max_num_seqs,
             )?,
         };
         // A stage's GPU holds every expert.
@@ -149,5 +146,9 @@ impl ArchParams for DeepseekV41VllmPp {
 
     fn max_model_len(&self) -> Result<u32> {
         resolve_max_model_len(self.max_model_len, self.model.max_position_embeddings()?)
+    }
+
+    fn max_batch_tokens(&self) -> Option<u32> {
+        Some(self.max_num_batched_tokens)
     }
 }

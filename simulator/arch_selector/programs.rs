@@ -17,9 +17,8 @@ use kernel::PerfApiBridge;
 use crate::models::qwen3_moe::layerwise::{UnisonQwen3AttnLayerwiseModel, UnisonQwen3FfnLayerwiseModel};
 
 /// A model of plain iterations (one row per decode request). For a pipeline arch it is one iteration run through all stages in turn, for
-/// offline prediction. `step_tokens` is the most tokens the scheduler runs in a step (None: no chunking); only programs that size a
-/// buffer by it use it (DeepSeek V4's mega MoE).
-pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<Arc<dyn IterwiseUnifiedModel>> {
+/// offline prediction.
+pub fn iterwise(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge) -> Result<Arc<dyn IterwiseUnifiedModel>> {
     let name = name.to_string();
     Ok(match sel {
         IterArchSel::Llama3Dense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
@@ -37,8 +36,8 @@ pub fn iterwise(sel: &IterArchSel, step_tokens: Option<u32>, gpu: &str, name: &s
         IterArchSel::Glm53FlashVllmFp8DpAttnEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::ErgoVllmMxfp4TpAttnEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),
-        IterArchSel::DeepseekV4Vllm(arch) => Arc::new(arch.build(name, step_tokens, gpu, bridge)?),
-        IterArchSel::DeepseekV4VllmSerialStreams(arch) => Arc::new(arch.build(name, step_tokens, gpu, bridge)?),
+        IterArchSel::DeepseekV4Vllm(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::DeepseekV4VllmSerialStreams(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41Vllm(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41VllmSerialStreams(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41VllmDpAttnEpMoe(arch) => Arc::new(arch.build(name, gpu, bridge)?),

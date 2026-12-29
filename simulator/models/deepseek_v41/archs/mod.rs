@@ -28,7 +28,7 @@ use crate::config::DeepseekV41ModelCfg;
 use crate::rules::data_parallel::DeepInferEngine;
 use crate::rules::dspark::DsparkCfg;
 use crate::rules::engram_fetch::EngramFetch;
-use crate::rules::vllm::{vllm_default_cudagraph_capture_sizes, MAX_BATCHED_TOKENS};
+use crate::rules::vllm::vllm_default_cudagraph_capture_sizes;
 
 /// The `engine` choices ([`DeepseekV41Engine`]'s serde names).
 const ENGINES: [&str; 2] = ["vllm", "deepinfer"];
@@ -46,16 +46,8 @@ fn default_decoder_swa_bounded_replay() -> bool {
     true
 }
 
-const fn default_deepseek_v41_max_num_batched_tokens() -> u32 {
-    MAX_BATCHED_TOKENS
-}
-
 fn default_deepseek_v41_cudagraph_capture_sizes() -> Vec<u32> {
-    vllm_default_cudagraph_capture_sizes(MAX_BATCHED_TOKENS)
-}
-
-const fn default_deepinfer_max_num_seqs() -> u32 {
-    256
+    vllm_default_cudagraph_capture_sizes(2048)
 }
 
 /// DeepSeek-V4.1-Flash's `dspark_block_size`.

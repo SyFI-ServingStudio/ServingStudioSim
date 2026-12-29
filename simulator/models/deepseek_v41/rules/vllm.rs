@@ -56,10 +56,6 @@ pub const EP_SIZE: u32 = 4;
 // Deployment identity (capture 2 `profile.yaml` / server log). Its
 // `--max-model-len 131072` is the selector's `max_model_len`, which the
 // capture presets pin; see [`resolve_max_model_len`].
-/// Default `--max-num-batched-tokens` (= `chunk_size` 2048 of the base
-/// captures); the selector's `max_num_batched_tokens` overrides it.
-pub const MAX_BATCHED_TOKENS: u32 = 2048;
-
 /// Index-cache page used to price ratio-1 index layers. Production pages hold
 /// `128 / ratio` keys (128 at ratio 1), but the `dsa_paged_mqa_logits_decode`
 /// DeepGEMM runner only builds 64-key pages (`_BLOCK_SIZE = 64`), so ratio-1
@@ -71,9 +67,6 @@ pub(crate) const PADDED_HEADS: u32 = 64;
 
 /// Mega-attention prefill chunking (the profiled op identity).
 pub(crate) const PREFILL_CHUNK_SIZE: u32 = 4;
-
-/// `--max-num-seqs 64`: the most requests a FULL decode graph holds.
-pub(crate) const MAX_NUM_SEQS: u32 = 64;
 
 /// Rows of TP rank 0's Engram table slice (`part_num_embeddings`, server log
 /// `engram.py:269`, layer 1): the lookup kind's exact table identity.
@@ -143,6 +136,8 @@ pub struct DeepseekV41VllmParallel {
     /// `--max-num-batched-tokens` (the chunk size): the mega attention's
     /// prefill workspace identity.
     pub max_num_batched_tokens: u32,
+    /// `--max-num-seqs`: the most requests a FULL decode graph holds.
+    pub max_num_seqs: u32,
     /// `--cudagraph-capture-sizes` (PIECEWISE token sizes; empty = eager).
     pub cudagraph_capture_sizes: Vec<u32>,
 }
@@ -295,7 +290,7 @@ pub(crate) fn engine_rules(
             .then(|| BoundedReplay::from_model(model))
             .transpose()?,
         kv_cache_layout: kv_cache_layout(model, parallel.tp_size, 0),
-        graphs: DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, MAX_NUM_SEQS, &[1]),
+        graphs: DeepseekV41CudaGraphs::new(&parallel.cudagraph_capture_sizes, parallel.max_num_seqs, &[1]),
     })
 }
 
@@ -796,7 +791,8 @@ mod tests {
             serialize_streams: false,
             decoder_swa_bounded_replay: true,
             max_model_len: CAPTURED_MAX_MODEL_LEN,
-            max_num_batched_tokens: MAX_BATCHED_TOKENS,
+            max_num_batched_tokens: 2048,
+            max_num_seqs: 64,
             cudagraph_capture_sizes: vllm_default_cudagraph_capture_sizes(2048),
         }
     }
@@ -804,6 +800,16 @@ mod tests {
     fn uniform_demand() -> ExpertDemand {
         ExpertDemand::Popularity {
             layerwise_global_ppm: vec![vec![1_000_000 / 384; 384]; 40],
+        }
+    }
+
+    #[test]
+    fn the_deployments_max_num_seqs_bounds_its_full_decode_graphs() {
+        for max_num_seqs in [32, 64, 128] {
+            let deployment = DeepseekV41VllmParallel { max_num_seqs, ..parallel() };
+            let graphs = engine_rules(&model_cfg(), &deployment, &uniform_demand()).unwrap().graphs;
+            let mode = |decodes: u32| graphs.step_graph(&vec![1; decodes as usize], 1).0;
+            assert_eq!((mode(max_num_seqs), mode(max_num_seqs + 1)), (GraphMode::Full, GraphMode::Piecewise));
         }
     }
 
@@ -1061,7 +1067,7 @@ mod tests {
     fn graphs(decode_query_lens: &[u32]) -> DeepseekV41CudaGraphs {
         DeepseekV41CudaGraphs::new(
             &vllm_default_cudagraph_capture_sizes(2048),
-            MAX_NUM_SEQS,
+            64,
             decode_query_lens,
         )
     }

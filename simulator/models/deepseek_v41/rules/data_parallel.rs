@@ -42,6 +42,8 @@ pub struct DeepseekV41VllmDpParallel {
     pub decoder_swa_bounded_replay: bool,
     /// `--max-num-batched-tokens` per rank (the chunk size).
     pub max_num_batched_tokens: u32,
+    /// `max_num_seqs` of one rank.
+    pub max_num_seqs: u32,
     /// `--cudagraph-capture-sizes` per rank (PIECEWISE token sizes; empty =
     /// eager), as for the TP arch ([`DeepseekV41CudaGraphs`]).
     pub cudagraph_capture_sizes: Vec<u32>,
@@ -386,7 +388,7 @@ pub fn engine_rules(
         },
         graphs: DeepseekV41CudaGraphs::new(
             &parallel.cudagraph_capture_sizes,
-            vllm::MAX_NUM_SEQS,
+            parallel.max_num_seqs,
             &[1],
         ),
     })
@@ -745,6 +747,7 @@ mod tests {
             max_model_len: 131_072,
             decoder_swa_bounded_replay: true,
             max_num_batched_tokens: 2048,
+            max_num_seqs: 64,
             cudagraph_capture_sizes: vllm::vllm_default_cudagraph_capture_sizes(
                 2048,
             ),
@@ -757,7 +760,7 @@ mod tests {
         let p = parallel();
         DeepseekV41CudaGraphs::new(
             &p.cudagraph_capture_sizes,
-            vllm::MAX_NUM_SEQS,
+            64,
             &[1],
         )
     }
@@ -968,7 +971,7 @@ mod tests {
 
     #[test]
     fn no_captured_graphs_run_every_rank_eager() {
-        let eager = DeepseekV41CudaGraphs::new(&[], vllm::MAX_NUM_SEQS, &[1]);
+        let eager = DeepseekV41CudaGraphs::new(&[], 64, &[1]);
         let step = normalize_input(
             &eager,
             &input(vec![
@@ -993,7 +996,7 @@ mod tests {
     fn a_spec_dummy_is_one_uniform_request_and_keeps_the_full_graph() {
         let spec = DeepseekV41CudaGraphs::new(
             &vllm::vllm_default_cudagraph_capture_sizes(2048),
-            vllm::MAX_NUM_SEQS,
+            64,
             &[6],
         );
         let busy = DeepseekV41Step {
