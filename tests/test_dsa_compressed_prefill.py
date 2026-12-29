@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from profiling.db.batch import coerce_args
@@ -7,7 +8,7 @@ from profiling.kernels.dsa_compressed_mqa_logits_prefill import (
     DsaCompressedMqaLogitsPrefillArgs,
 )
 from profiling.runners.attention.dsa_compressed_mqa_logits_prefill_deepgemm import (
-    _launch as launch_mqa,
+    _prepare_call as prepare_mqa,
 )
 from profiling.runners.attention.dsa_compressed_mqa_logits_prefill_deepgemm import (
     _validate_args as validate_mqa,
@@ -83,21 +84,16 @@ def test_topk_stride_matches_deepgemm_padded_output_layout():
 
 def test_public_launches_preserve_production_argument_order():
     calls = []
+    starts, ends = np.array([0, 2]), np.array([3, 9])
     mqa_operands = SimpleNamespace(
-        q="q",
-        k="k",
-        k_scale="scale",
-        weights="weights",
-        row_starts="starts",
-        row_ends="ends",
+        q="q", k="k", k_scale="scale", weights="weights", row_starts=starts, row_ends=ends
     )
-    launch_mqa(lambda *args, **kwargs: calls.append((args, kwargs)), mqa_operands)
-    assert calls == [
-        (
-            (("q", None), ("k", "scale"), "weights", "starts", "ends"),
-            {"clean_logits": False},
-        )
-    ]
+    engine = SimpleNamespace(
+        mqa_logits_use_mx_scales=lambda: False,
+        fp8_fp4_mqa_logits=lambda *args: calls.append(args),
+    )
+    prepare_mqa(None, engine, mqa_operands)()
+    assert calls == [(("q", None), ("k", "scale"), "weights", starts, ends, 7)]
 
     class Logits:
         shape = (3, 5)

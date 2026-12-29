@@ -126,8 +126,13 @@ def _patterned_cache(
     torch: Any, rows: int, page_size: int, value_base: int, device: Any
 ) -> tuple[Any, tuple[float, ...]]:
     block_count = max(1, math.ceil(max(1, rows) / page_size))
-    cache = torch.empty(
-        (block_count, page_size, 1, FP8_DS_MLA_ROW_BYTES), dtype=torch.uint8, device=device
+    # FlashMLA needs pages that start at a multiple of the 576 data bytes of a row,
+    # so vLLM pads each page (`alignment=576` of its KV cache spec).
+    page_bytes = page_size * FP8_DS_MLA_ROW_BYTES
+    page_stride = math.ceil(page_bytes / 576) * 576
+    cache = torch.empty(block_count * page_stride, dtype=torch.uint8, device=device).as_strided(
+        (block_count, page_size, 1, FP8_DS_MLA_ROW_BYTES),
+        (page_stride, FP8_DS_MLA_ROW_BYTES, FP8_DS_MLA_ROW_BYTES, 1),
     )
     physical_rows = block_count * page_size
     values = tuple(float(value_base + 2 * (row % 4)) for row in range(physical_rows))
@@ -340,7 +345,7 @@ def profile_compressed_sparse_mla_decode_flashmla(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
     elapsed_seconds = time_ms / 1000.0
     flops, logical_bytes = _logical_work(shape)
     return ComputeMetrics(
