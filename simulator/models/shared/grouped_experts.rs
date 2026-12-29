@@ -45,13 +45,13 @@ impl Experts {
         match self.kernels {
             ExpertKernels::GroupedGemm => {
                 let gate_up = op::grouped_gemm(&format!("{prefix}.gate_up"), dispatched, self.gate_up, &self.load);
-                let activated = op::swiglu(&format!("{prefix}.activation"), gate_up, intermediate);
+                let activated = op::silu_and_mul(&format!("{prefix}.activation"), gate_up, intermediate);
                 op::grouped_gemm(&format!("{prefix}.down"), activated, self.down, &self.load)
             }
             ExpertKernels::BlockScaleFp8 => {
                 let quantized = op::fp8_block_quant(&format!("{prefix}.gate_up.input_quant"), dispatched, &self.load);
                 let gate_up = op::fp8_blockscale_grouped_gemm(&format!("{prefix}.gate_up.gemm"), quantized, self.gate_up, &self.load);
-                let activated = op::swiglu(&format!("{prefix}.activation"), gate_up, intermediate);
+                let activated = op::silu_and_mul(&format!("{prefix}.activation"), gate_up, intermediate);
                 let quantized = op::fp8_block_quant(&format!("{prefix}.down.input_quant"), activated, &self.load);
                 op::fp8_blockscale_grouped_gemm(&format!("{prefix}.down.gemm"), quantized, self.down, &self.load)
             }

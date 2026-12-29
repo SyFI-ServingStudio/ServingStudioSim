@@ -9,7 +9,7 @@ use op::compound::moe_p2p::{MoeNetConfig, Placement};
 use kernel::bridge::DType;
 use kernel::kernels::{
     AllReduceResidualRmsNormSpec, AllReduceSpec, ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, Fp8BlockQuantSpec, Fp8BlockscaleGroupedGemmSpec,
-    Fp8PerTokenGroupQuantSpec, GroupedGemmSpec, KvCacheAppendSpec, MoeFinalizeRoutingSpec, P2pInterSpec, P2pIntraSpec, RmsNormSpec, SingleGemmSpec,
+    Fp8PerTokenGroupQuantSpec, GroupedGemmSpec, KvCacheAppendSpec, MoeFinalizeRoutingSpec, P2pInterSpec, P2pIntraSpec, RmsNormSpec, SiluAndMulSpec, SingleGemmSpec,
 };
 use kernel::routing::RoutingDistribution;
 use kernel::{BackendDefaults, BuildError, PerfApiBridge};
@@ -27,6 +27,8 @@ pub fn backend_defaults(communication: &[&'static str]) -> BackendDefaults {
     BackendDefaults::new()
         .kind::<RmsNormSpec>(&["flashinfer"])
         .kind::<ElementwiseSpec>(&["triton"])
+        // vLLM's expert activation is always the custom op (`fused_moe/activation.py`, `apply_moe_activation`).
+        .kind::<SiluAndMulSpec>(&["vllm_cuda"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch", "torch_linear"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["deepgemm"])
         .kind_with_dtype::<GroupedGemmSpec>(DType::Bf16, &["torch"])

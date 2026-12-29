@@ -1,5 +1,5 @@
-//! Row-wise kernels priced by bytes → L1 `elementwise`: embedding lookup, SwiGLU, general row-wise glue, moving request state;
-//! and training's memory-bound kernels without an L1 kind of their own (rope backward, embedding backward, cross entropy).
+//! Row-wise kernels priced by bytes → L1 `elementwise`: embedding lookup, general row-wise glue, moving request state;
+//! and training's memory-bound kernels without an L1 kind of their own (SwiGLU, rope backward, embedding backward, cross entropy).
 //!
 //! Each signature is written out separately: how many bytes a row reads and writes differs, and should be visible in the signature.
 
@@ -137,7 +137,7 @@ pub fn row_reduction(name: &str, input: Tensor, output_width: Dim, output_dtype:
     dsl::record_op(name, Box::new(op_description), vec![input], vec![output], vec![])[0]
 }
 
-/// SwiGLU: gate_up is the packed input [rows, 2·intermediate], the output is [rows, intermediate].
+/// Training's SwiGLU, priced by bytes; inference uses [`silu_and_mul`](crate::silu_and_mul). gate_up is the packed input [rows, 2·intermediate], the output is [rows, intermediate].
 /// Each token reads 2·intermediate·bytes and writes intermediate·bytes.
 pub fn swiglu(name: &str, gate_up: Tensor, intermediate: Dim) -> Tensor {
     let gate_up_info = dsl::tensor_info(gate_up);

@@ -3,7 +3,7 @@
 use kernel::bridge::DType;
 use kernel::kernels::{
     DsaIndexCacheAppendSpec, DsaMqaLogitsPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaSparseIndexRemapSpec, DsaSparseMlaAttentionSpec, DsaSparseMlaPrefillSpec,
-    DsaTopkPrefillSpec, ElementwiseSpec, MlaCacheAppendSpec, Nvfp4QuantSpec, ResidualRmsNormSpec, RmsNormSpec, SingleGemmSpec, VllmMlaRopeSpec,
+    DsaTopkPrefillSpec, ElementwiseSpec, MlaCacheAppendSpec, Nvfp4QuantSpec, ResidualRmsNormSpec, RmsNormSpec, SiluAndMulSpec, SingleGemmSpec, VllmMlaRopeSpec,
 };
 use kernel::BackendDefaults;
 
@@ -21,6 +21,7 @@ pub fn common_backends_by_kind(sparse_attention: &[&'static str]) -> BackendDefa
         .kind::<RmsNormSpec>(&["flashinfer"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear"])
         .kind::<ElementwiseSpec>(&["triton"])
+        .kind::<SiluAndMulSpec>(&["vllm_cuda"])
         .kind::<VllmMlaRopeSpec>(&["vllm_inductor"])
         .call("attention.q_absorb", &["torch_mla_q_absorb"])
         .call("attention.v_up", &["torch_mla_v_up"])

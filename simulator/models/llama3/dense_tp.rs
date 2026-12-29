@@ -12,7 +12,7 @@ use crate::config::ModelCfg;
 use crate::config::DenseTpParallel;
 use common::Fabric;
 use kernel::bridge::DType;
-use kernel::kernels::{AllReduceSpec, ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, KvCacheAppendSpec, RmsNormSpec, SingleGemmSpec};
+use kernel::kernels::{AllReduceSpec, ElementwiseSpec, FlashinferAttnDecodeSpec, FlashinferAttnPrefillSpec, KvCacheAppendSpec, RmsNormSpec, SiluAndMulSpec, SingleGemmSpec};
 use kernel::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use language::batch::RowCountSource;
 use language::compile::{CompiledProgram, LayerFolding};
@@ -27,6 +27,8 @@ pub(super) fn backend_defaults() -> BackendDefaults {
         .kind::<RmsNormSpec>(&["flashinfer"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch", "torch_linear"])
         .kind::<ElementwiseSpec>(&["triton"])
+        // vLLM compiles Llama with Inductor by default, which turns its custom ops off (`vllm/config/vllm.py`, `custom_ops`).
+        .kind::<SiluAndMulSpec>(&["vllm_inductor"])
         // FlashInfer's implementation is registered as fa2 / fa3; prefill and decode share one set.
         .kind::<FlashinferAttnPrefillSpec>(&["fa2", "fa3"])
         .kind::<FlashinferAttnDecodeSpec>(&["fa2", "fa3"])

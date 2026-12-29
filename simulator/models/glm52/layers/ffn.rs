@@ -49,7 +49,7 @@ impl SwigluMlp {
 
     pub fn forward(&self, input: Tensor) -> Tensor {
         let gate_up = self.linear("gate_up", input, self.gate_up);
-        let activated = op::swiglu(&format!("{}.act_and_mul", self.name), gate_up, self.intermediate.clone());
+        let activated = op::silu_and_mul(&format!("{}.act_and_mul", self.name), gate_up, self.intermediate.clone());
         self.linear("down", activated, self.down)
     }
 }

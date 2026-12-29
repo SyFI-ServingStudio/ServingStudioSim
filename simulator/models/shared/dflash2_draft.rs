@@ -166,6 +166,7 @@ impl Dflash2Draft {
         let backends = residual_norms.iter().fold(backends, |backends, name| backends.call(&format!("dflash2.{name}"), &["vllm_cuda"]));
         let backends = gemms.iter().fold(backends, |backends, name| backends.call(&format!("dflash2.{name}"), &["torch_linear"]));
         norms.iter().fold(backends, |backends, name| backends.call(&format!("dflash2.{name}"), &["flashinfer"]))
+            .call("dflash2.silu_and_mul", &["vllm_cuda"])
             .kind::<KvCacheAppendSpec>(&["vllm_cuda"])
             .kind::<LayeredKvNormRopeCacheWriteSpec>(&["vllm_triton"])
             .kind::<QkNormRopeFp8KvWriteSpec>(&["triton"])
@@ -263,7 +264,7 @@ impl Dflash2Draft {
         let coefficients = op::gemm("dflash2.mlp_conv_projection", normed, layer.mlp_conv_projection.transposed(), GemmOutput::New);
         let mixed = self.grouped_conv("mlp_conv_prepare", normed);
         let gate_up = op::gemm("dflash2.gate_up_proj", mixed, layer.gate_up_proj.transposed(), GemmOutput::New);
-        let activated = op::swiglu("dflash2.silu_and_mul", gate_up, layer.intermediate.clone());
+        let activated = op::silu_and_mul("dflash2.silu_and_mul", gate_up, layer.intermediate.clone());
         let output = self.reduce("ffn_all_reduce", op::gemm("dflash2.down_proj", activated, layer.down_proj.transposed(), GemmOutput::New));
         let next_input_norm = self.layers.get(index + 1).map_or(self.output_norm, |next| next.input_norm);
         self.conv_finish("mlp_conv_finish", output, coefficients, residual, next_input_norm, None)
