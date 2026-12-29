@@ -56,8 +56,9 @@ pub struct DeepseekV41Vllm {
     /// attention's prefill workspace. The worker's budget must be the same.
     #[param(cache_key)]
     pub max_num_batched_tokens: u32,
-    /// The engine's `max_num_seqs` (per rank under data parallelism): the largest request count of the FULL decode graphs. Under
-    /// DeepInfer also the per-sequence state slots it reserves out of the KV budget, so it moves the token capacity.
+    /// The engine's `max_num_seqs` (per rank under data parallelism): the most requests running at once, and the largest request count
+    /// of the FULL decode graphs. Under DeepInfer also the per-sequence state slots it reserves out of the KV budget, so it moves the token
+    /// capacity; that DeepInfer's scheduler stops at it, as vLLM's does, is an assumption.
     #[param(cache_key)]
     pub max_num_seqs: u32,
     /// vLLM `--cudagraph-capture-sizes`: the PIECEWISE token sizes (the last one is the capture limit); the FULL decode graphs' request
