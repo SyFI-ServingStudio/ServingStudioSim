@@ -62,6 +62,18 @@ mod tests {
         deployments
     }
 
+    /// With several DP groups one all-reduce over the FFN's ranks sums attention's shards and brings the groups' rows together.
+    #[test]
+    fn dp_groups_meet_in_one_all_reduce() {
+        for (deployment, model) in deployments(&PerfApiBridge::structure_only()) {
+            let tree = model.forward.tree();
+            let has = |call: &str| tree.slots.iter().any(|slot| slot.name.ends_with(call));
+            let groups = model.attention_dp_groups;
+            assert_eq!(has("attn_block.gather_allreduce"), groups > 1, "{deployment}");
+            assert!(groups == 1 || !has("attn_block.tp_allreduce"), "{deployment}");
+        }
+    }
+
     #[test]
     #[ignore = "needs profile.db and the Python perf_api"]
     fn llama3_dense_missing_profile_rows() {

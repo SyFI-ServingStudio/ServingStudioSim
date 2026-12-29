@@ -48,6 +48,7 @@ pub(super) struct Llama3Dense {
     final_norm: Tensor,
     lm_head: Tensor,
     attention_parallel: CommunicationGroup,
+    ffn_parallel: CommunicationGroup,
     attention_dp_groups: u32,
 }
 
@@ -74,6 +75,7 @@ impl Llama3Dense {
             final_norm: dsl::parameter("final_norm.weight", vec![model.hidden.clone()], model.dtype),
             lm_head: dsl::parameter("lm_head.weight", vec![model.vocab.clone(), model.hidden.clone()], model.dtype),
             attention_parallel: group(attention_tp),
+            ffn_parallel: group(ffn_tp),
             attention_dp_groups: ffn_tp.get() / attention_tp.get(),
         }
     }
@@ -97,13 +99,16 @@ impl Llama3Dense {
             hidden = dsl::in_layer(index, || {
                 let attended = match self.attention_dp_groups {
                     1 => self.attention(attention_block, hidden),
-                    // Each DP group runs on its own tokens; then the FFN runs on all tokens.
+                    // Each DP group runs on its own tokens, and the FFN on the tokens of all groups. One all-reduce over the FFN's ranks both
+                    // sums the shards and brings the groups together: a rank writes its partial sum to its group's rows of a zeroed buffer
+                    // (SGLang `dp_attention.py`, `_dp_gather_via_all_reduce`).
                     groups => {
                         // A group's rows follow the rows of the groups before it; the start row is not recorded.
-                        let attended = dsl::per_rank_with_local_batch(groups, |_| self.attention(attention_block, dsl::view_with_rows(hidden, RowCountSource::Tokens, "attn_block.group_rows")));
-                        dsl::one_rank_for_all("attention_group", attended[0], Approximation::Undefined("the FFN reads the rows of every DP group; only group 0's are read here"));
-                        op::approximate_view("attention_to_ffn_rows", attended[0], hidden.shape(), hidden.dtype(),
-                            Approximation::Undefined("the FFN reads the rows of every DP group; the exchange that brings them together is not recorded"))
+                        let partial = dsl::per_rank_with_local_batch(groups, |_| attention_block.forward("attn_block", dsl::view_with_rows(hidden, RowCountSource::Tokens, "attn_block.group_rows")));
+                        dsl::one_rank_for_all("attention_group", partial[0], Approximation::Undefined("the all-reduce reads the rows of every DP group; only group 0's are read here"));
+                        let all_rows = op::approximate_view("attn_block.rows_of_all_groups", partial[0], hidden.shape(), hidden.dtype(),
+                            Approximation::Undefined("the buffer of every group's rows; zeroing it and copying this group's rows into it is not priced"));
+                        op::all_reduce("attn_block.gather_allreduce", all_rows, self.ffn_parallel)
                     }
                 };
                 dsl::omitted_launch("attn_residual_add", &[hidden, attended], RESIDUAL_NOT_ADDED);
