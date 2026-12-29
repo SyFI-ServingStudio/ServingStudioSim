@@ -1,10 +1,10 @@
 //! Which decode top-k kernel an iteration takes, and where its shared experts run.
 
-use super::batch::{cooperative_topk, graph_topk, persistent_topk, shared_experts_on_aux_stream, BatchRules, ATTENTION_GROUPS};
+use super::batch::{cooperative_topk, graph_topk, persistent_topk, shared_experts_on_aux_stream, BatchRules, ATTENTION_GROUPS, EXPERT_RANKS};
 use super::config::{KimiDsparkCfg, KimiK31ModelCfg, KimiK31Parallel};
 use common::Fabric;
 use contract::{SpeculativeArchGroupInput, SpeculativeArchInput, SpeculativeDecodeInput};
-use language::batch::BatchStep;
+use language::batch::{BatchStep, RowCountSource};
 use model_testing::test_support::config_file;
 
 /// TP16 on GB200, with DSpark drafting 7 tokens.
@@ -70,4 +70,17 @@ fn shared_experts_leave_the_aux_stream_past_256_rows() {
     let rules = rules();
     let on_aux_stream = |rows| shared_experts_on_aux_stream().is_met(&rules.iteration_batch(&step(vec![(0, rows)], 0)).unwrap());
     assert_eq!([1, 256, 257].map(on_aux_stream), [true, true, false]);
+}
+
+/// Two groups in one 16-row graph, 9 + 0 real rows: the exchange moves the graph's rows, and only the real ones go to experts.
+#[test]
+fn expert_rows_leave_out_padding_and_the_idle_group() {
+    let rules = BatchRules { tp_size: 8, dp_size: 2, ..rules() };
+    let (mut input, idle) = (step(vec![(0, 9)], 0), step(vec![], 0));
+    input.groups.extend(idle.groups);
+    input.tokens_per_source_rank.extend(idle.tokens_per_source_rank);
+    let batch = rules.iteration_batch(&input).unwrap();
+    let experts = batch.step(BatchStep::Named(EXPERT_RANKS));
+    assert_eq!(experts.resolve_row_count(RowCountSource::Tokens), 9);
+    assert_eq!(experts.resolve_row_count(RowCountSource::GatheredTokens), 32);
 }

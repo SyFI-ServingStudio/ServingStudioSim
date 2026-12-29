@@ -23,6 +23,7 @@ use crate::layers::kda::{kda_verify_batch, KdaAttentionBlock};
 use op::{self, Candidate, CommunicationGroup, ExpertParallelGroup, RowsPerRank};
 
 use super::model::{verify_attention_batch, ATTENTION_BATCH};
+use super::moe::with_scheduled_total;
 
 const KDA_GROUPS: &str = "kda_groups";
 pub(super) const DSA_REDISTRIBUTED: &str = "dsa_redistributed";
@@ -225,7 +226,7 @@ pub(super) fn iteration_batch(rank_batches: Vec<IterationBatch>, input: &Specula
             .collect();
         IterationBatch { rank_batches: groups, ..IterationBatch::default() }
     });
-    let mut iteration = IterationBatch::from_rank_batches(rank_batches);
+    let mut iteration = with_scheduled_total(IterationBatch::from_rank_batches(rank_batches));
     if let Some(groups) = groups {
         iteration = iteration.with_named_batch(KDA_GROUPS, groups);
     }

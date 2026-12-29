@@ -181,6 +181,21 @@ fn mega_moe_leaves_no_other_expert_launch() {
     }
 }
 
+/// The experts' kernel is given the ids, and vLLM marks padding rows -1: it runs the 6 real rows of the 32 the graphs gather.
+#[test]
+fn experts_run_the_real_rows_of_the_gathered_graphs() {
+    let model = unison(&parallel(4), &PLAIN).unwrap();
+    let batch = iteration(4, &[group(&[], &[100; 5]), group(&[], &[]), group(&[], &[200]), group(&[], &[])]);
+    let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &batch);
+    let inputs = |kind: &str, field: &str| {
+        let mut values: Vec<_> = evaluated.tree.slots.iter().zip(&evaluated.inputs).filter(|(slot, _)| slot.kind == kind).map(|(_, input)| input[field].clone()).collect();
+        values.dedup();
+        values
+    };
+    assert_eq!(inputs("nvfp4_fused_moe", "num_tokens"), [json!(6)]);
+    assert_eq!(inputs("moe_ep_reduce_scatter", "per_rank_tokens"), [json!([8, 8, 8, 8])]);
+}
+
 /// With 7 draft tokens a decode request verifies 8 rows; one plain decode row is not a verify.
 #[test]
 fn dflash2_accepts_only_full_width_verifies() {

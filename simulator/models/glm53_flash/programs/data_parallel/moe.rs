@@ -12,6 +12,10 @@
 //!
 //! Unlike `MoeBlock` of the TP version (`tensor_parallel/moe.rs`), the dispatch separates quantization (each rank's local rows) from the
 //! fused MoE (the gathered rows), and the shared expert's two positions are in the rank section before the dispatch and in the aux window.
+//!
+//! No capture of this deployment exists. NVFP4 follows vLLM 0.36.0: the top-k marks padding -1 and the experts skip it. FP8 follows fork
+//! 3f667d7: its kernel selects the experts from the gathered logits, so it routes padding too. 0.36.0 would select first and call the
+//! routed FP8 kernel, which has no profile here.
 
 use cost_tree::StreamContention;
 
@@ -19,15 +23,22 @@ use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_placement::SlotPlacement;
 use kernel::Dim;
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
-use language::batch::{BatchPredicate, RowCountSource};
+use model_shared::cuda_graphs::PADDING_PRICED_AS_FREE;
+use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use language::dsl::{self, Stash, Tensor};
 use op::{self, ExpertGroup, ExpertParallelGroup, ExpertRouting, ExpertWeights, FusedSharedExperts, MegaMoeRankInputs};
 use crate::config::SHARED_EXPERTS_CONTENTION_DP_EP8;
 use crate::layers::ffn::{declare_score_bias, expert_weight, MlpBlock, WeightPrecision, SCALE_TRANSPOSE_CALL, SHARED_EXPERTS_STREAM, SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD};
 
-/// Rows each rank schedules, without CUDA graph padding or an empty rank's dummy row.
+/// Rows each rank schedules, without CUDA graph padding or an empty rank's dummy row; in the iteration's batch, all ranks' together
+/// ([`with_scheduled_total`]). These are the rows vLLM routes to experts.
 pub(super) const SCHEDULED_ROWS: &str = "scheduled_rows";
+
+/// The iteration's batch with the ranks' [`SCHEDULED_ROWS`] added up.
+pub(super) fn with_scheduled_total(iteration: IterationBatch) -> IterationBatch {
+    let total = iteration.rank_batches.iter().map(|rank_batch| rank_batch.resolve_row_count(RowCountSource::Named(SCHEDULED_ROWS))).sum();
+    iteration.with_row_count(SCHEDULED_ROWS, total)
+}
 
 /// How the routed experts cross EP ranks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,8 +236,10 @@ impl ExpertParallelMoeBlock {
                 op::transpose_block_scale(SCALE_TRANSPOSE_CALL, gathered, group_size);
             }
             let output = op::gathered_fused_moe(&format!("moe.routed_rank{rank}.fused_moe"), gathered, activation_dtype, group_size,
-                &gathered_routing, self.experts[rank as usize], &self.routing, rank, None);
-            dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
+                &gathered_routing, self.experts[rank as usize], &self.routing, RowCountSource::Named(SCHEDULED_ROWS), rank, None);
+            if self.precision == WeightPrecision::Nvfp4 {
+                dsl::approximate_last_call(PADDING_PRICED_AS_FREE);
+            }
             output
         });
         let routed_outputs = op::moe_ep_reduce_scatter("moe.combine_reduce_scatter", &partial_outputs, RowCountSource::PaddedTokens, &self.group);

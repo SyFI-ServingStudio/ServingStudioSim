@@ -76,7 +76,8 @@ impl ExpertWeights {
 
 /// This rank's routed experts. hidden is the activation before quantization and sets input_dtype. quantized is the quantized
 /// input, with group width group_size (a kernel that quantizes only the weights gets hidden here). routing_input is the router's
-/// logits, or an already selected top-k for the `*_routed_*` backends, which take finished routing.
+/// logits, or an already selected top-k for the `*_routed_*` backends, which take finished routing. Every row is routed, a CUDA graph's
+/// padding rows too; for a top-k that marks them -1, use [`gathered_fused_moe`](crate::gathered_fused_moe).
 ///
 /// rank_by_load is the position by load (0 = busiest), not a specific GPU: routing is only a distribution, without real values
 /// per iteration.

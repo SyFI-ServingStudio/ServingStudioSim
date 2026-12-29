@@ -40,7 +40,7 @@ use crate::layers::decoder::{declare_layer_mhc, MHC_STREAM_UPDATE};
 use crate::vllm_backends::with_eager_torch_backends;
 
 use super::context_parallel::{self, ContextParallelExchange, KdaGroup, RankWork};
-use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeExchange, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS};
+use super::moe::{ExpertParallelMoeBlock, FeedForwardOutput, MoeExchange, MoeKernelPath, MoeRankInputs, SCHEDULED_ROWS, with_scheduled_total};
 
 /// Deployment choices beyond the DP / EP shape: the kernels attention and MoE use, and each kernel's default candidate backends.
 pub struct ServingPath {
@@ -535,6 +535,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
     check_deployment(&model_name, model, parallel, path.moe.exchange, path.context_parallel)?;
     let mut kv_cache_layout = None;
     let recording = dsl::record(&parallel.gpu_name, || {
+        dsl::provide_row_counts(&[RowCountSource::Named(SCHEDULED_ROWS)]);
         let network = Glm53FlashDpEp::new(model, parallel, demand, constants, &path);
         kv_cache_layout = Some(network.kv_cache_layout(model));
         network.forward();
@@ -625,11 +626,11 @@ impl UnisonGlm53FlashDpEpModel {
             .map(|group| match group.batch_tokens {
                 0 => IterationBatch { token_count: 1, padded_token_count: 1, request_count: 0, decode_requests: vec![DecodeRequest::single(1)], ..IterationBatch::default() },
                 _ => IterationBatch::from_group(group).with_short_appends_as_decodes(),
-            })
+            }.with_row_count(SCHEDULED_ROWS, group.batch_tokens))
             .collect();
         let rank_batches = coordinate_graphs(rank_batches, &self.cudagraph_capture_sizes).into_iter()
             .map(|rank_batch| if rank_batch.replays_full_graph { rank_batch.with_whole_graph_replay(1) } else { rank_batch });
-        IterationBatch::from_rank_batches(rank_batches.collect())
+        with_scheduled_total(IterationBatch::from_rank_batches(rank_batches.collect()))
     }
 }
 
@@ -788,6 +789,21 @@ pub(super) mod tests {
         let model = model_cfg(checkpoint);
         let demand = demand(&model, 1, uses_corpus);
         build("glm".to_string(), &model, &parallel(dp_size), &demand, &ConfigConstants::default(), folding, bridge).unwrap()
+    }
+
+    /// 3 + 17 + 0 + 1 real rows on four 24-row graphs: the NVFP4 kernel is given the ids and runs the real rows; the FP8 kernel selects
+    /// the experts itself and runs all it gets.
+    #[test]
+    fn the_backend_decides_whether_experts_run_padding() {
+        let group = |requests: u32| ArchGroupInput { batch_tokens: requests, prefill_tokens: 0, decode_tokens: requests, prefill_chunk_pairs: vec![], decode_kv_lens: vec![100; requests as usize], total_kv_len: 100 * requests };
+        let groups = [3, 17, 0, 1].map(group).to_vec();
+        let batch = UnifiedArchInput { redistributed_prefix_tokens: Vec::new(), tokens_per_source_rank: vec![3, 17, 0, 1], groups, back_pass: None };
+        for (checkpoint, rows) in [("glm53_flash_nvfp4", 21), ("glm53_flash", 96)] {
+            let model = build_model(checkpoint, 4, LayerFolding::AllIdentical, false, &PerfApiBridge::structure_only().answering_misses());
+            let evaluated = Evaluated::iterwise(&model, model.forward_program().tree().clone(), &batch);
+            let expert_rows: std::collections::BTreeSet<u64> = evaluated.tree.slots.iter().zip(&evaluated.inputs).filter(|(slot, _)| slot.kind == "nvfp4_fused_moe").map(|(_, input)| input["num_tokens"].as_u64().unwrap()).collect();
+            assert_eq!(Vec::from_iter(expert_rows), [rows], "{checkpoint}");
+        }
     }
 
     /// The two foldings differ only in the shape of the cost tree.

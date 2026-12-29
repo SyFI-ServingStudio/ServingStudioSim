@@ -129,7 +129,11 @@ impl BatchRules {
         if sequence_parallel {
             batch = batch
                 .with_named_batch(TENSOR_PARALLEL_RANKS, partition(vec![gpu_batch.clone(); self.tp_size as usize]))
-                .with_named_batch(EXPERT_RANKS, partition(vec![gpu_batch; (self.tp_size * self.dp_size) as usize]));
+                .with_named_batch(EXPERT_RANKS, IterationBatch {
+                    // The rows that go to experts; padding rows do not.
+                    token_count: input.groups.iter().map(|group| group.batch_tokens).sum(),
+                    ..partition(vec![gpu_batch; (self.tp_size * self.dp_size) as usize])
+                });
         }
         Ok(batch)
     }

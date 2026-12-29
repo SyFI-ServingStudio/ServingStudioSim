@@ -23,7 +23,6 @@ use kernel::{BackendDefaults, BuildError, Dim, PerfApiBridge};
 use language::batch::{fits_capture, BatchPredicate, IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, AsyncStream, Extent, Tensor};
-use model_shared::cuda_graphs::PADDING_PRICED_AS_ROUTED;
 use model_shared::iterwise::{is_uniform_decode, single_group, sorted_capture_sizes, with_uniform_decode_rows, UnisonIterwiseModel, UNIFORM_DECODE_ROWS};
 use language::math::RoutingRule;
 use op::{self, CommunicationGroup, ExpertRouting, ExpertWeights, GemmOutput, MoeOutputs, RelativeFeature, VarlenAttentionHeads, VarlenKvCache};
@@ -164,15 +163,14 @@ impl MoeBlock {
     fn routed_experts(&self, rank: u32, normed: Tensor, expert_ids: Tensor) -> Tensor {
         let weights = self.experts[rank as usize];
         let name = format!("moe.routed_rank{rank}");
-        let output = match self.precision {
+        // The model's own gate (`models/inkling/nvidia/moe.py` `_select_routed`) writes no -1: padding rows go to experts like the others.
+        match self.precision {
             InklingExpertPrecision::Nvfp4 => {
                 let quantized = op::nvfp4_quant(&format!("{name}.input_quant"), normed, NVFP4_GROUP, "linear_e4m3");
                 op::fused_moe(&format!("{name}.fused_moe"), normed, quantized, NVFP4_GROUP, expert_ids, weights, &self.routing, rank)
             }
             InklingExpertPrecision::Bf16 => op::bf16_fused_moe(&format!("{name}.fused_moe"), normed, expert_ids, weights, &self.routing, rank),
-        };
-        dsl::approximate_last_call(PADDING_PRICED_AS_ROUTED);
-        output
+        }
     }
 }
 
