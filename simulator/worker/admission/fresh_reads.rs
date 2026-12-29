@@ -1,5 +1,5 @@
 //! Host-tier reads of fresh requests, shared by the chunked lifecycles: the
-//! pipeline head (one partition) and the whole-iteration chunked prefill (one
+//! pipeline head and the whole-iteration chunked prefill (one partition
 //! per attention DP rank).
 //!
 //! With host tiers behind HBM (`TieredPrefixKv`), a fresh request goes pending
