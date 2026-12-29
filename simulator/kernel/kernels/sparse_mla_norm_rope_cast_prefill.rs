@@ -31,15 +31,21 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
-/// Query rows per rank. Steps of 148 rows (one CTA wave on B200) up to 2368,
-/// then powers of two.
-const TOKENS: [u32; 17] = [
-    1, 32, 74, 148, 296, 444, 592, 888, 1184, 1776, 2368, 4096, 8192, 16384, 32768, 65536, 131072,
-];
+/// Query rows per rank: both sides of the first four wave edges (one CTA per
+/// SM), whole waves up to 16, then powers of two. The first row of a new wave
+/// costs 27-48% more than the last of the wave before at one wave and 12-15% at
+/// four (B200); past that the line between whole waves is within 10%.
+fn token_axis(sms: u32) -> Vec<u32> {
+    let mut rows = vec![1, 32, sms / 2];
+    rows.extend((1..=4).flat_map(|wave| [wave * sms, wave * sms + 1]));
+    rows.extend([6, 8, 12, 16].map(|waves| waves * sms));
+    rows.extend([4096, 8192, 16384, 32768, 65536, 131072]);
+    rows
+}
 /// Context tokens per request. 1048576 is DeepSeek-V4.1's
 /// `max_position_embeddings`, the runner's ceiling.
 const CONTEXTS: [u32; 8] = [1024, 4096, 16384, 65536, 131072, 262144, 524288, 1_048_576];
@@ -137,8 +143,9 @@ impl KernelSpec for SparseMlaNormRopeCastPrefillSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
+        let sms = sm_count(&config.gpu_name).expect("validate_config checks the SM count");
         SweepGrid::new(vec![
-            cut(&TOKENS, config.max_tokens_per_rank),
+            cut(&token_axis(sms), config.max_tokens_per_rank),
             cut(&CONTEXTS, config.max_context),
         ])
     }
@@ -162,6 +169,7 @@ impl KernelSpec for SparseMlaNormRopeCastPrefillSpec {
             config.n_wv_group * 8 == config.num_heads.get(),
             "n_wv_group must be num_heads / 8"
         );
+        sm_count(&config.gpu_name)?;
         anyhow::ensure!(
             config.max_tokens_per_rank >= 1 && config.max_context >= 1,
             "max_tokens_per_rank and max_context must be positive"
@@ -287,8 +295,20 @@ mod tests {
         config.max_context = 1_048_576;
         let grid = SparseMlaNormRopeCastPrefillSpec::sweep_grid(&config);
         let count = grid.expand_2d(|_, _| ()).len();
-        assert_eq!(count, 17 * 8);
+        assert_eq!(count, 21 * 8);
         let grid = SparseMlaNormRopeCastPrefillSpec::sweep_grid(&self::config(2, 512));
-        assert_eq!(grid.expand_2d(|_, _| ()).len(), 16 * 5);
+        assert_eq!(grid.expand_2d(|_, _| ()).len(), 20 * 5);
+    }
+
+    /// Catches an axis without the first row of a new wave, which would be
+    /// priced as the last row of the wave before it.
+    #[test]
+    fn rows_bracket_the_first_wave_edges() {
+        let grid = SparseMlaNormRopeCastPrefillSpec::sweep_grid(&config(1, 512));
+        let rows = &grid.axes()[0];
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        for edge in [[148.0, 149.0], [296.0, 297.0], [444.0, 445.0], [592.0, 593.0]] {
+            assert!(rows.windows(2).any(|pair| pair == edge), "{edge:?}");
+        }
     }
 }

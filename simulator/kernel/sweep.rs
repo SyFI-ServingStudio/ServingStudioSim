@@ -221,6 +221,20 @@ impl Axis {
         out
     }
 
+    /// [`Self::chain`] in increasing order.
+    pub fn sorted(segments: impl IntoIterator<Item = Vec<f64>>) -> Vec<f64> {
+        let mut axis = Self::chain(segments);
+        axis.sort_by(f64::total_cmp);
+        axis
+    }
+
+    /// The last row of each of the first `waves` waves and the first row of the
+    /// next, for a launch whose CTAs run `rows_per_wave` rows at a time: its time
+    /// steps between the two. Wave `k + 1` adds about `1 / k` of the time.
+    pub fn wave_edges(rows_per_wave: u32, waves: u32) -> Vec<f64> {
+        Self::values((1..=waves).flat_map(|wave| [wave * rows_per_wave, wave * rows_per_wave + 1]))
+    }
+
     /// Shared "token-axis" curve. Used by GEMM-M, RmsNorm-M, AllReduce
     /// message_size, attention seq_len, etc.
     ///

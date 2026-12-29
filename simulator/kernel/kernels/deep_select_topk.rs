@@ -6,10 +6,11 @@
 //! the row count and the valid scores per row; a call whose rows end at
 //! different points (causal windows) is queried at their mean length.
 //!
-//! The row axis brackets DeepSelect's dispatch: a single wave of CTAs (rows
-//! <= SM count, 148 on SM100) runs the 512-thread kernel, more rows the
-//! 256-thread one, and at most six rows of at least 512K columns the cluster
-//! kernel (`csrc/api.cpp`).
+//! The row axis brackets DeepSelect's dispatch (`csrc/api.cpp`): a top-k of at
+//! most 1024 runs one 512-thread CTA per SM while the rows fit in one wave and
+//! two 256-thread CTAs per SM otherwise; a wider one always runs one 512-thread
+//! CTA per SM; and at most six rows of at least 512K columns run the cluster
+//! kernel.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
@@ -17,13 +18,27 @@ use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
+/// SMs of the two GPUs this kind is measured on. The B200 has 148
+/// (`gpu/spec.json`); the B300 has no `sm_count` there, and its rows step at the
+/// same places (148 -> 149, 296 -> 297, 592 -> 593).
+const SMS: u32 = 148;
+
+const LAST_ROWS: u32 = 8192;
+
 /// Past one wave the time steps per wave of CTAs, not per row (B200: rows
-/// 149-256 cost the same, 512 twice that), so the axis brackets the 256-thread
-/// kernel's two CTAs per SM (296 rows per wave) as well.
-const ROW_POINTS: [u32; 21] = [
-    1, 6, 7, 16, 32, 64, 128, 148, 149, 192, 256, 296, 297, 384, 512, 592, 593, 1024, 2048, 4096,
-    8192,
-];
+/// 149-256 cost the same, 512 twice that), so the axis holds both sides of the
+/// first steps: after one wave, where the dispatch changes, and after each of
+/// the first two waves of 2 * SM rows, or, for a top-k past 1024, of the first
+/// five waves of SM rows. Not bracketed: the third wave of 2 * SM rows, whose last
+/// row (888) is priced 10-15% high on B200.
+fn row_points(top_k: u32) -> Vec<f64> {
+    let (rows_per_wave, waves) = if top_k <= 1024 { (2 * SMS, 2) } else { (SMS, 5) };
+    Axis::sorted([
+        Axis::values([1, 6, 7, 16, 32, 64, 128, 192, 256, 384, 512, 1024, 2048, 4096, LAST_ROWS]),
+        Axis::wave_edges(SMS, 1),
+        Axis::wave_edges(rows_per_wave, waves),
+    ])
+}
 
 const ROW_LEN_POINTS: [u32; 14] = [
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 524288,
@@ -31,25 +46,19 @@ const ROW_LEN_POINTS: [u32; 14] = [
 ];
 
 /// Short rows a top-k narrower than the first [`ROW_LEN_POINTS`] entry still
-/// selects from (a top-128 over 16-token blocks of a 2K-8K context): every
-/// point from `top_k` up. A row no longer than `top_k` is a copy and one past
-/// it runs the selection, so the axis also holds `top_k + 1`: without it a
-/// 200-long top-128 row interpolated between the copy at 128 and 256 came out
-/// 18-29% low on B200 (minimax-m4 4db86f1c). Top-k of 512 and wider keep the
-/// axis unchanged.
+/// selects from (a top-128 over 16-token blocks of a 2K-8K context).
 const SHORT_ROW_LEN_POINTS: [u32; 3] = [128, 256, 384];
 
-/// The row-length axis, up to the first point at or past `max_row_len`.
+/// The row-length axis, up to the first point at or past `max_row_len`. A row no
+/// longer than `top_k` is a copy and one past it runs the selection, so the axis
+/// holds both `top_k` and `top_k + 1`. Between the copy and the next point
+/// alone, B200 rows of `top_k + 1` came out 18-29% low at a top-128 and
+/// up to 74% low at a top-2048.
 pub(crate) fn row_len_points(top_k: u32, max_row_len: u32) -> Vec<u32> {
-    let mut short: Vec<u32> = SHORT_ROW_LEN_POINTS
-        .iter()
-        .copied()
-        .filter(|&n| n >= top_k && n < ROW_LEN_POINTS[0])
-        .collect();
-    if short.first() == Some(&top_k) {
-        short.insert(1, top_k + 1);
-    }
-    let mut points: Vec<u32> = short.into_iter().chain(ROW_LEN_POINTS).collect();
+    let short = SHORT_ROW_LEN_POINTS.into_iter().filter(|&n| n >= top_k);
+    let mut points: Vec<u32> = short.chain(ROW_LEN_POINTS).chain([top_k, top_k + 1]).collect();
+    points.sort_unstable();
+    points.dedup();
     if let Some(i) = points.iter().position(|&n| n >= max_row_len) {
         points.truncate(i + 1);
     }
@@ -85,7 +94,7 @@ impl KernelSpec for DeepSelectTopkSpec {
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
-            Axis::values(ROW_POINTS),
+            row_points(config.top_k),
             Axis::values(row_len_points(config.top_k, config.max_row_len)),
         ])
     }
@@ -135,7 +144,7 @@ impl DeepSelectTopkSpec {
         if input.row_len >= first {
             return OffGrid::Trend;
         }
-        if input.num_rows <= *ROW_POINTS.last().expect("non-empty axis") {
+        if input.num_rows <= LAST_ROWS {
             return OffGrid::Edge;
         }
         OffGrid::Launches(vec![DeepSelectTopkKernelInput {
@@ -181,15 +190,28 @@ mod tests {
         // the pair, 384 decode rows interpolate 256..512 and lose a quarter.
         assert!(rows.contains(&296.0) && rows.contains(&297.0));
         assert_eq!(grid.axes()[1].last(), Some(&131072.0));
+        assert_eq!(rows.len(), 21);
+    }
+
+    /// A top-k past 1024 runs one CTA per SM at any row count, so it steps every
+    /// 148 rows; a narrower one does not step at 444.
+    #[test]
+    fn wide_top_k_steps_every_wave_of_one_cta_per_sm() {
+        let wide = row_points(2048);
+        for last in [148.0, 296.0, 444.0, 592.0, 740.0] {
+            assert!(wide.windows(2).any(|pair| pair == [last, last + 1.0]), "{last}");
+        }
+        assert!(!row_points(1024).contains(&444.0));
     }
 
     /// Catches a top-128 axis that starts at 512 (short block rows
-    /// extrapolated) or a change to the top-512 / top-2048 axes already filled.
+    /// extrapolated) or an axis without the first row length that runs the selection.
     #[test]
-    fn narrow_top_k_adds_short_rows_only() {
+    fn row_lengths_bracket_the_copy_and_reach_narrow_top_k() {
         assert_eq!(row_len_points(512, 131072)[0], 512);
         assert_eq!(row_len_points(2048, 131072)[0], 512);
-        assert_eq!(row_len_points(512, 131072).len(), 10);
+        assert_eq!(row_len_points(512, 131072).len(), 11);
+        assert_eq!(row_len_points(2048, 131072)[..5], [512, 1024, 2048, 2049, 4096]);
         let narrow = row_len_points(128, 65536);
         assert_eq!(&narrow[..5], &[128, 129, 256, 384, 512]);
         assert_eq!(narrow.last(), Some(&65536));
@@ -197,7 +219,7 @@ mod tests {
         // A deployment whose rows never pass 300 blocks stops at 384.
         assert_eq!(row_len_points(128, 300), vec![128, 129, 256, 384]);
         // Past the last point the whole axis stays.
-        assert_eq!(row_len_points(512, 2_000_000).len(), ROW_LEN_POINTS.len());
+        assert_eq!(row_len_points(512, 2_000_000).len(), ROW_LEN_POINTS.len() + 1);
     }
 
     /// Rows shorter than the first row-length point hold that point (never a

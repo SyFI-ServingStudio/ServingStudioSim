@@ -10,7 +10,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -50,16 +50,25 @@ impl KernelSpec for KvCacheAppendSpec {
     const KIND: KernelKind = "kv_cache_append";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // Decode needs coverage below the shared token_axis's first point (32).
-        // H200 sustains two token-blocks per 132 SMs: 264 is the last one-wave
-        // point and 265 is the first two-wave point. Keeping the slow-side point
-        // prevents interpolation to 384 from smoothing over the measured cliff.
-        SweepGrid::new(vec![Axis::chain([
+        // The launch is one CTA per token, of min(heads * head_dim, 512) threads
+        // (vLLM `reshape_and_cache_flash`). Where only two of them fit on an SM
+        // the time steps after 2 * SM tokens: by 1.1-1.5 us of 4 on H200 (264 ->
+        // 265, 512 threads) and 1.6 us of 4.6 on B200 (296 -> 297, 512 threads
+        // with an fp8 cache). Smaller launches are flat there. Later steps are not
+        // bracketed: after 4 * SM tokens (about 1 us of 7.6, priced within 13%), and
+        // after 5 * SM where 256-thread fp8 launches step (B200, 740 tokens: 25% high).
+        let sms = sm_count(&config.gpu_name).expect("validate_config checks the SM count");
+        SweepGrid::new(vec![Axis::sorted([
             Axis::pow2(0, 8),
-            Axis::values([264, 265]),
+            Axis::wave_edges(2 * sms, 1),
             Axis::token_axis(),
         ])])
+    }
+
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        sm_count(&config.gpu_name).map(drop)
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
@@ -151,7 +160,11 @@ mod tests {
         assert_eq!(grid.axes().len(), 1);
         assert_eq!(&grid.axes()[0][..5], &[1.0, 2.0, 4.0, 8.0, 16.0]);
         assert!(grid.axes()[0].contains(&32.0));
+        // Two 512-thread CTAs per SM: 132 SMs on H200, 148 on B200.
         assert!(grid.axes()[0].windows(2).any(|pair| pair == [264.0, 265.0]));
+        let b200 = KvCacheAppendSpec::sweep_grid(&KvCacheAppendKernelConfig { gpu_name: "NVIDIA B200".into(), ..config() });
+        assert!(b200.axes()[0].windows(2).any(|pair| pair == [296.0, 297.0]));
+        assert!(!b200.axes()[0].contains(&264.0));
         assert!(grid.axes()[0].contains(&2048.0));
         assert_eq!(
             KvCacheAppendSpec::cache_kind("vllm_cuda"),

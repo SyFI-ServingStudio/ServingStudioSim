@@ -14,13 +14,16 @@
 //! (fork `ops/qsa_indexer.py:279-288`), so time rises with the batch and drops
 //! at each switch (B200, 700 keys, width 32768: 9.0 µs at 28 requests, 5.9 µs
 //! at 32). At power-of-two widths the switches fall on powers of two, so the
-//! batch axis holds each power of two and the batch just below it. Time is flat
-//! in the keys up to about 1024 and linear past 2048.
+//! batch axis holds each power of two and the batch just below it. At another
+//! width they fall between batch points, so [`KernelSpec::price`] reads the two
+//! profiled widths around it at equal programs, where the switches coincide.
+//! Time is flat in the keys up to about 1024 and linear past 2048.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
+use crate::cache::interp::LeafMetrics;
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
-use crate::sweep::{Axis, SweepGrid};
+use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -50,6 +53,26 @@ const BATCH_AXIS: [u32; 16] = [
 const KEYS_AXIS: [u32; 8] = [1, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
 const WIDTH_AXIS: [u32; 5] = [1024, 4096, 16384, 32768, 65536];
 
+/// Programs, one per request and 64 columns, from which the launch packs more
+/// column tiles into each (fork `_decode_tiles_per_program`).
+const PACKING_SWITCHES: [u32; 3] = [16384, 32768, 131072];
+
+fn column_tiles(logits_width: u32) -> u32 {
+    logits_width.div_ceil(64)
+}
+
+/// The batch at `width` that launches `programs` programs, held to the whole
+/// batches of `width` that pack their tiles as `programs` does.
+fn batch_with_programs(programs: u32, width: u32) -> f64 {
+    let tiles = column_tiles(width);
+    let from = PACKING_SWITCHES.iter().rev().find(|&&switch| switch <= programs);
+    let until = PACKING_SWITCHES.iter().find(|&&switch| switch > programs);
+    let first = from.map_or(1, |switch| switch.div_ceil(tiles));
+    let last = until.map_or(u32::MAX, |switch| switch.div_ceil(tiles) - 1);
+    let last = last.min(BATCH_AXIS[BATCH_AXIS.len() - 1]);
+    (f64::from(programs) / f64::from(tiles)).max(f64::from(first)).min(f64::from(last))
+}
+
 pub struct SparseIndexerLogitsDecodeSpec;
 
 impl KernelSpec for SparseIndexerLogitsDecodeSpec {
@@ -69,6 +92,41 @@ impl KernelSpec for SparseIndexerLogitsDecodeSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache3DLinear(Extrapolation::Sum)
+    }
+
+    /// Between two profiled widths: both read at the input's program count, so on
+    /// its side of every packing switch, and weighted so that their batches
+    /// average to the input's, and the scored keys with them. The work has no
+    /// steps and is read at the input itself. Keys the narrower
+    /// width cannot hold are scored for most of the time, which the switches do
+    /// not move: those read one point.
+    fn price(
+        _config: &Self::Config,
+        input: &Self::Input,
+        coords: &Coords,
+        point: &mut impl FnMut(&Coords) -> LeafMetrics,
+    ) -> LeafMetrics {
+        let above = WIDTH_AXIS.partition_point(|&width| width < input.logits_width);
+        let between = above > 0 && above < WIDTH_AXIS.len() && WIDTH_AXIS[above] != input.logits_width;
+        if !between || input.batch_size > BATCH_AXIS[BATCH_AXIS.len() - 1] {
+            return point(coords);
+        }
+        let (narrow, wide) = (WIDTH_AXIS[above - 1], WIDTH_AXIS[above]);
+        let programs = input.batch_size * column_tiles(input.logits_width);
+        if input.num_keys > narrow {
+            return point(coords);
+        }
+        let mut time_at = |width: u32| {
+            let batch = batch_with_programs(programs, width);
+            point(&Coords::new([batch, f64::from(input.num_keys), f64::from(width)])).m.time_ms
+        };
+        let batch_at = |width: u32| f64::from(programs) / f64::from(column_tiles(width));
+        let (most, least) = (batch_at(narrow), batch_at(wide));
+        let share = ((most - f64::from(input.batch_size)) / (most - least)) as f32;
+        let time_ms = time_at(narrow) * (1.0 - share) + time_at(wide) * share;
+        let mut total = point(coords);
+        total.m.time_ms = time_ms;
+        total
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -138,6 +196,33 @@ mod tests {
             head_dim: Dim::param("head_dim", 128),
             dtype: DType::Fp8E4m3,
         }
+    }
+
+    /// 49152 columns are 768 tiles: 21 requests launch 16128 programs, 22 launch
+    /// 16896 and pack two tiles in each. Catches a price that mixes the two
+    /// sides of the switch (31 | 32 requests at 32768 columns, 15 | 16 at 65536).
+    #[test]
+    fn price_reads_both_widths_on_the_inputs_side_of_the_packing_switch() {
+        let read = |batch_size, num_keys, logits_width| {
+            let input = SparseIndexerLogitsDecodeKernelInput { batch_size, num_keys, logits_width };
+            let mut points = Vec::new();
+            let leaf = SparseIndexerLogitsDecodeSpec::price(&config(), &input, &input.coords(), &mut |at: &Coords| {
+                points.push((at[0], at[2]));
+                let mut leaf = LeafMetrics::ZERO;
+                leaf.m.time_ms = at[0] as f32;
+                leaf
+            });
+            (points, leaf.m.time_ms)
+        };
+        assert_eq!(read(21, 1024, 49152).0[..2], [(31.0, 32768.0), (15.0, 65536.0)]);
+        assert_eq!(read(22, 1024, 49152).0[..2], [(33.0, 32768.0), (16.5, 65536.0)]);
+        // Away from a switch the two batches average to the input's.
+        let (points, batch) = read(24, 1024, 49152);
+        assert_eq!(points[..2], [(36.0, 32768.0), (18.0, 65536.0)]);
+        assert!((batch - 24.0).abs() < 1e-4);
+        // A profiled width, and keys the narrower width cannot hold, read one point.
+        assert_eq!(read(24, 1024, 32768).0, [(24.0, 32768.0)]);
+        assert_eq!(read(24, 40960, 49152).0, [(24.0, 49152.0)]);
     }
 
     #[test]

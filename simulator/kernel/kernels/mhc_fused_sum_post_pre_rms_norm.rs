@@ -8,7 +8,8 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, BackendGrid, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::mhc_fused_post_pre_rms_norm::{one_launch_grid, CUDA_ONE_LAUNCH};
 use crate::kernels::mhc_pre_rms_norm::{sweep_grid, MhcRmsNormKernelInput};
 use crate::sweep::SweepGrid;
 use crate::{Dim, KernelConfig};
@@ -58,6 +59,11 @@ impl KernelSpec for MhcFusedSumPostPreRmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
+        (backend == CUDA_ONE_LAUNCH)
+            .then(|| one_launch_grid(|grid| enumerate(config, grid, backend)))
     }
 
     fn enumerate(

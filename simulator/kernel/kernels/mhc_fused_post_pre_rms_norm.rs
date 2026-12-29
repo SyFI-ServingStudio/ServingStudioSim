@@ -25,10 +25,13 @@
 //! up to 384 and 16 above (steps of 6-8%), and the 16-split launch steps at
 //! the same wave ends (+2-5 us each, 26% at T=577). Its configs get those
 //! split points plus the shared wave points.
+//!
+//! `cuda_one_launch` has a grid of its own ([`one_launch_grid`]): its waves are
+//! another length, and no other backend steps where it does.
 
 use crate::bridge::{ArgsPayload, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, BackendGrid, KernelSpec, PastGrid, register_kernel};
 use crate::kernels::mhc_pre_rms_norm::{
     enumerate, sweep_grid, MhcRmsNormKernelConfig, MhcRmsNormKernelInput,
 };
@@ -99,6 +102,37 @@ fn fused_sweep_grid(config: &MhcRmsNormKernelConfig) -> SweepGrid {
     SweepGrid::new(vec![axis])
 }
 
+pub(crate) const CUDA_ONE_LAUNCH: &str = "cuda_one_launch";
+
+/// Tokens in one wave of the one-launch kernel: 7 clusters of 16 CTAs, each
+/// taking a tile of at most 32 tokens (`csrc/mhc_one_launch_large.cu`). 7 is what
+/// `cudaOccupancyMaxActiveClusters` answers on B200, the only GPU the kernel is
+/// measured on. It is not the SM count over 16 (a cluster stays inside one GPC),
+/// so `gpu/spec.json` cannot give it for another GPU.
+const ONE_LAUNCH_WAVE_TOKENS: u32 = 7 * 32;
+
+/// Waves whose end the one-launch grid brackets. Each adds about 14.5 us, so
+/// past nine a step is under a tenth of the time.
+const ONE_LAUNCH_WAVES: u32 = 9;
+
+/// The one-launch kernel's own grid, for both kinds it serves: the shared mHC
+/// token grid and both sides of its first wave edges.
+pub(crate) fn one_launch_grid(
+    enumerate: impl FnOnce(&SweepGrid) -> Vec<ArgsPayload>,
+) -> BackendGrid {
+    let grid = SweepGrid::new(vec![Axis::sorted([
+        sweep_grid().axes()[0].clone(),
+        Axis::wave_edges(ONE_LAUNCH_WAVE_TOKENS, ONE_LAUNCH_WAVES),
+    ])]);
+    let specs = enumerate(&grid).into_iter().map(Some).collect();
+    BackendGrid {
+        grid,
+        axis_names: &["num_tokens"],
+        cache_kind: CacheKind::Cache1DLinear,
+        specs,
+    }
+}
+
 pub struct MhcFusedPostPreRmsNormSpec;
 
 impl KernelSpec for MhcFusedPostPreRmsNormSpec {
@@ -114,6 +148,11 @@ impl KernelSpec for MhcFusedPostPreRmsNormSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
+        (backend == CUDA_ONE_LAUNCH)
+            .then(|| one_launch_grid(|grid| enumerate(config, grid, backend)))
     }
 
     fn enumerate(
@@ -198,6 +237,24 @@ mod tests {
         }
         assert!(!axis.contains(&193.0) && !axis.contains(&17.0));
         assert_eq!(axis.len(), 88);
+    }
+
+    /// Catches a one-launch grid that interpolates across a 224-token wave edge,
+    /// or one whose points leak into the kind's grid, where every other backend
+    /// would need rows for them.
+    #[test]
+    fn one_launch_brackets_its_waves_on_its_own_grid() {
+        let mut cfg = config("vllm_tilelang", "NVIDIA B200", 4096);
+        cfg.backends.push("cuda_one_launch");
+        let own = MhcFusedPostPreRmsNormSpec::backend_grid(&cfg, "cuda_one_launch").unwrap();
+        let axis = &own.grid.axes()[0];
+        assert!(axis.windows(2).all(|w| w[0] < w[1]));
+        for last in [224.0, 448.0, 1120.0, 2016.0] {
+            assert!(axis.windows(2).any(|w| w == [last, last + 1.0]), "{last}");
+        }
+        assert_eq!(own.specs.len(), axis.len());
+        assert!(MhcFusedPostPreRmsNormSpec::backend_grid(&cfg, "vllm_tilelang").is_none());
+        assert_eq!(MhcFusedPostPreRmsNormSpec::sweep_grid(&cfg), super::tilelang_sweep_grid());
     }
 
     /// Catches the K-split points leaking into the TileLang config, whose
