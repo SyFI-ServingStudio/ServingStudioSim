@@ -177,6 +177,7 @@ def _fake_cupti_module(
     mean_ms: float = 3.0,
     per_iter_ms: list[float] | None = None,
     power_limited: bool = False,
+    busy_share: float = 0.5,
     full_queue_w: tuple[float | None, ...] = (650.0,),
 ):
     """Every window reads the same launches; ``full_queue_w`` goes window by window, and its
@@ -190,7 +191,7 @@ def _fake_cupti_module(
             mean_ms=mean_ms,
             per_iter_ms=launches,
             launch_spans_ns=[],
-            busy_share=0.5,
+            busy_share=busy_share,
             power_limited=power_limited,
             full_queue_w=full_queue_w[min(len(calls), len(full_queue_w)) - 1],
             power_limit_w=_POWER_LIMIT_W,
@@ -271,19 +272,28 @@ def test_timer_cupti_spends_the_full_budget_when_the_probe_drifts(
 def test_timer_cupti_spends_the_full_budget_under_a_power_limit(monkeypatch: pytest.MonkeyPatch):
     """The fall came before the first launch or too slowly to show as drift."""
     calls: list[dict[str, object]] = []
-    module = _fake_cupti_module(calls, power_limited=True, full_queue_w=(710.0,))
+    module = _fake_cupti_module(calls, power_limited=True, full_queue_w=(690.0,))
     monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
     assert Timer.cupti(lambda: None) == 3.0
     assert [c.get("launch_count") for c in calls] == [None, 667]
 
 
-@pytest.mark.parametrize(("watts", "windows"), [((740.0,), 1), ((760.0, 650.0), 2)])
+@pytest.mark.parametrize(
+    ("busy_share", "watts", "windows"),
+    [
+        (0.5, (690.0,), 1),
+        (0.5, (710.0, 650.0), 2),
+        (0.5, (710.0, 710.0, 650.0), 3),
+        (0.97, (710.0,), 2),
+    ],
+)
 def test_timer_cupti_measures_a_starved_gpu_again(
-    monkeypatch: pytest.MonkeyPatch, watts: tuple[float, ...], windows: int
+    monkeypatch: pytest.MonkeyPatch, busy_share: float, watts: tuple[float, ...], windows: int
 ):
+    """A kernel over the limit takes the full budget, and that again while the GPU idles."""
     calls: list[dict[str, object]] = []
-    module = _fake_cupti_module(calls, full_queue_w=watts)
+    module = _fake_cupti_module(calls, busy_share=busy_share, full_queue_w=watts)
     monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
     assert Timer.cupti(lambda: None) == 3.0

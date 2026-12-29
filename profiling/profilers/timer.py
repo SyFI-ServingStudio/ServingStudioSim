@@ -80,11 +80,14 @@ _CUPTI_DRIFT_MIN_SAMPLES = 8
 # launches (a kernel over 15 ms) the tenth is one launch.
 _CUPTI_DRIFT_HEAD = 10
 _CUPTI_DRIFT_TAIL = 4
-# A window is too fast when its kernels, back to back, would draw over 1.07 times the
-# board's limit: the host launched too slowly to load the GPU as a step does. On an H200
-# (700 W) kernels that hold full clock came to 640-690 W at busy shares of 0.20-0.95 and
-# ones the cap held to 709-734 W; ones read 2% fast to 757-778 W, 5-11% fast to 805-911 W.
-_CUPTI_FULL_QUEUE_TOLERANCE = 1.07
+# A host that launches too slowly keeps a kernel off the power cap a step would run it
+# into, and it reads fast. Such a window has kernels that would draw over the board's limit
+# back to back and a GPU that was idle for over a twentieth of it. On an H200 (700 W) ones
+# read 2-12% fast came to 762-945 W at busy shares of 0.30-0.90, on a B200 (1000 W) ones
+# 2-4% fast to 1037-1058 W at 0.75-0.93. Ones below 0.95 that hold full clock came to at
+# most 690 W and 926 W. The share alone does not tell: the L2 clears between the launches
+# leave a 5 us kernel 0.93.
+_CUPTI_LOADED_SHARE = 0.95
 _CUPTI_TRIES = 3
 
 # Pins every adaptive capture to one fixed budget, exactly as if each runner had
@@ -137,10 +140,10 @@ class Timer:
     samples estimate the count required for the budget, then one uninterrupted
     capture records exactly that many launches. The budget is adaptive: a 300 ms
     probe runs first and is the answer unless the launches drift, NVML names a power or
-    thermal limit, or the GPU idled so much that the kernel missed the power cap. Any of
+    thermal limit, or the kernels would draw over the limit back to back. Any of
     them pays the full 2000 ms, sized from the probe's closing rate, so that path costs
-    one estimate, not two. A window that still idled too much is taken again, and after
-    three the call raises. Pass ``min_duration_ms`` to fix the
+    one estimate, not two. Such a window in which the GPU idled for over 5% is taken again,
+    and after three the call raises. Pass ``min_duration_ms`` to fix the
     budget instead. By default each launch is preceded by a read-only 64 MiB
     L2-displacement reduction; pass ``clear_l2=False`` only for an explicit
     warm-cache probe.
@@ -287,7 +290,7 @@ class Timer:
         launches, computes ``ceil(budget_ms / estimate_ms)``, and records that
         many launches in one uninterrupted formal capture. The budget is a
         300 ms probe, kept unless its launches drift, a power or thermal limit was on, or
-        the GPU was starved (see the class docstring), and replaced
+        the kernels would exceed it back to back (see the class docstring), and replaced
         by a fresh 2000 ms capture otherwise -- that second capture is sized
         from the probe's own closing launch rate rather than a second estimate,
         so it starts from the board state the probe left behind. An explicit
@@ -429,7 +432,7 @@ class Timer:
         probe_launches = probe.per_iter_ms
         drift_ratio = _drift_ratio(probe_launches)
         drifted = _drifted(probe_launches)
-        final = not (drifted or probe.power_limited or _starved(probe))
+        final = not (drifted or probe.power_limited or _over_limit(probe))
         trace = {
             "kernel_name": kernel_name,
             "probe_launches": len(probe_launches),
@@ -464,11 +467,17 @@ class Timer:
         return mean_ms
 
 
+def _over_limit(summary: Any) -> bool:
+    """Whether the kernels would draw more than the board's limit back to back. A window too
+    short to tell counts as one whose kernels would."""
+    return summary.full_queue_w is None or summary.full_queue_w > summary.power_limit_w
+
+
 def _starved(summary: Any) -> bool:
-    """Whether the GPU idled so much that the kernel missed the power cap a full queue meets.
-    A window too short to tell counts as one that did."""
-    watts = summary.full_queue_w
-    return watts is None or watts > _CUPTI_FULL_QUEUE_TOLERANCE * summary.power_limit_w
+    """Whether the GPU idled so much that the kernel missed the power cap a full queue meets."""
+    return _over_limit(summary) and (
+        summary.full_queue_w is None or summary.busy_share < _CUPTI_LOADED_SHARE
+    )
 
 
 def _window_trace(summary: Any) -> dict[str, Any]:
