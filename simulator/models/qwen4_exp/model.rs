@@ -9,7 +9,7 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
     BlockSparseGqaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, EmbeddingRowGatherSpec, Fp8PerTokenGroupQuantSpec, GdnCausalConvDecodeSpec,
     GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillConvPrepSpec, GdnRecurrentDecodeGatedNormSpec, GdnRecurrentDecodeSpec, GroupedRmsNormSpec, HcCombineNormSpec,
-    HcCombineSpec, HcDownSiluSpec, HcUpGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, RmsNormSpec, ScaledSiluSpec,
+    HcCombineSpec, HcDownSiluSpec, HcUpGateMixSpec, IndexedRowCopySpec, Nvfp4FusedMoeSpec, Nvfp4QuantSpec, PleGateSpec, PleNgramIdsSpec, PleShortConvSpec, PairedRmsNormSpec, ScaledSiluSpec,
     SiluAndMulSpec, SingleGemmSpec, SparseAttentionPrepareSpec, SparseGqaPagedAttentionSpec, SparseIndexerLogitsDecodeSpec, SparseIndexerLogitsPrefillSpec,
     SparseIndexerTopkSpec,
 };
@@ -38,7 +38,7 @@ fn backend_defaults(model: &Qwen4ExpModelCfg, parallel: &Qwen4ExpVllmParallel) -
     const EAGER_TORCH: &[&str] = &["torch_vllm"];
     let mut defaults = BackendDefaults::new()
         .kind::<SingleGemmSpec>(&["torch_linear_vllm"])
-        .kind::<RmsNormSpec>(&["vllm_gemma_native"])
+        .kind::<PairedRmsNormSpec>(TRITON)
         .kind::<HcCombineNormSpec>(TRITON)
         .kind::<HcCombineSpec>(TRITON)
         .kind::<HcDownSiluSpec>(&["vllm_auto"])
@@ -239,9 +239,8 @@ impl<'a> Qwen4Exp<'a> {
         let streams_shape = streams.shape();
         let token_ids = dsl::input_port("mtp.token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(1.into())], DType::Fp32, false);
         let embedded = op::embedding_row_gather("mtp.token_embedding", token_ids, &self.embedding);
-        let embedded = op::rms_norm("mtp.embedding_norm", embedded, mtp.embedding_norm, None);
+        let [embedded, normed] = op::paired_rms_norm("mtp.input_norms", [embedded, streams], [mtp.embedding_norm, mtp.streams_norm]);
         let embedded = op::gemm("mtp.embedding_proj", embedded, mtp.embedding_proj.transposed(), GemmOutput::New);
-        let normed = op::rms_norm("mtp.streams_norm", streams, mtp.streams_norm, None);
         // Every stream goes through the same projection.
         let per_stream = op::reshape("mtp.per_stream", normed, vec![Extent::BatchRows(STREAM_ROWS), Extent::Fixed(self.hidden.clone())]);
         let projected = op::gemm("mtp.streams_proj", per_stream, mtp.streams_proj.transposed(), GemmOutput::New);
