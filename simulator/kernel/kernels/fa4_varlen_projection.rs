@@ -34,16 +34,19 @@
 //! (`max_model_len`) holds the batch that does (see [`canonical_pairs`]).
 //!
 //! Between two grid decode counts the decode coordinate is placed by the same
-//! CTA model counted in whole waves of 148 CTAs (`decode_coordinate`), so a
+//! CTA model counted in whole waves of one CTA per SM (`decode_coordinate`), so a
 //! wave or split-count step lands where it happens instead of being averaged
 //! across the cell.
+//!
+//! The SM count is the config's GPU's ([`Fa4VarlenCall::sms`]). FA4 reads the
+//! device's own (flash-attention `cute/prepare_scheduler.py`
+//! `get_device_multiprocessor_count`, `cute/interface.py` `_get_fwd_config`), and
+//! one CTA is resident per SM.
 //!
 //! What differs between FA4 call sites (the split rule, the query tiling, the
 //! window, which steps a graph pads, the grid axes) is the kind's
 //! [`Fa4VarlenCall`] implementation.
 
-/// SMs on the only supported GPU (NVIDIA B200).
-pub(crate) const B200_SMS: f64 = 148.0;
 /// The work unit: one KV tile of 128 keys.
 const TILE_N: f64 = 128.0;
 /// Per-CTA prologue/epilogue cost in KV-tile units.
@@ -69,6 +72,8 @@ pub(crate) struct VarlenTiling {
 
 /// The call-specific rules of one FA4 varlen call site.
 pub(crate) trait Fa4VarlenCall {
+    /// SMs of the GPU the call runs on.
+    fn sms(&self) -> u32;
     fn num_kv_heads(&self) -> u32;
     fn max_model_len(&self) -> u32;
     /// Keys a query sees, itself included, on a sliding-window layer; `None`
@@ -84,7 +89,7 @@ pub(crate) trait Fa4VarlenCall {
     /// size when this step runs from a FULL CUDA graph (padding slots are
     /// zero-length requests that add no CTA work).
     fn launched_requests(&self, pairs: &[(u32, u32)], padded_requests: u32) -> u32;
-    /// Whether the context inversion counts CTAs in whole waves of 148
+    /// Whether the context inversion counts CTAs in whole waves
     /// ([`wave_makespan`]) instead of the continuous `max(longest, total /
     /// SMs)` ([`makespan`]). Waves price a canonical batch of more CTAs than
     /// SMs at its real two-wave length, and a ragged batch at its longest CTA
@@ -111,8 +116,8 @@ pub(crate) trait Fa4VarlenCall {
     }
 
     /// The tile shape and per-request split counts of a launch over `pairs`
-    /// padded to `launched` requests.
-    fn tiling(&self, pairs: &[(u32, u32)], launched: u32) -> VarlenTiling;
+    /// padded to `launched` requests, on a GPU of `sms` SMs.
+    fn tiling(&self, pairs: &[(u32, u32)], launched: u32, sms: u32) -> VarlenTiling;
 }
 
 /// `(decode requests, prefill query tokens)`.
@@ -129,12 +134,17 @@ pub(crate) fn counts(pairs: &[(u32, u32)]) -> (u32, u32) {
 /// Every CTA's modelled work in KV-tile units (see the module doc).
 /// `launched` is the batch the split rule sees: `pairs.len()`, or the
 /// graph-padded size (the padding slots add no CTA work).
-fn cta_works<C: Fa4VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32) -> Vec<f64> {
+fn cta_works<C: Fa4VarlenCall>(
+    call: &C,
+    pairs: &[(u32, u32)],
+    launched: u32,
+    sms: u32,
+) -> Vec<f64> {
     assert!(!pairs.is_empty(), "query_context_pairs must be non-empty");
     let VarlenTiling {
         tile_tokens,
         splits,
-    } = call.tiling(pairs, launched);
+    } = call.tiling(pairs, launched, sms);
     debug_assert_eq!(splits.len(), pairs.len());
     let kv_heads = call.num_kv_heads();
     let window = call.window().map(f64::from);
@@ -163,22 +173,27 @@ fn cta_works<C: Fa4VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32) ->
 
 /// Modelled FA4 makespan: `max(longest CTA, total / SMs)` plus the shared
 /// share. Continuous in every context; the context projection inverts it.
-pub(crate) fn makespan<C: Fa4VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32) -> f64 {
-    let works = cta_works(call, pairs, launched);
+pub(crate) fn makespan<C: Fa4VarlenCall>(
+    call: &C,
+    pairs: &[(u32, u32)],
+    launched: u32,
+    sms: u32,
+) -> f64 {
+    let works = cta_works(call, pairs, launched, sms);
     let longest = works.iter().copied().fold(0.0, f64::max);
-    let per_sm = works.iter().sum::<f64>() / B200_SMS;
+    let per_sm = works.iter().sum::<f64>() / f64::from(sms);
     longest.max(per_sm) + SHARED_WORK_WEIGHT * per_sm
 }
 
 /// Modelled FA4 makespan with whole CTA waves: CTAs longest first, each wave of
-/// 148 lasting as long as its first. It carries the steps a batch-size change
+/// `sms` lasting as long as its first. It carries the steps a batch-size change
 /// makes (another wave, a different split count), which the decode-count
 /// coordinate follows between grid points.
-fn wave_makespan<C: Fa4VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32) -> f64 {
-    let mut works = cta_works(call, pairs, launched);
+fn wave_makespan<C: Fa4VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32, sms: u32) -> f64 {
+    let mut works = cta_works(call, pairs, launched, sms);
     works.sort_unstable_by(|lhs, rhs| rhs.total_cmp(lhs));
-    let waves = works.iter().step_by(B200_SMS as usize).sum::<f64>();
-    waves + SHARED_WORK_WEIGHT * works.iter().sum::<f64>() / B200_SMS
+    let waves = works.iter().step_by(sms as usize).sum::<f64>();
+    waves + SHARED_WORK_WEIGHT * works.iter().sum::<f64>() / f64::from(sms)
 }
 
 /// The decode-count coordinate. On the grid it is the count; between two grid
@@ -190,6 +205,7 @@ pub(crate) fn decode_coordinate<C: Fa4VarlenCall>(
     decodes: u32,
     prefill: u32,
     context: f64,
+    sms: u32,
 ) -> f64 {
     let axis = call.decode_axis();
     let Some(hi_index) = axis.iter().position(|&grid| grid >= decodes) else {
@@ -202,12 +218,12 @@ pub(crate) fn decode_coordinate<C: Fa4VarlenCall>(
     let lo = axis[hi_index - 1];
     let model = |count: u32| {
         segment_model(call, count, prefill, context, |pairs, launched| {
-            wave_makespan(call, pairs, launched)
+            wave_makespan(call, pairs, launched, sms)
         })
         .unwrap_or_else(|| {
             let pairs = canonical_pairs(call, count, prefill, context.round() as u32)
                 .expect("a grid neighbour of a decode count >= 1 is non-empty");
-            wave_makespan(call, &pairs, pairs.len() as u32)
+            wave_makespan(call, &pairs, pairs.len() as u32, sms)
         })
     };
     let (m_lo, m, m_hi) = (model(lo), model(decodes), model(hi));
@@ -307,15 +323,16 @@ pub(crate) fn project<C: Fa4VarlenCall>(
     // than that chunk at C = 1 (eight fresh 256-token prompts against one
     // 2048-token chunk), the context clamps to C = 1 and the step is
     // overpriced.
+    let sms = call.sms();
     let (decodes, prefill) = counts(pairs);
     let prefill = call.prefill_coordinate(prefill);
     let launched = call.launched_requests(pairs, padded_requests);
     // Padding slots are decode-shaped: the canonical batch of `decodes +
     // padding` decodes is launched over the same `launched` requests.
     let decodes = decodes + (launched - pairs.len() as u32);
-    let context = equivalent_context(call, pairs, launched, decodes, prefill);
+    let context = equivalent_context(call, pairs, launched, decodes, prefill, sms);
     [
-        decode_coordinate(call, decodes, prefill, context),
+        decode_coordinate(call, decodes, prefill, context, sms),
         f64::from(prefill),
         context,
     ]
@@ -328,12 +345,13 @@ fn equivalent_context<C: Fa4VarlenCall>(
     launched: u32,
     decodes: u32,
     prefill: u32,
+    sms: u32,
 ) -> f64 {
     let cost = |pairs: &[(u32, u32)], launched: u32| {
         if call.whole_waves() {
-            wave_makespan(call, pairs, launched)
+            wave_makespan(call, pairs, launched, sms)
         } else {
-            makespan(call, pairs, launched)
+            makespan(call, pairs, launched, sms)
         }
     };
     let target = cost(pairs, launched);

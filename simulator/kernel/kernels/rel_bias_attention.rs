@@ -39,7 +39,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::kernels::fa4_varlen_projection::{
     canonical_pairs, counts, global_context_axis, project, Fa4VarlenCall, VarlenTiling,
     CONTEXT_TILE_OFFSET,
@@ -144,7 +144,7 @@ fn q_heads_per_kv_head(config: &RelBiasAttentionKernelConfig) -> u32 {
 /// split cap, set by the batch size, the bucketed query and `max_model_len`.
 /// On device `FlashPrepareScheduler` lowers each request's count to
 /// `ceil(tiles / tiles_per_sm)`, `tiles_per_sm` being the batch's KV tiles
-/// times 1.157 x KV heads over 148 SMs, so a request never gets more splits
+/// times 1.157 x KV heads over B200's 148 SMs, so a request never gets more splits
 /// than KV tiles and a lone decode stays near 64. The CTA model keeps the cap:
 /// the canonical rows carry the real count, and the cap only steers the
 /// context projection, where a lower count on short requests moves little.
@@ -184,6 +184,10 @@ fn num_splits(config: &RelBiasAttentionKernelConfig, batch: u32, bucket: u32) ->
 }
 
 impl Fa4VarlenCall for RelBiasAttentionKernelConfig {
+    fn sms(&self) -> u32 {
+        sm_count(&self.gpu_name).expect("validate_config checks the SM count")
+    }
+
     fn num_kv_heads(&self) -> u32 {
         self.num_kv_heads.get()
     }
@@ -225,7 +229,7 @@ impl Fa4VarlenCall for RelBiasAttentionKernelConfig {
 
     /// The bucketed max query sets q_stage and the split count; every request
     /// gets the same count.
-    fn tiling(&self, pairs: &[(u32, u32)], launched: u32) -> VarlenTiling {
+    fn tiling(&self, pairs: &[(u32, u32)], launched: u32, _sms: u32) -> VarlenTiling {
         let max_query = pairs.iter().map(|&(query, _)| query).max().unwrap();
         let bucket = bucket(max_query);
         let g = q_heads_per_kv_head(self);
@@ -274,6 +278,10 @@ impl KernelSpec for RelBiasAttentionSpec {
 
     const KIND: KernelKind = "rel_bias_attention";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        sm_count(&config.gpu_name).map(drop)
+    }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(config.max_model_len > 0 && config.rel_extent > 0);
@@ -355,6 +363,28 @@ mod tests {
             kv_dtype: DType::Bf16,
             max_model_len: 8192,
         }
+    }
+
+    #[test]
+    fn waves_follow_the_gpus_sm_count() {
+        // Defect caught: another GPU's waves counted in B200's 148 SMs. 140
+        // local decodes are 280 CTAs: two waves of 148, three of H200's 132, so
+        // only on H200 does the count move past its own value.
+        let cfg = RelBiasAttentionKernelConfig {
+            gpu_name: "NVIDIA H200".to_string(),
+            ..config(true)
+        };
+        assert_eq!(cfg.sms(), 132);
+        let pairs = vec![(1, 1088); 140];
+        let decodes = |cfg: &RelBiasAttentionKernelConfig| project(cfg, &pairs, 0)[0];
+        assert!(decodes(&cfg) > decodes(&config(true)) + 20.0);
+        // A GPU without a recorded count is refused, not priced as a B200.
+        let unknown = RelBiasAttentionKernelConfig {
+            gpu_name: "NVIDIA A100".to_string(),
+            ..config(true)
+        };
+        assert!(RelBiasAttentionSpec::validate_config(&unknown).is_err());
+        assert!(RelBiasAttentionSpec::validate_config(&cfg).is_ok());
     }
 
     #[test]
@@ -447,7 +477,7 @@ mod tests {
             assert_eq!(project(&cfg, &pairs, 0), [0.0, 2048.0, 1.0]);
             let chunk = canonical_pairs(&cfg, 0, 2048, 1).unwrap();
             assert_eq!(chunk, [(2048, 2048)]);
-            assert!(makespan(&cfg, &pairs, 8) < makespan(&cfg, &chunk, 1));
+            assert!(makespan(&cfg, &pairs, 8, 148) < makespan(&cfg, &chunk, 1, 148));
         }
     }
 
@@ -457,13 +487,13 @@ mod tests {
         // read as 128 + 22/128 of the way to 256 (B200: 46.9 us measured,
         // 37.4 us from linear interpolation of the 128/256 rows).
         let cfg = config(true);
-        let d = decode_coordinate(&cfg, 150, 0, 1088.0);
+        let d = decode_coordinate(&cfg, 150, 0, 1088.0, 148);
         assert!((180.0..=200.0).contains(&d), "{d}");
         // Inside one wave the placement stays linear.
-        let d = decode_coordinate(&cfg, 100, 0, 1088.0);
+        let d = decode_coordinate(&cfg, 100, 0, 1088.0, 148);
         assert!((d - 100.0).abs() < 3.0, "{d}");
-        assert_eq!(decode_coordinate(&cfg, 64, 0, 1088.0), 64.0);
-        assert_eq!(decode_coordinate(&cfg, 300, 0, 1088.0), 300.0);
+        assert_eq!(decode_coordinate(&cfg, 64, 0, 1088.0, 148), 64.0);
+        assert_eq!(decode_coordinate(&cfg, 300, 0, 1088.0, 148), 300.0);
     }
 
     #[test]

@@ -25,8 +25,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::kernels::fa4_varlen_projection::B200_SMS;
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
@@ -68,8 +67,9 @@ pub struct PagedAttnBatchPrefillKernelConfig {
 impl PagedAttnBatchPrefillKernelConfig {
     /// Tile knots: both sides of each wave edge for the first waves, then the tail.
     fn tile_axis(&self) -> Vec<f64> {
+        let sms = sm_count(&self.gpu_name).expect("validate_config checks the SM count");
         let heads = self.num_qo_heads.get();
-        let last_in_wave = |wave: u32| (f64::from(wave) * B200_SMS) as u32 / heads;
+        let last_in_wave = |wave: u32| wave * sms / heads;
         let mut knots: Vec<u32> = (1..=last_in_wave(1).clamp(1, 4)).collect();
         for wave in 1..=WAVE_KNOTS {
             let last = last_in_wave(wave);
@@ -156,6 +156,7 @@ impl KernelSpec for PagedAttnBatchPrefillSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        sm_count(&config.gpu_name)?;
         if let Some(window) = config.sliding_window {
             anyhow::ensure!(
                 window > 0,
@@ -247,6 +248,32 @@ mod tests {
         }
         .coords()
         .to_vec()
+    }
+
+    #[test]
+    fn tile_axis_follows_the_gpus_sm_count() {
+        // Defect caught: another GPU's wave edges placed at B200's 148 SMs. At
+        // 24 heads six waves end at 33 tiles on H200's 132 SMs, at 37 on B200.
+        let cfg = PagedAttnBatchPrefillKernelConfig {
+            gpu_name: "NVIDIA H200".to_string(),
+            ..config()
+        };
+        let axis = cfg.tile_axis();
+        assert!(
+            [5.0, 6.0, 33.0, 34.0]
+                .iter()
+                .all(|tiles| axis.contains(tiles)),
+            "{axis:?}"
+        );
+        assert!(!axis.contains(&37.0), "{axis:?}");
+        assert!(config().tile_axis().contains(&37.0));
+        // A GPU without a recorded count is refused, not priced as a B200.
+        let unknown = PagedAttnBatchPrefillKernelConfig {
+            gpu_name: "NVIDIA A100".to_string(),
+            ..config()
+        };
+        assert!(PagedAttnBatchPrefillSpec::validate_config(&unknown).is_err());
+        assert!(PagedAttnBatchPrefillSpec::validate_config(&cfg).is_ok());
     }
 
     #[test]

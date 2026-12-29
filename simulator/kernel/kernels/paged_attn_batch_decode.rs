@@ -23,8 +23,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
-use crate::kernels::fa4_varlen_projection::B200_SMS;
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
@@ -97,8 +96,11 @@ impl PagedAttnBatchDecodeKernelConfig {
 
     /// Batch knots: both sides of every step in the split count (each batch
     /// while it drops at every request) and of the one-wave edge, then the tail.
+    /// FlashInfer reads the device's SM count (`fmhaKernels.cuh`
+    /// `mMultiProcessorCount`).
     fn batch_axis(&self) -> Vec<f64> {
-        let wave = (B200_SMS as u32 / self.ctas_per_request()).max(1);
+        let sms = sm_count(&self.gpu_name).expect("validate_config checks the SM count");
+        let wave = (sms / self.ctas_per_request()).max(1);
         let splits = |batch: u32| (wave / batch).max(1);
         let mut knots: Vec<u32> = (1..=wave + 1)
             .filter(|&batch| {
@@ -174,6 +176,7 @@ impl KernelSpec for PagedAttnBatchDecodeSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        sm_count(&config.gpu_name)?;
         if let Some(window) = config.sliding_window {
             anyhow::ensure!(
                 window > 0,
@@ -268,6 +271,33 @@ mod tests {
             sliding_window: None,
             q_len: None,
         }
+    }
+
+    #[test]
+    fn batch_axis_follows_the_gpus_sm_count() {
+        // Defect caught: another GPU's split steps placed at B200's 148 SMs.
+        // Four CTAs a request: one wave is 33 requests on H200's 132 SMs, 37 on
+        // B200.
+        let cfg = PagedAttnBatchDecodeKernelConfig {
+            gpu_name: "NVIDIA H200".to_string(),
+            ..config()
+        };
+        let axis = cfg.batch_axis();
+        assert!(
+            [33.0, 34.0].iter().all(|batch| axis.contains(batch)),
+            "{axis:?}"
+        );
+        assert!(
+            ![37.0, 38.0].iter().any(|batch| axis.contains(batch)),
+            "{axis:?}"
+        );
+        // A GPU without a recorded count is refused, not priced as a B200.
+        let unknown = PagedAttnBatchDecodeKernelConfig {
+            gpu_name: "NVIDIA A100".to_string(),
+            ..config()
+        };
+        assert!(PagedAttnBatchDecodeSpec::validate_config(&unknown).is_err());
+        assert!(PagedAttnBatchDecodeSpec::validate_config(&cfg).is_ok());
     }
 
     #[test]

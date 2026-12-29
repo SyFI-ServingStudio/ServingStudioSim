@@ -253,6 +253,17 @@ pub trait KernelSpec: 'static {
     }
 }
 
+/// The SM count (`gpu/spec.json`) of the GPU a config names, for a kernel whose
+/// launch follows it. An error where the catalog records none: such a kernel has
+/// no launch shape there, and another GPU's count would price the wrong one.
+pub(crate) fn sm_count(gpu_name: &str) -> anyhow::Result<u32> {
+    common::gpu::sm_count(gpu_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "gpu/spec.json records no sm_count for {gpu_name:?}, which this kernel's launch depends on"
+        )
+    })
+}
+
 /// One backend's [`KernelSpec::refined_grid`].
 pub struct RefinedGrid {
     pub grid: SweepGrid,

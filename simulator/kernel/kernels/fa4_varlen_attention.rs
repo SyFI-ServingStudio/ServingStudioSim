@@ -38,14 +38,14 @@
 //! and longest context. The two differ by up to 60% on a small decode batch
 //! (B200, 1-32 decodes at 576-4160 keys), so the mode is part of the row key;
 //! the capture-size bound is not: a decode past the largest capture size runs
-//! eagerly, but it launches enough CTAs (148 / KV heads requests) that both
+//! eagerly, but it launches enough CTAs (SMs / KV heads requests) that both
 //! split choices give one split.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::kernels::fa4_varlen_projection::{
-    canonical_pairs, counts, global_context_axis, project, Fa4VarlenCall, VarlenTiling, B200_SMS,
+    canonical_pairs, counts, global_context_axis, project, Fa4VarlenCall, VarlenTiling,
     CONTEXT_TILE_OFFSET,
 };
 use crate::sweep::{Axis, Coords, SweepGrid};
@@ -80,7 +80,7 @@ const PREFILL_KNOTS: [u32; 3] = [64, 256, 2048];
 #[cfg(test)]
 const GRID_CEILING: usize = 600;
 /// Decode-request counts on the grid besides the split edge
-/// (`first_unsplit_decodes`). A graph decode splits `148 / (B x KV heads)`
+/// (`first_unsplit_decodes`). A graph decode splits `SMs / (B x KV heads)`
 /// ways, so time grows about linearly in B between powers of two and the
 /// wave-placed decode coordinate puts the steps between them; 256 is the usual
 /// `max_num_seqs`.
@@ -168,22 +168,20 @@ impl Fa4VarlenAttentionKernelConfig {
     }
 
     /// The first decode count a graph decode no longer splits: from here
-    /// `148 / (B x KV heads)` is 1 (75 requests at 1 KV head, 38 at 2), and
+    /// `SMs / (B x KV heads)` is 1 (B200: 75 requests at 1 KV head, 38 at 2), and
     /// the longest CTA reads a whole request instead of half of it.
     fn first_unsplit_decodes(&self) -> u32 {
-        B200_SMS as u32 / 2 / self.num_kv_heads.get() + 1
+        self.sms() / 2 / self.num_kv_heads.get() + 1
     }
 }
 
 /// `num_splits_heuristic`: no split for a short KV range, else as many splits
 /// as fill the SMs once, capped. 0 (more CTAs than SMs) runs unsplit.
-fn split_heuristic(total_m_blocks: u32, kv_blocks: u32) -> u32 {
+fn split_heuristic(total_m_blocks: u32, kv_blocks: u32, sms: u32) -> u32 {
     if kv_blocks <= 4 || total_m_blocks == 0 {
         return 1;
     }
-    (B200_SMS as u32 / total_m_blocks)
-        .min(MAX_SPLITS)
-        .min(kv_blocks)
+    (sms / total_m_blocks).min(MAX_SPLITS).min(kv_blocks)
 }
 
 /// `_get_fwd_config` on SM100 with `num_splits = 0`: the static split count
@@ -193,6 +191,7 @@ fn static_splits(
     config: &Fa4VarlenAttentionKernelConfig,
     total_m_blocks: u32,
     max_kv: u32,
+    sms: u32,
 ) -> (u32, u32) {
     let (qk, v) = (config.head_dim_qk.get(), config.head_dim_v.get());
     if qk == 256 && v == 256 {
@@ -200,11 +199,11 @@ fn static_splits(
         return (1, TILE_N);
     }
     let kv_blocks = max_kv.div_ceil(TILE_N);
-    let splits = split_heuristic(total_m_blocks, kv_blocks);
+    let splits = split_heuristic(total_m_blocks, kv_blocks, sms);
     if qk != v && splits > 1 {
         if kv_blocks >= SPLIT_MIN_TILES && v != 512 {
             let tile_n = TILE_N / 2;
-            let splits = split_heuristic(total_m_blocks, max_kv.div_ceil(tile_n));
+            let splits = split_heuristic(total_m_blocks, max_kv.div_ceil(tile_n), sms);
             return (splits.max(1), tile_n);
         }
         return (1, TILE_N);
@@ -213,8 +212,8 @@ fn static_splits(
 }
 
 /// `FlashPrepareScheduler` (prepare_scheduler.py): each request's split count,
-/// its KV blocks over the blocks every SM gets (the batch's blocks x 1.157 x
-/// KV heads over 148 SMs, in float32 as the device computes it), capped by the
+/// its KV blocks over the blocks every SM gets (the batch's blocks x
+/// `prepare_margin` x KV heads over the SMs, in float32 as the device computes it), capped by the
 /// static count. Padding requests have no KV blocks.
 fn request_splits(
     config: &Fa4VarlenAttentionKernelConfig,
@@ -222,6 +221,7 @@ fn request_splits(
     launched: u32,
     static_count: u32,
     tile_n: u32,
+    sms: u32,
 ) -> Vec<u32> {
     if static_count <= 1 || launched > PREPARE_MAX_REQUESTS {
         return vec![1; pairs.len()];
@@ -236,9 +236,8 @@ fn request_splits(
             kv_blocks * m_blocks
         })
         .sum();
-    let sms = B200_SMS as f32;
-    let per_sm =
-        ((total as f32 * prepare_margin() * config.num_kv_heads.get() as f32 / sms) as u32).max(1);
+    let share = total as f32 * prepare_margin(sms) * config.num_kv_heads.get() as f32 / sms as f32;
+    let per_sm = (share as u32).max(1);
     pairs
         .iter()
         .map(|pair| blocks(pair).0.div_ceil(per_sm).min(static_count).max(1))
@@ -246,22 +245,23 @@ fn request_splits(
 }
 
 /// `FlashPrepareScheduler`'s `sm_margin` (prepare_scheduler.py).
-fn prepare_margin() -> f32 {
-    (B200_SMS as f32 / 128.0 + 0.001).max(1.1)
+fn prepare_margin(sms: u32) -> f32 {
+    (sms as f32 / 128.0 + 0.001).max(1.1)
 }
 
 /// The prefill lengths where a lone chunk over a long context changes its
 /// per-request split count: `FlashPrepareScheduler` gives a request
 /// `ceil(kv_blocks / per_sm)` splits with `per_sm` about `kv_blocks x m_blocks
-/// x margin x KV heads / 148`, so the chunk keeps at most `k` splits once its
-/// M blocks (`ceil(P x G / 128)`) reach `148 / (k x margin x KV heads)`,
+/// x margin x KV heads / SMs`, so the chunk keeps at most `k` splits once its
+/// M blocks (`ceil(P x G / 128)`) reach `SMs / (k x margin x KV heads)`,
 /// whatever the context. Returns the first two-split length, the last
 /// two-split length and the first one-split length.
 fn split_cliff_prefills(config: &Fa4VarlenAttentionKernelConfig) -> [u32; 3] {
-    let per_block = prepare_margin() * config.num_kv_heads.get() as f32;
+    let sms = config.sms();
+    let per_block = prepare_margin(sms) * config.num_kv_heads.get() as f32;
     let first_with_at_most = |splits: u32| {
         let m_blocks = (1..)
-            .find(|&m| m as f32 * per_block * splits as f32 >= B200_SMS as f32)
+            .find(|&m| m as f32 * per_block * splits as f32 >= sms as f32)
             .expect("an M-block count reaches the SMs");
         (m_blocks - 1) * TILE_M / config.q_heads_per_kv_head() + 1
     };
@@ -270,6 +270,10 @@ fn split_cliff_prefills(config: &Fa4VarlenAttentionKernelConfig) -> [u32; 3] {
 }
 
 impl Fa4VarlenCall for Fa4VarlenAttentionKernelConfig {
+    fn sms(&self) -> u32 {
+        sm_count(&self.gpu_name).expect("validate_config checks the SM count")
+    }
+
     fn num_kv_heads(&self) -> u32 {
         self.num_kv_heads.get()
     }
@@ -368,7 +372,7 @@ impl Fa4VarlenCall for Fa4VarlenAttentionKernelConfig {
         }
     }
 
-    fn tiling(&self, pairs: &[(u32, u32)], launched: u32) -> VarlenTiling {
+    fn tiling(&self, pairs: &[(u32, u32)], launched: u32, sms: u32) -> VarlenTiling {
         let g = self.q_heads_per_kv_head();
         // A replayed graph keeps the capture's host-side choice: one query
         // token per request and `max_seqlen_k = max_model_len`.
@@ -383,10 +387,10 @@ impl Fa4VarlenCall for Fa4VarlenAttentionKernelConfig {
         let q_stage = if max_query * g > TILE_M { 2 } else { 1 };
         let m_blocks = (max_query * g).div_ceil(TILE_M * q_stage);
         let total_m_blocks = launched * self.num_kv_heads.get() * m_blocks;
-        let (static_count, tile_n) = static_splits(self, total_m_blocks, max_kv);
+        let (static_count, tile_n) = static_splits(self, total_m_blocks, max_kv, sms);
         VarlenTiling {
             tile_tokens: (TILE_M * q_stage / g).max(1),
-            splits: request_splits(self, pairs, launched, static_count, tile_n),
+            splits: request_splits(self, pairs, launched, static_count, tile_n, sms),
         }
     }
 }
@@ -449,6 +453,10 @@ impl KernelSpec for Fa4VarlenAttentionSpec {
 
     const KIND: KernelKind = "fa4_varlen_attention";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        sm_count(&config.gpu_name).map(drop)
+    }
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         assert!(config.max_model_len > 0, "max_model_len must be positive");
@@ -541,6 +549,46 @@ mod tests {
     }
 
     #[test]
+    fn splits_and_knots_follow_the_gpus_sm_count() {
+        // Defect caught: another GPU priced and profiled with B200's 148 SMs.
+        // H200 has 132: a graph decode padded to 16 splits 132 / 16 = 8 ways,
+        // not 9, and the split edges move with the count.
+        let cfg = Fa4VarlenAttentionKernelConfig {
+            gpu_name: "NVIDIA H200".to_string(),
+            ..config(false)
+        };
+        assert_eq!(cfg.sms(), 132);
+        assert_eq!(
+            cfg.tiling(&[(1, 1000); 9], 16, cfg.sms()).splits,
+            vec![8; 9]
+        );
+        assert_eq!(
+            config(false).tiling(&[(1, 1000); 9], 16, 148).splits,
+            vec![9; 9]
+        );
+        let edge = cfg.first_unsplit_decodes();
+        assert_eq!(edge, 67);
+        let splits = |decodes: u32| {
+            cfg.tiling(&vec![(1, 131072); decodes as usize], decodes, cfg.sms())
+                .splits[0]
+        };
+        assert_eq!((splits(edge - 1), splits(edge)), (2, 1));
+        let [two, last_two, one] = split_cliff_prefills(&cfg);
+        let chunk = |prefill: u32| {
+            cfg.tiling(&[(prefill, cfg.max_model_len)], 1, cfg.sms())
+                .splits[0]
+        };
+        assert_eq!([two - 1, two, last_two, one].map(chunk), [3, 2, 2, 1]);
+        // A GPU without a recorded count is refused, not priced as a B200.
+        let unknown = Fa4VarlenAttentionKernelConfig {
+            gpu_name: "NVIDIA A100".to_string(),
+            ..config(false)
+        };
+        assert!(Fa4VarlenAttentionSpec::validate_config(&unknown).is_err());
+        assert!(Fa4VarlenAttentionSpec::validate_config(&cfg).is_ok());
+    }
+
+    #[test]
     fn static_split_matches_fa4_get_fwd_config() {
         // Defect caught: a split count, q_stage or KV tile that drifts from
         // FA4's host-side choice. Rows are `_get_fwd_config(arch=100,
@@ -596,7 +644,7 @@ mod tests {
             let g = cfg.q_heads_per_kv_head();
             let q_stage = if max_q * g > TILE_M { 2 } else { 1 };
             let m_blocks = (max_q * g).div_ceil(TILE_M * q_stage);
-            let (got, tile_n) = static_splits(&cfg, batch * kv_heads * m_blocks, max_kv);
+            let (got, tile_n) = static_splits(&cfg, batch * kv_heads * m_blocks, max_kv, 148);
             let case = (kv_heads, batch, max_q, max_kv);
             assert_eq!(q_stage * 1000 + tile_n, stage_tile, "{case:?}");
             // FA4 reports 0 when the CTAs already exceed the SMs: unsplit.
@@ -614,14 +662,14 @@ mod tests {
         let cfg = config(false);
         let pairs = vec![(1, 1000); 9];
         assert_eq!(cfg.launched_requests(&pairs, 16), 16);
-        let graph = cfg.tiling(&pairs, 16);
+        let graph = cfg.tiling(&pairs, 16, 148);
         assert_eq!(graph.splits, vec![9; 9]);
         let eager = Fa4VarlenAttentionKernelConfig {
             cuda_graph: false,
             ..config(false)
         };
         assert_eq!(eager.launched_requests(&pairs, 16), 9);
-        assert_eq!(eager.tiling(&pairs, 9).splits, vec![1; 9]);
+        assert_eq!(eager.tiling(&pairs, 9, 148).splits, vec![1; 9]);
         // A mixed step never replays a graph: padding is ignored.
         let mut mixed = pairs.clone();
         mixed.push((64, 5000));
@@ -640,7 +688,7 @@ mod tests {
         };
         let mut pairs = vec![(1, 131072)];
         pairs.extend(std::iter::repeat_n((1, 1), 39));
-        let tiling = cfg.tiling(&pairs, 40);
+        let tiling = cfg.tiling(&pairs, 40, 148);
         assert_eq!(tiling.splits[0], 3);
         assert!(tiling.splits[1..].iter().all(|&s| s == 1));
     }
@@ -652,7 +700,7 @@ mod tests {
         // request over the 128-token window splits (the capture's combine and
         // scheduler run on every SWA decode step).
         let cfg = config(true);
-        let splits = cfg.tiling(&[(1, 5000)], 1).splits;
+        let splits = cfg.tiling(&[(1, 5000)], 1, 148).splits;
         assert!(splits[0] > 1, "{splits:?}");
     }
 
@@ -686,9 +734,9 @@ mod tests {
                 // window layer's settled split count, or a graph decode past
                 // its split saturation); there any context with the same
                 // makespan is exact.
-                let same = makespan(&cfg, &pairs, pairs.len() as u32);
+                let same = makespan(&cfg, &pairs, pairs.len() as u32, 148);
                 let back = canonical_pairs(&cfg, decodes, prefill, c.round() as u32).unwrap();
-                let rel = (makespan(&cfg, &back, back.len() as u32) - same).abs() / same;
+                let rel = (makespan(&cfg, &back, back.len() as u32, 148) - same).abs() / same;
                 assert!(
                     (c - f64::from(context)).abs() <= 1.0 || rel < 1e-3,
                     "window={window} ({decodes}, {prefill}, {context}) -> {c}"
@@ -716,14 +764,17 @@ mod tests {
             (1, 124417),
             (1, 2112),
         ];
-        assert_eq!(cfg.tiling(&real, 16).splits, [4, 4, 1, 1, 4, 4, 1, 4, 1]);
+        assert_eq!(
+            cfg.tiling(&real, 16, 148).splits,
+            [4, 4, 1, 1, 4, 4, 1, 4, 1]
+        );
         let [d, a, c] = project(&cfg, &real, 16);
         assert_eq!((d, a), (16.0, 0.0));
         assert!(c > 32832.0 && c < 131072.0, "{c}");
         // The segment's end holds that critical path: the anchor splits, the
         // short decodes do not.
         let anchor = canonical_pairs(&cfg, 16, 0, 131072).unwrap();
-        let splits = cfg.tiling(&anchor, 16).splits;
+        let splits = cfg.tiling(&anchor, 16, 148).splits;
         assert_eq!((splits[0], splits[1]), (4, 1));
         // An all-long batch stays on the uniform axis.
         let long = [(1, 90000), (1, 120000), (1, 100000)];
@@ -796,7 +847,7 @@ mod tests {
             let [two, last_two, one] = split_cliff_prefills(&cfg);
             let split = |prefill: u32| {
                 let pairs = [(prefill, cfg.max_model_len)];
-                cfg.tiling(&pairs, 1).splits[0]
+                cfg.tiling(&pairs, 1, 148).splits[0]
             };
             assert_eq!(split(two - 1), 3, "window={window}");
             assert_eq!(split(two), 2, "window={window}");

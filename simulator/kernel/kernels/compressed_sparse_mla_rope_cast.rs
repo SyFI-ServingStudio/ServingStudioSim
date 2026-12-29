@@ -54,7 +54,7 @@
 //!
 //! Measured B200 behaviour behind the axes: at 2048 prefill tokens (ratio 2),
 //! mean keys 240 -> 640 moves time 116 -> 183 us. The gather alone costs about
-//! 80 us for 100000 rows (ratio 1). Decode steps at every 148 rows (148 SMs).
+//! 80 us for 100000 rows (ratio 1). Decode steps at every 148 rows (B200's 148 SMs).
 //! At 64 tokens (ratio 1) and the same 262144 rows of padded area, one request
 //! of 262720 rows takes 92.7 us, two requests holding 131435 rows 62.0 us and
 //! four holding 65743 rows 50.3 us. Known residuals: the programs past a short
@@ -66,7 +66,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
+use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel, sm_count};
 use crate::sweep::{Axis, Coords, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -91,8 +91,6 @@ const MAX_DECODE_ROWS: u32 = 2048;
 /// that this plan keeps whole.
 const MAX_STEP_TOKENS: u32 = 65_536;
 const PREFILL_CHUNK_SIZE: u32 = 4;
-/// SMs on the only supported GPU (NVIDIA B200); the decode wave width at 64 heads.
-const B200_SMS: u32 = 148;
 /// `_SWAPAB_MAX_TOKENS` (fork `flash_mla_mega_attn.py`): the most decode rows
 /// the swap-AB kernel takes.
 pub const SWAPAB_MAX_TOKENS: u32 = 16;
@@ -289,12 +287,15 @@ fn is_swapab(config: &CompressedSparseMlaRopeCastKernelConfig) -> bool {
 }
 
 /// Decode rows per CTA wave: one CTA per row and 64 heads for the mega
-/// kernel, one cluster of [`swapab_tiles`] CTAs per row for swap-AB.
+/// kernel (B200 decode steps at every 148 rows at 64 heads), one cluster of
+/// [`swapab_tiles`] CTAs per row for swap-AB (`swapab_decode_attn.py`: grid
+/// `(tiles, rows)`, one CTA per SM).
 fn rows_per_wave(config: &CompressedSparseMlaRopeCastKernelConfig) -> u32 {
+    let sms = sm_count(&config.gpu_name).expect("validate_config checks the SM count");
     if is_swapab(config) {
-        return B200_SMS / swapab_tiles(config.window_size, config.index_topk);
+        return sms / swapab_tiles(config.window_size, config.index_topk);
     }
-    B200_SMS * 64 / config.num_heads.get()
+    sms * 64 / config.num_heads.get()
 }
 
 /// The fork's prefill chunk plan (`DeepseekSparseSWAMetadata.
@@ -768,6 +769,10 @@ impl KernelSpec for CompressedSparseMlaRopeCastSpec {
     const KIND: KernelKind = "compressed_sparse_mla_rope_cast";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::ByInput(Self::off_grid);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        sm_count(&config.gpu_name).map(drop)
+    }
+
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         validate_config(config);
         SweepGrid::new(vec![
@@ -867,6 +872,32 @@ mod tests {
             "output_dtype": "fp8_e4m3",
         }))
         .unwrap()
+    }
+
+    /// Catches another GPU's decode waves counted in B200's 148 rows: 140 rows
+    /// are one wave there and two on H200's 132 SMs, the second all short.
+    #[test]
+    fn decode_waves_follow_the_gpus_sm_count() {
+        let cfg = CompressedSparseMlaRopeCastKernelConfig {
+            gpu_name: "NVIDIA H200".to_string(),
+            ..config("decode", 1)
+        };
+        assert_eq!(rows_per_wave(&cfg), 132);
+        let pairs = [vec![(1, 5000)], vec![(1, 64); 139]].concat();
+        assert_eq!(project(&pairs, &cfg)[1], (640.0 + 128.0) / 2.0);
+        assert_eq!(project(&pairs, &config("decode", 1))[1], 640.0);
+        let axis = token_axis(&cfg);
+        assert!(
+            axis.contains(&132.0) && axis.contains(&133.0) && !axis.contains(&148.0),
+            "{axis:?}"
+        );
+        // A GPU without a recorded count is refused, not priced as a B200.
+        let unknown = CompressedSparseMlaRopeCastKernelConfig {
+            gpu_name: "NVIDIA A100".to_string(),
+            ..config("decode", 1)
+        };
+        assert!(CompressedSparseMlaRopeCastSpec::validate_config(&unknown).is_err());
+        assert!(CompressedSparseMlaRopeCastSpec::validate_config(&cfg).is_ok());
     }
 
     #[test]
