@@ -19,9 +19,7 @@ use common::WorkerId;
 use crate::log::parquet_writer::{EncodeThreads, StreamingParquetWriter};
 use crate::log::rows::{cost_to_record_batches, CostLogChunk, CostLogEntry, GroupInputLog};
 use crate::log::schemas::cost_log_schema;
-use crate::log::stream::{
-    remove_file_if_present, remove_stream, worker_parquet, worker_stem, BackgroundWriter,
-};
+use crate::log::stream::{worker_parquet, worker_stem, BackgroundWriter};
 use kernel::{CostManifestDoc, LeafMetrics, SlotInput};
 use parquet::schema::types::ColumnPath;
 
@@ -204,19 +202,6 @@ fn cost_manifest_path(log_dir: &Path, pool_tag: &str, worker_id: WorkerId) -> Pa
         .join(format!("{stem}.json"))
 }
 
-/// Remove one worker's cost-log parquet, failure marker and manifest sidecar
-/// left by an earlier run in `log_dir`. A run under [`CostLogPolicy::Off`] opens
-/// no writer, so without this the earlier run's rows (or its failure marker)
-/// would be read as this run's.
-pub fn remove_stale_cost_artifacts(
-    log_dir: &Path,
-    pool_tag: &str,
-    worker_id: WorkerId,
-) -> std::io::Result<()> {
-    remove_stream(&worker_parquet(log_dir, "cost_log", pool_tag, worker_id))?;
-    remove_file_if_present(&cost_manifest_path(log_dir, pool_tag, worker_id))
-}
-
 /// Sim-thread handle: buffers `CostLogEntry` rows and offloads encode/write to a
 /// background thread. Dropping it sends the tail and closes the file.
 pub struct CostLogger {
@@ -378,7 +363,7 @@ fn write_manifest(path: &Path, manifest: &CostManifestDoc) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log::log_failures;
+    use crate::log::take_log_failures;
 
     use std::fs::File;
 
@@ -952,7 +937,7 @@ mod tests {
         record_rows(&mut logger, STREAM_FLUSH_ROWS as u64 + 1);
         drop(logger);
 
-        let failures = log_failures(dir.path()).unwrap();
+        let failures = take_log_failures(dir.path());
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             failures[0].starts_with("cost_log/worker_main_0: "),

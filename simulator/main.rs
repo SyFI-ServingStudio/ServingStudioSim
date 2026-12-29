@@ -31,7 +31,7 @@ use simulator::log::LoggerSession;
 use simulator::commands::list_params::list_params;
 use simulator::sim::{
     run_sim, trace_formats, ArrivalSchedule, CapacityLimit, IdleCaps, InputFileFormat,
-    InputFileSchema, LoadedTrace, TickCfg, TraceFrontend, TraceRepeat, TraceTag,
+    InputFileSchema, LoadedTrace, RunSummary, TickCfg, TraceFrontend, TraceRepeat, TraceTag,
 };
 use kernel::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
@@ -470,9 +470,11 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
     // ids, so it grows with what the run admits rather than with the trace.
 
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
+    let log_dir = &cfg.io().log_dir;
+    RunSummary::remove(log_dir)?;
+    simulator::log::clear_logs(log_dir)?;
     let mut flow = build_flow(&cfg, &bridge, Rc::clone(&store))?;
 
-    let log_dir = &cfg.io().log_dir;
     let mut logger = LoggerSession::open(
         log_dir,
         cfg.io().log_output_token_times,
@@ -488,10 +490,6 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
     )?;
     simulator::sim::report::write_kv_cache(log_dir, &flow.cluster().borrow())?;
     let summary = run_sim(flow.as_mut(), &store, &mut frontend, &mut logger, &tick_cfg)?;
-    // run_sim emits the stats summary (completed/throughput/wall) to the log;
-    // persist the structured form as `<log_dir>/summary.json` for regression
-    // tests + the aggregator, then point at the parquet logs.
-    summary.write_json(log_dir)?;
     // Kernel lookups that left measured data (off-grid, masked cell, no
     // coverage): one line per key, and `raw/lookup_warnings.json`.
     let lookup_warnings = kernel::lookup_warn::log_summary();
@@ -508,12 +506,14 @@ fn cmd_run(config: &Path) -> anyhow::Result<()> {
     // With the workers and the cluster gone every log stream is closed; one that
     // failed fails the run here instead of hiding behind a successful exit.
     drop(cluster);
-    let failures = simulator::log::log_failures(log_dir)?;
+    let failures = simulator::log::take_log_failures(log_dir);
     anyhow::ensure!(
         failures.is_empty(),
         "writing the logs failed: {}",
         failures.join("; ")
     );
+    // `summary.json` says the run is complete, so it comes last.
+    summary.write_json(log_dir)?;
     tracing::info!(
         cause = ?summary.cause,
         log_dir = %log_dir.display(),

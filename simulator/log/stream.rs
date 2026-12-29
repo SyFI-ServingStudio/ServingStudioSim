@@ -6,12 +6,14 @@
 //! thread instead of growing memory without limit.
 //!
 //! A failed write never stops the sim, and never passes unnoticed either: the
-//! partial parquet is deleted, an `.error` marker is left in its place, and the
-//! run driver fails the run once every stream is closed ([`log_failures`]).
+//! partial parquet is deleted, and the run driver fails the run once every stream
+//! is closed ([`take_log_failures`]). The failure is kept in memory, since a disk
+//! that refuses the log may refuse a note about it too.
 //! A log directory that cannot be written at all panics when the stream opens.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, Result};
@@ -20,8 +22,8 @@ use common::WorkerId;
 
 use crate::log::parquet_writer::StreamingParquetWriter;
 
-/// Extension of the marker a failed stream leaves where its parquet was.
-const FAILURE_MARKER_EXTENSION: &str = "error";
+/// The streams of this process that failed: parquet path and error.
+static FAILURES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 /// Rows a [`RowStream`] buffers before it hands them to its writer thread.
 pub(crate) const ROWS_PER_CHUNK: usize = 8_192;
@@ -40,8 +42,7 @@ pub(crate) struct BackgroundWriter<C> {
 
 impl<C: Send + 'static> BackgroundWriter<C> {
     /// Run `write` on a new thread. It drains the receiver into `parquet_path`
-    /// and closes the file. What an earlier run left at that path is removed, so
-    /// a run that writes no row leaves no parquet.
+    /// and closes the file. A stream that gets no row leaves no parquet.
     pub fn spawn(
         parquet_path: PathBuf,
         chunks_in_flight: usize,
@@ -50,7 +51,6 @@ impl<C: Send + 'static> BackgroundWriter<C> {
         let (tx, rx) = sync_channel(chunks_in_flight);
         let opened = (|| -> Result<_> {
             std::fs::create_dir_all(parquet_path.parent().expect("a stream has a directory"))?;
-            remove_stream(&parquet_path)?;
             Ok(std::thread::Builder::new()
                 .name("vibesim-log".to_string())
                 .spawn(move || write(rx))?)
@@ -120,14 +120,19 @@ impl<C> BackgroundWriter<C> {
             Err(anyhow!("the writer thread panicked: {message}"))
         });
         if let Err(error) = written {
-            let path = self.parquet_path.display();
-            tracing::error!("log {path} failed, file removed: {error:#}");
+            let mut error = format!("{error:#}");
             // The partial file has no footer, or holds only some of the rows.
-            let _ = std::fs::remove_file(&self.parquet_path);
-            if let Err(e) = std::fs::write(failure_marker(&self.parquet_path), format!("{error:#}\n"))
+            if let Err(e) = remove_if_present(&self.parquet_path, |path| std::fs::remove_file(path))
             {
-                tracing::error!("log {path}: its failure marker could not be written: {e}");
+                error.push_str(&format!(
+                    " (and the partial file could not be removed: {e})"
+                ));
             }
+            tracing::error!("log {} failed: {error}", self.parquet_path.display());
+            FAILURES
+                .lock()
+                .expect("no holder of the lock panics")
+                .push((self.parquet_path.clone(), error));
         }
     }
 }
@@ -206,30 +211,25 @@ pub(crate) fn worker_stem(pool_tag: &str, worker_id: WorkerId) -> String {
     format!("worker_{}_{}", pool_tag, worker_id.0)
 }
 
-fn failure_marker(parquet_path: &Path) -> PathBuf {
-    parquet_path.with_extension(FAILURE_MARKER_EXTENSION)
-}
-
-/// Remove a stream's parquet and failure marker, if an earlier run left them.
-pub(crate) fn remove_stream(parquet_path: &Path) -> std::io::Result<()> {
-    remove_file_if_present(parquet_path)?;
-    remove_file_if_present(&failure_marker(parquet_path))
-}
-
-pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
+fn remove_if_present(
+    path: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match remove(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-/// The log streams of the run in `log_dir` that failed, as
-/// `"<stream path under raw/>: <error>"`. Read after every stream is closed; a
-/// non-empty list means the run's logs are incomplete and the run has failed.
-pub fn log_failures(log_dir: &Path) -> Result<Vec<String>> {
+/// Remove the logs an earlier run left in `log_dir`: every parquet under `raw/`
+/// and the cost manifests. A run calls it before it opens a stream; otherwise the
+/// files of a worker or stream it does not have would be read as its own.
+pub fn clear_logs(log_dir: &Path) -> Result<()> {
     let raw = log_dir.join("raw");
-    let mut failures = Vec::new();
-    let mut dirs = vec![raw.clone()];
+    remove_if_present(&raw.join("cost_manifest"), |path| {
+        std::fs::remove_dir_all(path)
+    })?;
+    let mut dirs = vec![raw];
     while let Some(dir) = dirs.pop() {
         if !dir.is_dir() {
             continue;
@@ -238,15 +238,38 @@ pub fn log_failures(log_dir: &Path) -> Result<Vec<String>> {
             let path = entry?.path();
             if path.is_dir() {
                 dirs.push(path);
-            } else if path.extension().is_some_and(|e| e == FAILURE_MARKER_EXTENSION) {
-                let error = std::fs::read_to_string(&path)?;
-                let stream = path.strip_prefix(&raw)?.with_extension("");
-                failures.push(format!("{}: {}", stream.display(), error.trim()));
+            } else if path.extension().is_some_and(|e| e == "parquet") {
+                std::fs::remove_file(path)?;
             }
         }
     }
+    Ok(())
+}
+
+/// The log streams of the run in `log_dir` that failed, as
+/// `"<stream path under raw/>: <error>"`, each reported once. Asked after every
+/// stream is closed; a non-empty list means the run's logs are incomplete and the
+/// run has failed.
+pub fn take_log_failures(log_dir: &Path) -> Vec<String> {
+    let raw = log_dir.join("raw");
+    let mut all = FAILURES.lock().expect("no holder of the lock panics");
+    let (ours, others) = all
+        .drain(..)
+        .partition::<Vec<_>, _>(|(path, _)| path.starts_with(&raw));
+    *all = others;
+    drop(all);
+    let mut failures: Vec<String> = ours
+        .into_iter()
+        .map(|(path, error)| {
+            let stream = path
+                .strip_prefix(&raw)
+                .expect("under raw/")
+                .with_extension("");
+            format!("{}: {error}", stream.display())
+        })
+        .collect();
     failures.sort();
-    Ok(failures)
+    failures
 }
 
 #[cfg(test)]
@@ -278,7 +301,7 @@ mod tests {
         stream.record(1);
         drop(stream);
 
-        let failures = log_failures(dir.path()).unwrap();
+        let failures = take_log_failures(dir.path());
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].starts_with("kv_snapshot/worker_main_0: "), "{failures:?}");
     }
@@ -293,20 +316,44 @@ mod tests {
             stream.record(n);
         }
         drop(stream);
-        assert_eq!(log_failures(dir.path()).unwrap().len(), 1);
+        assert_eq!(take_log_failures(dir.path()).len(), 1);
+    }
+
+    /// A log directory gone mid-run refuses the parquet and anything written about it.
+    #[test]
+    fn a_failure_is_reported_when_nothing_can_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw/kv_snapshot/worker_main_0.parquet");
+        let mut stream = open_numbers(path);
+        std::fs::remove_dir_all(dir.path().join("raw")).unwrap();
+        std::fs::write(dir.path().join("raw"), b"not a directory").unwrap();
+        stream.record(1);
+        drop(stream);
+
+        assert_eq!(take_log_failures(dir.path()).len(), 1);
+        assert!(take_log_failures(dir.path()).is_empty());
     }
 
     #[test]
-    fn opening_a_stream_removes_the_previous_runs_files() {
+    fn clearing_removes_logs_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("raw/numbers.parquet");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"stale").unwrap();
-        std::fs::write(failure_marker(&path), b"stale").unwrap();
+        clear_logs(dir.path()).unwrap();
+        let write = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"stale").unwrap();
+            path
+        };
+        let logs = [
+            "raw/request_slo.parquet",
+            "raw/cost_log/worker_main_7.parquet",
+            "raw/cost_manifest/worker_main_7.json",
+        ]
+        .map(write);
+        let kept = ["raw/params.json", "raw/command.txt", "table.parquet"].map(write);
 
-        // No row, so no parquet.
-        drop(open_numbers(path.clone()));
-        assert!(!path.exists());
-        assert!(log_failures(dir.path()).unwrap().is_empty());
+        clear_logs(dir.path()).unwrap();
+        assert!(logs.iter().all(|path| !path.exists()));
+        assert!(kept.iter().all(|path| path.exists()));
     }
 }

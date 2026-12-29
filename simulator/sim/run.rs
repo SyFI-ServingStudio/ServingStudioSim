@@ -111,9 +111,20 @@ pub struct RunSummary {
 impl RunSummary {
     /// Write `<log_dir>/summary.json` (pretty-printed). Caller owns the path.
     pub fn write_json(&self, log_dir: &std::path::Path) -> anyhow::Result<()> {
-        let path = log_dir.join("summary.json");
-        std::fs::write(&path, serde_json::to_vec_pretty(self)?)?;
+        std::fs::write(Self::path(log_dir), serde_json::to_vec_pretty(self)?)?;
         Ok(())
+    }
+
+    /// Remove the summary an earlier run left in `log_dir`.
+    pub fn remove(log_dir: &std::path::Path) -> anyhow::Result<()> {
+        match std::fs::remove_file(Self::path(log_dir)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn path(log_dir: &std::path::Path) -> std::path::PathBuf {
+        log_dir.join("summary.json")
     }
 }
 

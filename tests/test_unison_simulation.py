@@ -446,6 +446,20 @@ def test_a_small_simulation_runs_and_is_attributed(name, sim_bin, analyzer, tmp_
             assert attributed == covered, (mode, ladder["key"])
 
 
+def test_a_run_whose_log_cannot_be_written_fails(sim_bin, tmp_path):
+    """It also publishes no summary, not even the one an earlier run left."""
+    config = _config(CASES["ergo_tp8"](), tmp_path)
+    log_dir = Path(config["io"]["log_dir"])
+    # A directory where the parquet goes, with a file in it: neither replaced nor removed.
+    (log_dir / "raw/request_slo.parquet/x").mkdir(parents=True)
+    (log_dir / "summary.json").write_text("{}")
+    result = _simulator(config, tmp_path, "run")
+
+    assert result.returncode != 0
+    assert "request_slo" in result.stderr
+    assert not (log_dir / "summary.json").exists()
+
+
 @pytest.mark.parametrize("name", ["glm53_dp_dflash2", GLM53_FLASH_FORK])
 def test_a_speculative_decode_runs_up_to_the_context_limit(name, sim_bin, tmp_path):
     """Requests that fill their context: their last verifies are clipped at max_model_len."""

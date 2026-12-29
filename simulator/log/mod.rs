@@ -18,7 +18,7 @@ pub mod schemas;
 pub mod session;
 mod stream;
 
-pub use cost_logger::{remove_stale_cost_artifacts, CostLogPolicy, CostLogger};
+pub use cost_logger::{CostLogPolicy, CostLogger};
 pub use kv_sampler::{KvSampler, KvSubmit};
 pub use network_logger::NetworkLogger;
 pub use parquet_writer::StreamingParquetWriter;
@@ -36,4 +36,4 @@ pub use schemas::{
     ALL_STREAMS,
 };
 pub use session::LoggerSession;
-pub use stream::log_failures;
+pub use stream::{clear_logs, take_log_failures};

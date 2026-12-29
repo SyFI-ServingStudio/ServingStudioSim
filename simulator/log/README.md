@@ -42,10 +42,12 @@ value per row (`DsaSparseIndexRemapKernelInput`). As a writer-side guard the wri
 record batches as keep each batch's `slot_input` under 1 GiB
 (`MAX_SLOT_INPUT_BYTES_PER_BATCH`).
 A failed write never stops the sim, but a run can't succeed with incomplete logs:
-the stream deletes its partial parquet and leaves an `.error` marker in its place;
-`main` and timing-predict close every stream, read the markers (`log_failures`) and
-exit with an error. Opening a stream first deletes the previous run's parquet and
-marker in that `log_dir`; a `log_dir` that cannot be written panics there.
+the stream deletes its partial parquet and keeps the error in memory;
+`main` and timing-predict close every stream, ask for the errors
+(`take_log_failures`) and exit with them. A run publishes `summary.json` only after
+that check. Before it opens a stream it deletes the logs an earlier run left in that
+`log_dir` (`clear_logs`); a `log_dir` that cannot be written panics when a stream
+opens.
 
 ## Directory map
 

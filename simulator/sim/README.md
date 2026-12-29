@@ -170,7 +170,7 @@ records the bias measurements).
 
 ## `RunSummary` — the end-of-run artifact
 
-Written to `<log_dir>/summary.json` (and rendered to the end-of-run log lines from
+Written to `<log_dir>/summary.json` once every log is known to be complete (and rendered to the end-of-run log lines from
 the same struct, so they can't diverge). Every field **except** `wall_s` /
 `realtime_x` is **deterministic** given a fixed trace + config + cost model:
 finished count, prefill/decode/total tokens and their throughput — all in

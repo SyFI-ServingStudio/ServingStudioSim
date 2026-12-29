@@ -519,13 +519,14 @@ pub fn run_timing_predict(
         predict_cases(&cfg, config_path, collect_bridge, CaseRun::Check).map(|_| ())
     })?;
     let bridge = PerfApiBridge::new().context("starting the PyO3 perf_api bridge")?;
+    crate::log::clear_logs(&cfg.log_dir)?;
     let (num_cases, gpu_count) =
         predict_cases(&cfg, config_path, &bridge, CaseRun::Log(&cfg.log_dir))?;
     write_prediction_provenance(&cfg.log_dir, &cfg.gpu, gpu_count)?;
     let lookup_warnings = kernel::lookup_warn::log_summary();
     kernel::lookup_warn::write_json(&cfg.log_dir, &lookup_warnings)?;
     // Each `run_*_cases` dropped its `CostBuffers`, flushing and joining the writer.
-    let failures = crate::log::log_failures(&cfg.log_dir)?;
+    let failures = crate::log::take_log_failures(&cfg.log_dir);
     ensure!(
         failures.is_empty(),
         "writing the logs failed: {}",
