@@ -157,7 +157,9 @@ def _call_error(function: object, call: ast.Call) -> str | None:
         return None
     try:
         signature = inspect.signature(function)
-    except (TypeError, ValueError):
+    # NameError: a msgspec struct evaluates its annotations here, and they may name
+    # types its module imports only for the type checker.
+    except (TypeError, ValueError, NameError):
         return None
     try:
         signature.bind(*call.args, **{k.arg: k.value for k in call.keywords if k.arg})
