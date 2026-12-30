@@ -32,7 +32,7 @@ All run on one GPU.
 | Tag | Program | Worker |
 |---|---|---|
 | `qwen36_local` | Qwen3.6-35B-A3B FP8: Gated DeltaNet and GQA layers, MoE | `whole_prompt`, `chunked_prefill` |
-| `qwen35_vllm_nvfp4_gdn_dense` | Qwen3.5-family text model, ModelOpt mixed precision (Qwen3.8-27B-NVFP4): Gated DeltaNet and gated GQA layers in FP8, dense NVFP4 MLP and lm_head. Precisions come from `quantization_config`; other mixes are refused | `whole_prompt`, `chunked_prefill` |
+| `qwen35_vllm_nvfp4_gdn_dense` | Qwen3.5-family text model, ModelOpt mixed precision (Qwen3.8-27B-NVFP4): Gated DeltaNet and gated GQA layers in FP8, dense NVFP4 MLP and lm_head. Precisions come from `quantization_config`; other mixes are refused. Runs on SM100 (FlashInfer kernels) and SM90 (H100, H200: FlashAttention 3, CUTLASS FP8, Marlin W4A16; no profile rows on main yet); other GPUs are refused | `whole_prompt`, `chunked_prefill` |
 | `qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative` | Qwen3.8-Flash-Next-NVFP4: Gated DeltaNet and sparse-GQA layers joined by hyper-connections, an n-gram block, NVFP4 experts with a BF16 shared expert, MTP drafts | `speculative` |
 
 ## DeepSeek

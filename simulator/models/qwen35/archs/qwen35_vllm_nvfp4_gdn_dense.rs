@@ -19,9 +19,11 @@ const fn default_max_model_len() -> u32 {
 /// Qwen3.5-family hybrid decoders (`Qwen3_5ForConditionalGeneration`,
 /// text only) with ModelOpt mixed-precision weights (FP8 per-tensor
 /// attention projections, NVFP4 MLP and lm_head) on one GPU under vLLM:
-/// Gated DeltaNet and gated-GQA layers (FlashInfer trtllm-gen, FP8 KV),
-/// each with a dense SwiGLU MLP. Precisions come from the checkpoint's
-/// `quantization_config`; `fp8` is not read.
+/// Gated DeltaNet and gated-GQA layers (FP8 KV), each with a dense SwiGLU
+/// MLP. SM100 runs FlashInfer's kernels; SM90 (H100, H200) runs
+/// FlashAttention 3, CUTLASS FP8 and Marlin W4A16; other GPUs are refused.
+/// Precisions come from the checkpoint's `quantization_config`; `fp8` is not
+/// read.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
 pub struct Qwen35VllmNvfp4GdnDense {
     #[serde(flatten)]
