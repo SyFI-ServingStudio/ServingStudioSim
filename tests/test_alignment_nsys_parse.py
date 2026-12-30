@@ -12,6 +12,7 @@ from alignment.nsys.parse import (
     Worker,
     _parse_label,
     aggregate_metrics_by_iteration,
+    attach_kernels_by_correlation,
     attribute_jit_stalls,
     build_host_timeline,
     build_iteration_details,
@@ -1464,3 +1465,92 @@ def test_a_stall_spanning_two_ranges_of_one_device_is_still_measured():
     attribute_jit_stalls(_jit_capture(), _JIT_STRING_IDS, [early, late])
 
     assert early.jit_stall_ns == 900
+
+
+def _launch_capture(
+    calls: list[tuple[int, int, int | None]], kernels: list[tuple[int, int, int]]
+) -> sqlite3.Connection:
+    """Calls are (globalTid, start, correlationId); kernels (globalPid, correlationId, start)."""
+    con = sqlite3.connect(":memory:")
+    con.executescript(
+        """
+        CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (
+            globalTid INTEGER, start INTEGER, correlationId INTEGER
+        );
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+            globalPid INTEGER, correlationId INTEGER, start INTEGER, end INTEGER,
+            demangledName INTEGER, streamId INTEGER
+        );
+        """
+    )
+    con.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?)", calls)
+    con.executemany(
+        "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?, 1, 7)",
+        [(pid, correlation, start, start + 1) for pid, correlation, start in kernels],
+    )
+    ensure_query_indexes(con)
+    return con
+
+
+def _attached(con: sqlite3.Connection) -> list[tuple[int, int | None]]:
+    item = _jit_range([])
+    rows = attach_kernels_by_correlation(con, {1: "k"}, [item])
+    assert rows == item.kernel_count == len(item.kernel_events) == len(item.intervals)
+    return [(event.start, event.correlation_id) for event in item.kernel_events]
+
+
+def test_a_range_may_launch_more_kernels_than_a_statement_can_bind():
+    launches = 100
+    con = _launch_capture(
+        [(WORKER_MAIN_TID, i, i) for i in range(launches)],
+        [(WORKER_GLOBAL_PID, i, 5000 + i) for i in range(launches)],
+    )
+    con.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, launches // 2)
+
+    assert _attached(con) == [(5000 + i, i) for i in range(launches)]
+
+
+def test_a_correlation_id_on_several_runtime_calls_attaches_its_kernel_once():
+    # The repeats sit at both ends of the range, so no split of the ids hides them.
+    con = _launch_capture(
+        [(WORKER_MAIN_TID, start, 1 if start in (0, 99) else 1 + start) for start in range(100)],
+        [(WORKER_GLOBAL_PID, i, 5000 + i) for i in range(1, 100)],
+    )
+
+    attached = _attached(con)
+
+    assert len(attached) == 99
+    assert attached.count((5001, 1)) == 1
+
+
+def test_kernels_attach_in_start_order_whatever_the_launch_and_row_order():
+    con = _launch_capture(
+        [(WORKER_MAIN_TID, 30, 3), (WORKER_MAIN_TID, 10, 1), (WORKER_MAIN_TID, 20, 2)],
+        [
+            (WORKER_GLOBAL_PID, 1, 9000),
+            (WORKER_GLOBAL_PID, 3, 7000),
+            (WORKER_GLOBAL_PID, 2, 8000),
+            (WORKER_GLOBAL_PID, 3, 6000),
+        ],
+    )
+
+    assert _attached(con) == [(6000, 3), (7000, 3), (8000, 2), (9000, 1)]
+
+
+def test_correlation_ids_are_matched_only_inside_the_ranges_process_thread_and_bounds():
+    con = _launch_capture(
+        [
+            (WORKER_MAIN_TID, 0, 1),
+            (WORKER_MAIN_TID, 10, None),
+            (WORKER_MAIN_TID, 3000, 2),  # the range is [0, 3000)
+            (WORKER_MAIN_TID + 1, 10, 3),
+        ],
+        [
+            (WORKER_GLOBAL_PID, 1, 5000),
+            (WORKER_GLOBAL_PID + (1 << 24), 1, 5001),  # another process reuses the id
+            (WORKER_GLOBAL_PID, 2, 5002),
+            (WORKER_GLOBAL_PID, 3, 5003),
+        ],
+    )
+
+    assert _attached(con) == [(5000, 1)]
