@@ -9,10 +9,12 @@ Wire string: ``"single_gemm"`` — matches Rust ``KernelSpec::KIND`` in
 by ``profiling.facade`` to generate ``get_single_gemm_times`` /
 ``count_missing_single_gemm``.
 
-Thirteen backends share this kind/table/schema: ``torch`` (contiguous-RHS
+Fourteen backends share this kind/table/schema: ``torch`` (contiguous-RHS
 ``torch.mm``), ``torch_linear`` (model-weight-layout ``F.linear`` in the main
 environment), ``torch_linear_vllm`` (the same expression in vLLM's pinned
 environment), ``torch_linear_sglang`` (the same in SGLang's),
+``sglang_tiny_or_linear`` (that call behind SGLang's few-row BF16 kernel, as its sparse
+indexer projects),
 ``sglang_bf16_auto`` and ``sglang_fused_a_auto`` (SGLang's
 production BF16 dispatches, SM100 only), ``deepgemm`` (FP8 dense GEMM,
 ``dtype = fp8_e4m3``), ``flashinfer_fp8_tensor`` (vLLM's static per-tensor FP8
@@ -215,6 +217,32 @@ register(
         batch_outlier_policy=BatchOutlierPolicy(),
         doc=BackendDoc(
             summary="The same F.linear call, run in SGLang's pinned environment.",
+            url="https://github.com/sgl-project/sglang",
+        ),
+        subprocess_env="sglang_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_tiny_or_linear",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.sglang_bf16_dispatch",
+            function_name="profile_single_gemm_sglang_tiny_or_linear",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "SGLang's sparse-indexer projection: tiny_gemm_bf16 up to 32 rows for the shapes "
+                "it lists (32 x 5120 and 128 x 512), F.linear for every other call."
+            ),
             url="https://github.com/sgl-project/sglang",
         ),
         subprocess_env="sglang_env",

@@ -156,13 +156,13 @@ def test_sglang_gemm_rejects_invalid_shapes_before_framework_import(entry, shape
 
 
 @pytest.fixture
-def fp32_gemms(monkeypatch):
-    """The FP32-output runners on the CPU, with SGLang's functions recorded."""
+def bf16_gemms(monkeypatch):
+    """The BF16 dispatch runners on the CPU, with SGLang's functions recorded."""
     import types
 
     import torch
 
-    from profiling.runners.gemm import gemm_fp32_output_sglang_router as runners
+    from profiling.runners.gemm import sglang_bf16_dispatch as runners
 
     seen = types.SimpleNamespace(runners=runners, asked=[], launched=set(), threshold=4)
 
@@ -170,18 +170,21 @@ def fp32_gemms(monkeypatch):
         seen.asked.append(kwargs)
         return seen.threshold
 
-    def gemm(name):
-        def call(hidden, weight, out_dtype=torch.float32):
+    def gemm(name, default):
+        def call(hidden, weight, out_dtype=default):
             seen.launched.add(name)
             return (hidden.float() @ weight.float().T).to(out_dtype)
 
         return call
 
     modules = {
-        "sglang.kernels.ops.gemm.bf16_fp32": {"linear_bf16_fp32": gemm("linear")},
-        "sglang.kernels.ops.gemm.tiny_gemm": {"tiny_gemm_bf16": gemm("tiny")},
+        "sglang.kernels.ops.gemm.bf16_fp32": {"linear_bf16_fp32": gemm("linear", torch.float32)},
+        "sglang.kernels.ops.gemm.tiny_gemm": {"tiny_gemm_bf16": gemm("tiny", torch.bfloat16)},
         "sglang.srt.models.deepseek_common.utils": {
             "tiny_router_gemm_max_tokens": tiny_router_gemm_max_tokens
+        },
+        "sglang.srt.layers.attention.dsv4.dsv41_sparse": {
+            "_tiny_gemm_max_m": lambda n, k: seen.threshold
         },
     }
     for name, attrs in modules.items():
@@ -190,6 +193,7 @@ def fp32_gemms(monkeypatch):
     cpu = torch.device("cpu")
     monkeypatch.setattr(torch, "device", lambda *_args: cpu)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.nn.functional, "linear", gemm("F.linear", torch.bfloat16))
     monkeypatch.setattr(runners.Timer, "cupti", lambda launch, **_: (launch(), 1.0)[1])
     monkeypatch.setattr(runners.Energy, "perf", lambda *_args, **_kwargs: 0.0)
     return seen
@@ -203,27 +207,39 @@ def fp32_gemms(monkeypatch):
         (1, -1, "linear"),  # SGLang's "never tiny" on a GPU without the kernel
     ],
 )
-def test_sglang_router_follows_sglangs_own_threshold(fp32_gemms, m, threshold, kernel) -> None:
+def test_sglang_router_follows_sglangs_own_threshold(bf16_gemms, m, threshold, kernel) -> None:
     import torch
 
-    fp32_gemms.threshold = threshold
-    fp32_gemms.runners.profile_gemm_fp32_output_sglang_router(m, 8, 16, "bf16")
+    bf16_gemms.threshold = threshold
+    bf16_gemms.runners.profile_gemm_fp32_output_sglang_router(m, 8, 16, "bf16")
 
-    assert fp32_gemms.asked == [
+    assert bf16_gemms.asked == [
         {"num_experts": 8, "hidden_size": 16, "weight_dtype": torch.bfloat16}
     ]
-    assert fp32_gemms.launched == {kernel}
+    assert bf16_gemms.launched == {kernel}
 
 
 @pytest.mark.parametrize("m", [1, 4, 16, 300])
-def test_sglang_linear_bf16_fp32_never_takes_the_routers_kernel(fp32_gemms, m) -> None:
-    fp32_gemms.runners.profile_gemm_fp32_output_sglang_linear(m, 8, 16, "bf16")
+def test_sglang_linear_bf16_fp32_never_takes_the_routers_kernel(bf16_gemms, m) -> None:
+    bf16_gemms.runners.profile_gemm_fp32_output_sglang_linear(m, 8, 16, "bf16")
 
-    assert fp32_gemms.launched == {"linear"}
-    assert fp32_gemms.asked == []
+    assert bf16_gemms.launched == {"linear"}
+    assert bf16_gemms.asked == []
 
 
-def test_sglang_fp32_output_refuses_a_wrong_product(fp32_gemms, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("m", "threshold", "kernel"), [(4, 4, "tiny"), (5, 4, "F.linear"), (1, -1, "F.linear")]
+)
+def test_sglang_tiny_or_linear_follows_sglangs_own_threshold(
+    bf16_gemms, m, threshold, kernel
+) -> None:
+    bf16_gemms.threshold = threshold
+    bf16_gemms.runners.profile_single_gemm_sglang_tiny_or_linear(m, 8, 16, "bf16")
+
+    assert bf16_gemms.launched == {kernel}
+
+
+def test_sglang_fp32_output_refuses_a_wrong_product(bf16_gemms, monkeypatch) -> None:
     import torch
 
     from profiling.runners.exceptions import KernelLaunchFailed
@@ -232,7 +248,7 @@ def test_sglang_fp32_output_refuses_a_wrong_product(fp32_gemms, monkeypatch) -> 
     wrong.linear_bf16_fp32 = lambda hidden, weight: torch.zeros(len(hidden), len(weight))
     monkeypatch.setitem(sys.modules, "sglang.kernels.ops.gemm.bf16_fp32", wrong)
     with pytest.raises(KernelLaunchFailed, match="Tensor-likes are not close"):
-        fp32_gemms.runners.profile_gemm_fp32_output_sglang_linear(8, 8, 16, "bf16")
+        bf16_gemms.runners.profile_gemm_fp32_output_sglang_linear(8, 8, 16, "bf16")
 
 
 @pytest.mark.parametrize(
@@ -266,3 +282,31 @@ def test_the_engines_compressor_makes_the_call_its_backend_measures(
     compressor.project(torch.ones(4, 64, dtype=torch.bfloat16))
 
     assert calls == [backend]
+
+
+@pytest.mark.parametrize(("rows", "kernel"), [(1, "tiny"), (32, "tiny"), (33, "F.linear")])
+def test_the_engines_indexer_makes_the_call_its_backend_measures(monkeypatch, rows, kernel) -> None:
+    """Runs in the SGLang environment: the index-key projection of DeepSeek V4.1 on SM120."""
+    pytest.importorskip("sglang")
+    import types
+
+    import torch
+    from sglang.srt.layers.attention.dsv4 import dsv41_sparse
+
+    calls = []
+    linear = torch.nn.functional.linear
+    monkeypatch.setattr(
+        torch.nn.functional, "linear", lambda *a: (calls.append("F.linear"), linear(*a))[1]
+    )
+    monkeypatch.setattr(dsv41_sparse, "tiny_gemm_bf16", lambda *a: calls.append("tiny"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    max_m = dsv41_sparse._tiny_gemm_max_m
+    assert (max_m(32, 5120), max_m(128, 512), max_m(384, 5120)) == (32, 32, -1)
+    indexer = types.SimpleNamespace(
+        wk=torch.nn.Linear(512, 128, bias=False, dtype=torch.bfloat16),
+        wk_small_max_m=max_m(128, 512),
+    )
+    dsv41_sparse.DeepseekV41Indexer.forward_wk(indexer, torch.ones(rows, 512, dtype=torch.bfloat16))
+
+    assert calls == [kernel]

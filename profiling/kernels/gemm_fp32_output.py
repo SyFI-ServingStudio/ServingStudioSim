@@ -105,7 +105,7 @@ register(
         kernel_kind=KIND,
         backend="sglang_router_auto",
         runner_ref=RunnerRef(
-            module_name="profiling.runners.gemm.gemm_fp32_output_sglang_router",
+            module_name="profiling.runners.gemm.sglang_bf16_dispatch",
             function_name="profile_gemm_fp32_output_sglang_router",
         ),
         table_name=KIND,
@@ -132,7 +132,7 @@ register(
         kernel_kind=KIND,
         backend="sglang_linear_bf16_fp32",
         runner_ref=RunnerRef(
-            module_name="profiling.runners.gemm.gemm_fp32_output_sglang_router",
+            module_name="profiling.runners.gemm.sglang_bf16_dispatch",
             function_name="profile_gemm_fp32_output_sglang_linear",
         ),
         table_name=KIND,

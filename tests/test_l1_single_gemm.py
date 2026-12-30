@@ -142,6 +142,7 @@ def test_single_gemm_known_backends_include_framework_dispatches():
         "torch_linear",
         "torch_linear_vllm",
         "torch_linear_sglang",
+        "sglang_tiny_or_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
         "sglang_triton_block32_fp8",
