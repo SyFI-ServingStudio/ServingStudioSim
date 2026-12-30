@@ -45,7 +45,7 @@ class BatchedGemmArgs(KernelArgs):
     dtype: DType = arg(
         doc=(
             "Element type of both inputs: bf16 for the MLA backends, with bf16 "
-            "output; mxfp8_e4m3 for the grouped output projection, with bf16 output."
+            "output; mxfp8_e4m3 or, in SGLang, bf16 for the grouped output projection."
         )
     )
 
@@ -80,8 +80,8 @@ DOC = KernelDoc(
     method=(
         f"{CUPTI_METHOD} Each MLA backend times only its torch.bmm call; operand "
         "construction and any head-padding copy are outside the timed call. The "
-        "grouped output projection times its one DeepGEMM launch after three "
-        "warm-up calls."
+        "grouped output projection times its one DeepGEMM launch, or every launch of "
+        "SGLang's call, after three warm-up calls."
     ),
     caveats=(
         "GB/s counts the logical operand elements, not the gaps in the packed "
@@ -91,7 +91,7 @@ DOC = KernelDoc(
         "torch_bmm_packed_lhs takes any k and n.",
         "torch_mla_v_up reads an attention output padded to 64 heads, so it takes "
         "at most 64 heads.",
-        "The grouped output projection's activation is the FP8 attention output "
+        "DeepGEMM's grouped output projection reads the FP8 attention output "
         "with UE8M0 scales, stored in 8 padded group slots of which the call reads "
         "the first num_batches. Its GB/s counts one byte per input element plus one "
         "scale byte per 32, and two bytes per output element.",
@@ -299,3 +299,43 @@ register(
         ),
     )
 )
+
+# SGLang's grouped output projection on a BF16 weight. FP8 needs a 128x128 block scale
+# (deepseek_v4.py wo_a_fp8_gemm_enabled), so a weight with a scale per 32x32 block is
+# dequantized at load; the RoPE fusion is SM10x only (_fused_wo_a_arch_supported).
+for _mode, _summary in (
+    (
+        "verify",
+        "SGLang's grouped output projection in a target-verify step: a Triton split-K GEMM "
+        "for 2-8 rows of the 2 x 1024 x 4096 shape, else one torch.bmm.",
+    ),
+    (
+        "prefill",
+        "SGLang's grouped output projection in a prefill step below 4,096 rows: "
+        "torch.einsum, a bmm, and the copy that makes its result token-major.",
+    ),
+):
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=f"sglang_grouped_o_proj_{_mode}",
+            supports=BackendSupport(compute=frozenset({DType.BF16})),
+            runner_ref=RunnerRef(
+                module_name="profiling.runners.gemm.sglang_grouped_o_proj",
+                function_name=f"profile_batched_gemm_sglang_grouped_o_proj_{_mode}",
+            ),
+            table_name=KIND,
+            args_schema=BatchedGemmArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            subprocess_env="sglang_env",
+            doc=BackendDoc(
+                summary=_summary,
+                url=(
+                    "https://github.com/sgl-project/sglang/blob/"
+                    "9d547e19ff519f0d1b964b0b1c014d98dc65caf4/python/sglang/srt/models/"
+                    "deepseek_v4.py"
+                ),
+            ),
+        )
+    )
