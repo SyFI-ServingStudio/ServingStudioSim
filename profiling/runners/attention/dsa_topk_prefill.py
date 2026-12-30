@@ -45,6 +45,14 @@ _SGLANG_KERNEL_NAME = "topk_transform_prefill_kernel"
 # Fixed seed of the synthetic scores, so every backend and every re-run of a
 # shape selects over the same values.
 _LOGITS_SEED = 0
+# Standard deviation of the synthetic scores. SGLang's select bins FP16 scores
+# four to an octave and rescans the row for five passes when the bin holding the
+# cutoff has 4,096 keys or more, so its time depends on where the cutoff falls
+# between two bin edges. The scale is the one, to two digits, that keeps the
+# fullest cutoff bin smallest over rows up to 1,048,576 keys (0.74, 3,300 keys;
+# 3,570 at 0.75). No served scores back it: it is the case without a rescan. The
+# other backends' cutoff bins are narrower and fit their buffers at any scale.
+_LOGITS_STD = 0.74
 
 
 @dataclass(frozen=True)
@@ -187,7 +195,7 @@ def _build_operands(
         dtype=torch.float32,
         device=device,
     )
-    # Unsorted, seeded standard-normal scores, generated in place (no second
+    # Unsorted, seeded normal scores, generated in place (no second
     # padded allocation). A sorted template (one linspace row copied to every
     # row) is the radix select's adversarial case: vLLM's top_k_per_row_prefill
     # read 10.67 ms on it against 6.42 ms on DeepGEMM MQA logits of random FP8
@@ -196,7 +204,7 @@ def _build_operands(
     # and both backends time within a few percent on the two distributions.
     generator = torch.Generator(device=device)
     generator.manual_seed(_LOGITS_SEED)
-    logits_backing.normal_(generator=generator)
+    logits_backing.normal_(std=_LOGITS_STD, generator=generator)
     logits = logits_backing[:, :num_keys]
 
     row_starts = torch.zeros(num_queries, dtype=torch.int32, device=device)

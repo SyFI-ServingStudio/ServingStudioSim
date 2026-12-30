@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from profiling.db import layout
 from profiling.db.metadata import (
@@ -205,6 +206,16 @@ def backends_compute(
         compute is None or find_kernel_profiler_spec(kernel_kind, backend).supports.allows(compute, kv)
         for backend in backends
     ]
+
+
+def rows_present(
+    kernel_kind: str, specs: list[dict[str, Any]], backend: str, gpu_name: str
+) -> list[bool]:
+    """Per spec, whether profile.db has its row: what a GPU nobody can measure on is priced
+    from (the simulator's ``BackendCells``)."""
+    from profiling.facade import rows_present as present
+
+    return present(kernel_kind, specs, backend=backend, gpu_name=gpu_name, db_path=DB_PATH)
 
 
 def get_current_gpu_name() -> str:

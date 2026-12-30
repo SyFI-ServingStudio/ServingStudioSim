@@ -31,7 +31,9 @@ class DsaPersistentTopkDecodeArgs(KernelArgs):
     context_mode: str = arg(
         doc="Pattern of valid prefix lengths across requests: uniform_random gives all one "
         "length, ragged_random_<shape>_fill<NN> unequal ones, the longest context_len, and "
-        "max_ragged one logit less per request. The scores are standard normal draws."
+        "max_ragged one logit less per request. The scores are standard normal draws. "
+        "uniform_measured is uniform_random with the scores drawn from a live indexer's; only "
+        "old GB200 rows have it, and it cannot be measured any more."
     )
 
 

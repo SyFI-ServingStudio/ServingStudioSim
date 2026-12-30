@@ -159,6 +159,20 @@ def run_kind_times(
     )
 
 
+def rows_present(
+    kernel_kind: KernelKind,
+    specs: Sequence[Mapping[str, Any] | KernelArgs],
+    *,
+    backend: str,
+    gpu_name: str,
+    db_path: Path,
+) -> list[bool]:
+    """Per spec, whether the table has its row; a miss is not recorded as work."""
+    table = Table(find_kernel_profiler_spec(kernel_kind, backend), db_path)
+    args_list = _coerce_input_specs(kernel_kind, backend, specs)
+    return table.exists(args_list, backend=backend, gpu_name=_resolve_gpu_name(gpu_name))
+
+
 # Function factories. They close over KernelKind only; backend remains an
 # explicit public argument so a single KernelKind can support multiple backends.
 def _make_get_times(
