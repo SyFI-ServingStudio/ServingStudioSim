@@ -15,6 +15,8 @@ arch:
     4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 8192]
   decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56,
     64]
+  residual: ${residual}
+  attention: ${attention}
   draft_tokens: 8
   tp_size: 8
   dp_size: 1
@@ -23,6 +25,13 @@ arch:
   token_corpus_file: ${token_corpus_file}
 sweep:
   max_model_len: [131072]
+  # Both targets replay the same routes with the same CUDA graph sizes.
+  # The first reproduces the original capture. The second changes only the
+  # residual layout and target attention. DSpark retains its BF16 draft.
+  target: [sequence_parallel_mixed_kv, replicated_paged_fp8]
+derived:
+  residual: "'replicated' if target == 'replicated_paged_fp8' else 'sequence_parallel'"
+  attention: "'paged_fp8' if target == 'replicated_paged_fp8' else 'mixed_kv'"
 compound:
   workload:
     diverse_100:

@@ -46,6 +46,7 @@ PUBLIC = [
     "DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dp_attn_ep_moe_dspark_speculative",
     "DeepSeek-V4.1-Flash-1017/deepseek_v41_vllm_dspark_speculative",
     "Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark_speculative",
+    "Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark_replicated_paged_fp8",
     "GLM-5.2-FP8/glm52_vllm_dsa_moe_whole_prompt",
     "GLM-5.2-NVFP4/glm52_sglang_nvfp4_tp_dsa_moe_chunked_prefill",
     "GLM-5.2-NVFP4/glm52_vllm_nvfp4_dp_attn_dsa_moe_chunked_prefill",

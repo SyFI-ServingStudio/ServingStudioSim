@@ -504,20 +504,34 @@ block; when its model's drafter prunes the last matching prefix block
 therefore the stop no chunk may run past, sits one block earlier. Only that
 chunk-end stop reads the hook; prefix-hit lengths do not yet drop the block.
 
-The `chunked_prefill` and `speculative` workers accept
-`prefill_schedule_interval` (default 1). At 3, a rank with a running decode
-normally prefills on executed steps 0, 3, 6, and so on. A rank with no decode
-or with fresh requests left queued by its last admission attempt can prefill
-sooner. Retraction alone does not grant another attempt. On intervening steps,
-a rank may start host-tier reads but defers local prefill, including the next
-chunk of a started prompt. The simulator also defers a fresh prompt with
-one token left to compute. vLLM can run that token on a deferred step.
-With `separate-prefill-priority`, an experimental combination, only
-a step that actually prefills suspends decode on that rank.
+The `chunked_prefill` and `speculative` workers choose when to admit prefill
+with `prefill_schedule_mode` and a positive `prefill_schedule_interval` N.
 
-A single engine counts executed batches over its lifetime. A DP worker starts
-again at zero after all ranks drain, including reads and PD handoffs. The
-simulator omits dummy steps while waiting for reads or synchronizing ranks.
+- `periodic` (default) permits prefill on steps 0, N, 2N, and so on. N defaults
+  to 1. A rank can admit sooner if it has no decode or its previous attempt
+  left new requests queued. Retraction alone does not grant another attempt.
+  A single engine counts executed batches over its lifetime. A DP worker starts
+  again at zero after all ranks drain, including reads and PD handoffs.
+- `after-prefill` reserves the next N steps for decode each time a batch
+  computes prefill, including continuation chunks. For N = 2, a prefill on
+  step 0 normally permits the next prefill on step 3. A backlog does not
+  shorten the interval. Attention DP ranks synchronize on each prefill
+  batch. Each rank clears its countdown when its local number of decodes is
+  below `prefill_schedule_min_decodes` (default 0). If no rank can decode,
+  prefill can proceed immediately. The simulator omits DP dummy steps.
+
+Either rule can run with either `batch_policy`. On a deferred step, host-tier
+reads can start but local prefill computation waits, including the next chunk
+of a started prompt. The simulator also defers a fresh prompt with one token
+left to compute. vLLM can run that token on a deferred step.
+
+For `pending_order: shortest-prefill-first`, a nonnegative
+`pending_order_aging` (default 0) lets earlier arrivals gain priority.
+Each rank counts the prefill tokens it actually schedules. Each request's
+stable key is its prefill work plus the integer part of the aging factor
+times the counter at enqueue. With a factor of 0.5, serving 10 tokens
+while a request waits gives it a five-token advantage over a new arrival.
+This linear rule is an experiment independent of the scheduling interval.
 
 Both chunked lifecycles (`chunked_prefill` per attention DP rank, and the
 pipeline head) take the same scheduling options, all off by default (vLLM):

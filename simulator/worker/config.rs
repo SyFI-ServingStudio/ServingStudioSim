@@ -40,6 +40,20 @@ pub enum BatchPolicy {
 
 const BATCH_POLICY_CHOICES: [&str; 2] = ["mix", "separate-prefill-priority"];
 
+/// Which event determines the next prefill opportunity. The aliases accept
+/// the names used by the original PR without tying the rule to a framework.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrefillScheduleMode {
+    #[default]
+    #[serde(alias = "vllm")]
+    Periodic,
+    #[serde(alias = "sglang")]
+    AfterPrefill,
+}
+
+const PREFILL_SCHEDULE_MODES: [&str; 2] = ["periodic", "after-prefill"];
+
 /// How a multi-partition worker places a fresh request on an attention DP
 /// partition. See [`crate::worker::admission::LoadBalance`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1399,7 +1413,7 @@ pub enum IterWorkerSel {
         max_batch_tokens: u32,
         /// Maximum simultaneous running requests per attention DP rank, including
         /// all in-flight microbatches. Required when sizing per-request engine buffers.
-        #[serde(default)]
+        #[serde(default, alias = "max_running_requests")]
         #[param(cache_key)]
         max_num_seqs: Option<u32>,
         /// How resident decode shares an iteration with chunked prefill.
@@ -1409,13 +1423,25 @@ pub enum IterWorkerSel {
         /// prefill batch can run.
         #[param(string, default = "mix", choices = BATCH_POLICY_CHOICES)]
         batch_policy: BatchPolicy,
-        /// Allow prefill every N executed batches while decoding, starting
-        /// with the first. A rank that left requests queued may retry sooner.
-        /// Combine with separate-prefill-priority to explore a policy
-        /// that the reference engine does not offer.
+        /// Every Nth executed step in periodic mode, or N decode steps
+        /// after a prefill batch in after-prefill mode.
         #[serde(default = "default_prefill_schedule_interval")]
         #[param(default = 1)]
         prefill_schedule_interval: u32,
+        /// How the worker counts the interval, independent of batch_policy.
+        #[serde(default)]
+        #[param(string, default = "periodic", choices = PREFILL_SCHEDULE_MODES)]
+        prefill_schedule_mode: PrefillScheduleMode,
+        /// In after-prefill mode, a rank below this local decode count
+        /// clears its countdown and admits prefill again.
+        #[serde(default)]
+        #[param(default = 0)]
+        prefill_schedule_min_decodes: u32,
+        /// Priority credit per scheduled prefill token while a fresh request
+        /// waits under shortest-prefill-first. Zero disables aging.
+        #[serde(default)]
+        #[param(default = 0.0)]
+        pending_order_aging: f64,
         /// KV capacity and decode-retraction policy, flattened for YAML
         /// compatibility but kept as one typed selector component.
         #[serde(flatten)]
@@ -1545,7 +1571,7 @@ pub enum IterWorkerSel {
         max_batch_tokens: u32,
         /// Maximum simultaneous running requests per attention DP rank, including
         /// all in-flight microbatches. Required when sizing per-request engine buffers.
-        #[serde(default)]
+        #[serde(default, alias = "max_running_requests")]
         #[param(cache_key)]
         max_num_seqs: Option<u32>,
         /// Candidate positions drafted per request per iteration. Must equal the
@@ -1563,13 +1589,25 @@ pub enum IterWorkerSel {
         #[serde(default = "default_batch_policy")]
         #[param(string, default = "mix", choices = BATCH_POLICY_CHOICES)]
         batch_policy: BatchPolicy,
-        /// Allow prefill every N executed batches while decoding, starting
-        /// with the first. A rank that left requests queued may retry sooner.
-        /// Combine with separate-prefill-priority to explore a policy
-        /// that the reference engine does not offer.
+        /// Every Nth executed step in periodic mode, or N decode steps
+        /// after a prefill batch in after-prefill mode.
         #[serde(default = "default_prefill_schedule_interval")]
         #[param(default = 1)]
         prefill_schedule_interval: u32,
+        /// How the worker counts the interval, independent of batch_policy.
+        #[serde(default)]
+        #[param(string, default = "periodic", choices = PREFILL_SCHEDULE_MODES)]
+        prefill_schedule_mode: PrefillScheduleMode,
+        /// In after-prefill mode, a rank below this local decode count
+        /// clears its countdown and admits prefill again.
+        #[serde(default)]
+        #[param(default = 0)]
+        prefill_schedule_min_decodes: u32,
+        /// Priority credit per scheduled prefill token while a fresh request
+        /// waits under shortest-prefill-first. Zero disables aging.
+        #[serde(default)]
+        #[param(default = 0.0)]
+        pending_order_aging: f64,
         /// KV capacity and decode-retraction policy. See
         /// [`IterWorkerSel::ChunkedPrefill`]; bounded-future sizes each decode's
         /// next-step headroom at the verify width.
@@ -1978,10 +2016,18 @@ impl IterWorkerSel {
             microbatch_budget.resolve(owner, *max_batch_tokens, pipelined)?;
         if let Self::ChunkedPrefill {
             prefill_schedule_interval,
+            prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            pending_order,
+            pending_order_aging,
             ..
         }
         | Self::Speculative {
             prefill_schedule_interval,
+            prefill_schedule_mode,
+            prefill_schedule_min_decodes,
+            pending_order,
+            pending_order_aging,
             ..
         } = self
         {
@@ -1989,7 +2035,24 @@ impl IterWorkerSel {
                 *prefill_schedule_interval > 0,
                 "{owner}: worker.prefill_schedule_interval must be at least 1"
             );
+            ensure!(
+                *prefill_schedule_min_decodes == 0
+                    || *prefill_schedule_mode == PrefillScheduleMode::AfterPrefill,
+                "{owner}: worker.prefill_schedule_min_decodes requires after-prefill"
+            );
+            ensure!(
+                pending_order_aging.is_finite() && *pending_order_aging >= 0.0,
+                "{owner}: worker.pending_order_aging must be finite and nonnegative"
+            );
+            ensure!(
+                *pending_order_aging == 0.0
+                    || *pending_order == PendingOrderKind::ShortestPrefillFirst,
+                "{owner}: worker.pending_order_aging requires shortest-prefill-first"
+            );
             config.prefill_schedule_interval = *prefill_schedule_interval;
+            config.prefill_schedule_mode = *prefill_schedule_mode;
+            config.prefill_schedule_min_decodes = *prefill_schedule_min_decodes;
+            config.pending_order_aging = *pending_order_aging;
         }
         if let Self::Speculative { dsa_cp, .. } = self {
             config.dsa_cp = dsa_cp.resolve(owner)?;
@@ -2013,6 +2076,10 @@ impl IterWorkerSel {
              square_lambda_per_s > 0"
         );
         if config.prefill_rank.is_some() {
+            ensure!(
+                config.pending_order_aging == 0.0,
+                "{owner}: square_lambda_per_s replaces the pending order and its aging"
+            );
             ensure!(
                 config.force_schedule.is_none(),
                 "{owner}: square_lambda_per_s replaces force_schedule_after_ms; set one"
@@ -2179,6 +2246,49 @@ mod tests {
             );
             let err = resolve("prefill_schedule_interval: 0").err().unwrap();
             assert!(err.to_string().contains("prefill_schedule_interval"));
+        }
+    }
+
+    #[test]
+    fn prefill_rules_are_independent_of_batch_policy_and_preserve_old_names() {
+        for (kind, keys) in [
+            ("chunked_prefill", ""),
+            ("speculative", "draft_tokens: 3\n"),
+        ] {
+            let resolve = |extra: &str| chunked_scheduling(kind, &format!("{keys}{extra}"));
+            assert_eq!(
+                resolve("").unwrap().prefill_schedule_mode,
+                PrefillScheduleMode::Periodic
+            );
+            for mode in ["after-prefill", "sglang"] {
+                let cfg = resolve(&format!(
+                    "prefill_schedule_mode: {mode}\nprefill_schedule_interval: 2\n\
+                     prefill_schedule_min_decodes: 3\npending_order: shortest-prefill-first\n\
+                     pending_order_aging: 0.5"
+                ))
+                .unwrap();
+                assert_eq!(cfg.prefill_schedule_mode, PrefillScheduleMode::AfterPrefill);
+                assert_eq!(cfg.prefill_schedule_interval, 2);
+                assert_eq!(cfg.prefill_schedule_min_decodes, 3);
+                assert_eq!(cfg.pending_order_aging, 0.5);
+            }
+            assert!(resolve("prefill_schedule_min_decodes: 1").is_err());
+            assert!(resolve("pending_order_aging: 1").is_err());
+            for value in ["-1", ".nan", ".inf"] {
+                assert!(resolve(&format!(
+                    "pending_order: shortest-prefill-first\npending_order_aging: {value}"
+                ))
+                .is_err());
+            }
+            let yaml = format!(
+                "type: {kind}\nattn_gpu_memory_gb: 80.0\nmax_batch_tokens: 8192\n\
+                 batch_policy: mix\n{keys}max_running_requests: 12\n"
+            );
+            let sel: IterWorkerSel = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(sel.max_num_seqs(), Some(12));
+            assert!(
+                serde_yaml::from_str::<IterWorkerSel>(&format!("{yaml}max_num_seqs: 1")).is_err()
+            );
         }
     }
 

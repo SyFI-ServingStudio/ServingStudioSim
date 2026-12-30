@@ -67,13 +67,17 @@ pub enum PendingOrder {
 
 impl PendingOrder {
     pub fn new(kind: PendingOrderKind) -> Self {
+        Self::with_prefill_aging(kind, 0.0)
+    }
+
+    pub(in crate::worker) fn with_prefill_aging(kind: PendingOrderKind, aging: f64) -> Self {
         match kind {
             PendingOrderKind::SessionStart => Self::SessionStart(SessionStartOrder::new()),
             PendingOrderKind::Fifo => Self::Fifo(FifoOrder::new()),
             PendingOrderKind::ShortestJobFirst => Self::ShortestJobFirst(ShortestJobFirst::new()),
-            PendingOrderKind::ShortestPrefillFirst => {
-                Self::ShortestJobFirst(ShortestJobFirst::by(JobSize::PrefillTokens))
-            }
+            PendingOrderKind::ShortestPrefillFirst => Self::ShortestJobFirst(
+                ShortestJobFirst::by(JobSize::PrefillTokens).with_aging(aging),
+            ),
             PendingOrderKind::LongestPrefixMatch => {
                 Self::LongestPrefixMatch(LongestPrefixMatch::new())
             }
@@ -171,6 +175,9 @@ pub struct AdmissionCandidate {
     /// session lends it (`SessionInput::prefix_source`), arrive. A policy that
     /// ranks on it asks again in [`PendingOrderPolicy::refresh_head`].
     pub resident_prefix_tokens: u32,
+    /// The aged shortest-prefill queue stamps an entry only once. Temporary
+    /// removal for a prefix read or a hits-first pass preserves its priority.
+    pub prefill_at_enqueue: Option<u64>,
     /// True when this queue entry came from decode retraction and must
     /// re-prefill its emitted-output context without resetting TTFT.
     pub retracted: bool,
@@ -214,6 +221,7 @@ impl EnqueueSequence {
             session_input,
             conversation_start_time,
             resident_prefix_tokens,
+            prefill_at_enqueue: None,
             retracted: false,
         }
     }

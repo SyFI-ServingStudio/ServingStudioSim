@@ -594,8 +594,12 @@ pub struct WorkerConfig {
     /// Only the chunked-prefill and speculative workers read this; other lifecycles state their
     /// fixed composition directly in the per-iteration batch plan.
     pub batch_policy: crate::worker::config::BatchPolicy,
-    /// Executed steps between prefill opportunities while decoding.
+    /// Period in executed batches, or decode steps protected after prefill.
     pub prefill_schedule_interval: u32,
+    pub prefill_schedule_mode: crate::worker::config::PrefillScheduleMode,
+    pub prefill_schedule_min_decodes: u32,
+    /// Shortest-prefill-first credit per token scheduled on this rank.
+    pub pending_order_aging: f64,
     /// KV admission/retraction mechanics for chunked prefill. Other worker
     /// recipes retain the full-footprint default.
     pub kv_admission: crate::worker::config::KvAdmissionConfig,
@@ -755,6 +759,9 @@ impl Default for WorkerConfig {
             pending_order: crate::worker::admission::PendingOrderKind::default(),
             batch_policy: crate::worker::config::BatchPolicy::Mix,
             prefill_schedule_interval: 1,
+            prefill_schedule_mode: Default::default(),
+            prefill_schedule_min_decodes: 0,
+            pending_order_aging: 0.0,
             kv_admission: crate::worker::config::KvAdmissionConfig::FullFootprint,
             balance_decode_microbatches: false,
             balanced_retention: None,

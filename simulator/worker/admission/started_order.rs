@@ -518,6 +518,7 @@ mod tests {
                 session_input: SessionInput::Standalone,
                 conversation_start_time: Time::ZERO,
                 resident_prefix_tokens: 0,
+                prefill_at_enqueue: None,
                 retracted: false,
             },
             remaining,

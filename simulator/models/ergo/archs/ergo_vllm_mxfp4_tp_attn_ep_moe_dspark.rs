@@ -12,9 +12,11 @@ use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::model_cfg;
+use super::{model_cfg, ATTENTION};
 use crate::config::ErgoParallel;
 use crate::UnisonErgoModel;
+
+const RESIDUALS: [&str; 2] = ["sequence_parallel", "replicated"];
 
 const fn default_tp_size() -> u16 {
     8
@@ -48,7 +50,7 @@ const fn default_fused_rs_min_rows() -> u32 {
 /// under vLLM (`amazon-fmr-ergo`, `deep_gemm_mega_moe`, sequence-parallel
 /// residual, FlashInfer + TRT-LLM attention) verifying the DSpark block
 /// proposer: TP{8,4,2,1} x DP{1,2,4,8} attention and L0 dense MLP, EP=TP*DP
-/// MegaMoE, BF16 SWA-512 + FP8 Global KV, DSpark k=8.
+/// MegaMoE, BF16 SWA-512 + FP8 global KV by default, DSpark k=8.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
 pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[serde(flatten)]
@@ -78,6 +80,17 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[serde(default = "default_fused_rs_min_rows")]
     #[param(default = 1024, cache_key)]
     pub fused_rs_min_rows: u32,
+    /// Keep a shard of the residual on each TP rank, or all rows on every
+    /// rank with TP all-reduces. The replicated layout requires DP1
+    /// and measured one- and two-shot IPC curves (available on 8x B200).
+    #[serde(default)]
+    #[param(string, choices = RESIDUALS, default = "sequence_parallel", cache_key)]
+    pub residual: crate::config::ResidualLayout,
+    /// Target attention. `mixed_kv` uses 32-token pages with BF16 sliding-window and FP8 global KV.
+    /// `paged_fp8` fuses Q quantization and KV writes and uses 64-token pages with FP8 Q/K/V throughout.
+    #[serde(default)]
+    #[param(string, choices = ATTENTION, default = "mixed_kv", cache_key)]
+    pub attention: crate::config::TargetAttention,
     /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
     /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
     #[param(string, choices = ROUTING_KINDS, cache_key)]
@@ -132,6 +145,8 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             draft_tokens: self.draft_tokens,
             fused_ag_min_rows: self.fused_ag_min_rows,
             fused_rs_min_rows: self.fused_rs_min_rows,
+            residual: self.residual,
+            attention: self.attention,
             backends: Default::default(),
         };
         crate::build(name, &model, Some(&draft), parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)

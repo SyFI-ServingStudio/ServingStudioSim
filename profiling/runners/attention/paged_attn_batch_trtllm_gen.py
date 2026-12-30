@@ -1,4 +1,4 @@
-"""Profile FlashInfer's trtllm-gen paged batch attention as vLLM calls it.
+"""Profile FlashInfer's trtllm-gen paged attention for vLLM and SGLang.
 
 Two calls, one per kind, made with the arguments ``FlashInferImpl.forward``
 passes on a TRTLLM-attention deployment (``vllm/v1/attention/backends/
@@ -14,6 +14,11 @@ shuffles them across a pool sized to the batch and keeps physical page 0 as the
 null page that empty rows point at. Pages hold ``_PAGE_SIZE`` tokens: the
 kernel time measured the same for 16, 32 and 64.
 
+SGLang (trtllm_mha_backend.py, forward_extend) uses separate NHD K and V
+buffers viewed as HND. Its Ergo profile uses 64-token pages and a 1M context
+limit. Its cumulative KV lengths count tokens. These measurements use a
+distinct backend and the SGLang image.
+
 Scales. vLLM folds the query and key scales into ``bmm1_scale = scale * q_scale
 * k_scale`` and passes ``bmm2_scale = v_scale``; the runner's scales are 1, so
 the FP8 values are the dequantized values the reference reads.
@@ -28,6 +33,7 @@ same way for any ``max_model_len`` that does.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from profiling.db.args import DType
@@ -36,7 +42,7 @@ from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
-BACKEND = "flashinfer_trtllm_gen"
+BACKEND = "FlashInfer TRTLLM-gen"
 _DECODE = "paged_attn_batch_decode"
 _PREFILL = "paged_attn_batch_prefill"
 _DECODE_DTYPES = frozenset(
@@ -55,6 +61,9 @@ _PREFILL_DTYPES = frozenset(
     }
 )
 _PAGE_SIZE = 32
+_SGLANG_PAGE_SIZE = 64
+_SGLANG_WORKSPACE_BYTES = 512 << 20
+_SGLANG_CONTEXT = 1 << 20
 _NULL_PAGE = 0
 # vLLM's VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE default.
 _WORKSPACE_BYTES = 394 * 1024 * 1024
@@ -343,7 +352,7 @@ def _cdiv(a: int, b: int) -> int:
 @dataclass
 class _Workload:
     q: Any  # [tokens, Hq, D] fp8
-    raw_cache: Any  # [pages, Hkv, page, 2D] fp8 (HND)
+    raw_cache: Any  # vLLM: packed [pages, Hkv, page, 2D]. SGLang: None.
     kv_cache: tuple  # K and V views [pages, Hkv, page, D]
     block_table: Any  # [requests, max pages] int32
     seq_lens: Any  # [requests] int32
@@ -354,11 +363,12 @@ class _Workload:
 _WORKSPACE: dict[Any, Any] = {}
 
 
-def _workspace(torch: Any, device: Any) -> Any:
-    """vLLM's process-wide zeroed FlashInfer workspace, allocated once."""
-    if device not in _WORKSPACE:
-        _WORKSPACE[device] = torch.zeros(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-    return _WORKSPACE[device]
+def _workspace(torch: Any, device: Any, size: int = _WORKSPACE_BYTES) -> Any:
+    """Each engine keeps a zeroed FlashInfer workspace across calls."""
+    key = (device, size)
+    if key not in _WORKSPACE:
+        _WORKSPACE[key] = torch.zeros(size, dtype=torch.uint8, device=device)
+    return _WORKSPACE[key]
 
 
 def _torch_dtype(torch: Any, dtype: DType) -> Any:
@@ -370,15 +380,22 @@ def _torch_dtype(torch: Any, dtype: DType) -> Any:
 
 
 def _build_workload(
-    torch: Any, geometry: _Geometry, lengths: list[int], tokens: int, device: Any
+    torch: Any,
+    geometry: _Geometry,
+    lengths: list[int],
+    tokens: int,
+    device: Any,
+    *,
+    sglang: bool = False,
 ) -> _Workload:
     generator = torch.Generator().manual_seed(0x7A77)
-    page_counts = [_cdiv(length, _PAGE_SIZE) for length in lengths]
+    page_size = _SGLANG_PAGE_SIZE if sglang else _PAGE_SIZE
+    page_counts = [_cdiv(length, page_size) for length in lengths]
     num_pages = sum(page_counts) + 1
     physical = (torch.randperm(num_pages - 1, generator=generator) + 1).to(torch.int32)
-    block_table = torch.full(
-        (len(lengths), max(1, max(page_counts))), _NULL_PAGE, dtype=torch.int32
-    )
+    # SGLang allocates its contiguous page table for the model context cap.
+    width = max(max(page_counts), _SGLANG_CONTEXT // page_size if sglang else 1)
+    block_table = torch.full((len(lengths), width), _NULL_PAGE, dtype=torch.int32)
     cursor = 0
     for request, count in enumerate(page_counts):
         block_table[request, :count] = physical[cursor : cursor + count]
@@ -388,13 +405,23 @@ def _build_workload(
     kv_torch_dtype = _torch_dtype(torch, geometry.kv_dtype)
     q_torch_dtype = _torch_dtype(torch, geometry.q_dtype)
     o_torch_dtype = _torch_dtype(torch, geometry.o_dtype)
-    raw_cache = torch.empty(
-        (num_pages, hkv, _PAGE_SIZE, 2 * dim), dtype=torch.bfloat16, device=device
-    )
-    raw_cache = raw_cache.normal_(std=0.5)
-    if kv_torch_dtype != torch.bfloat16:
-        raw_cache = raw_cache.to(kv_torch_dtype)
-    kv_cache = (raw_cache[..., :dim], raw_cache[..., dim:])
+    if sglang:
+        data_rng = torch.Generator(device=device).manual_seed(0x7A77)
+
+        def kv_pool() -> Any:
+            nhd = torch.empty((num_pages, page_size, hkv, dim), dtype=torch.bfloat16, device=device)
+            return nhd.normal_(std=0.5, generator=data_rng).to(kv_torch_dtype).transpose(1, 2)
+
+        raw_cache = None
+        kv_cache = (kv_pool(), kv_pool())
+    else:
+        raw_cache = torch.empty(
+            (num_pages, hkv, _PAGE_SIZE, 2 * dim), dtype=torch.bfloat16, device=device
+        )
+        raw_cache = raw_cache.normal_(std=0.5)
+        if kv_torch_dtype != torch.bfloat16:
+            raw_cache = raw_cache.to(kv_torch_dtype)
+        kv_cache = (raw_cache[..., :dim], raw_cache[..., dim:])
     q = (torch.randn((tokens, hq, dim), generator=generator) * 0.5).to(
         device=device, dtype=q_torch_dtype
     )
@@ -468,7 +495,7 @@ def _import_flashinfer(kind: str) -> Any:
         import flashinfer.decode as decode
         import flashinfer.prefill as prefill
     except ImportError as exc:
-        raise ProfilerNotImplemented(f"{kind}:{BACKEND} requires FlashInfer (vllm_env)") from exc
+        raise ProfilerNotImplemented(f"{kind}:{BACKEND} requires FlashInfer") from exc
     return decode, prefill
 
 
@@ -513,26 +540,97 @@ def build_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workloa
     return work, run
 
 
-def build_prefill(torch: Any, shape: _PrefillShape, device: Any) -> tuple[_Workload, Any]:
-    """Workload plus a closure making vLLM's trtllm_batch_context_with_kv_cache call."""
+def _sglang_decode_sm_count(
+    shape: _DecodeShape, sms: int, workspace_bytes: int, counter_bytes: int
+) -> int:
+    """SGLang 9d547e19, trtllm_mha_backend._full_attn_kv_split_scope.
+
+    Only full attention requests 32 splits. Leave a larger native split
+    unchanged. Partial accumulators may use half the workspace, and counters
+    hold one int32 semaphore per CTA, in groups of eight.
+    """
+    if shape.sliding_window:
+        return sms
+    scratch = 128 * (8 + 4 * shape.geometry.head_dim)
+    max_ctas = min(workspace_bytes // 2 // scratch, counter_bytes // 32 * 8)
+    base = shape.batch_size * shape.geometry.num_kv_heads
+    splits = min(32, max_ctas // base)
+    return sms if splits < 2 else max(sms, base * splits)
+
+
+def build_sglang_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workload, Any]:
+    """SGLang Ergo decode and fixed-width target verify, separate P64 K/V."""
+    from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+
+    decode, _ = _import_flashinfer(_DECODE)
+    geometry = shape.geometry
+    work = _build_workload(
+        torch, geometry, shape.lengths, shape.query_tokens, device, sglang=True
+    )
+    workspace = _workspace(torch, device, _SGLANG_WORKSPACE_BYTES)
+    native_sms = decode.get_device_sm_count(device)
+    # make_persistent_multi_ctas_kv_counter_buffer reserves at least 8192
+    # rows and uses the model's (unsharded) 64 heads on Ergo.
+    size = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+        max(8192, shape.query_tokens), max(64, geometry.num_qo_heads), native_sms
+    )
+    counters = torch.zeros(size, dtype=torch.uint8, device=device)
+    sms = _sglang_decode_sm_count(shape, native_sms, workspace.numel(), size)
+    kwargs = {"q_len_per_req": shape.q_len} if shape.q_len > 1 else {}
+
+    def run() -> Any:
+        # Match SGLang's scoped override in the isolated profiling worker.
+        original = decode.get_device_sm_count
+        if sms != native_sms:
+            decode.get_device_sm_count = lambda device: sms
+        try:
+            return decode.trtllm_batch_decode_with_kv_cache(
+                query=work.q,
+                kv_cache=work.kv_cache,
+                workspace_buffer=workspace,
+                block_tables=work.block_table,
+                seq_lens=work.seq_lens,
+                max_seq_len=max(_SGLANG_CONTEXT, shape.max_kv_len),
+                bmm1_scale=geometry.head_dim**-0.5,
+                bmm2_scale=1.0,
+                window_left=shape.window_left,
+                sinks=None,
+                out=work.out,
+                multi_ctas_kv_counter_buffer=counters,
+                **kwargs,
+            )
+        finally:
+            if sms != native_sms:
+                decode.get_device_sm_count = original
+
+    return work, run
+
+
+def build_prefill(
+    torch: Any, shape: _PrefillShape, device: Any, *, sglang: bool = False
+) -> tuple[_Workload, Any]:
+    """Build the paged context call outside timing."""
     _, prefill = _import_flashinfer(_PREFILL)
     geometry = shape.geometry
-    work = _build_workload(torch, geometry, shape.lengths, shape.query_tokens, device)
-    workspace = _workspace(torch, device)
+    work = _build_workload(
+        torch, geometry, shape.lengths, shape.query_tokens, device, sglang=sglang
+    )
+    workspace = _workspace(torch, device, _SGLANG_WORKSPACE_BYTES if sglang else _WORKSPACE_BYTES)
     appends = shape.appends
     cum_q = torch.zeros(shape.num_seqs + 1, dtype=torch.int32)
     cum_q[1:] = torch.cumsum(torch.tensor(appends), 0)
     # vLLM's cum_seq_lens_kv counts pages, not tokens (flashinfer.py build()).
     cum_kv = torch.zeros(shape.num_seqs + 1, dtype=torch.int32)
-    cum_kv[1:] = torch.cumsum(torch.tensor(work.page_counts), 0)
+    cum_kv[1:] = torch.cumsum(torch.tensor(shape.lengths if sglang else work.page_counts), 0)
     cum_q, cum_kv = cum_q.to(device), cum_kv.to(device)
     max_q_len, max_kv_len = max(appends), max(shape.lengths)
+    if sglang:
+        max_kv_len = max(_SGLANG_CONTEXT, max_kv_len)
     bmm1_scale = geometry.head_dim**-0.5
     window_left = shape.window_left
 
     def run() -> Any:
-        # FlashInferImpl.forward's prefill call (flashinfer.py): FP8/FP8 or BF16/BF16,
-        # no sinks, full causal (window_left=-1) or sliding-window attention.
+        # Both engines use full causal or sliding-window attention without sinks.
         return prefill.trtllm_batch_context_with_kv_cache(
             query=work.q,
             kv_cache=work.kv_cache,
@@ -643,9 +741,20 @@ def _torch(kind: str) -> Any:
 
 def profile_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
     """Time trtllm_batch_decode_with_kv_cache over the canonical decode batch."""
+    return _profile_decode(build_decode, validate_decode_args(**kwargs))
+
+
+def profile_sglang_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
+    """SGLang FP8 decode or fixed-width target verification with 32 full KV splits."""
     shape = validate_decode_args(**kwargs)
+    if shape.geometry.q_dtype != DType.FP8_E4M3:
+        raise ProfilerNotImplemented("sglang_trtllm_gen_kv_splits32 requires FP8 Q and KV")
+    return _profile_decode(build_sglang_decode, shape)
+
+
+def _profile_decode(build: Any, shape: _DecodeShape) -> ComputeMetrics:
     torch = _torch(_DECODE)
-    time_ms, energy_j = _time(torch, _DECODE, build_decode, check_decode, shape)
+    time_ms, energy_j = _time(torch, _DECODE, build, check_decode, shape)
     geometry = shape.geometry
     return _metrics(
         geometry,
@@ -659,9 +768,20 @@ def profile_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
 
 def profile_paged_attn_batch_prefill(**kwargs: Any) -> ComputeMetrics:
     """Time trtllm_batch_context_with_kv_cache over the canonical prefill batch."""
+    return _profile_prefill(build_prefill, validate_prefill_args(**kwargs))
+
+
+def profile_sglang_paged_attn_batch_prefill(**kwargs: Any) -> ComputeMetrics:
+    """SGLang's trtllm_mha paged FP8 context call, with a BF16 output."""
     shape = validate_prefill_args(**kwargs)
+    if shape.geometry.q_dtype != DType.FP8_E4M3:
+        raise ProfilerNotImplemented("sglang_trtllm_gen prefill requires FP8 Q and KV")
+    return _profile_prefill(partial(build_prefill, sglang=True), shape)
+
+
+def _profile_prefill(build: Any, shape: _PrefillShape) -> ComputeMetrics:
     torch = _torch(_PREFILL)
-    time_ms, energy_j = _time(torch, _PREFILL, build_prefill, check_prefill, shape)
+    time_ms, energy_j = _time(torch, _PREFILL, build, check_prefill, shape)
     geometry = shape.geometry
     return _metrics(
         geometry,

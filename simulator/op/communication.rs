@@ -154,6 +154,23 @@ pub fn fusion_or_nccl_all_reduce_up_to(name: &str, input: Tensor, group: Communi
     fusion_or_nccl(name, input, group, max_rows, FusedAllReduceLimit::VllmMessageSize)
 }
 
+/// Record just the fused kernel. The caller already guarded this branch
+/// by the message size supported by its chosen backend.
+pub fn fused_all_reduce(
+    name: &str,
+    input: Tensor,
+    group: CommunicationGroup,
+    max_rows: u32,
+) -> Tensor {
+    fusion_or_nccl(
+        name,
+        input,
+        group,
+        max_rows,
+        FusedAllReduceLimit::Rows(max_rows),
+    )
+}
+
 /// Like [`fusion_or_nccl_all_reduce`], with the engine's own row limit per fused launch (SGLang sizes its workspace by rows, not bytes).
 pub fn fusion_or_nccl_all_reduce_with_fused_limit(name: &str, input: Tensor, group: CommunicationGroup, fused_row_limit: u32) -> Tensor {
     fusion_or_nccl(name, input, group, u32::MAX, FusedAllReduceLimit::Rows(fused_row_limit))

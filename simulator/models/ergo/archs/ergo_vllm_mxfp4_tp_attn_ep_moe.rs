@@ -9,7 +9,7 @@ use language::compile::LayerFolding;
 use schema_derive::ParamStruct;
 use serde::Deserialize;
 
-use super::model_cfg;
+use super::{model_cfg, ATTENTION};
 use crate::config::ErgoParallel;
 use crate::UnisonErgoModel;
 
@@ -41,7 +41,7 @@ const fn default_fused_rs_min_rows() -> u32 {
 /// under vLLM (`amazon-fmr-ergo`, `deep_gemm_mega_moe`, sequence-parallel
 /// residual, FlashInfer + TRT-LLM attention) WITHOUT speculative decoding
 /// (`k=0`, `IterwiseUnifiedModel`): supports `TP{8,4,2,1} x DP{1,2,4,8}`
-/// with `EP = TP * DP`, BF16 SWA-512 + FP8 Global KV, and `deployment: pd`.
+/// with `EP = TP * DP`, BF16 SWA-512 + FP8 global KV by default, and `deployment: pd`.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
 pub struct ErgoVllmMxfp4TpAttnEpMoe {
     #[serde(flatten)]
@@ -64,6 +64,11 @@ pub struct ErgoVllmMxfp4TpAttnEpMoe {
     #[serde(default = "default_fused_rs_min_rows")]
     #[param(default = 1024, cache_key)]
     pub fused_rs_min_rows: u32,
+    /// Target attention. `mixed_kv` uses 32-token pages with BF16 sliding-window and FP8 global KV.
+    /// `paged_fp8` fuses Q quantization and KV writes and uses 64-token pages with FP8 Q/K/V throughout.
+    #[serde(default)]
+    #[param(string, choices = ATTENTION, default = "mixed_kv", cache_key)]
+    pub attention: crate::config::TargetAttention,
     /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
     /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
     #[param(string, choices = ROUTING_KINDS, cache_key)]
@@ -111,6 +116,8 @@ impl ErgoVllmMxfp4TpAttnEpMoe {
             draft_tokens: 0,
             fused_ag_min_rows: self.fused_ag_min_rows,
             fused_rs_min_rows: self.fused_rs_min_rows,
+            residual: Default::default(),
+            attention: self.attention,
             backends: Default::default(),
         };
         crate::build(name, &model, None, parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)

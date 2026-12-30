@@ -213,7 +213,9 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         enqueue_sequence: EnqueueSequence::default(),
         batch_policy: config.batch_policy,
         prefill_schedule: super::prefill_schedule::PrefillSchedule::new(
+            config.prefill_schedule_mode,
             config.prefill_schedule_interval,
+            config.prefill_schedule_min_decodes,
             num_partitions,
         ),
         decode,
@@ -327,7 +329,9 @@ mod tests {
 
     #[test]
     fn speculative_prefill_counts_batches_instead_of_draft_tokens() {
-        for interval in [1, 3] {
+        use crate::worker::config::PrefillScheduleMode::{AfterPrefill, Periodic};
+
+        for (mode, interval, next) in [(Periodic, 1, 1), (Periodic, 3, 3), (AfterPrefill, 3, 4)] {
             let store = shared_with(&[(0, 10, 100), (1, 10, 2)]);
             for id in [RequestId(0), RequestId(1)] {
                 store.borrow_mut()[id].request.definition.decoding =
@@ -337,14 +341,15 @@ mod tests {
             }
             let mut cfg = config(KvAdmissionConfig::FullFootprint);
             cfg.prefill_schedule_interval = interval;
+            cfg.prefill_schedule_mode = mode;
             let mut worker = build(cfg, store);
             let mut events = Vec::new();
             worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
             worker.tick(Time::from_ms(0.0), &mut events);
             worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
-            for step in 1..=interval {
+            for step in 1..=next {
                 worker.tick(Time::from_ms(f64::from(step)), &mut events);
-                assert_eq!(worker.status().queued_requests, u32::from(step < interval));
+                assert_eq!(worker.status().queued_requests, u32::from(step < next));
             }
         }
     }

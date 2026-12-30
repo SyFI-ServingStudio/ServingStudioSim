@@ -135,7 +135,7 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
             let rank = rank as u16;
             if self
                 .prefill_schedule
-                .defer(self.iterations, rank, &self.kv_store)
+                .defer(self.iterations, rank, &self.kv_store, has_decode)
             {
                 let can_admit =
                     self.prompts
@@ -169,6 +169,7 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
         for rank in 0..ranks as u16 {
             if self.kv_store.has_prefill_admit(rank) {
                 has_prefill = true;
+                self.prompts.ranks[usize::from(rank)].note_prefill(&self.kv_store, rank);
                 self.batch_plan.set_partition_runs_decode(rank, mixes);
             }
         }
@@ -187,7 +188,10 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
         if let Some(back) = &mut self.back {
             runs = back.plan(&self.kv_store, &mut self.batch_plan, runs, prompts_wait);
         }
-        self.iterations += u64::from(runs);
+        if runs {
+            self.prefill_schedule.after_batch(has_prefill);
+            self.iterations += 1;
+        }
         runs
     }
 
@@ -886,6 +890,189 @@ mod tests {
         assert_eq!(dp_interval_step(&mut worker, 14.0), [vec![], vec![(0, 10)]]);
     }
 
+    fn after_prefill_worker(
+        store: SharedRequests,
+        max_batch_tokens: u32,
+        config: WorkerConfig,
+    ) -> ChunkedPrefillWorker<FakeModel> {
+        chunked_worker_with(
+            store,
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(max_batch_tokens),
+                prefill_schedule_mode: crate::worker::config::PrefillScheduleMode::AfterPrefill,
+                ..config
+            },
+        )
+    }
+
+    #[test]
+    fn backlog_does_not_lift_the_decode_interval_after_prefill() {
+        // Same setup as the vLLM backlog test above, interval 2: in SGLang a
+        // waiting request does not lift the interval.
+        let store = shared_with(&[(0, 10, 100), (1, 10, 100), (2, 10, 100)]);
+        let mut worker = after_prefill_worker(
+            Rc::clone(&store),
+            11,
+            WorkerConfig {
+                prefill_schedule_interval: 2,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        // The prefill batch owes the next two rounds to decode.
+        for ms in [1.0, 2.0] {
+            assert_eq!(interval_step(&mut worker, ms), [], "round at {ms} ms");
+        }
+        assert_eq!(interval_step(&mut worker, 3.0), [(0, 10)]);
+        // Request 2 is still waiting, but this prefill owes two rounds too.
+        for ms in [4.0, 5.0] {
+            assert_eq!(interval_step(&mut worker, ms), [], "round at {ms} ms");
+        }
+        assert_eq!(interval_step(&mut worker, 6.0), [(0, 9)]);
+    }
+
+    #[test]
+    fn after_prefill_admits_when_nothing_decodes() {
+        // Request 0 finishes at its first token: no decode to protect.
+        let store = shared_with(&[(0, 10, 1), (1, 10, 100)]);
+        let mut worker = after_prefill_worker(
+            Rc::clone(&store),
+            64,
+            WorkerConfig {
+                prefill_schedule_interval: 4,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        assert_eq!(interval_step(&mut worker, 1.0), [(0, 10)]);
+    }
+
+    #[test]
+    fn after_prefill_requires_the_minimum_local_decode_count() {
+        let run = |min_decodes: u32| {
+            let store = shared_with(&[(0, 10, 100), (1, 10, 100)]);
+            let mut worker = after_prefill_worker(
+                Rc::clone(&store),
+                64,
+                WorkerConfig {
+                    prefill_schedule_interval: 4,
+                    prefill_schedule_min_decodes: min_decodes,
+                    ..WorkerConfig::default()
+                },
+            );
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+            assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+            interval_step(&mut worker, 1.0)
+        };
+        // One request decoding: below a minimum of 2, prefill is not deferred.
+        assert_eq!(run(2), [(0, 10)]);
+        assert_eq!(run(1), []);
+        assert_eq!(run(0), []);
+    }
+
+    #[test]
+    fn shortest_prefill_aging_advances_by_scheduled_chunks() {
+        // L (64 tokens) chunks 8 per step for 8 steps. W (7) arrives after one
+        // chunk ran and N (5) after two: aged by chunk, W keys 7 + 8 = 15 and
+        // N 5 + 16 = 21, so the older W starts first. (Charging L's whole
+        // prompt when it was popped would key both at +64 and start N.)
+        let store = shared_with(&[(0, 64, 100), (1, 7, 100), (2, 5, 100)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(8),
+                pending_order: crate::worker::PendingOrderKind::ShortestPrefillFirst,
+                pending_order_aging: 1.0,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 8)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        assert_eq!(interval_step(&mut worker, 1.0), [(8, 8)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        for (step, ms) in (2..8).zip(2..) {
+            assert_eq!(interval_step(&mut worker, f64::from(ms)), [(8 * step, 8)]);
+        }
+        // L is done: W (7 tokens) starts first. Charging L's whole prompt at
+        // pop would start N (5) here.
+        let pairs = formed_chunk_pairs(&mut worker, Time::from_ms(8.0));
+        assert_eq!(pairs[0].first(), Some(&(0, 7)));
+    }
+
+    #[test]
+    fn a_continuation_chunk_restarts_the_decode_interval() {
+        let mut worker = after_prefill_worker(
+            shared_with(&[(0, 4, 20), (1, 10, 2)]),
+            5,
+            WorkerConfig {
+                prefill_schedule_interval: 1,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 4)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        for (index, chunk) in [(0, (0, 4)), (1, (4, 4)), (2, (8, 2))] {
+            let at = f64::from(index * 2 + 1);
+            assert_eq!(interval_step(&mut worker, at), []);
+            assert_eq!(interval_step(&mut worker, at + 1.0), [chunk]);
+        }
+    }
+
+    #[test]
+    fn dp_prefill_arms_every_rank_but_checks_the_threshold_locally() {
+        use crate::worker::config::PrefillScheduleMode;
+        let build = |min_decodes| {
+            chunked_worker_with(
+                shared_with(&[(0, 4, 20), (1, 4, 20), (2, 4, 20), (3, 4, 20)]),
+                FakeModel::with_dp_groups(1.0, 2),
+                WorkerConfig {
+                    max_batch_tokens: Some(64),
+                    prefill_schedule_mode: PrefillScheduleMode::AfterPrefill,
+                    prefill_schedule_interval: 1,
+                    prefill_schedule_min_decodes: min_decodes,
+                    dp_placement: DpPlacement::RoundRobin,
+                    ..WorkerConfig::default()
+                },
+            )
+        };
+
+        // Rank 0 alone prefills. Its peer has no local decode, but the
+        // shared extend still protects rank 0's decode at threshold zero.
+        let mut worker = build(0);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(dp_interval_step(&mut worker, 0.0), [vec![(0, 4)], vec![]]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        assert_eq!(dp_interval_step(&mut worker, 1.0), [vec![], vec![]]);
+        assert_eq!(dp_interval_step(&mut worker, 2.0), [vec![], vec![(0, 4)]]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert_eq!(dp_interval_step(&mut worker, 3.0), [vec![], vec![]]);
+
+        // Each rank has one decode. Their *sum* reaches the threshold,
+        // but each rank can still prefill because its own count is below it.
+        let mut worker = build(2);
+        for id in 0..2 {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        dp_interval_step(&mut worker, 0.0);
+        for id in 2..4 {
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(id)));
+        }
+        assert_eq!(
+            dp_interval_step(&mut worker, 1.0),
+            [vec![(0, 4)], vec![(0, 4)]]
+        );
+    }
+
     #[test]
     fn retraction_alone_does_not_lift_the_prefill_interval() {
         // Two decodes fill the 24-token store after eight decode steps.
@@ -908,7 +1095,7 @@ mod tests {
         assert_eq!(worker.status().queued_requests, 1);
         assert!(worker
             .prefill_schedule
-            .defer(worker.iterations, 0, &worker.kv_store));
+            .defer(worker.iterations, 0, &worker.kv_store, true));
     }
 
     #[test]

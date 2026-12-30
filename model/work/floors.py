@@ -223,7 +223,10 @@ _FP4_ARCHS = frozenset(
 #: Arch types that run an MXFP4 checkpoint's routed experts as FP8 activations x
 #: FP4 weights (``quant_method: mxfp4``, whose compute dtype is fp8); their model
 #: config must declare that scheme (:func:`_check_precision`).
-_MXFP4_FP8_COMPUTE_ARCHS = frozenset({"ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"})
+_ERGO_TP_ARCHS = frozenset(
+    {"ergo_vllm_mxfp4_tp_attn_ep_moe", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"}
+)
+_MXFP4_FP8_COMPUTE_ARCHS = _ERGO_TP_ARCHS
 
 #: Speculative arch types: their cost log carries per-stage request geometry.
 _SPECULATIVE_ARCHS = frozenset(
@@ -364,7 +367,9 @@ def _model_for_spec(spec: dict):
     model = _model(spec["config"])
     if arch_type in _MEGA_MOE_SHARED_ARCHS and (spec.get("moe_path") or "mega_moe") == "mega_moe":
         return _fused_shared_model(spec["config"])
-    if arch_type in _FP8_KV_CACHE_ARCHS and spec.get("kv_cache_dtype", "fp8") == "fp8":
+    if (arch_type in _FP8_KV_CACHE_ARCHS and spec.get("kv_cache_dtype", "fp8") == "fp8") or (
+        arch_type in _ERGO_TP_ARCHS and spec.get("kv_cache_dtype") == "fp8"
+    ):
         model = _with_fp8_kv_cache(model)
     if arch_type in _FP8_INDEX_CACHE_ARCHS and spec.get("indexer_kv_dtype", "fp8") == "fp8":
         model = _with_fp8_index_cache(model)
@@ -446,12 +451,17 @@ def _pool_specs(log_dir: Path) -> dict[str, dict]:
             arch_quant_dtype = "fp8"
         if arch.get("fp8"):
             arch_quant_dtype = "fp8"
+        kv_cache_dtype = arch.get("kv_cache_dtype", "fp8")
+        if arch_type in _ERGO_TP_ARCHS:
+            # Ergo's attention variant determines the target cache precision.
+            # Older logs have no selector and keep the builder's mixed cache.
+            kv_cache_dtype = "fp8" if arch.get("attention") == "paged_fp8" else "mixed_kv"
         specs[pool_tag] = {
             "arch_type": arch_type,
             "mtp_mode": arch.get("mtp_mode", "index_share"),
             "draft_tokens": arch.get("draft_tokens", _DEFAULT_DRAFT_TOKENS.get(arch_type)),
             "draft_sliding_window": arch.get("draft_sliding_window"),
-            "kv_cache_dtype": arch.get("kv_cache_dtype", "fp8"),
+            "kv_cache_dtype": kv_cache_dtype,
             "indexer_kv_dtype": arch.get("indexer_kv_dtype", "fp8"),
             "moe_path": arch.get("moe_path"),
             "config": arch["model_config"],

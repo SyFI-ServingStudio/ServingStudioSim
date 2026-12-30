@@ -843,6 +843,7 @@ mod tests {
             session_input,
             conversation_start_time: Time::ZERO,
             resident_prefix_tokens: 0,
+            prefill_at_enqueue: None,
             retracted: false,
         }
     }

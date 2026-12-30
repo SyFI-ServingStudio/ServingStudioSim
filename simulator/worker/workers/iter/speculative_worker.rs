@@ -158,7 +158,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
             let mut slots = self.start_slots(rank, !retracted);
             if self
                 .prefill_schedule
-                .defer(self.iterations, rank, &self.kv_store)
+                .defer(self.iterations, rank, &self.kv_store, has_decode)
             {
                 let can_admit = self.prompts.can_try_fresh(&slots, budget);
                 self.prompts.reads.start_reads_only(
@@ -192,6 +192,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
         for rank in 0..ranks {
             if self.kv_store.has_prefill_admit(rank) {
                 has_prefill = true;
+                self.prompts.ranks[usize::from(rank)].note_prefill(&self.kv_store, rank);
                 self.batch_plan.set_partition_runs_decode(rank, mixes);
             }
         }
@@ -210,7 +211,10 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
                 bounded.reset();
             }
         }
-        self.iterations += u64::from(runs);
+        if runs {
+            self.prefill_schedule.after_batch(has_prefill);
+            self.iterations += 1;
+        }
         runs
     }
 

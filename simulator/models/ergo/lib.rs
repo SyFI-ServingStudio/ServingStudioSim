@@ -2,6 +2,17 @@
 //! ([`dspark_draft`](model_shared::dspark_draft)), and pipeline parallelism ([`pipeline`]: each stage is a run of layers at TP1 / EP1). Engine
 //! rules are in [`batch`].
 //!
+//! The default [sequence_parallel] path splits the residual across TP ranks. With DSpark, [replicated]
+//! keeps the residual on each rank (DP1). It models shared and routed reductions separately but uses
+//! one fused MegaMoE measurement per EP shard for their combined computation.
+//!
+//! Both TP deployments select target `attention` independently. `mixed_kv` (default) keeps the vLLM mixed cache and
+//! balanced global decode. `paged_fp8` uses SGLang's 64-token FP8 KV pools for every target layer. The fused QKV
+//! conversion replaces the standalone KV write, and context attention consumes cached prefixes directly.
+//! Verification selects the generation kernel at k + 1 rows per request. Only its price assumes that width for a
+//! final verify clipped by the context limit. The router and token projections still see the clipped request.
+//! The draft retains its own BF16 attention and separate KV pool.
+//!
 //! Source: `vllm/models/ergo/model.py` (`ErgoReluSquaredFeedForward`, `ErgoMoEFeedForward.forward_mega_moe`). Fused projections:
 //! `torch.ops.symm_mem.fused_all_gather_matmul` from 2048 rows, `Sm100GemmRsAr` from 1024. Attention: `flashinfer_trtllm_gen`.
 //!
@@ -18,6 +29,8 @@ pub mod config;
 mod ffn;
 mod model;
 pub mod pipeline;
+mod replicated;
+mod sequence_parallel;
 #[cfg(test)]
 mod launch_tests;
 #[cfg(test)]
@@ -26,12 +39,12 @@ mod tests;
 use std::ops::Range;
 
 use contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::config::{ErgoModelCfg, ErgoParallel, kv_cache_layout, kv_cache_layout_nospec};
+use crate::config::{ErgoModelCfg, ErgoParallel, TargetAttention, kv_cache_layout};
 use contract::kv_layout::KvCacheLayout;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::kernels::{
-    AllReduceFusionSpec, AllReduceSpec, CuteGemmRsSpec, ElementwiseSpec, FlashinferAttnRectSpec, FusedAgGemmSpec, GemmFp32OutputSpec, KvCacheAppendSpec,
+    AllReduceFusionSpec, AllReduceSpec, CuteGemmRsSpec, ElementwiseSpec, FlashinferAttnRectSpec, FusedAgGemmSpec, FusedFp8QkvKvCacheSpec, GemmFp32OutputSpec, KvCacheAppendSpec,
     MegaMoeRelu2PostnormSpec, MoeEpReduceScatterSpec, MoeFusedTopkSpec, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillSpec, ResidualRmsNormSpec, RmsNormSpec, RowAllGatherSpec,
     SandwichGatedResidualRmsNormSpec, SiluAndMulSpec, SingleGemmSpec,
 };
@@ -62,17 +75,29 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
         .kind::<MoeEpReduceScatterSpec>(&backends.sp_collective)
         .kind::<FusedAgGemmSpec>(&backends.fused_ag_gemm)
         .kind::<CuteGemmRsSpec>(&backends.cute_gemm_rs)
-        .kind::<KvCacheAppendSpec>(&backends.kv_append)
-        .kind::<PagedAttnBatchDecodeSpec>(&backends.trtllm_attn)
-        .kind::<PagedAttnBatchPrefillSpec>(&backends.trtllm_attn)
         .kind::<MoeFusedTopkSpec>(&backends.topk)
         .kind::<MegaMoeRelu2PostnormSpec>(&backends.mega_moe)
         .kind::<FlashinferAttnRectSpec>(&backends.draft_attn)
         .kind::<AllReduceSpec>(&backends.draft_ar_large)
         // This shape is measured on the other build of the same kernel.
         .call("moe_input_mxfp8", &["triton"]);
+    defaults = match parallel.attention {
+        TargetAttention::MixedKv => defaults
+            .kind::<KvCacheAppendSpec>(&backends.kv_append)
+            .kind::<PagedAttnBatchDecodeSpec>(&backends.trtllm_attn)
+            .kind::<PagedAttnBatchPrefillSpec>(&backends.trtllm_attn),
+        TargetAttention::PagedFp8 => defaults
+            .kind::<FusedFp8QkvKvCacheSpec>(&["sglang"])
+            .kind::<PagedAttnBatchDecodeSpec>(&["sglang_trtllm_gen_kv_splits32"])
+            .kind::<PagedAttnBatchPrefillSpec>(&["sglang_trtllm_gen"]),
+    };
     if !backends.draft_ar_fusion.is_empty() {
         defaults = defaults.kind::<AllReduceFusionSpec>(&backends.draft_ar_fusion);
+    }
+    if parallel.layout() == config::ResidualLayout::Replicated {
+        defaults = defaults
+            .call("oneshot", &["flashinfer_mnnvl"])
+            .call("twoshot", &["flashinfer_mnnvl_unbudgeted_twoshot"]);
     }
     if samples {
         defaults = defaults.call("batch_sharded_sample", &["torch_vllm"]);
@@ -95,10 +120,7 @@ pub fn build(name: String, model: &ErgoModelCfg, draft: Option<&DsparkConfig>, p
     check_deployment(model, draft, &parallel).map_err(|reason| BuildError::InvalidProgram { program: name.clone(), reason })?;
     let recording = record_layers(model, draft, &parallel, demand, 0..model.num_hidden_layers);
     let forward = CompiledProgram::build(&recording, "forward", &name, folding, &backend_defaults(&parallel, true), bridge)?;
-    let kv_cache_layout = match draft {
-        Some(draft) => kv_cache_layout(model, draft, parallel.tp_size),
-        None => kv_cache_layout_nospec(model, parallel.tp_size),
-    };
+    let kv_cache_layout = kv_cache_layout(model, draft, parallel.tp_size, parallel.attention);
     let rules = BatchRules { parallel, draft_window: draft.map_or(0, |draft| draft.sliding_window) };
     Ok(UnisonErgoModel { name, rules, kv_cache_layout, forward })
 }
@@ -114,7 +136,14 @@ fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &
             let path = if parallel.backends.draft_ar_fusion.is_empty() { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } };
             (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), path), config.num_aux_layers)
         });
-        Ergo::new(deployment.clone(), demand, layers, draft).forward();
+        match parallel.layout() {
+            config::ResidualLayout::SequenceParallel => {
+                Ergo::new(deployment, demand, layers, draft, sequence_parallel::moe).forward()
+            }
+            config::ResidualLayout::Replicated => {
+                Ergo::new(deployment, demand, layers, draft, replicated::moe).forward()
+            }
+        }
     })
 }
 
@@ -123,6 +152,9 @@ fn check_deployment(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel
     let (tp, dp) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
     if tp == 0 || dp == 0 {
         return Err(format!("tp_size ({tp}) and dp_size ({dp}) must be >= 1"));
+    }
+    if parallel.residual == config::ResidualLayout::Replicated && dp != 1 {
+        return Err("replicated residual requires dp_size = 1".into());
     }
     let widths = [
         ("num_attention_heads", model.num_attention_heads),

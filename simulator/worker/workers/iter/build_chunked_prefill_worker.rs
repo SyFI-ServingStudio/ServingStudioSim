@@ -190,7 +190,9 @@ pub(super) fn chunked_prefill_parts<M: IterwiseUnifiedModel>(
         enqueue_sequence: EnqueueSequence::default(),
         batch_policy: config.batch_policy,
         prefill_schedule: super::prefill_schedule::PrefillSchedule::new(
+            config.prefill_schedule_mode,
             config.prefill_schedule_interval,
+            config.prefill_schedule_min_decodes,
             num_partitions,
         ),
         tally: config

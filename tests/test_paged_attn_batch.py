@@ -1,6 +1,7 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -46,6 +47,46 @@ def test_both_kinds_register_the_trtllm_gen_backend_on_vllm_env():
         assert spec.subprocess_env == "vllm_env"
         assert {str(d) for d in spec.supports.compute} == {"fp8_e4m3", "bf16"}
         assert {str(d) for d in spec.supports.kv} == {"fp8_e4m3", "bf16"}
+
+
+@pytest.mark.parametrize("window, left", [(0, -1), (512, 511)])
+def test_sglang_context_call_uses_separate_p64_pools_and_token_offsets(monkeypatch, window, left):
+    # A vLLM runner in another image would still use packed P32 pages and count
+    # pages in cu_seqlens_k. Hold the actual FlashInfer kwargs to SGLang's layout.
+    spec = find_kernel_profiler_spec("paged_attn_batch_prefill", "sglang_trtllm_gen")
+    assert spec.subprocess_env == "sglang_env"
+    assert spec.supports.compute == spec.supports.kv == {DType.FP8_E4M3}
+    call = SimpleNamespace(trtllm_batch_context_with_kv_cache=lambda **kwargs: kwargs)
+    monkeypatch.setattr(runner, "_import_flashinfer", lambda _kind: (None, call))
+    monkeypatch.setattr(runner, "_workspace", lambda _torch, _device, size: size)
+    shape = _prefill(
+        num_qo_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        requests=((100, 4), (0, 64)),
+        sliding_window=window,
+    )
+    work, run = runner.build_prefill(torch, shape, torch.device("cpu"), sglang=True)
+    args = run()
+    key, value = args["kv_cache"]
+    assert key.shape == value.shape == (4, 1, 64, 128)
+    assert key.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+    assert key.dtype == value.dtype == args["query"].dtype == torch.float8_e4m3fn
+    assert args["out"].dtype == torch.bfloat16
+    assert args["window_left"] == left
+    assert args["cum_seq_lens_q"].tolist() == [0, 4, 68]
+    assert args["cum_seq_lens_kv"].tolist() == [0, 104, 168]
+    assert args["seq_lens"].tolist() == [104, 64]
+    assert args["workspace_buffer"] == 512 << 20
+    assert args["block_tables"].shape == (2, (1 << 20) // 64)
+    assert work.page_counts == [2, 1]
+
+
+def test_sglang_context_refuses_bf16_as_an_fp8_measurement():
+    with pytest.raises(ProfilerNotImplemented, match="requires FP8"):
+        runner.profile_sglang_paged_attn_batch_prefill(
+            **{**_GEOMETRY, "q_dtype": "bf16", "kv_dtype": "bf16", "requests": ((0, 128),)}
+        )
 
 
 def test_canonical_decode_batch_holds_the_key():
@@ -403,3 +444,70 @@ def test_optional_args_preserve_existing_fp8_canonical_keys_and_db_rows():
         found = prefill_table.query([args], backend=row[7], gpu_name=row[8])
         assert found[0] is not None and found[0].time_ms > 0
 
+
+@pytest.mark.parametrize("q_len", [1, 9])
+@pytest.mark.parametrize("window, expected_sms", [(0, 256), (512, 148)])
+def test_sglang_decode_uses_persistent_counters_and_scopes_splits(
+    monkeypatch, q_len, window, expected_sms
+):
+    import sys
+
+    spec = find_kernel_profiler_spec("paged_attn_batch_decode", "sglang_trtllm_gen_kv_splits32")
+    assert spec.subprocess_env == "sglang_env"
+    assert spec.supports.compute == spec.supports.kv == {DType.FP8_E4M3}
+    call = SimpleNamespace(get_device_sm_count=lambda device: 148)
+    counters_size = SimpleNamespace(
+        get_trtllm_gen_multi_ctas_kv_counter_bytes=lambda rows, heads, sms: 32768
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer.utils", counters_size)
+    monkeypatch.setattr(runner, "_import_flashinfer", lambda _kind: (call, None))
+    monkeypatch.setattr(
+        runner, "_workspace", lambda _torch, _device, size: SimpleNamespace(numel=lambda: size)
+    )
+
+    def decode(**kwargs):
+        assert call.get_device_sm_count(None) == expected_sms
+        return kwargs
+
+    call.trtllm_batch_decode_with_kv_cache = decode
+    shape = _decode(
+        num_qo_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        batch_size=8,
+        max_kv_len=1024,
+        total_kv_len=8192,
+        q_len=q_len,
+        sliding_window=window,
+    )
+    _, run = runner.build_sglang_decode(torch, shape, torch.device("cpu"))
+    args = run()
+    key, value = args["kv_cache"]
+    assert key.shape == value.shape == (129, 1, 64, 128)
+    assert key.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+    assert key.dtype == value.dtype == args["query"].dtype == torch.float8_e4m3fn
+    assert args["query"].shape[0] == q_len * 8
+    assert args["out"].dtype == torch.bfloat16
+    assert args.get("q_len_per_req", 1) == q_len
+    assert args["window_left"] == window - 1
+    assert args["seq_lens"].tolist() == [1024] * 8
+    assert args["max_seq_len"] == 1 << 20
+    counter = args["multi_ctas_kv_counter_buffer"]
+    assert counter.dtype == torch.uint8
+    assert counter is run()["multi_ctas_kv_counter_buffer"]
+    assert call.get_device_sm_count(None) == 148
+
+    def fail(**kwargs):
+        raise RuntimeError("launch failed")
+
+    call.trtllm_batch_decode_with_kv_cache = fail
+    with pytest.raises(RuntimeError, match="launch failed"):
+        run()
+    assert call.get_device_sm_count(None) == 148
+
+
+def test_sglang_global_splits_respect_native_splits_and_counter_capacity():
+    assert runner._sglang_decode_sm_count(_decode(num_kv_heads=1), 148, 512 << 20, 4096) == 148
+    large = _decode(num_kv_heads=1, batch_size=64, total_kv_len=6400)
+    assert runner._sglang_decode_sm_count(large, 148, 512 << 20, 4096) == 1024
+    assert runner._sglang_decode_sm_count(large, 148, 512 << 20, 256) == 148

@@ -58,6 +58,8 @@ impl Pipeline {
             draft_tokens: 0,
             fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
             fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
+            residual: Default::default(),
+            attention: Default::default(),
             backends: pipeline.backends,
         };
         let mut sent_bytes_per_token = 0;

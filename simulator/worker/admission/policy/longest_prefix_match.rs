@@ -208,6 +208,7 @@ mod tests {
             },
             conversation_start_time: Time::ZERO,
             resident_prefix_tokens,
+            prefill_at_enqueue: None,
             retracted: false,
         }
     }

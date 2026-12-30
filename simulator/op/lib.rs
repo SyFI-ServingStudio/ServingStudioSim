@@ -83,7 +83,7 @@ pub use all_reduce_norm::{all_reduce_residual_rms_norm, all_reduce_then_norm, fu
 pub use attention::{attention, AttentionHeads, PagedKvCache};
 pub use communication::{
     all_gather, all_gather_as_all_reduce, all_gather_parameters, all_reduce, all_reduce_fixed_shape, all_reduce_gradients, all_reduce_scalars, all_to_all_as_all_reduce, copy_to_tensor_parallel_region,
-    fusion_or_nccl_all_reduce, fusion_or_nccl_all_reduce_up_to, fusion_or_nccl_all_reduce_with_fused_limit, reduce_scatter, reduce_scatter_gradients, reshard_parameters, CommunicationGroup,
+    fused_all_reduce, fusion_or_nccl_all_reduce, fusion_or_nccl_all_reduce_up_to, fusion_or_nccl_all_reduce_with_fused_limit, reduce_scatter, reduce_scatter_gradients, reshard_parameters, CommunicationGroup,
 };
 pub use communication_across_nodes::{
     all_gather_parameters_across_nodes, all_reduce_gradients_across_nodes, moe_alltoall_across_nodes, reduce_scatter_gradients_across_nodes,
@@ -135,7 +135,7 @@ pub use moe::{bf16_fused_moe, fused_moe, ExpertRouting, ExpertWeights, MoeOutput
 pub use moe_ep::{gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe_ep_quantized_all_gather, moe_ep_reduce_scatter, ExpertParallelGroup};
 pub use moe_p2p::{moe_p2p_combine, moe_p2p_dispatch, PointToPointExchange};
 pub use moe_select::{moe_align_block_size, moe_sink_gate_select, ExpertBlockRows};
-pub use paged_attention::{paged_batch_decode, paged_batch_prefill, qk_rms_norm_rope_gate};
+pub use paged_attention::{DecodeWindow, fused_fp8_qkv_kv_cache, paged_batch_decode, paged_batch_prefill, qk_rms_norm_rope_gate};
 pub use quant::{attach_expert_weight_scale, attach_packed_weight_scale, fp8_quant_with_scale_layout, fp8_per_token_group_quant, gated_static_fp8_quant, hadamard_fp8_quant, nvfp4_quant, static_fp8_quant, transpose_block_scale};
 pub use rectangular_attention::rectangular_attention;
 pub use residual_norm::{

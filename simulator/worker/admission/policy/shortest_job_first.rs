@@ -48,6 +48,9 @@ pub struct ShortestJobFirst {
     queued_kv_tokens: u64,
     queued_prompt_tokens: u64,
     size: JobSize,
+    /// Priority credit per token of prefill scheduled while waiting.
+    aging: f64,
+    scheduled_tokens: u64,
 }
 
 impl ShortestJobFirst {
@@ -60,6 +63,18 @@ impl ShortestJobFirst {
         Self {
             size,
             ..Self::default()
+        }
+    }
+
+    pub(super) fn with_aging(mut self, aging: f64) -> Self {
+        assert!(aging.is_finite() && aging >= 0.0);
+        self.aging = aging;
+        self
+    }
+
+    pub(super) fn note_prefill(&mut self, tokens: impl FnOnce() -> u64) {
+        if self.aging > 0.0 {
+            self.scheduled_tokens += tokens();
         }
     }
 
@@ -76,14 +91,19 @@ impl ShortestJobFirst {
 }
 
 impl PendingOrderPolicy for ShortestJobFirst {
-    fn push(&mut self, candidate: AdmissionCandidate) {
+    fn push(&mut self, mut candidate: AdmissionCandidate) {
         self.queued_kv_tokens += candidate.queued_kv_tokens();
         self.queued_prompt_tokens += u64::from(candidate.fresh_prompt_tokens);
-        let place = (
-            self.size.of(&candidate),
-            candidate.enqueue_sequence,
-            candidate.request_id.0,
-        );
+        // All waiting requests earn credit at the same rate. Drop the
+        // common current-time term so the key stays fixed in the BTreeMap.
+        let mut work = self.size.of(&candidate);
+        if self.aging > 0.0 {
+            let at = *candidate
+                .prefill_at_enqueue
+                .get_or_insert(self.scheduled_tokens);
+            work = work.saturating_add((self.aging * at as f64) as u64);
+        }
+        let place = (work, candidate.enqueue_sequence, candidate.request_id.0);
         let previous = self.places.insert(candidate.request_id, place);
         assert!(
             previous.is_none(),
@@ -154,7 +174,24 @@ mod tests {
             session_input: SessionInput::Standalone,
             conversation_start_time: Time::ZERO,
             resident_prefix_tokens: 0,
+            prefill_at_enqueue: None,
             retracted: false,
+        }
+    }
+
+    #[test]
+    fn shortest_prefill_aging_keeps_the_original_key_when_a_pass_returns_a_request() {
+        for (aging, expected) in [(0.0, 1), (0.25, 1), (0.5, 0), (1.0, 0)] {
+            let mut queue = ShortestJobFirst::by(JobSize::PrefillTokens).with_aging(aging);
+            queue.push(candidate(0, 0, 9, 1));
+            queue.note_prefill(|| 8);
+            // A hits-first pass temporarily removes a miss. Putting it
+            // back must preserve the time it spent waiting.
+            let miss = queue.pop().unwrap();
+            queue.push_front(miss);
+            queue.push(candidate(1, 1, 5, 1));
+            assert_eq!(queue.queued_prompt_tokens(), 14);
+            assert_eq!(queue.pop().unwrap().request_id, RequestId(expected));
         }
     }
 

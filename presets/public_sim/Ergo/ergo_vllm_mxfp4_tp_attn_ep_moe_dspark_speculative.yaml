@@ -13,6 +13,7 @@ pools:
         arch:
           preset: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
           max_model_len: 131072
+          target: sequence_parallel_mixed_kv
         worker:
           type: speculative
           max_batch_tokens: 8192

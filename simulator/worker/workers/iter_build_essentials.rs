@@ -230,7 +230,10 @@ pub(crate) fn prefill_chunk_end_quantum(
 /// One rank's queue, or the shared one: the pending order with the config's
 /// force-schedule bound and prefill rank.
 pub(crate) fn prompt_queue(config: &WorkerConfig) -> Deadline<PendingOrder> {
-    let mut queue = Deadline::new(PendingOrder::new(config.pending_order));
+    let mut queue = Deadline::new(PendingOrder::with_prefill_aging(
+        config.pending_order,
+        config.pending_order_aging,
+    ));
     if let Some(schedule) = config.force_schedule {
         queue = queue.with_force_schedule(schedule);
     }

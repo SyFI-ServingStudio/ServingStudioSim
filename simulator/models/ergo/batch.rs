@@ -1,17 +1,17 @@
 //! Engine rules: turn the scheduler's input into each iteration's batches (padding to capture sizes, short appends run as decode, even
-//! split over ranks, which projection path runs, balanced decode for global attention). Model code only uses the names defined here.
+//! split over ranks, which projection path runs, balanced decode for mixed-KV global attention). Model code only uses the names defined here.
 //!
 //! The batch tree:
 //! ```text
 //! whole iteration
 //! ├─ rank_batches[g]      projection group g (an attention DP group): Tokens are real rows, PaddedTokens the padded rows
-//! │  └─ DECODE_*          the group's decode requests split over three launches by the balancing rule (global attention layers)
-//! └─ EXPERT_RANK          the batch the MoE sees, equal on every EP rank: PaddedTokens of the busiest group enter, Tokens go to experts
+//! │  └─ DECODE_*          one generation launch, or up to three for mixed-KV global attention
+//! └─ EXPERT_RANK          sequence parallel only. The busiest group determines PaddedTokens and real Tokens per EP rank
 //!                         (vLLM marks padding rows `is_padding`, and the router gives them expert id -1)
 //! ```
 
 use contract::{SpeculativeArchInput, UnifiedArchInput, split_short_appends};
-use crate::config::ErgoParallel;
+use crate::config::{ErgoParallel, ResidualLayout, TargetAttention};
 use language::batch::{BatchPredicate, DecodeRequest, IterationBatch, RowCountSource};
 use model_shared::cuda_graphs::GraphMode;
 use model_shared::dspark_draft::{busiest_rank_sampled_rows, context_in_window, logits_rows_per_request, with_draft_rows};
@@ -24,8 +24,12 @@ pub const DECODE_LONGEST: &str = "decode_longest";
 pub const DECODE_LONG: &str = "decode_long";
 
 // ───── Row counts of a group's batch ─────
-/// Rows of the residual stream on each rank of the group.
+/// Rows of the sequence-parallel residual on each rank of the group.
 pub const SHARD_ROWS: RowCountSource = RowCountSource::Named("shard_rows");
+/// Real rows sent to experts per EP rank, excluding graph padding.
+pub const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
+/// A shared and a routed expert result per row, reduced together during verification.
+pub const PACKED_ROWS: RowCountSource = RowCountSource::Named("packed_rows");
 /// Two paths for the QKV projection, chosen by a row threshold; the path not taken has 0 rows: all-gather (each rank's rows) then GEMM
 /// (all rows), or one fused launch (all rows, padded to a multiple of the rank count).
 pub const GATHERED_SHARD_ROWS: RowCountSource = RowCountSource::Named("gathered_shard_rows");
@@ -44,7 +48,7 @@ pub const SAMPLED_ROWS: RowCountSource = RowCountSource::Named("sampled_rows");
 pub const SAMPLED_REQUESTS: RowCountSource = RowCountSource::Named("sampled_requests");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
-    SHARD_ROWS, GATHERED_SHARD_ROWS, GATHERED_ROWS, FUSED_GATHER_ROWS, SCATTERED_ROWS, SCATTERED_SHARD_ROWS, FUSED_SCATTER_ROWS,
+    SHARD_ROWS, ROUTED_ROWS, PACKED_ROWS, GATHERED_SHARD_ROWS, GATHERED_ROWS, FUSED_GATHER_ROWS, SCATTERED_ROWS, SCATTERED_SHARD_ROWS, FUSED_SCATTER_ROWS,
     CACHED_PREFIX_ROWS, LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS,
 ];
 
@@ -87,11 +91,7 @@ impl BatchRules {
         }
         let verify_width = self.parallel.draft_tokens + 1;
         let groups: Vec<_> = groups.into_iter().map(|group| if group.token_count == 0 { IterationBatch::dummy_decode(verify_width) } else { group }).collect();
-        let query_lens: Vec<Vec<u32>> = groups.iter().map(|group| {
-            let prefills = group.prefill_chunk_pairs.iter().map(|&(_, append)| append);
-            prefills.chain(group.decode_requests.iter().map(|request| request.query_len)).collect()
-        }).collect();
-        let (mode, padded_rows) = self.parallel.graphs.data_parallel_step(&query_lens, verify_width);
+        let (mode, padded_rows) = self.graph(&groups, verify_width);
         let busiest = padded_rows.iter().copied().max().unwrap_or(0);
         // No row of a dummy batch, which has no request, goes to an expert.
         let busiest_routed = groups.iter().filter(|group| group.request_count > 0).map(|group| group.token_count).max().unwrap_or(0);
@@ -101,8 +101,67 @@ impl BatchRules {
         Ok(IterationBatch::from_rank_batches(groups).with_named_batch(EXPERT_RANK, expert_rank))
     }
 
-    /// One projection group's step, padded to `padded_rows`: turn short appends into decode, then add the row counts and
-    /// sub-batches the model uses.
+    fn graph(&self, groups: &[IterationBatch], verify_width: u32) -> (GraphMode, Vec<u32>) {
+        let graphs = &self.parallel.graphs;
+        // A paged FP8 extend is a context launch even if every chunk has the verify width.
+        if self.parallel.attention == TargetAttention::PagedFp8 && groups.iter().any(|g| !g.is_pure_decode()) {
+            let busiest = groups.iter().map(|g| g.token_count).max().unwrap_or(0);
+            return match graphs.piecewise_rows(busiest) {
+                Some(rows) => (GraphMode::Piecewise, vec![rows; groups.len()]),
+                None => (GraphMode::Eager, groups.iter().map(|g| g.token_count).collect()),
+            };
+        }
+        let query_lens: Vec<Vec<u32>> = groups.iter().map(|group| {
+            let prefills = group.prefill_chunk_pairs.iter().map(|&(_, append)| append);
+            prefills.chain(group.decode_requests.iter().map(|request| request.query_len)).collect()
+        }).collect();
+        graphs.data_parallel_step(&query_lens, verify_width)
+    }
+
+    /// Only the target's decode attention runs the graph's padding requests.
+    /// The draft and sampler use the original requests.
+    fn attention_batch(&self, mut batch: IterationBatch, mode: GraphMode) -> IterationBatch {
+        let width = self.parallel.draft_tokens + 1;
+        let full = mode == GraphMode::Full;
+        match self.parallel.attention {
+            TargetAttention::PagedFp8 => {
+                // Retain real query lengths, including a clipped final verify. Only the
+                // generation kernel's price uses a fixed width of k + 1 queries.
+                let rows = batch.decode_row_count();
+                let decode = IterationBatch {
+                    decode_requests: batch.decode_requests.clone(),
+                    request_count: batch.decode_request_count().min(batch.request_count),
+                    token_count: rows,
+                    padded_token_count: if full { batch.padded_token_count } else { rows },
+                    ..IterationBatch::default()
+                };
+                batch.with_named_batch(DECODE_MAIN, if full { decode.with_whole_graph_replay(width) } else { decode })
+            }
+            TargetAttention::MixedKv => {
+                let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
+                batch.prefill_chunk_pairs = prefills;
+                batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(width))));
+                let contexts = if full && batch.is_pure_decode() {
+                    batch.clone().with_whole_graph_replay(width).decode_kv_lens()
+                } else {
+                    batch.decode_kv_lens()
+                };
+                let launch = |contexts: Vec<u32>| {
+                    let rows = contexts.len() as u32 * width;
+                    IterationBatch { token_count: rows, padded_token_count: rows, decode_requests: contexts.into_iter().map(DecodeRequest::single).collect(), ..IterationBatch::default() }
+                };
+                let (main, longest, long) = split_balanced_decode(&contexts);
+                let prefixes = batch.prefill_chunk_pairs.iter().fold(0_u32, |sum, &(prefix, _)| sum.saturating_add(prefix));
+                batch
+                    .with_row_count("cached_prefix_rows", prefixes)
+                    .with_named_batch(DECODE_MAIN, launch(main))
+                    .with_named_batch(DECODE_LONGEST, launch(longest))
+                    .with_named_batch(DECODE_LONG, launch(long))
+            }
+        }
+    }
+
+    /// One projection group's step, padded to the selected graph.
     fn group(&self, mut batch: IterationBatch, padded_rows: u32, mode: GraphMode) -> IterationBatch {
         let parallel = &self.parallel;
         let ranks = u32::from(parallel.tp_size);
@@ -110,45 +169,35 @@ impl BatchRules {
         let logits_rows = rows_per_request.iter().sum();
         let draft_context = context_in_window(&batch, self.draft_window);
 
-        // Short appends run as decode and, like a decode request, take k + 1 rows of positions, so their context is at least that long.
-        let (prefills, short_appends) = split_short_appends(&batch.prefill_chunk_pairs);
-        batch.prefill_chunk_pairs = prefills;
-        batch.decode_requests.extend(short_appends.into_iter().map(|context| DecodeRequest::single(context.max(parallel.draft_tokens + 1))));
         batch.padded_token_count = padded_rows;
-
+        let batch = self.attention_batch(batch, mode);
         let rows = batch.padded_token_count;
         let shard_rows = rows.div_ceil(ranks);
-        let even_rows = shard_rows * ranks;
-        let has_tensor_parallel = ranks > 1 && rows > 0;
-        let fuses_gather = has_tensor_parallel && even_rows >= parallel.fused_ag_min_rows;
-        let fuses_scatter = has_tensor_parallel && rows >= parallel.fused_rs_min_rows;
-        let taken = |path: bool, rows: u32| if path { rows } else { 0 };
-
-        let cached_prefix_rows = batch.prefill_chunk_pairs.iter().fold(0_u32, |sum, &(prefix, _)| sum.saturating_add(prefix));
-        // The decode attention of a whole graph runs its padding requests too; the draft and the sampler do not.
-        let whole_graph = mode == GraphMode::Full && batch.token_count > 0;
-        let decode_kv_lens = if whole_graph { batch.clone().with_whole_graph_replay(parallel.draft_tokens + 1).decode_kv_lens() } else { batch.decode_kv_lens() };
-        let (main, longest, long) = split_balanced_decode(&decode_kv_lens);
-        let launch = |contexts: Vec<u32>| {
-            let rows = contexts.len() as u32 * (parallel.draft_tokens + 1);
-            IterationBatch { token_count: rows, padded_token_count: rows, decode_requests: contexts.into_iter().map(DecodeRequest::single).collect(), ..IterationBatch::default() }
-        };
         let sampled_requests = if logits_rows == 0 { 0 } else { batch.request_count.div_ceil(ranks).max(1) };
+        let batch = if parallel.layout() == ResidualLayout::Replicated {
+            // Only the fused expert launch reads the real per-shard count. TP reductions carry padding.
+            let routed = batch.token_count.div_ceil(ranks);
+            batch
+                .with_row_count("routed_rows", routed)
+                .with_row_count("packed_rows", rows.saturating_mul(2))
+        } else {
+            let even_rows = shard_rows * ranks;
+            let fuses_gather = ranks > 1 && rows > 0 && even_rows >= parallel.fused_ag_min_rows;
+            let fuses_scatter = ranks > 1 && rows > 0 && rows >= parallel.fused_rs_min_rows;
+            let taken = |path: bool, rows: u32| if path { rows } else { 0 };
+            batch
+                .with_row_count("gathered_shard_rows", taken(!fuses_gather, shard_rows))
+                .with_row_count("gathered_rows", taken(!fuses_gather, rows))
+                .with_row_count("fused_gather_rows", taken(fuses_gather, even_rows))
+                .with_row_count("scattered_rows", taken(!fuses_scatter, rows))
+                .with_row_count("scattered_shard_rows", taken(!fuses_scatter, shard_rows))
+                .with_row_count("fused_scatter_rows", taken(fuses_scatter, rows))
+        };
         let batch = batch
             .with_row_count("shard_rows", shard_rows)
-            .with_row_count("gathered_shard_rows", taken(!fuses_gather, shard_rows))
-            .with_row_count("gathered_rows", taken(!fuses_gather, rows))
-            .with_row_count("fused_gather_rows", taken(fuses_gather, even_rows))
-            .with_row_count("scattered_rows", taken(!fuses_scatter, rows))
-            .with_row_count("scattered_shard_rows", taken(!fuses_scatter, shard_rows))
-            .with_row_count("fused_scatter_rows", taken(fuses_scatter, rows))
-            .with_row_count("cached_prefix_rows", cached_prefix_rows)
             .with_row_count("logits_rows", logits_rows)
             .with_row_count("sampled_rows", busiest_rank_sampled_rows(rows_per_request, ranks))
-            .with_row_count("sampled_requests", sampled_requests)
-            .with_named_batch(DECODE_MAIN, launch(main))
-            .with_named_batch(DECODE_LONGEST, launch(longest))
-            .with_named_batch(DECODE_LONG, launch(long));
+            .with_row_count("sampled_requests", sampled_requests);
         with_draft_rows(batch, draft_context, parallel.draft_tokens, ranks)
     }
 }

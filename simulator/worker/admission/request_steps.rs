@@ -57,6 +57,15 @@ pub(in crate::worker) struct RankPrompts {
 }
 
 impl RankPrompts {
+    /// Count actual chunks, including continuations, after the batch is final.
+    pub(in crate::worker) fn note_prefill(&mut self, kv: &KvCacheStore, rank: u16) {
+        self.queue.note_prefill(|| {
+            kv.prefill_admits(rank)
+                .map(|request| u64::from(kv.resolved_prefill_context(request).active_chunk().1))
+                .sum()
+        });
+    }
+
     pub(in crate::worker) fn is_empty(&self) -> bool {
         self.queue.len() == 0 && self.started.is_empty()
     }

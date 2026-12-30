@@ -38,6 +38,8 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         draft_tokens,
         fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
+        residual: Default::default(),
+        attention: Default::default(),
         backends: ErgoBackends::default(),
     }
 }

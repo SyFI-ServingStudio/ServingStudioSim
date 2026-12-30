@@ -1,5 +1,7 @@
 //! Which collectives and decode launches an iteration takes, and how a pipeline splits the layers, against the engine's rules.
 
+mod attention;
+
 use super::*;
 use super::config::{ErgoBackends, DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
 use contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
@@ -31,6 +33,8 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         draft_tokens,
         fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
+        residual: Default::default(),
+        attention: Default::default(),
         backends: ErgoBackends::default(),
     }
 }
@@ -137,4 +141,200 @@ fn a_decode_step_pads_its_requests_and_a_mixed_one_its_tokens() {
     assert_eq!(rows(vec![], vec![500; 7]), (72, 8, 9, 8));
     assert_eq!(rows(vec![(0, 10)], vec![500; 7]), (80, 7, 10, 10));
     assert_eq!(rows(vec![(0, 1100)], vec![]), (1100, 0, 138, 138));
+}
+
+fn replicated(dp: u16) -> Result<UnisonErgoModel, BuildError> {
+    with_layout(dp, config::ResidualLayout::Replicated)
+}
+
+fn with_layout(dp: u16, residual: config::ResidualLayout) -> Result<UnisonErgoModel, BuildError> {
+    let graphs = CudaGraphs::from_split_sizes(&[], &[4, 8], 9);
+    let deployment = ErgoParallel {
+        residual,
+        graphs,
+        ..parallel(8, dp, 8)
+    };
+    build(
+        "ergo".into(),
+        &load_target(),
+        Some(&load_draft()),
+        deployment,
+        &uniform_demand(&load_target()),
+        LayerFolding::AllIdentical,
+        &PerfApiBridge::structure_only(),
+    )
+}
+
+#[test]
+fn replicated_residual_keeps_full_rows_but_prices_one_expert_shard() {
+    assert!(replicated(2).err().unwrap().to_string().contains("dp_size"));
+    let model = replicated(1).unwrap();
+    let program = model.forward_program();
+    let slots = &program.tree().slots;
+    for call in [
+        "embed_rs",
+        "wqkv_ag",
+        "wqkv_fused_ag",
+        "wo_rs",
+        "wo_fused_rs",
+        "up_ag",
+        "down_rs",
+        "final_ag",
+        "aux_gather",
+    ] {
+        assert!(
+            !slots.iter().any(|slot| slot.name == format!("ergo.{call}")),
+            "{call}"
+        );
+    }
+    let launches = |input| program.slot_launches(&model.rules.speculative(&input).unwrap());
+    let extend = launches(step(vec![(0, 257)], vec![]));
+    let verify = launches(step(vec![], vec![128; 4]));
+    let padded = launches(step(vec![], vec![128; 7]));
+    let mixed = launches(step(vec![(0, 40)], vec![128; 4]));
+    let rows = |calls: &[Option<language::compile::SlotLaunches>], name: &str| -> Vec<u32> {
+        slots
+            .iter()
+            .zip(calls)
+            .filter(|(s, _)| s.name == format!("ergo.{name}"))
+            .filter_map(|(_, l)| l.as_ref())
+            .map(|l| match &l.inputs[0] {
+                SlotInput::RmsNorm(i) => i.m,
+                SlotInput::AllReduceFusion(i) => i.num_tokens,
+                SlotInput::MegaMoeRelu2Postnorm(i) => i.num_tokens,
+                _ => panic!("unexpected input for {name}"),
+            })
+            .collect()
+    };
+    for name in [
+        "l0_in_norm",
+        "shared_out_norm",
+        "embed_ar.twoshot",
+        "wo_ar.twoshot",
+        "down_ar.twoshot",
+        "shared_ar.twoshot",
+        "routed_ar.twoshot",
+    ] {
+        let actual = rows(&extend, name);
+        assert!(
+            !actual.is_empty() && actual.iter().all(|&n| n == 257),
+            "{name} {actual:?}"
+        );
+    }
+    assert_eq!(rows(&extend, "mega_moe")[0], 33);
+    assert!(rows(&extend, "packed_ar.twoshot").is_empty());
+    assert_eq!(rows(&verify, "packed_ar.twoshot")[0], 72);
+    assert!(rows(&verify, "routed_ar.oneshot").is_empty());
+    assert_eq!(rows(&verify, "wo_ar.oneshot")[0], 36);
+    assert_eq!(rows(&verify, "mega_moe")[0], 5);
+    // Seven 9-row requests use the eight-request graph. The eighth slot has no expert work.
+    assert_eq!(rows(&padded, "l0_in_norm")[0], 72);
+    assert_eq!(rows(&padded, "packed_ar.twoshot")[0], 144);
+    assert_eq!(rows(&padded, "mega_moe")[0], 8);
+    assert_eq!(rows(&mixed, "shared_ar.twoshot")[0], 76);
+    assert_eq!(rows(&mixed, "routed_ar.twoshot")[0], 76);
+    assert!(rows(&mixed, "packed_ar.twoshot").is_empty());
+}
+
+#[test]
+fn target_layout_preserves_draft_launches_and_inputs() {
+    let sp = with_layout(1, config::ResidualLayout::SequenceParallel).unwrap();
+    let full = replicated(1).unwrap();
+    let fp8 = attention::target(config::ResidualLayout::Replicated, 8);
+    for input in [
+        step(vec![(0, 257)], vec![]),
+        step(vec![], vec![128; 7]),
+        step(vec![(0, 40)], vec![128; 4]),
+    ] {
+        let draft = |model: &UnisonErgoModel| {
+            let batch = model.rules.speculative(&input).unwrap();
+            let program = model.forward_program();
+            program
+                .tree()
+                .slots
+                .iter()
+                .zip(program.slot_launches(&batch))
+                .filter(|(slot, _)| slot.name.starts_with("ergo.draft."))
+                .filter_map(|(slot, launch)| {
+                    Some((
+                        slot.name.clone(),
+                        serde_json::to_value(launch?.inputs).unwrap(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = draft(&sp);
+        assert!(!expected.is_empty());
+        assert_eq!(draft(&full), expected);
+        assert_eq!(draft(&fp8), expected);
+    }
+}
+
+#[test]
+fn replicated_collectives_follow_message_size() {
+    let model = replicated(1).unwrap();
+    let program = model.forward_program();
+    let slots = &program.tree().slots;
+    for (rows, expected) in [
+        (64, "oneshot"),
+        (65, "twoshot"),
+        (512, "twoshot"),
+        (513, "nccl"),
+    ] {
+        let batch = model
+            .rules
+            .speculative(&step(vec![(0, rows)], vec![]))
+            .unwrap();
+        let names: Vec<_> = slots
+            .iter()
+            .zip(program.slot_launches(&batch))
+            .filter_map(|(s, launch)| launch.and_then(|_| s.name.strip_prefix("ergo.embed_ar.")))
+            .collect();
+        assert_eq!(names, [expected]);
+    }
+}
+
+#[test]
+#[ignore = "requires B200 profile_db"]
+fn replicated_evaluation_with_profile_db() {
+    evaluate_with_profile_db(config::TargetAttention::MixedKv);
+}
+
+#[test]
+#[ignore = "requires B200 P64 and fused FP8 QKV profile data"]
+fn paged_fp8_evaluation_with_profile_db() {
+    evaluate_with_profile_db(config::TargetAttention::PagedFp8);
+}
+
+fn evaluate_with_profile_db(attention: config::TargetAttention) {
+    let deployment = ErgoParallel {
+        attention,
+        residual: config::ResidualLayout::Replicated,
+        ..parallel(8, 1, 8)
+    };
+    let model = build(
+        "ergo".into(),
+        &load_target(),
+        Some(&load_draft()),
+        deployment,
+        &uniform_demand(&load_target()),
+        LayerFolding::AllIdentical,
+        &PerfApiBridge::new().unwrap(),
+    )
+    .unwrap();
+    let (mut slots, mut scratch, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+    for input in [
+        step(vec![(0, 1024)], vec![]),
+        step(vec![], vec![128; 4]),
+        step(vec![(0, 256)], vec![128; 4]),
+    ] {
+        let eval = model.eval_speculative_iter(&input, &mut slots, &mut scratch);
+        assert!(eval.m.time_ms > 0.);
+        let logged =
+            model.eval_speculative_iter_with_inputs(&input, &mut slots, &mut scratch, &mut inputs);
+        assert_eq!(logged.m.time_ms, eval.m.time_ms);
+        assert_eq!(logged.m.energy_j, eval.m.energy_j);
+        assert_eq!(logged.m.flops, eval.m.flops);
+        assert_eq!(logged.m.bytes, eval.m.bytes);
+    }
 }

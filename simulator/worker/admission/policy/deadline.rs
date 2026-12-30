@@ -301,6 +301,15 @@ impl AtRiskIndex {
     }
 }
 
+impl Deadline<super::PendingOrder> {
+    /// Only the aged shortest-prefill order needs to count scheduled tokens.
+    pub(in crate::worker) fn note_prefill(&mut self, tokens: impl FnOnce() -> u64) {
+        if let super::PendingOrder::ShortestJobFirst(order) = &mut self.inner {
+            order.note_prefill(tokens);
+        }
+    }
+}
+
 impl<P> Deadline<P> {
     /// `inner` with no bound.
     pub fn new(inner: P) -> Self {
