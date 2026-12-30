@@ -34,6 +34,24 @@ class CommMetrics:
 Metrics = ComputeMetrics | CommMetrics
 
 
+class RefusedTime(float):
+    """Not a number, with the reason: what a timer returns for a call it cannot time.
+
+    The ranks of a group measure many calls in a row. An exception would end the group and
+    lose the other calls too; this passes through a runner's arithmetic, and only the one
+    call gets an error (``RunnerResult.of``)."""
+
+    reason: str
+
+    def __new__(cls, reason: str) -> RefusedTime:
+        self = super().__new__(cls, "nan")
+        self.reason = reason
+        return self
+
+    def __reduce__(self):
+        return type(self), (self.reason,)
+
+
 @dataclass(frozen=True)
 class RunnerResult:
     """One item of a list-runner's return value.
@@ -48,3 +66,10 @@ class RunnerResult:
 
     metrics: Metrics | None = None
     error: str | None = None
+
+    @classmethod
+    def of(cls, metrics: Metrics) -> RunnerResult:
+        """The metrics, or the reason why their time was refused."""
+        if isinstance(metrics.time_ms, RefusedTime):
+            return cls(error=metrics.time_ms.reason)
+        return cls(metrics=metrics)

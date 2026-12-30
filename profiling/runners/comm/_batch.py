@@ -13,8 +13,9 @@ a per-size abort on one rank would desynchronize the collective and deadlock the
 others. Per-rank fns therefore do NOT catch per-size — a failure raises out of
 the whole group. This helper maps that into ``RunnerResult`` errors for the
 *entire* chunk (count preserved for the downstream ``zip(strict=True)``); compute
-runners keep per-item granularity via ``batched``. Per-size comm granularity
-(symmetric try/finally barriers) is a possible later refinement.
+runners keep per-item granularity via ``batched``. A time the timer refuses is no
+failure: every rank gets the same ``RefusedTime``, goes on, and only that spec has an
+error.
 
 Imported only inside the comm runner modules, which are themselves lazy-loaded in
 the worker subprocess — so no torch/launcher import reaches the main process.
@@ -53,7 +54,7 @@ def run_comm_batch(
             len(kwargs_list),
             f"comm batch returned {got} rank-0 payloads for {len(kwargs_list)} specs",
         )
-    return [RunnerResult(metrics=_comm_metrics(payload)) for payload in payloads]
+    return [RunnerResult.of(_comm_metrics(payload)) for payload in payloads]
 
 
 def all_error(count: int, message: str) -> list[RunnerResult]:
@@ -63,7 +64,7 @@ def all_error(count: int, message: str) -> list[RunnerResult]:
 
 def _comm_metrics(payload: dict) -> CommMetrics:
     return CommMetrics(
-        time_ms=float(payload["time_ms"]),
+        time_ms=payload["time_ms"],
         algbw_gbps=float(payload["algbw_gbps"]),
         busbw_gbps=float(payload["busbw_gbps"]),
         energy_j=float(payload.get("energy_j", 0.0)),

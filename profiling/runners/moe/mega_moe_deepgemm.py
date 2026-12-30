@@ -26,7 +26,7 @@ from profiling.runners.comm._batch import all_error
 from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
-from profiling.runners.metrics import ComputeMetrics, RunnerResult
+from profiling.runners.metrics import ComputeMetrics, RefusedTime, RunnerResult
 
 MMA_TYPE = "fp8xfp4"
 # DeepSeek-V4's swiglu_limit; a template constant of the kernel, it only clips values.
@@ -78,8 +78,8 @@ def run_batch(
     if payloads is None or len(payloads) != len(kwargs_list):
         return all_error(len(kwargs_list), "mega_moe rank group returned no payloads")
     return [
-        RunnerResult(
-            metrics=ComputeMetrics(
+        RunnerResult.of(
+            ComputeMetrics(
                 time_ms=p["time_ms"],
                 tflops=p["tflops"],
                 memory_bandwidth_gbps=p["memory_bandwidth_gbps"],
@@ -489,9 +489,9 @@ class _Layer:
 
         time_ms = collective_time_ms(torch, launch, reads_weights=True)
 
-        energy_j = (
-            self._energy(time_ms, inputs, num_tokens, block_m, y) if energy_enabled() else 0.0
-        )
+        energy_j = 0.0
+        if energy_enabled() and not isinstance(time_ms, RefusedTime):
+            energy_j = self._energy(time_ms, inputs, num_tokens, block_m, y)
         flops, nbytes = self._work(inputs["topk_idx"], rank_tokens[self.rank])
         return {
             "time_ms": time_ms,

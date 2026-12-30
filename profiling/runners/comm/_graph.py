@@ -57,6 +57,7 @@ from statistics import median
 from typing import Any
 
 from profiling.profilers.board import wait_for_full_clock
+from profiling.runners.metrics import RefusedTime
 
 GRAPH_CALLS = 24
 _EAGER_CALLS = 6  # JIT, connection setup and allocator warmup.
@@ -80,7 +81,7 @@ def collective_time_ms(
 ) -> float:
     """Milliseconds per call. A rank that takes no part passes ``run_once=None``; it still
     joins every barrier and every meeting. All ranks (``group``, by default the whole world)
-    return the same time or raise the same error. ``reads_weights``: the call also computes
+    return the same time, or the same ``RefusedTime``. ``reads_weights``: the call also computes
     with a layer's weights, and finds none of its data in L2."""
     import torch.distributed as dist
 
@@ -89,7 +90,7 @@ def collective_time_ms(
         l2_clear_buffer,
     )
 
-    meeting = _nccl_group(group)
+    meeting, hosts = _group(group, "nccl"), _group(group, "gloo")
     token = torch.ones(1, device="cuda")
     clear_buffer = l2_clear_buffer("cuda") if reads_weights else None
 
@@ -129,7 +130,8 @@ def collective_time_ms(
     def replay(graph, count: int) -> None:
         for _ in range(count):
             # A sending root never waits for its receivers, so it could run replays ahead.
-            dist.barrier(group=group)
+            # The hosts' own barrier: an NCCL one is a kernel among CUPTI's records.
+            dist.barrier(group=hosts)
             graph.replay()
             torch.cuda.synchronize()
 
@@ -143,7 +145,7 @@ def collective_time_ms(
 
     def gather(mine) -> list[Any]:
         ranks = [None] * dist.get_world_size(group)
-        dist.all_gather_object(ranks, mine, group=group)
+        dist.all_gather_object(ranks, mine, group=hosts)
         return ranks
 
     profiler = kernel_activity_profiler()
@@ -171,7 +173,7 @@ def collective_time_ms(
         _spans(records[i * each : (i + 1) * each], *sizes)
         for i in range(_DROPPED_REPLAYS, len(slowed))
     ]
-    return _row_us(gather((without, slowed[_DROPPED_REPLAYS:], spans))) / 1e3
+    return _row_ms(gather((without, slowed[_DROPPED_REPLAYS:], spans)))
 
 
 #: One turn on one rank: the first start and the last end of the meeting before the call, and
@@ -202,18 +204,19 @@ def _spans(records: list[dict], between: int, meeting: int) -> list[_Span] | str
     return spans
 
 
-def _row_us(ranks: list[tuple[list[float], list[float], list[list[_Span] | str]]]) -> float:
-    """The row from every rank's turns without and with CUPTI, and its spans."""
+def _row_ms(ranks: list[tuple[list[float], list[float], list[list[_Span] | str]]]) -> float:
+    """The row from every rank's turns without and with CUPTI, and its spans, or why there
+    is none."""
     times = []
     for replayed in zip(*(spans for _, _, spans in ranks), strict=True):
         wrong = [spans for spans in replayed if isinstance(spans, str)]
         if wrong:
-            raise RuntimeError(f"CUPTI's records do not fit the graph: {wrong[0]}")
+            return RefusedTime(f"CUPTI's records do not fit the graph: {wrong[0]}")
         # The first turn starts as the ranks arrive from the host.
         for turn in list(zip(*replayed, strict=True))[1:]:
             arrived, met, done = zip(*turn, strict=True)
             if min(met) < max(arrived):
-                raise RuntimeError(
+                return RefusedTime(
                     "a GPU left a meeting before the last one came: the GPUs' clocks disagree"
                 )
             times.append((max(end for end in done if end is not None) - max(met)) / 1e3)
@@ -223,21 +226,21 @@ def _row_us(ranks: list[tuple[list[float], list[float], list[list[_Span] | str]]
         for i in (0, 1)
     )
     if abs(slowed - without) > max(_SLOWED_US, _SLOWED_SHARE * row):
-        raise RuntimeError(
+        return RefusedTime(
             f"a call and a meeting take {slowed:.1f} us under CUPTI and {without:.1f} us"
             f" without, so its {row:.1f} us are not the call's time"
         )
     if row <= 0:
-        raise RuntimeError(f"invalid collective time {row} us")
-    return row
+        return RefusedTime(f"invalid collective time {row} us")
+    return row / 1e3
 
 
 @lru_cache(maxsize=8)
-def _nccl_group(group):
-    """The ranks of ``group`` as an NCCL group: some launchers set up gloo only."""
+def _group(group, backend: str):
+    """The ranks of ``group`` as a group of ``backend``; the launchers set up one or the other."""
     import torch.distributed as dist
 
     ranks = (
         list(range(dist.get_world_size())) if group is None else dist.get_process_group_ranks(group)
     )
-    return dist.new_group(ranks, backend="nccl", use_local_synchronization=True)
+    return dist.new_group(ranks, backend=backend, use_local_synchronization=True)

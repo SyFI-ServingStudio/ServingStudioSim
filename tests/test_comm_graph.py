@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import pickle
 import sys
 import types
+import weakref
 
 import pytest
 
 from profiling.profilers import cupti_kernel_profiler
-from profiling.runners.comm import _graph
+from profiling.runners.comm import _graph, _launcher
+from profiling.runners.comm._batch import run_comm_batch
+from profiling.runners.metrics import RefusedTime
 
 _LATE_US, _MEETING_US = 40.0, 17.0
 
@@ -90,7 +94,7 @@ class _Cuda:
 
 def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine, reads_weights=False):
     cuda, barriers, meetings = _Cuda(call_us), [], []
-    _graph._nccl_group.cache_clear()
+    _graph._group.cache_clear()
 
     def all_reduce(values, op=None, group=None):
         assert values == [1.0] and group == "nccl g"
@@ -98,11 +102,15 @@ def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine, reads_
         if cuda.capture is not None:
             cuda.capture.append(cuda.meet)
 
+    def barrier(group):
+        assert group == "gloo g"  # An NCCL barrier is a kernel among CUPTI's records.
+        barriers.append(group)
+
     def all_gather_object(ranks, mine, group):
         ranks[:] = [mine, other_rank(mine) if isinstance(mine, tuple) else mine]
 
     dist = types.SimpleNamespace(
-        barrier=lambda group: barriers.append(group),
+        barrier=barrier,
         all_reduce=all_reduce,
         all_gather_object=all_gather_object,
         get_world_size=lambda group: 2,
@@ -126,7 +134,7 @@ def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine, reads_
     each = 2 if reads_weights else 1
     assert meetings == [False] * each + [True] * (each * (_graph.GRAPH_CALLS + 2) + 1)
     assert rests == [2]
-    return 1e3 * time_ms
+    return time_ms if isinstance(time_ms, RefusedTime) else 1e3 * time_ms
 
 
 def _slower_by(us):
@@ -183,12 +191,12 @@ def test_a_rank_without_work_takes_part(monkeypatch):
     ("call_us", "added_us", "kept"), [(25.0, 2.4, True), (25.0, 2.6, False), (500.0, 9.0, True)]
 )
 def test_a_call_cupti_slows_has_no_row(monkeypatch, call_us, added_us, kept):
-    refused = contextlib.nullcontext() if kept else pytest.raises(RuntimeError, match="under CUPTI")
-    with refused:
-        _time(monkeypatch, lambda replay, cupti: call_us + added_us * cupti)
+    time = _time(monkeypatch, lambda replay, cupti: call_us + added_us * cupti)
+    assert isinstance(time, RefusedTime) != kept
+    assert kept or "under CUPTI" in time.reason
 
 
-def test_clocks_that_disagree_are_an_error(monkeypatch):
+def test_clocks_that_disagree_have_no_row(monkeypatch):
     def other_rank(mine):
         without, slowed, replays = mine
         early = 1e3 * (_MEETING_US + 1)
@@ -198,8 +206,8 @@ def test_clocks_that_disagree_are_an_error(monkeypatch):
             [[(a - early, m - early, e - early) for a, m, e in r] for r in replays],
         )
 
-    with pytest.raises(RuntimeError, match="clocks disagree"):
-        _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other_rank)
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other_rank)
+    assert "clocks disagree" in time.reason
 
 
 def test_records_that_do_not_fit_the_graph_are_an_error():
@@ -219,3 +227,38 @@ def test_the_call_count_is_no_argument():
     """Ranks that capture different counts deadlock."""
     parameters = inspect.signature(_graph.collective_time_ms).parameters
     assert list(parameters) == ["torch", "run_once", "group", "reads_weights"]
+
+
+def test_a_refused_call_costs_no_other_row():
+    refused = pickle.loads(pickle.dumps(RefusedTime("too slow")))  # As it comes from rank 0.
+    times = [0.5, refused, 0.25]
+    payloads = [
+        {"time_ms": t, "algbw_gbps": 1 / (t / 1e3), "busbw_gbps": 1 / (t / 1e3)} for t in times
+    ]
+    launcher = types.SimpleNamespace(run=lambda per_rank, specs: payloads)
+    results = run_comm_batch(launcher, None, [{}, {}, {}])
+    assert [r.error for r in results] == [None, "too slow", None]
+    assert [r.metrics and r.metrics.time_ms for r in results] == [0.5, None, 0.25]
+
+
+def test_a_failed_rank_lets_go_of_its_graph_before_it_leaves():
+    """``destroy_process_group`` hangs while a graph with collectives is alive."""
+    alive = []
+
+    class Graph:
+        pass
+
+    def runner():
+        graph = Graph()
+        alive.append(weakref.ref(graph))
+        try:
+            raise RuntimeError("inner")
+        except RuntimeError as exc:
+            raise ValueError("outer") from exc
+
+    try:
+        runner()
+    except ValueError as exc:
+        assert alive[0]() is not None
+        _launcher._drop_locals(exc)
+        assert alive[0]() is None
