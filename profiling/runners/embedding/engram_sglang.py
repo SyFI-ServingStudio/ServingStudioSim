@@ -1,19 +1,21 @@
-"""SGLang's Engram kernels: the lookup in a host table shared by the TP group, and the gate.
+"""SGLang's Engram kernels: the lookup in a host table, and the gate.
 
-``engram_lookup:sglang_triton`` -- ``EngramEmbedding.forward`` (``srt/layers/engram.py``) with
-``--engram-config '{"placement": "cpu", "replication": "per_node"}'``: every rank maps the whole
-table and gathers all hash columns of its tokens, with no TP all-reduce. The call is
-``engram_gather`` (``kernels/ops/embeddings/engram_gather.py``): one Triton program per row, after
-a ``torch.sort`` of the ids where the GPU does not use the host page tables
-(``_sorted_host_reads``), which is every PCIe GPU. The row times both.
+``engram_lookup:sglang_triton`` -- ``EngramEmbedding.forward`` (``srt/layers/engram.py``) with the
+table in host memory (``--engram-config '{"placement": "cpu"}'``). The call is ``engram_gather``
+(``kernels/ops/embeddings/engram_gather.py``): one Triton program per hashed id, after a
+``torch.sort`` of the ids where the GPU does not use the host page tables
+(``_sorted_host_reads``), which is every PCIe GPU. The row times both. ``residency`` names the
+two deployments, which do different work and never stand in for each other:
 
-The table is allocated as ``_HostTable`` allocates it: a memfd mapped shared, ``madvise`` before
-the first touch, ``cudaHostRegister``. Whether shmem gets huge pages is the host's
-``transparent_hugepage/shmem_enabled`` setting, and it changes the time several-fold, so
-``residency`` names it:
+- ``host_shared`` (``"replication": "per_node"``): one table for all ranks of the host. Every rank
+  reads all its hash columns, and no all-reduce follows.
+- ``host_private`` (``"replication": "none"``): each rank holds its own columns of the table. The
+  call still takes the ids of all ``hash_heads`` columns and writes zeros for the ones other ranks
+  own; an all-reduce over the ranks, priced by its own kernel, completes the rows.
 
-- ``host_shared_huge``: huge pages; refused where the host does not hand them out;
-- ``host_shared_4k``: 4 KiB pages.
+``_HostTable`` itself allocates the table. SGLang expects lookups about ten times slower when the
+host gives it no huge pages, so the runner refuses to time such a table: ``host_shared`` needs
+``transparent_hugepage/shmem_enabled`` to allow them, ``host_private`` needs ``enabled`` to.
 
 The time also depends on PCIe and the host's memory, not on the GPU alone.
 
@@ -26,8 +28,8 @@ from __future__ import annotations
 
 import atexit
 import gc
-import mmap
 import os
+from types import SimpleNamespace
 from typing import Any
 
 from profiling.db.args import DType
@@ -49,7 +51,13 @@ _LOOKUP = "engram_lookup:sglang_triton"
 _GATE = "engram_gate:sglang_triton"
 _HEAD_DIM = 256
 _QUANT_BLOCK = 32
-_RESIDENCIES = ("host_shared_4k", "host_shared_huge")
+# residency -> (_HostTable's replication, the host setting that allows it huge pages)
+_RESIDENCIES = {
+    "host_shared": ("per_node", "shmem_enabled"),
+    "host_private": ("none", "enabled"),
+}
+_HUGE_PAGE_MODES = ("always", "within_size", "advise", "madvise", "force")
+_MIN_HUGE_SHARE = 0.98
 _CHECK_TOKENS = 256
 _TABLE: dict[str, Any] = {}
 
@@ -60,62 +68,80 @@ def _release_table() -> None:
     import torch
 
     torch.cuda.synchronize()
-    raw, mapping, fd = _TABLE["bytes"], _TABLE["mapping"], _TABLE["fd"]
-    torch.cuda.cudart().cudaHostUnregister(raw.data_ptr())
+    host = _TABLE.pop("host")
     _TABLE.clear()
+    torch.cuda.cudart().cudaHostUnregister(host.bytes.data_ptr())
     # mmap refuses to close while a tensor still views it.
-    del raw
+    host.bytes = None
     gc.collect()
     try:
-        mapping.close()
+        host.mm.close()
     except BufferError:
         pass  # a caller still holds a view; the mapping goes with the process
-    os.close(fd)
+    if host.fd is not None:
+        os.close(host.fd)
 
 
 atexit.register(_release_table)
 
 
-def _get_table(torch: Any, device: Any, table_rows: int, residency: str) -> dict[str, Any]:
-    from sglang.srt.layers.engram import _huge_pages_backing
+def _require_huge_pages(residency: str, mode: str, mapped_kb: int, huge_kb: int) -> None:
+    """Refuse a table on base pages: its time belongs to the host's setting, not to the kernel."""
+    if mode not in _HUGE_PAGE_MODES or huge_kb < mapped_kb * _MIN_HUGE_SHARE:
+        raise ProfilerNotImplemented(
+            f"{_LOOKUP}: {residency} needs huge pages; transparent_hugepage/"
+            f"{_RESIDENCIES[residency][1]} is {mode!r}, {huge_kb} of {mapped_kb} KiB are huge"
+        )
 
-    key = f"{residency}:{table_rows}"
+
+def _get_table(torch: Any, device: Any, table_rows: int, residency: str) -> dict[str, Any]:
+    from sglang.srt.layers.engram import _HostTable, _huge_pages_backing, _thp_mode
+
+    key = (residency, table_rows)
     if _TABLE.get("key") == key:
         return _TABLE
     _release_table()
+    replication, knob = _RESIDENCIES[residency]
+    mode = _thp_mode(knob)
+    _require_huge_pages(residency, mode, 0, 0)  # before tens of GiB are allocated
     weight_bytes = table_rows * _HEAD_DIM
     nbytes = weight_bytes + table_rows * (_HEAD_DIM // _QUANT_BLOCK)
-    huge = residency == "host_shared_huge"
-    fd = os.memfd_create("engram_table", 0)
-    os.ftruncate(fd, nbytes)
-    mapping = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-    mapping.madvise(mmap.MADV_HUGEPAGE if huge else mmap.MADV_NOHUGEPAGE)
-    raw = torch.frombuffer(mapping, dtype=torch.uint8)
-    err = int(torch.cuda.cudart().cudaHostRegister(raw.data_ptr(), nbytes, 0))
-    if err:
-        del raw
-        mapping.close()
-        os.close(fd)
-        raise KernelLaunchFailed(f"{_LOOKUP}: cudaHostRegister({nbytes} bytes) failed: {err}")
+    # This process is the only rank.
+    group = SimpleNamespace(
+        rank_in_group=0, barrier=lambda: None, broadcast_object=lambda value, src: value
+    )
+    host = _HostTable(replication, nbytes, "engram_table", group)
+    raw = host.bytes
     _TABLE.update(
         key=key,
-        fd=fd,
-        mapping=mapping,
-        bytes=raw,
+        host=host,
         weight=raw[:weight_bytes].view(table_rows, _HEAD_DIM),
         scales=raw[weight_bytes:].view(table_rows, _HEAD_DIM // _QUANT_BLOCK),
     )
+    _fill_table(torch, device, _TABLE["weight"], _TABLE["scales"])
+    host.dirty = True
+    host.finish_load(key[0])
     mapped_kb, huge_kb = _huge_pages_backing(raw.data_ptr())
     del raw
-    share = huge_kb / mapped_kb if mapped_kb else 0.0
-    if share < 0.98 if huge else share > 0.0:
+    try:
+        _require_huge_pages(residency, mode, mapped_kb, huge_kb)
+    except ProfilerNotImplemented:
+        del host
         _release_table()
-        raise ProfilerNotImplemented(
-            f"{_LOOKUP}: {residency} got {share:.0%} huge pages (the host's "
-            "transparent_hugepage/shmem_enabled decides; advise serves both residencies)"
-        )
-    _fill_table(torch, device, _TABLE["weight"], _TABLE["scales"])
+        raise
     return _TABLE
+
+
+def _hash_columns(residency: str, local_heads: int, hash_heads: int | None) -> int:
+    """Hash columns of the ids one call takes."""
+    columns = local_heads if hash_heads is None else hash_heads
+    if residency == "host_shared" and columns != local_heads:
+        raise ValueError(f"{_LOOKUP}: a host_shared table holds every hash column")
+    if residency == "host_private" and (columns <= local_heads or columns % local_heads):
+        raise ValueError(
+            f"{_LOOKUP}: host_private needs hash_heads, a multiple of local_heads={local_heads}"
+        )
+    return columns
 
 
 def profile_engram_lookup_sglang_triton(
@@ -126,8 +152,9 @@ def profile_engram_lookup_sglang_triton(
     table_rows: int,
     residency: str,
     weight_dtype: object,
+    hash_heads: int | None = None,
 ) -> ComputeMetrics:
-    """Time one SGLang ``engram_gather`` call (sort + gather) on a shared host table."""
+    """Time one SGLang ``engram_gather`` call (sort + gather) on a host table."""
     _validate_args(
         num_tokens,
         local_heads,
@@ -137,8 +164,9 @@ def profile_engram_lookup_sglang_triton(
         residency,
         weight_dtype,
         backend=_LOOKUP,
-        residencies=_RESIDENCIES,
+        residencies=tuple(_RESIDENCIES),
     )
+    columns = _hash_columns(residency, local_heads, hash_heads)
     try:
         import torch
         from sglang.kernels.ops.embeddings.engram_gather import engram_gather
@@ -151,17 +179,25 @@ def profile_engram_lookup_sglang_triton(
         device = torch.device("cuda", torch.cuda.current_device())
         table = _get_table(torch, device, table_rows, residency)
         weight, scales = table["weight"], table["scales"]
-        w_ptr, s_ptr = weight.data_ptr(), scales.data_ptr()
+        w_ptr = table["host"].device_ptr
+        s_ptr = w_ptr + weight.numel()
         sort_ids = _sorted_host_reads(device.index)
+        # This rank owns the first local_heads columns, whose ids fall in its rows.
+        all_rows = table_rows * columns // local_heads
         # SGLang's hash ids are int64 (EngramHasher.new_hash_ids).
-        pool = build_id_pool(torch, device, num_tokens, local_heads, table_rows).long()
-        out = torch.empty(
-            (num_tokens * local_heads, _HEAD_DIM), dtype=torch.bfloat16, device=device
-        )
+        pool = build_id_pool(torch, device, num_tokens, columns, all_rows).long()
+        out = torch.empty((num_tokens * columns, _HEAD_DIM), dtype=torch.bfloat16, device=device)
 
         def lookup(ids: Any) -> None:
             engram_gather(
-                w_ptr, s_ptr, ids.reshape(-1), out, _HEAD_DIM, _QUANT_BLOCK, sort_ids=sort_ids
+                w_ptr,
+                s_ptr,
+                ids.reshape(-1),
+                out,
+                _HEAD_DIM,
+                _QUANT_BLOCK,
+                row_hi=table_rows,
+                sort_ids=sort_ids,
             )
 
         # Bit-exact check on the first tokens of one pool entry (CPU index_select for a host table).
@@ -170,7 +206,7 @@ def profile_engram_lookup_sglang_triton(
         n_check = min(num_tokens, _CHECK_TOKENS)
         ids = pool[0][:n_check]
         ref = reference_rows(torch, weight, scales, ids.to(weight.device), _QUANT_BLOCK)
-        got = out[: n_check * local_heads].view(n_check, local_heads, _HEAD_DIM).to(weight.device)
+        got = out[: n_check * columns].view(n_check, columns, _HEAD_DIM).to(weight.device)
         mismatches = int((got.view(torch.int16) != ref.view(torch.int16)).sum().item())
         if mismatches:
             raise KernelLaunchFailed(

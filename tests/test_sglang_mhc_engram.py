@@ -1,9 +1,16 @@
 """CPU checks of the SGLang mHC, Engram and CUTLASS MXFP4 MoE backends."""
 
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 
+from profiling.db.args import DType, KernelArgs
+from profiling.db.registry import iter_kernel_profiler_specs
+from profiling.db.table import ProfileRow, Table
 from profiling.runners.embedding import engram_sglang
 from profiling.runners.exceptions import ProfilerNotImplemented
+from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.mhc import mhc_sglang
 from profiling.runners.moe import mxfp4_mxfp8_cutlass_fused_moe as moe
 
@@ -20,9 +27,58 @@ _LOOKUP = dict(
 @pytest.mark.parametrize("residency", ["host_uva", "device"])
 def test_shared_table_lookup_rejects_the_other_residencies(residency: str) -> None:
     # Defect caught: timing vLLM's private host table, or HBM, under a backend whose
-    # engine reads one table shared by every rank of the host.
-    with pytest.raises(ValueError, match="host_shared_huge"):
+    # engine reads SGLang's own host table.
+    with pytest.raises(ValueError, match="host_shared"):
         engram_sglang.profile_engram_lookup_sglang_triton(**_LOOKUP, residency=residency)
+
+
+def test_a_row_of_one_host_table_never_answers_for_the_other(tmp_path: Path) -> None:
+    # Defect caught: a deployment with one table per rank priced from the shared table's rows,
+    # or the reverse. The first needs an all-reduce that the second does not run.
+    spec = next(
+        s for s in iter_kernel_profiler_specs("engram_lookup") if s.subprocess_env == "sglang_env"
+    )
+    table = Table(spec, tmp_path)
+    shared = spec.args_schema(
+        **{**_LOOKUP, "weight_dtype": DType.FP8_E4M3}, residency="host_shared"
+    )
+    private = replace(shared, residency="host_private", hash_heads=96)
+
+    def found() -> list[bool]:
+        return table.exists([shared, private], backend=spec.backend, gpu_name="NVIDIA B200")
+
+    def store(args: KernelArgs) -> None:
+        metrics = ComputeMetrics(time_ms=1.0, tflops=0.0, memory_bandwidth_gbps=1.0)
+        table.insert([ProfileRow(args, metrics, "NVIDIA B200", spec.backend, "abc")])
+
+    store(shared)
+    assert found() == [True, False]
+    table = Table(spec, tmp_path / "private")
+    store(private)
+    assert found() == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("residency", "hash_heads"), [("host_shared", 96), ("host_private", None), ("host_private", 30)]
+)
+def test_lookup_rejects_columns_the_placement_does_not_have(
+    residency: str, hash_heads: int | None
+) -> None:
+    with pytest.raises(ValueError, match=residency):
+        engram_sglang._hash_columns(residency, 24, hash_heads)
+
+
+@pytest.mark.parametrize(
+    ("mode", "huge_kb", "refused"),
+    [("never", 1000, True), ("", 1000, True), ("advise", 900, True), ("advise", 1000, False)],
+)
+def test_lookup_refuses_a_table_without_huge_pages(mode: str, huge_kb: int, refused: bool) -> None:
+    # Defect caught: storing a row whose time comes from the host's page size.
+    if refused:
+        with pytest.raises(ProfilerNotImplemented, match="shmem_enabled"):
+            engram_sglang._require_huge_pages("host_shared", mode, 1000, huge_kb)
+    else:
+        engram_sglang._require_huge_pages("host_shared", mode, 1000, huge_kb)
 
 
 def test_combine_rejects_the_geometry_sglang_runs_as_two_launches() -> None:

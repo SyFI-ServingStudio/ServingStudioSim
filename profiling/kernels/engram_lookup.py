@@ -39,7 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -62,12 +62,20 @@ class EngramLookupArgs(KernelArgs):
     residency: str = arg(
         doc=(
             "Where the table lives: host_uva (pinned host memory read over UVA, "
-            "half-SM background grid), host_shared_huge or host_shared_4k (one shared-memory "
-            "table for all ranks of a host, on huge or 4 KiB pages, full grid), or device "
-            "(HBM, full-SM grid)."
+            "half-SM background grid), host_shared (one table for all ranks of a host) or "
+            "host_private (one table per rank, holding its own hash columns), both on huge "
+            "pages with the full grid, or device (HBM, full-SM grid)."
         )
     )
     weight_dtype: DType = arg(doc="Element type of the table rows.")
+    hash_heads: int | None = optional_arg(
+        same_as="local_heads",
+        unit="heads",
+        doc=(
+            "Hash columns of the ids handed to the call, when it also takes those of other "
+            "GPUs and writes zero rows for them. Absent, it takes only this GPU's columns."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -107,8 +115,9 @@ DOC = KernelDoc(
         "at most 24 local heads, 65,536 tokens and 400 million table rows.",
         "Ids are uniform within each head's slice of the table; real n-gram "
         "hashes may hit some rows more often and cache better.",
-        "The host_shared residencies need as much free host memory as the whole table, and "
-        "their time depends on the host's memory and PCIe as well as the GPU.",
+        "host_shared and host_private rows need a host that gives the table huge pages; their "
+        "time depends on the host's memory and PCIe as well as the GPU.",
+        "A host_private row leaves out the all-reduce that completes its zero rows.",
         "TFLOPS is not computed.",
     ),
     # The runner's bit-exact check is its own PyTorch gather; no separate module.
@@ -164,7 +173,7 @@ register(
         subprocess_env="sglang_env",
         doc=BackendDoc(
             summary=(
-                "SGLang's engram_gather on a host table shared by all ranks: a sort of the ids "
+                "SGLang's engram_gather on a host table, shared or per rank: a sort of the ids "
                 "on GPUs that do not use the host page tables, then one Triton program per row."
             ),
             url="https://github.com/sgl-project/sglang",
