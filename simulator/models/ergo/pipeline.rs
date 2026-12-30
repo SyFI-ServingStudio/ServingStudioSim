@@ -62,6 +62,7 @@ impl Pipeline {
         expert_exchange: None,
             attention: Default::default(),
             decode_kv_splits: None,
+            all_reduce: Default::default(),
             backends: pipeline.backends,
         };
         let mut sent_bytes_per_token = 0;

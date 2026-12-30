@@ -183,7 +183,7 @@ struct TensorParallelSum {
 /// one backend takes every size.
 fn reduce(name: &'static str, partial: Tensor, sum: TensorParallelSum) -> Tensor {
     let TensorParallelSum { group, path } = sum;
-    if path == AllReducePath::Nccl {
+    if path == AllReducePath::Communicator {
         return op::all_reduce(name, partial, group);
     }
     let rows = dsl::tensor_info(partial).row_count_source();

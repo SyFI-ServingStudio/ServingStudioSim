@@ -112,7 +112,7 @@ impl Geometry {
         if self.tensor_parallel.rank_count == 1 {
             return value;
         }
-        op::tensor_parallel_all_reduce(name, value, AllReducePath::FusionThenNccl { max_rows: self.max_rank_rows }, self.tensor_parallel)
+        op::tensor_parallel_all_reduce(name, value, AllReducePath::FusionThenCommunicator { max_rows: self.max_rank_rows }, self.tensor_parallel)
     }
 }
 

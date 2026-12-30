@@ -42,8 +42,7 @@ impl Deployment {
             rows_per_request: parallel.draft_tokens + 1,
             attention: parallel.attention,
             expert_exchange: parallel.expert_exchange.unwrap_or_default(),
-            // No backend for the fused all-reduce: one kernel family takes every message size.
-            all_reduce: if parallel.backends.draft_ar_fusion.is_empty() { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } },
+            all_reduce: parallel.all_reduce_path(),
             hidden: Dim::param("hidden", model.hidden_size),
             row_group: ExpertParallelGroup {
                 rank_count: tensor_parallel_size,

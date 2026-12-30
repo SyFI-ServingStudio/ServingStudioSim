@@ -170,7 +170,8 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             residual: self.residual,
             expert_exchange: self.expert_exchange,
             attention: self.attention,
-            backends: ErgoBackends::with_all_reduce(self.all_reduce),
+            all_reduce: self.all_reduce,
+            backends: ErgoBackends::default(),
         };
         crate::build(name, &model, Some(&draft), parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }

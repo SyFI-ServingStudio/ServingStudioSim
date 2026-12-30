@@ -4,6 +4,7 @@ use contract::kv_layout::{
     EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
 use kernel::bridge::DType;
+use op::AllReducePath;
 use model_shared::cuda_graphs::CudaGraphs;
 use model_shared::dspark_draft::DsparkConfig;
 use anyhow::{ensure, Context, Result};
@@ -151,11 +152,9 @@ pub struct ErgoBackends {
     pub mega_moe: Vec<&'static str>,
     pub sandwich_norm: Vec<&'static str>,
     pub draft_attn: Vec<&'static str>,
-    /// The draft's fused all-reduce + norm launch; empty runs every TP
-    /// all-reduce of the draft and of a replicated residual on
-    /// `draft_ar_large`, small messages included.
-    pub draft_ar_fusion: Vec<&'static str>,
-    pub draft_ar_large: Vec<&'static str>,
+    /// [`AllReduceKernels::FlashinferThenNccl`]'s two families; every TP all-reduce uses them, the draft's and the target's.
+    pub all_reduce_fusion: Vec<&'static str>,
+    pub all_reduce: Vec<&'static str>,
 }
 
 impl Default for ErgoBackends {
@@ -176,8 +175,8 @@ impl Default for ErgoBackends {
             mega_moe: vec!["deepgemm_sm100"],
             sandwich_norm: vec!["vllm_triton"],
             draft_attn: vec!["vllm_fa4_split32"],
-            draft_ar_fusion: vec!["flashinfer_mnnvl"],
-            draft_ar_large: vec!["nccl"],
+            all_reduce_fusion: vec!["flashinfer_mnnvl"],
+            all_reduce: vec!["nccl"],
         }
     }
 }
@@ -191,15 +190,6 @@ pub enum AllReduceKernels {
     FlashinferThenNccl,
     /// SGLang's communicator, which picks its kernel by message size itself.
     SglangCommunicator,
-}
-
-impl ErgoBackends {
-    pub fn with_all_reduce(kernels: AllReduceKernels) -> Self {
-        match kernels {
-            AllReduceKernels::FlashinferThenNccl => Self::default(),
-            AllReduceKernels::SglangCommunicator => Self { draft_ar_fusion: Vec::new(), draft_ar_large: vec!["sglang_communicator"], ..Self::default() },
-        }
-    }
 }
 
 /// The target's attention kernel family also determines how it writes and stores KV.
@@ -283,10 +273,18 @@ pub struct ErgoParallel {
     pub attention: TargetAttention,
     /// Only `paged_fp8` has this choice; None is its default.
     pub decode_kv_splits: Option<DecodeKvSplits>,
+    pub all_reduce: AllReduceKernels,
     pub backends: ErgoBackends,
 }
 
 impl ErgoParallel {
+    pub(super) fn all_reduce_path(&self) -> AllReducePath {
+        match self.all_reduce {
+            AllReduceKernels::FlashinferThenNccl => AllReducePath::FusionThenCommunicator { max_rows: self.max_step_rows() },
+            AllReduceKernels::SglangCommunicator => AllReducePath::Communicator,
+        }
+    }
+
     /// TP1 has no residual exchange and uses the same program for both layouts.
     pub(super) fn layout(&self) -> ResidualLayout {
         if self.tp_size == 1 {
