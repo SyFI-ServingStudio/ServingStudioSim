@@ -44,8 +44,22 @@ combine, whatever the step holds. PR #111 priced the call as separate prefill an
 context and mean fill, over batches of one long request and equal short ones. Decode-only steps then read 22.4%
 (H100) and 25.1% (H200) low at c64, 6.1% and 8.8% low at c32, and within 1.4% at c1. That key cannot tell a batch
 with one long request from one with eight. `fa3_varlen_attention` instead projects the step's own (query, context)
-list onto FA3's work: one CTA per KV head, 128-token query tile and split, dispatched in batch order over 132 SMs.
-The projection's constants were fitted to PR #111's rows; mixed-length batches have not been measured.
+list onto FA3's work: one CTA per KV head, 128-row query tile and split, dispatched in batch order over 132 SMs.
+
+**The split count.** vLLM passes `num_splits=32` to a step whose decode and prefill tokens together are at most the largest
+capture size (`num_actual_tokens` in `FlashAttentionMetadataBuilder.build`, the same in the fork and v0.36), and 0 past it,
+where FA3 picks another kernel. Query, grid and rows follow that sum: 2,047 prefill tokens beside one decode run with 32,
+2,048 with 0, and no step is interpolated between the two.
+
+**One weight is still a starting value.** `SHARED_WORK_WEIGHT` (0.1) was fitted to PR #111's rows, which passed another split
+count and held no batch of mixed lengths. Between 0 and 0.25 it moves a decode step by +4% to -5%. The new rows judge it
+on engine-like batches the grid does not hold, per GPU: a median error within 5% in every group and 10% on every batch.
+
+**KV page.** The hybrid allocator grows a page to 1,568 tokens. FlashAttention accepts any multiple of 16, so on SM90 vLLM
+views the page whole, for the KV append as well as for attention, and both are keyed on 1,568. On B200 FlashInfer accepts
+16, 32, 64 and larger powers of two, so vLLM views the page as 32-token ones; that model's append rows are keyed on 16
+and on the NHD layout where the engine resolves HND. Rows of equal width differ by about 1% between pages of 16, 32 and 64
+tokens; the layout has not been measured.
 
 **FlashAttention version.** vLLM v0.36 picks FlashAttention 4 for an FP8 cache with 256-wide heads on SM90 unless
 `flash_attn_version` is set. The captured fork ran version 3, which is what the program prices, so both alignment
