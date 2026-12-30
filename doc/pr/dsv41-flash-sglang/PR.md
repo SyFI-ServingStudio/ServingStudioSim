@@ -2,10 +2,9 @@
 
 ## Purpose
 
-Adds the deployment of PR #128 to the program structure that `main` has now: SGLang serves DeepSeek-V4.1-Flash
-on four RTX PRO 6000 (TP4 attention, EP4 experts, DSpark with 6 draft tokens, 16 requests). The program follows
-SGLang 9d547e19 with this repository's patches. This replaces PR #128, which was written against the earlier
-structure; its captures and findings are used here.
+Port of Yile Gu's original implementation (PR #128) to the program structure that `main` has now: SGLang serves
+DeepSeek-V4.1-Flash on four RTX PRO 6000 (TP4 attention, EP4 experts, DSpark with 6 draft tokens, 16 requests). The
+program follows SGLang 9d547e19 with this repository's patches. The original's captures and findings are used here.
 
 What it adds:
 
@@ -43,9 +42,9 @@ is an error.
 
 ## Test Result
 
-- CPU and preset tests: `just test-cpu 8`: pytest 7653 passed, 48 skipped, Rust tests pass. `just test-presets 8`: 307 passed, 1 skipped.
+- CPU and preset tests: `just test-cpu 8`: pytest 7654 passed, 48 skipped, Rust tests pass. `just test-presets 8`: 307 passed, 1 skipped.
   The arch golden of this deployment is missing until its rows are merged.
-- **Launched kernels against v0.5.23**, 89 steps on one GPU, range per step:
+- **Launched kernels against v0.5.23**, 89 steps on one GPU of case `20_balanced_anchor_c16_p2p`, range per step:
 
   | | Decode, 63 steps | Prefill, 26 steps |
   | --- | ---: | ---: |
@@ -57,10 +56,25 @@ is an error.
   | Not matched: launched beyond the listing | 0 | 0 |
   | Not matched: launched, not listed | 429–447 | 770–1397 |
 
-  So the two do not agree launch for launch. Nearly all unlisted launches are torch's index and copy kernels, about 2%
-  of the summed kernel time; the decode step also has nine broadcasts that 9d547e19 no longer makes. Undecided are
+  So the two do not agree launch for launch. Nearly all unlisted launches are torch's index and copy kernels; the
+  decode step also has nine broadcasts that 9d547e19 no longer makes. Their share of the summed kernel time is 1.72 to
+  1.74% in decode and 2.17% in prefill (median). It is not an end-to-end error. Undecided are
   GEMMs and top-ks of the index selection, on steps with several streams. The one listed kernel that is missing is a
   cast of the last logits, which v0.5.23 runs with torch. No capture of 9d547e19 exists.
+- **Launch order** is compared only for iteration 6, the one step on a single stream. The other 88 run on 16 or 42
+  streams, where no global order is compared. Iteration 6 has 50 neighbours in another order. None breaks a
+  dependency, and none changes the price: a prefill runs on one stream, so its price is the sum of its kernels.
+
+  | Count | What the engine does | Why ours differs |
+  | ---: | --- | --- |
+  | 40 | `wq_b` and its RoPE, then the window KV store | Both versions do this (`_forward_prepare`). The two read separate halves of the `wqkv_a` output, and attention waits for both. We list the store first |
+  | 8 | The index query's RoPE and FP4 rounding, then the head weights, then the scores | Both versions do this (`prefill_requests`). We measure rounding, scores and top-k as one `select` row, and list it after the head weights that its scores need. Nothing is priced twice |
+  | 2 | mHC post, stream mean, combine with norm | v0.5.23 launches post and combine apart, with the mean between them; 9d547e19 fuses them. The mean at the entry of layers 37 and 38 is there, but the tool pairs it with the next layer's |
+
+- **What is left out.** Iteration 7 is the first step whose tail layers run from CUDA graphs, and the server records
+  them in it: 32 extra passes of layers 20 to 39, 48,446 launches against about 3,200. The other captures of PR #128
+  are not counted: `01_decode_graph_sizes_c16` and `21_decode_midbatch_ctx1m_c8_p2p` ran with other context lengths
+  (8,192 and 1,048,576 against 16,384), and `07_balanced_anchor_c16` is the same workload on the other host.
 - **Other models** (GLM-5.3-Flash, DeepSeek-V4.1 on vLLM, Qwen3.8-27B on H100 and H200; 22 steps): the changed tool
   loses no difference that `main` reports.
 
