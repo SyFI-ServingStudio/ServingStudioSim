@@ -95,7 +95,7 @@ pub use communication_across_nodes::{
     all_gather_parameters_across_nodes, all_reduce_gradients_across_nodes, moe_alltoall_across_nodes, reduce_scatter_gradients_across_nodes,
     remote_nodes_per_token, DEFAULT_CROSS_NODE_PROFILE_GPU,
 };
-pub use biased_token_select::{select_tokens, store_biased_logits};
+pub use biased_token_select::{select_tokens, store_biased_logits, store_logits};
 pub use block_draft::{grouped_conv_residual_rms_norm, latent_norm_rope_cache_write, layered_kv_norm_rope_cache_write, logits_topk, pairwise_candidate_scores, BlockGroupedConv};
 pub use context_parallel::{gather_rows, kda_state_scan, nccl_broadcast_prefixes, scatter_rows, send_request_state};
 pub use group_exchange::{broadcast_rows, reduce_rows};

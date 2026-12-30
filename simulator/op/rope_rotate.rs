@@ -25,15 +25,16 @@ pub struct RopeHeads {
 pub fn rope_rotate_into(name: &str, heads: Tensor, shape: &RopeHeads, output_heads: Dim, direction: RopeDirection) -> Tensor {
     let info = dsl::tensor_info(heads);
     let output = NewOutput { name: format!("{name}.output"), shape: vec![info.shape[0].clone(), Extent::Fixed(output_heads.clone() * shape.head_dim.clone())], dtype: info.dtype };
-    dsl::record_op(name, Box::new(description(name, heads, shape, Some(output_heads), direction)), vec![heads], vec![output], vec![])[0]
+    dsl::record_op(name, Box::new(description(name, heads, shape, output_heads, direction)), vec![heads], vec![output], vec![])[0]
 }
 
-/// Rotates heads [rows, heads·head_dim] in place.
-pub fn rope_rotate_in_place(name: &str, heads: Tensor, shape: &RopeHeads, direction: RopeDirection) {
-    dsl::record_op(name, Box::new(description(name, heads, shape, None, direction)), vec![heads], vec![], vec![heads]);
+/// Rotates heads [rows, heads·head_dim] in place. `stored_heads` is how many heads apart the rows are in memory: more than `heads` has
+/// when these are the first heads of a wider tensor.
+pub fn rope_rotate_in_place(name: &str, heads: Tensor, shape: &RopeHeads, stored_heads: Dim, direction: RopeDirection) {
+    dsl::record_op(name, Box::new(description(name, heads, shape, stored_heads, direction)), vec![heads], vec![], vec![heads]);
 }
 
-fn description(name: &str, heads: Tensor, shape: &RopeHeads, output_heads: Option<Dim>, direction: RopeDirection) -> RopeRotate {
+fn description(name: &str, heads: Tensor, shape: &RopeHeads, output_heads: Dim, direction: RopeDirection) -> RopeRotate {
     let info = dsl::tensor_info(heads);
     let width = info.last_fixed_dimension().clone();
     assert_eq!(width.get() % shape.head_dim.get(), 0, "{name}: {} is not a whole number of {}-wide heads", info.name, shape.head_dim.get());
@@ -42,7 +43,7 @@ fn description(name: &str, heads: Tensor, shape: &RopeHeads, output_heads: Optio
         config: RopeRotateKernelConfig {
             backends: Vec::new(),
             gpu_name: dsl::gpu_name(),
-            output_heads: output_heads.unwrap_or_else(|| num_heads.clone()),
+            output_heads,
             num_heads,
             head_dim: shape.head_dim.clone(),
             rope_dim: shape.rope_dim,

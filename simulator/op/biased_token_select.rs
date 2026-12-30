@@ -15,6 +15,11 @@ pub fn store_biased_logits(name: &str, logits: Tensor, bias: Tensor, store_dtype
     dsl::record_op(name, Box::new(description(logits, true, false, store_dtype, max_rows)), vec![logits, bias], vec![stored], vec![])[0]
 }
 
+/// Stores the logits [rows, width] as `store_dtype` and does nothing else.
+pub fn store_logits(name: &str, logits: Tensor, store_dtype: DType, max_rows: u32) -> Tensor {
+    dsl::record_op(name, Box::new(description(logits, false, false, store_dtype, max_rows)), vec![logits], vec![stored_logits(name, logits, store_dtype)], vec![])[0]
+}
+
 /// Stores the logits [rows, width] and selects each row's largest. Returns (stored logits, token ids [rows, 1], int32 held as Fp32 for
 /// their 4 bytes).
 pub fn select_tokens(name: &str, logits: Tensor, store_dtype: DType, max_rows: u32) -> (Tensor, Tensor) {
