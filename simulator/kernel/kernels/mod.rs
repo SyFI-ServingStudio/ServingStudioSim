@@ -64,7 +64,6 @@ pub mod engram_lookup;
 pub mod expand_swa_index;
 pub mod expert_weighted_silu_and_mul;
 pub mod fa4_varlen_attention;
-pub mod fa4_varlen_projection;
 pub mod flashinfer_attn_decode;
 pub mod flashinfer_attn_prefill;
 pub mod flashinfer_attn_rect;
@@ -197,6 +196,7 @@ pub mod sparse_mqa_logits_metadata;
 pub mod sparse_mqa_logits_prefill;
 pub mod sparse_shared_kv_mqa_attention;
 pub mod static_fp8_quant;
+pub mod varlen_projection;
 pub mod vllm_fused_moe;
 pub mod vllm_mla_rope;
 
