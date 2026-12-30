@@ -3,8 +3,8 @@
 # --export-missing or --dry-run only. See README.md.
 deployment: unified
 workload:
-  # diverse_100 with an acceptance for each of 6 draft positions, measured on another workload (README.md).
-  trace_files: [doc/pr/dsv41-flash-sglang/draft_presets/diverse_100_k6_acceptance.csv]
+  # diverse_100, and for every request the average acceptance of another workload: an assumption (README.md).
+  trace_files: [doc/pr/dsv41-flash-sglang/draft_presets/diverse_100_k6_assumed_acceptance.csv]
   input_file_format: text-generation-independent
   input_file_tags: [speculative]
   arrival_mode: trace_timed
