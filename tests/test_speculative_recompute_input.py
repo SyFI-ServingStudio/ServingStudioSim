@@ -107,11 +107,23 @@ def test_sglang_says_which_chunks_end_a_prompt():
     ]) == [True, False, False, True, False, False]
 
 
-def test_an_sglang_prefill_that_does_not_say_is_refused():
-    step = sglang_step(1, [(0, 2048, False)])
+@pytest.mark.parametrize("recorded", [None, ["false"], [0], [], False])
+def test_an_sglang_prefill_that_does_not_say_is_refused(recorded):
+    """Also when a later step does say."""
+    steps = [sglang_step(1, [(0, 30, False)]), sglang_step(2, [(30, 40, True)])]
+    assert drafts_unused(steps) == [True, False]
+    if recorded is None:
+        del steps[0]["metrics"]["prefill_chunk_is_last"]
+    else:
+        steps[0]["metrics"]["prefill_chunk_is_last"] = recorded
+    with pytest.raises(ValueError, match="iteration 1: .*requires recorded prefill_chunk_is_last"):
+        drafts_unused(steps)
+
+
+def test_an_sglang_step_without_prefill_need_not_say():
+    step = sglang_step(1, kv_lens=[3200])
     del step["metrics"]["prefill_chunk_is_last"]
-    with pytest.raises(ValueError, match="requires recorded prefill_chunk_is_last"):
-        drafts_unused([step])
+    assert drafts_unused([step]) == [False]
 
 
 @pytest.mark.parametrize("defect", ["schema 2", "no widths"])
