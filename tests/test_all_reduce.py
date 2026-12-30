@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -100,3 +101,30 @@ def test_importing_kernel_module_does_not_eager_import_runner():
     ]
     completed = subprocess.run(command, capture_output=True, text=True, check=True)
     assert completed.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize("peer_inputs", [False, True])
+def test_sglangs_all_reduce_is_timed_only_where_its_graphs_take_the_same_kernel(
+    monkeypatch, peer_inputs
+):
+    """Inside SGLang's own capture some sizes read the peers' inputs through pointers that are
+    registered after the capture. The timer's graph has none: such a size gets no row."""
+    from profiling.runners.comm import sglang_communicator as runner
+    from profiling.runners.metrics import RefusedTime
+
+    name = "sglang.srt.distributed.device_communicators.custom_all_reduce_v2"
+    parts = name.split(".")
+    for end in range(1, len(parts) + 1):
+        module = ModuleType(".".join(parts[:end]))
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    sys.modules[name].choose_algo = lambda config, nbytes, can_use_graph: (
+        "pull",
+        can_use_graph and peer_inputs,
+    )
+    monkeypatch.setattr(runner, "collective_time_ms", lambda torch, call: 0.25)
+    group = SimpleNamespace(ca_comm=SimpleNamespace(config=None))
+    time_ms = runner._time_ms(None, group, None, 1 << 24)
+    if peer_inputs:
+        assert isinstance(time_ms, RefusedTime)
+    else:
+        assert time_ms == 0.25
