@@ -20,6 +20,7 @@ from typing import Any
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.kv_cache_append import packed_kv_views
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -137,7 +138,7 @@ def _build_workload(torch: Any, shape: _Shape, device: Any) -> _Workload:
         return out
 
     cache = fill((sum(pages) + 1, shape.page_size, shape.num_kv_heads, 2 * shape.head_dim))
-    key_cache, value_cache = cache.split(shape.head_dim, dim=-1)
+    key_cache, value_cache = packed_kv_views(cache, shape.head_dim)
     queries = (shape.num_tokens, shape.num_qo_heads, shape.head_dim)
     cu = torch.zeros(len(pages) + 1, dtype=torch.int32)
     cu[1:] = torch.cumsum(torch.tensor([query for query, _ in shape.pairs]), 0)
