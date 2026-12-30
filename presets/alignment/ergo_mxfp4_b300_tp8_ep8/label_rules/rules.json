@@ -134,12 +134,12 @@
    "name": "c10d::symmetric_memory::barrier_kernel",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -149,78 +149,114 @@
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "concurrent"
-  },
-  {
-   "name": "cublasLt::splitKreduce_kernel<",
-   "operation": "attn.wqkv_fused_ag",
-   "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
-   "slot_suffixes": [
-    "wqkv_fused_ag"
-   ],
-   "phase": "forward",
-   "cross_rank": "independent",
-   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
-   "excluded_slot_prefixes": [
-    "unified.draft."
-   ],
-   "stream_role": "concurrent"
+   "stream_role": "concurrent",
+   "after_name": "<none>"
   },
   {
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "concurrent",
+   "after_name": "c10d::symmetric_memory::barrier_kernel"
+  },
+  {
+   "name": "nvjet_sm103_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
+   "slot_suffixes": [
+    "wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "concurrent",
+   "after_name": "nvjet_sm103_tst_"
+  },
+  {
+   "name": "nvjet_sm103_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
+   "slot_suffixes": [
+    "wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "stream_role": "concurrent",
+   "after_name": "cublasLt::splitKreduce_kernel<"
+  },
+  {
+   "name": "nvjet_sm103_tst_",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
+   "slot_suffixes": [
+    "wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
    "stream_role": "primary",
-   "after_name": "symmetric_memory::barrier_kernel"
+   "after_name": "c10d::symmetric_memory::barrier_kernel"
   },
   {
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
    "stream_role": "primary",
-   "before_name": "symmetric_memory::barrier_kernel"
+   "before_name": "c10d::symmetric_memory::barrier_kernel"
   },
   {
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -232,12 +268,12 @@
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -249,12 +285,12 @@
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -267,12 +303,12 @@
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -285,12 +321,12 @@
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -303,69 +339,18 @@
    "name": "nvjet_sm103_tst_",
    "operation": "attn.wqkv_fused_ag",
    "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
    "slot_suffixes": [
     "wqkv_fused_ag"
    ],
    "phase": "forward",
-   "cross_rank": "independent",
+   "cross_rank": "synchronizing",
    "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
    "stream_role": "primary",
    "after_name": "cublasLt::splitKreduce_kernel<",
-   "before_name": "<none>"
-  },
-  {
-   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
-   "operation": "attn.wqkv_fused_ag",
-   "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
-   "slot_suffixes": [
-    "wqkv_fused_ag"
-   ],
-   "phase": "forward",
-   "cross_rank": "independent",
-   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
-   "excluded_slot_prefixes": [
-    "unified.draft."
-   ],
-   "stream_role": "primary",
-   "before_name": "nvjet_sm103_tst_"
-  },
-  {
-   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
-   "operation": "attn.wqkv_fused_ag",
-   "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
-   "slot_suffixes": [
-    "wqkv_fused_ag"
-   ],
-   "phase": "forward",
-   "cross_rank": "independent",
-   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
-   "excluded_slot_prefixes": [
-    "unified.draft."
-   ],
-   "stream_role": "primary",
-   "before_name": "symmetric_memory::barrier_kernel"
-  },
-  {
-   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
-   "operation": "attn.wqkv_fused_ag",
-   "type": "attention",
-   "role": "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm103_tst)",
-   "slot_suffixes": [
-    "wqkv_fused_ag"
-   ],
-   "phase": "forward",
-   "cross_rank": "independent",
-   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
-   "excluded_slot_prefixes": [
-    "unified.draft."
-   ],
-   "stream_role": "primary",
    "before_name": "<none>"
   },
   {
@@ -382,7 +367,6 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "primary",
    "after_name": "mnnvl_lamport_all_gather",
    "before_name": "_qk_norm_rope_kernel"
   },
@@ -400,7 +384,6 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "primary",
    "after_name": "mnnvl_lamport_all_gather",
    "before_name": "triton_red_fused_0"
   },
@@ -418,7 +401,6 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "primary",
    "after_name": "mnnvl_lamport_all_gather",
    "before_name": "cublasLt::splitKreduce_kernel<"
   },
@@ -436,7 +418,6 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "primary",
    "after_name": "ncclDevKernel_AllGather",
    "before_name": "_qk_norm_rope_kernel"
   },
@@ -454,9 +435,40 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "primary",
    "after_name": "ncclDevKernel_AllGather",
    "before_name": "triton_red_fused_0"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
+   "slot_suffixes": [
+    "wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "before_name": "nvjet_sm103_tst_"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
+   "slot_suffixes": [
+    "wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "before_name": "c10d::symmetric_memory::barrier_kernel"
   },
   {
    "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
@@ -472,7 +484,6 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "primary",
    "before_name": "_qk_norm_rope_kernel"
   },
   {
@@ -489,8 +500,41 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "stream_role": "primary",
    "before_name": "triton_red_fused_0"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_fused_ag",
+   "type": "attention",
+   "role": "fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
+   "slot_suffixes": [
+    "wqkv_fused_ag"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing",
+   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "after": "attn.wqkv_fused_ag",
+   "before_name": "<none>"
+  },
+  {
+   "name": "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
+   "operation": "attn.wqkv_gemm",
+   "type": "attention",
+   "role": "unfused attention QKV BF16 GEMM (following SP all-gather)",
+   "slot_suffixes": [
+    "wqkv_gemm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent",
+   "source_experiment": "20261202_2_ergo_b300_vllm_diverse100/profile_nsys",
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "after": "attn.wqkv_gemm",
+   "before_name": "<none>"
   },
   {
    "name": "_qk_norm_rope_kernel",
