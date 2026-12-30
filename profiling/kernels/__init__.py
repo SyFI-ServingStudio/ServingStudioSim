@@ -33,6 +33,7 @@ from profiling.kernels import (
     cute_gemm_rs,  # noqa: F401
     deep_select_logits_topk,  # noqa: F401
     deep_select_topk,  # noqa: F401
+    dense_indexer_select_decode,  # noqa: F401
     dsa_compressed_mqa_logits_prefill,  # noqa: F401
     dsa_compressed_topk_prefill,  # noqa: F401
     dsa_fp32_split_state_update,  # noqa: F401
