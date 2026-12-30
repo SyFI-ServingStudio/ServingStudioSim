@@ -159,8 +159,6 @@ DOC = KernelDoc(
     default_metric="time_ms",
     method=WEIGHTS_METHOD,
     caveats=(
-        "The timed calls repeat on one set of weights. The experts a call touches fill more "
-        "than L2 except at a few tokens per GPU, where a repeated call finds them in L2.",
         "Which source GPU a routed row comes from is not an input: the runner "
         "spreads each slot's rows over the source GPUs round-robin.",
         "With unequal per-GPU counts each source GPU's share of a slot's rows "
