@@ -161,7 +161,7 @@ def profile_dsa_indexer_q_rope_quant_sglang_cuda(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     rows = num_tokens * num_heads

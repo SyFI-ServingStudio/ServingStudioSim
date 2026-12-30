@@ -1,7 +1,7 @@
 """DeepGEMM's FP4 candidate-restricted prefill indexer logits.
 
 Wire string: ``"sparse_mqa_logits_prefill"`` -- matches Rust
-``KernelSpec::KIND`` in ``simulator/src/timing/kernels/sparse_mqa_logits_prefill.rs``.
+``KernelSpec::KIND`` in ``simulator/kernel/kernels/sparse_mqa_logits_prefill.rs``.
 
 ``deep_gemm.fp8_fp4_sparse_mqa_logits(..., use_unaligned_ks=True)`` as
 DeepInfer's candidate consumer layers call it (``v4_modules/index_attn.py``
@@ -36,13 +36,17 @@ from profiling.db.registry import (
 )
 
 KIND = "sparse_mqa_logits_prefill"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.sparse_mqa_logits_prefill_deepgemm", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
 class SparseMqaLogitsPrefillArgs(KernelArgs):
     num_queries: int = arg(unit="tokens", doc="Query rows scored in the call.")
     context_len: int = arg(
-        unit="tokens", doc="Context of the request, the rows included; the rows are its last tokens."
+        unit="tokens",
+        doc="Context of the request, the rows included; the rows are its last tokens.",
     )
     compress_ratio: int = arg(unit="tokens", doc="Context tokens per compressed index key.")
     candidate_blocks: int = arg(unit="blocks", doc="Candidate key blocks per row.")
@@ -67,8 +71,12 @@ DOC = KernelDoc(
         "FLOPs = 2 · T · num_heads · head_dim",
     ),
     default_metric="time_ms",
-    method=CUPTI_METHOD + " Four rows are checked against fp32 math on the dequantized operands first.",
+    method=CUPTI_METHOD
+    + " Four rows are checked against fp32 math on the dequantized operands first.",
     caveats=(
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "Real candidate sets come from the source layer's scores; the measured rows "
         "share a per-request block ranking perturbed per row.",
     ),

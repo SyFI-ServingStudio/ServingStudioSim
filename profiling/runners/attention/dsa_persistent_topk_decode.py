@@ -1,107 +1,51 @@
 """Profilers for persistent decode top-k: the DSA indexer (GLM-5.x) and the QSA
 indexer (Qwen4Exp) alike.
 
-Logits come in three context modes: ``uniform`` (every row holds the same
-increasing sequence), ``uniform_random`` (same lengths, seeded normal scores)
-and ``uniform_measured`` (same lengths, seeded draws from a measured live-indexer
-score distribution); the fork backend's ``max_ragged`` lives in
-``dsa_persistent_topk_decode_fork``. The helpers here (operands, reference check, logical bytes,
-the call) are shared with ``dsa_persistent_topk_decode_cooperative``, which
-times vLLM's ``cooperative_topk`` on the same operands.
+Every score is a seeded draw from the standard normal. ``uniform_random`` gives
+all requests one length and ``ragged_random_*`` different ones
+(``_ragged_contexts``); the fork backend's ``max_ragged`` lives in
+``dsa_persistent_topk_decode_fork``. The helpers here (operands, reference check,
+logical bytes, the call) are shared with ``dsa_persistent_topk_decode_cooperative``,
+which times vLLM's ``cooperative_topk`` on the same operands.
 
 The Torch backend times the complete vectorized semantic composite. The
-production backend packages a corrected vLLM v0.23-derived
-``persistent_topk``: lengths through ``top_k`` retain the pinned natural-index
-writer, while every longer row uses the bundled cooperative radix path. Its
+production backend is the image vLLM's own ``persistent_topk``, on every GPU: its
 workspace memset and one persistent kernel write all ``top_k`` slots. The
-indexer's separate outer global index-buffer fill remains excluded. The
-corrected extension is compiled for ``sm_90`` only, so every other device calls
-the image vLLM's own ``persistent_topk`` (the alignment fork, upstream base
-04730e8). The previous image's build (3f667d7eb) had a tie-overflow bug in its
-buffered selection paths (``_overflow_buffer``), which the correctness check
-still allows for.
+indexer's separate outer global index-buffer fill is excluded.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import itertools
+import re
+from dataclasses import dataclass, replace
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention._ragged_contexts import RAGGED_SHAPE, ragged_context_lens
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
 _MIN_BATCH_SIZE = 1
 _LOGITS_DTYPE = DType.FP32
 _INDEX_DTYPE = "int32"
-_CONTEXT_MODE = "uniform"
-# Uniform lengths over seeded normal logits. The radix select's work follows
-# the score distribution: on B200, 1024 rows of 8192 cost 42.2 µs on the
-# increasing template padded to 65536 columns, 30.6 µs on the same template
-# spanning only the valid columns, and 35.1 µs on normal scores, which is what
-# a live indexer's continuous scores look like.
-_RANDOM_CONTEXT_MODE = "uniform_random"
-# Uniform lengths over i.i.d. scores drawn from a measured live-indexer score
-# distribution: the inverse CDF below, piecewise linear in probability. It is
-# the mean quantile function of 48 decode rows (37,500 and 75,000 valid pools,
-# 4-token pools) dumped from a real DSA kpool-indexer decode on long text.
-# Replaying those real rows on B200 against this template agrees within -5..+1%
-# (median, 128-640 rows); standard-normal scores read +10..+21% and the
-# increasing template +50..+59%.
-_MEASURED_CONTEXT_MODE = "uniform_measured"
-_CONTEXT_MODES = (_CONTEXT_MODE, _RANDOM_CONTEXT_MODE, _MEASURED_CONTEXT_MODE)
-# fmt: off
-_MEASURED_SCORE_PROBABILITIES = (
-    0, 0.01875, 0.0375, 0.05625, 0.075, 0.09375, 0.1125, 0.13125,
-    0.15, 0.16875, 0.1875, 0.20625, 0.225, 0.24375, 0.2625, 0.28125,
-    0.3, 0.31875, 0.3375, 0.35625, 0.375, 0.39375, 0.4125, 0.43125,
-    0.45, 0.46875, 0.4875, 0.50625, 0.525, 0.54375, 0.5625, 0.58125,
-    0.6, 0.61875, 0.6375, 0.65625, 0.675, 0.69375, 0.7125, 0.73125,
-    0.75, 0.76875, 0.7875, 0.80625, 0.825, 0.84375, 0.8625, 0.88125,
-    0.9, 0.90225, 0.9045, 0.90675, 0.909, 0.91125, 0.9135, 0.91575,
-    0.918, 0.92025, 0.9225, 0.92475, 0.927, 0.92925, 0.9315, 0.93375,
-    0.936, 0.93825, 0.9405, 0.94275, 0.945, 0.94725, 0.9495, 0.95175,
-    0.954, 0.95625, 0.9585, 0.96075, 0.963, 0.96525, 0.9675, 0.96975,
-    0.972, 0.97425, 0.9765, 0.97875, 0.981, 0.98325, 0.9855, 0.98775,
-    0.99, 0.99025, 0.9905, 0.99075, 0.991, 0.99125, 0.9915, 0.99175,
-    0.992, 0.99225, 0.9925, 0.99275, 0.993, 0.99325, 0.9935, 0.99375,
-    0.994, 0.99425, 0.9945, 0.99475, 0.995, 0.99525, 0.9955, 0.99575,
-    0.996, 0.99625, 0.9965, 0.99675, 0.997, 0.99725, 0.9975, 0.99775,
-    0.998, 0.99825, 0.9985, 0.99875, 0.999, 0.99925, 0.9995, 0.99975,
-    1,
-)
-_MEASURED_SCORE_QUANTILES = (
-    -208.313, -160.212, -149.989, -142.902, -137.288, -132.451, -128.181, -124.326,
-    -120.803, -117.546, -114.506, -111.644, -108.958, -106.425, -104.002, -101.695,
-    -99.487, -97.338, -95.271, -93.246, -91.263, -89.324, -87.425, -85.565,
-    -83.731, -81.896, -80.096, -78.294, -76.505, -74.708, -72.915, -71.114,
-    -69.304, -67.451, -65.584, -63.687, -61.763, -59.782, -57.754, -55.671,
-    -53.516, -51.27, -48.944, -46.47, -43.866, -41.063, -38.021, -34.689,
-    -30.988, -30.511, -30.031, -29.534, -29.027, -28.506, -27.979, -27.443,
-    -26.903, -26.341, -25.775, -25.181, -24.597, -23.989, -23.358, -22.726,
-    -22.067, -21.392, -20.687, -19.982, -19.257, -18.493, -17.712, -16.894,
-    -16.043, -15.156, -14.246, -13.283, -12.267, -11.188, -10.06, -8.86,
-    -7.616, -6.227, -4.734, -3.093, -1.339, 0.633, 2.887, 5.548,
-    8.644, 9.019, 9.416, 9.813, 10.21, 10.613, 11.053, 11.493,
-    11.933, 12.388, 12.888, 13.388, 13.888, 14.411, 14.976, 15.541,
-    16.106, 16.714, 17.378, 18.041, 18.704, 19.422, 20.189, 20.956,
-    21.723, 22.628, 23.615, 24.603, 25.59, 26.908, 28.354, 29.801,
-    31.248, 33.424, 35.768, 38.112, 40.456, 60.701, 82.797, 104.894,
-    126.991,
-)
-# fmt: on
-# Rows filled per draw, so the inverse-CDF temporaries stay a fraction of the
-# logits allocation.
-_MEASURED_FILL_ROWS = 64
+# Requests of one length, and requests of different lengths.
+_CONTEXT_MODE = "uniform_random"
+_RAGGED_CONTEXT_MODE = re.compile(rf"ragged_random_({RAGGED_SHAPE})")
+# Score sets a row is timed over; its time is their mean. The
+# sampled top-k (more than 64 rows, long keys) estimates a cutoff from 4,096
+# keys of a row and rescans the whole row when fewer than top_k keys pass it. A
+# launch lasts as long as its slowest row, so one score set reads either
+# "a row was rescanned" or "none was".
+SCORE_SETS = 32
+_SCORE_SET_BYTES = 48 * 1024**3
 # The callable's K instantiations (vLLM csrc/libtorch_stable/topk.cu dispatch);
 # an indexer over 4-token key pools selects 2048 / 4. Every backend, the fork's and
 # the Torch reference's included, shares this bound and the workspace below.
 VLLM_TOP_K = frozenset({512, 1024, 2048})
-# The corrected extension builds SASS for sm_90 only
-# (dsa_persistent_topk_native/loader.py `_CUDA_CFLAGS`).
-_NATIVE_EXTENSION_CAPABILITY = (9, 0)
 # vLLM's RADIX_TOPK_WORKSPACE_SIZE (model_executor/layers/sparse_attn_indexer.py).
 WORKSPACE_BYTES = 1024 * 1024
 
@@ -197,10 +141,11 @@ def validate_args(
         raise ValueError(
             f"dsa_persistent_topk_decode requires index_dtype='int32', got {index_dtype!r}"
         )
-    if context_mode not in _CONTEXT_MODES:
+    if context_mode != _CONTEXT_MODE and not _RAGGED_CONTEXT_MODE.fullmatch(context_mode):
         raise ValueError(
-            "dsa_persistent_topk_decode requires context_mode in "
-            f"{_CONTEXT_MODES}, got {context_mode!r}"
+            "dsa_persistent_topk_decode requires context_mode "
+            f"{_CONTEXT_MODE} or ragged_random_{{power,exp,one_long}}_fill<1-99>, "
+            f"got {context_mode!r}"
         )
     return (
         batch_size,
@@ -215,26 +160,18 @@ def validate_args(
     )
 
 
-def _uses_native_extension(torch: Any) -> bool:
-    """True when the device can run the corrected sm_90 extension."""
-    capability = tuple(torch.cuda.get_device_capability(torch.cuda.current_device()))
-    return capability == _NATIVE_EXTENSION_CAPABILITY
+def request_context_lens(
+    batch_size: int, context_len: int, next_n: int, context_mode: str
+) -> tuple[int, ...]:
+    """Each request's context: the valid length of its last row."""
+    ragged = _RAGGED_CONTEXT_MODE.fullmatch(context_mode)
+    if ragged is None:
+        return (context_len,) * batch_size
+    return ragged_context_lens(batch_size, context_len, ragged.group(1), least=next_n)
 
 
-def _fill_measured_scores(torch: Any, logits_backing: Any, *, device: str) -> None:
-    """Fill rows in place with seeded i.i.d. draws from the measured score inverse CDF."""
-    probabilities = torch.tensor(_MEASURED_SCORE_PROBABILITIES, dtype=torch.float32, device=device)
-    quantiles = torch.tensor(_MEASURED_SCORE_QUANTILES, dtype=torch.float32, device=device)
-    generator = torch.Generator(device=device).manual_seed(0)
-    last = len(_MEASURED_SCORE_PROBABILITIES) - 2
-    for start in range(0, logits_backing.shape[0], _MEASURED_FILL_ROWS):
-        rows = logits_backing[start : start + _MEASURED_FILL_ROWS]
-        u = torch.rand(rows.shape, generator=generator, dtype=torch.float32, device=device)
-        index = (torch.searchsorted(probabilities, u, right=True) - 1).clamp_(0, last)
-        lo, hi = probabilities[index], probabilities[index + 1]
-        fraction = (u - lo) / (hi - lo)
-        rows.copy_(torch.lerp(quantiles[index], quantiles[index + 1], fraction))
-        del u, index, lo, hi, fraction
+def _fill_scores(torch: Any, logits: Any, *, device: str, seed: int = 0) -> None:
+    logits.normal_(generator=torch.Generator(device=device).manual_seed(seed))
 
 
 def _build_common_operands(
@@ -256,32 +193,16 @@ def _build_common_operands(
         dtype=torch.float32,
         device=device,
     )
-    if context_mode == _RANDOM_CONTEXT_MODE:
-        # Filled in place: no second [B*next_n, row_stride] source.
-        generator = torch.Generator(device=device).manual_seed(0)
-        logits_backing.normal_(generator=generator)
-    elif context_mode == _MEASURED_CONTEXT_MODE:
-        _fill_measured_scores(torch, logits_backing, device=device)
-    else:
-        # One row-sized template broadcasts into the exact padded production
-        # allocation. Never materialize a second [B*next_n, row_stride] source.
-        column_template = torch.linspace(
-            -1.0,
-            1.0,
-            logits_row_stride,
-            dtype=torch.float32,
-            device=device,
-        )
-        logits_backing.copy_(column_template)
+    _fill_scores(torch, logits_backing, device=device)
     logits = logits_backing[:, :max_model_len]
 
-    per_request_lengths = torch.arange(
-        context_len - next_n + 1,
-        context_len + 1,
+    last_rows = torch.tensor(
+        request_context_lens(batch_size, context_len, next_n, context_mode),
         dtype=torch.int32,
         device=device,
     )
-    lengths = per_request_lengths.unsqueeze(0).expand(batch_size, next_n).contiguous()
+    rows_before_last = torch.arange(next_n - 1, -1, -1, dtype=torch.int32, device=device)
+    lengths = last_rows.unsqueeze(1) - rows_before_last
     flat_lengths = lengths.view(-1)
     out = torch.empty((num_rows, top_k), dtype=torch.int32, device=device)
     return logits_backing, logits, lengths, flat_lengths, out
@@ -460,7 +381,7 @@ def native_call(
     max_seq_len: int,
 ) -> None:
     """Call a persistent or cooperative top-k op on the shared operands: the
-    corrected extension, the image vLLM's ``persistent_topk`` or its
+    image vLLM's ``persistent_topk`` or its
     ``cooperative_topk`` (same signature)."""
     return op(
         operands.logits,
@@ -472,59 +393,6 @@ def native_call(
     )
 
 
-def _fp16_key_bin(torch: Any, values: Any, shift: int) -> Any:
-    """The kernel's fp16 sign-magnitude key, keeping its top ``16 - shift`` bits."""
-    bits = values.to(torch.float16).view(torch.int16).to(torch.int32) & 0xFFFF
-    key = torch.where((bits & 0x8000) != 0, (~bits) & 0xFFFF, bits | 0x8000)
-    return key >> shift
-
-
-def _overflow_buffer(num_rows: int, length: int, top_k: int) -> tuple[int, int] | None:
-    """``(bin shift, buffered items)`` of the image vLLM kernel path a row takes, if it buffers.
-
-    Each buffered path keeps at most that many threshold-bin candidates and
-    silently drops the rest, so its top-k is wrong when the bin overflows
-    (captures 20260925_0 and _4). The timing is still the production kernel's.
-    """
-    if num_rows > 32:
-        # FilteredTopK: >32K rows bin by 8 bits into FILTERED_TOPK_SMEM_INPUT_SIZE;
-        # the <=32K short path bins by 12 bits and keeps top_k ties.
-        return (8, 16384) if length > 32768 else (4, top_k)
-    if length <= 8192:
-        return 5, 3708  # decode path: 11-bit bins, DBUF items
-    if length <= 32768:
-        return 8, 4096  # medium histogram_256_topk: MAX_BUFFERED_ITEMS
-    return None  # cooperative radix path buffers nothing
-
-
-def _medium_overflow_explains(
-    torch: Any,
-    row_logits: Any,
-    actual_indices: Any,
-    expected_values: Any,
-    num_rows: int = 1,
-) -> bool:
-    """Return whether a threshold-bin buffer overflow accounts for one bad row.
-
-    The row must take a buffering path, its threshold bin (the bin of the
-    reference k-th value) must hold more candidates than that path buffers, and
-    the kernel must still have selected every element strictly above that bin
-    and nothing below it -- only the threshold-bin tie-break may differ.
-    """
-    path = _overflow_buffer(num_rows, int(row_logits.numel()), int(actual_indices.numel()))
-    if path is None:
-        return False
-    shift, buffered_items = path
-    bins = _fp16_key_bin(torch, row_logits, shift)
-    threshold = int(_fp16_key_bin(torch, expected_values.min().reshape(1), shift)[0])
-    if int((bins == threshold).sum()) <= buffered_items:
-        return False
-    selected_bins = bins.index_select(0, actual_indices)
-    if bool((selected_bins < threshold).any()):
-        return False
-    return int((selected_bins > threshold).sum()) == int((bins > threshold).sum())
-
-
 def validate_native_semantics(
     torch: Any,
     op: Any,
@@ -532,13 +400,8 @@ def validate_native_semantics(
     *,
     top_k: int,
     max_seq_len: int,
-    overflow_allowed: bool = False,
 ) -> None:
-    """Compare native output with the committed semantic reference.
-
-    ``overflow_allowed`` accepts a mismatching long row only when a buffer
-    overflow fully explains it (``_medium_overflow_explains``).
-    """
+    """Compare native output with the committed semantic reference."""
     from profiling.runners.attention.dsa_persistent_topk_decode_reference import (
         dsa_persistent_topk_decode_reference,
     )
@@ -587,22 +450,11 @@ def validate_native_semantics(
         expected_values = long_logits.gather(1, expected_long)
         # A selection that differs from the reference only among scores equal to
         # the k-th is still a top_k: ties have no defined winner, and drawn
-        # scores tie in FP32 (uniform_measured rows; the op itself breaks ties
-        # differently from call to call). Only a different value multiset fails.
+        # scores tie in FP32 (the op itself breaks ties differently from call
+        # to call). Only a different value multiset fails.
         value_rows = (actual_values.sort(1).values != expected_values.sort(1).values).any(1)
-        for position in torch.nonzero(value_rows).flatten().tolist():
-            length = int(operands.flat_lengths[long_rows[position]])
-            if not (
-                overflow_allowed
-                and _medium_overflow_explains(
-                    torch,
-                    long_logits[position, :length],
-                    actual_long[position],
-                    expected_values[position],
-                    num_rows=int(operands.flat_lengths.numel()),
-                )
-            ):
-                raise RuntimeError("pinned CUDA disagrees with long-row reference values")
+        if bool(value_rows.any()):
+            raise RuntimeError("persistent CUDA disagrees with long-row reference values")
 
     if returned is not None:
         raise RuntimeError("pinned persistent_topk must return None")
@@ -619,12 +471,57 @@ def validate_native_semantics(
             raise RuntimeError("pinned CUDA output aliases another operand")
 
 
+def native_time_and_energy(
+    torch: Any,
+    op: Any,
+    operands: _DsaPersistentTopkDecodeNativeOperands,
+    *,
+    context_len: int,
+    top_k: int,
+    max_seq_len: int,
+) -> tuple[float, float]:
+    """Mean kernel time (ms) and energy (J) of the op over ``SCORE_SETS`` score sets.
+
+    Each set is ``operands`` with scores drawn from its own seed, and all are launched
+    equally often. As many sets as fit ``_SCORE_SET_BYTES`` are filled at a time.
+    """
+    rows, stride = operands.logits_backing.shape
+    at_once = max(1, min(SCORE_SETS, _SCORE_SET_BYTES // (4 * rows * stride)))
+    # Only the first context_len scores of a row are valid; a read past them
+    # would select an infinite score.
+    backing = torch.full(
+        (at_once * rows, stride), float("inf"), dtype=torch.float32, device=operands.logits.device
+    )
+    width = operands.logits.shape[1]
+    total_ms = energy_j = 0.0
+    for first in range(0, SCORE_SETS, at_once):
+        seeds = range(first, min(first + at_once, SCORE_SETS))
+        sets = []
+        for slot, seed in enumerate(seeds):
+            block = backing[slot * rows : (slot + 1) * rows]
+            _fill_scores(torch, block[:, :context_len], device=block.device, seed=seed)
+            sets.append(replace(operands, logits_backing=block, logits=block[:, :width]))
+        turn = itertools.cycle(sets)
+
+        def next_set(turn: Any = turn) -> None:
+            return native_call(op, next(turn), top_k=top_k, max_seq_len=max_seq_len)
+
+        torch.cuda.synchronize()
+        # The op fills its workspace first, with a memset of its own.
+        mean_ms = Timer.cupti(next_set, warmup=5, cycle=len(sets), copies=COUNT_COPIES)
+        total_ms += mean_ms * len(sets)
+        if first == 0:
+            energy_j = Energy.perf(next_set, warmup=5, per_iter_time_ms=mean_ms)
+    return total_ms / SCORE_SETS, energy_j
+
+
 def logical_bytes(
     *,
     batch_size: int,
     context_len: int,
     next_n: int,
     top_k: int,
+    context_mode: str = _CONTEXT_MODE,
 ) -> int:
     """Return valid-logit, length-metadata, and output logical traffic."""
     if batch_size <= 0:
@@ -636,8 +533,11 @@ def logical_bytes(
     if top_k <= 0:
         raise ValueError("top_k must be > 0")
     num_rows = batch_size * next_n
-    per_request_sum = next_n * (2 * context_len - next_n + 1) // 2
-    return 4 * batch_size * per_request_sum + 4 * num_rows + 4 * num_rows * top_k
+    valid_logits = sum(
+        next_n * (2 * length - next_n + 1) // 2
+        for length in request_context_lens(batch_size, context_len, next_n, context_mode)
+    )
+    return 4 * valid_logits + 4 * num_rows + 4 * num_rows * top_k
 
 
 def profile_dsa_persistent_topk_decode_torch(
@@ -702,7 +602,8 @@ def profile_dsa_persistent_topk_decode_torch(
         def kernel() -> Any:
             return _torch_composite(operands)
 
-        time_ms = Timer.cuda_event(kernel, warmup=5)
+        # Rows no longer than top_k are only copied.
+        time_ms = Timer.cupti(kernel, warmup=5, copies=COUNT_COPIES)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         # Logical traffic counts valid FP32 logits, one int32 length per row,
         # and all int32 output slots. It excludes padded columns, persistent
@@ -712,6 +613,7 @@ def profile_dsa_persistent_topk_decode_torch(
             context_len=context_len,
             next_n=next_n,
             top_k=top_k,
+            context_mode=context_mode,
         )
         bandwidth_gbps = num_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
         return ComputeMetrics(
@@ -725,29 +627,11 @@ def profile_dsa_persistent_topk_decode_torch(
 
 
 def _load_native_op(torch: Any) -> Any:
-    if not _uses_native_extension(torch):
-        try:
-            from vllm import _custom_ops  # noqa: F401
-        except ImportError as exc:
-            raise ProfilerNotImplemented(
-                "the image vLLM extension is required for persistent top-k on devices "
-                "other than sm_90, where the corrected extension is not built"
-            ) from exc
-        return torch.ops._C.persistent_topk
-
-    from profiling.runners.attention.dsa_persistent_topk_native import (
-        NativeExtensionBuildError,
-        NativeExtensionLoadError,
-        NativeExtensionUnsupported,
-        load_persistent_topk_op,
-    )
-
     try:
-        return load_persistent_topk_op(torch)
-    except NativeExtensionUnsupported as exc:
-        raise ProfilerNotImplemented(str(exc)) from exc
-    except (NativeExtensionBuildError, NativeExtensionLoadError) as exc:
-        raise KernelLaunchFailed(str(exc)) from exc
+        from vllm import _custom_ops  # noqa: F401
+    except ImportError as exc:
+        raise ProfilerNotImplemented("persistent_topk requires the vLLM environment") from exc
+    return torch.ops._C.persistent_topk
 
 
 def profile_dsa_persistent_topk_decode_vllm_cuda(
@@ -761,7 +645,7 @@ def profile_dsa_persistent_topk_decode_vllm_cuda(
     index_dtype: str,
     context_mode: str,
 ) -> ComputeMetrics:
-    """Profile the persistent callable (corrected v0.23 on sm_90, image vLLM elsewhere).
+    """Profile the persistent callable of the image vLLM.
 
     For an indexer over key pools (``top_k`` 512), ``context_len`` is the row's pool
     count and ``max_model_len`` the token-wide logits width. The call passes
@@ -861,9 +745,6 @@ def _profile_vllm_cuda(
             "torch is required for the vllm_cuda dsa_persistent_topk_decode backend"
         ) from exc
 
-    # The image vLLM op carries the known buffered-path overflow bug; the
-    # corrected sm_90 extension does not, so only the former is tolerated.
-    overflow_allowed = not _uses_native_extension(torch)
     op = _load_native_op(torch)
 
     try:
@@ -884,34 +765,19 @@ def _profile_vllm_cuda(
             operands,
             top_k=top_k,
             max_seq_len=max_seq_len,
-            overflow_allowed=overflow_allowed,
         )
 
-        def kernel() -> None:
-            return native_call(
-                op,
-                operands,
-                top_k=top_k,
-                max_seq_len=max_seq_len,
-            )
-
-        # Correctness above is the exact-shape first launch. Synchronize before
-        # formal timing so source verification, build/load, and setup are absent.
-        torch.cuda.synchronize()
-        # CUPTI, not CUDA events. This was the only production backend in the
-        # table still on `Timer.cuda_event`; the other 97 runner call sites all
-        # price kernel-only time, and summing a launch-inclusive row into a cost
-        # tree with kernel-only rows charges this kernel's dispatch twice.
-        #
-        # Measured over 80 stride-sampled specs (job 613): the event timer reads
-        # 1.03x to 3.80x the CUPTI time, median 1.24x, and never less. These
-        # kernels are 2-22 us, so a ~5 us launch gap is most of the difference,
-        # and the ratio is largest on the smallest shapes. Taking the
-        # measurement also cost 1.5 s/spec under events (a flat
-        # 3 x DEFAULT_MIN_DURATION_MS, no drift probe) against 0.120 s/spec
-        # under CUPTI's adaptive budget -- 670 s of a full fill's 3151 GPU-s.
-        time_ms = Timer.cupti(kernel, warmup=5)
-        energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
+        # Correctness above is the exact-shape first launch. CUPTI, not CUDA
+        # events: these kernels take 2-22 us and an event pair also counts the
+        # launch gap (1.03x to 3.80x over 80 specs, median 1.24x).
+        time_ms, energy_j = native_time_and_energy(
+            torch,
+            op,
+            operands,
+            context_len=context_len,
+            top_k=top_k,
+            max_seq_len=max_seq_len,
+        )
         # Logical traffic counts valid FP32 logits, one int32 length per row,
         # and all int32 output slots. It excludes the 1 MiB scratch workspace,
         # padded logits, intermediates, and physical memory transactions.
@@ -920,6 +786,7 @@ def _profile_vllm_cuda(
             context_len=context_len,
             next_n=next_n,
             top_k=top_k,
+            context_mode=context_mode,
         )
         bandwidth_gbps = num_bytes / (time_ms / 1000.0) / 1e9 if time_ms > 0 else 0.0
         return ComputeMetrics(

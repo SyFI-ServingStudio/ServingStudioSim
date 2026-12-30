@@ -1,0 +1,39 @@
+//! Cross-layer logging — Arrow schemas (`schemas`), the streaming parquet writer
+//! (`parquet_writer`), per-table row types + Arrow conversions (`rows`), and the
+//! background writer every stream uses (`stream`).
+//!
+//! L7 owns the per-request tables (`request_state` / `request_slo`), while L5
+//! workers own per-worker `cost_log` streams (via `CostLogger`) and per-worker
+//! KV observation streams (`KvSampler` plus `PrefixCacheLogger`), and the run's single shared
+//! `GpuCluster` owns the `gpu_cluster` stream (via `NetworkLogger`). `network_event`
+//! still has a schema but no writer is wired yet.
+
+pub mod cost_logger;
+pub mod kv_sampler;
+pub mod network_logger;
+pub mod parquet_writer;
+pub mod prefix_cache_logger;
+pub mod rows;
+pub mod schemas;
+pub mod session;
+mod stream;
+
+pub use cost_logger::{CostLogPolicy, CostLogger};
+pub use kv_sampler::{KvSampler, KvSubmit};
+pub use network_logger::NetworkLogger;
+pub use parquet_writer::StreamingParquetWriter;
+pub use prefix_cache_logger::{
+    PrefixCacheActivation, PrefixCacheEvent, PrefixCacheEventKind, PrefixCacheEvictionReason,
+    PrefixCacheLogger, PrefixCacheRetentionReason, HBM_TIER,
+};
+pub use rows::{
+    CostLogEntry, GpuClusterEntry, GroupInputLog, KvSnapshotEntry, PrefixCacheEventEntry,
+    RequestSloEntry, RequestStateEntry,
+};
+pub use schemas::{
+    cost_log_schema, gpu_cluster_schema, kv_snapshot_schema,
+    network_event_schema, prefix_cache_event_schema, request_slo_schema, request_state_schema,
+    ALL_STREAMS,
+};
+pub use session::LoggerSession;
+pub use stream::{clear_previous_run, take_log_failures};

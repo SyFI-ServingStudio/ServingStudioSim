@@ -320,7 +320,7 @@ def test_nvfp4_fused_moe_precision_is_each_backends_weight_format(tmp_path: Path
     } == {name: [_COMPUTE.get(name, DType.NVFP4_E2M1).value] for name in detail["backends"]}
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_build")
 def test_the_binary_tags_nvfp4_weight_format_as_the_compute_dtype(tmp_path: Path) -> None:
     entries = Sources(db_path=tmp_path / "unused").kernel_list()
     (entry,) = [e for e in entries if e["kind"] == "nvfp4_fused_moe"]
@@ -335,6 +335,14 @@ def test_rows_filter_by_typed_columns(client: TestClient) -> None:
     assert document["columns"][:6] == ["gpu", "backend", "m", "n", "k", "dtype"]
     assert [row[2] for row in document["rows"]] == [1, 8]
     assert document["provenance"] == [dict(zip(PROVENANCE, PROV))]
+
+
+def test_only_a_kind_that_reports_exposed_time_has_its_column(client: TestClient) -> None:
+    def metrics(kind: str) -> list[str]:
+        return [m["name"] for m in client.get(f"{PREFIX}/kernels/{kind}").json()["metrics"]]
+
+    assert "exposed_time_ms" not in metrics("single_gemm")
+    assert "exposed_time_ms" in metrics("official_target_moe")
 
 
 def test_rows_as_csv(client: TestClient) -> None:
@@ -691,7 +699,7 @@ def test_a_huge_decode_count_is_refused_before_the_simulator_runs(
 
 
 def test_the_decode_request_bound_is_the_simulators() -> None:
-    source = (Path(__file__).parents[1] / "simulator/src/timing_predict.rs").read_text()
+    source = (Path(__file__).parents[1] / "simulator/commands/timing_predict.rs").read_text()
     (bound,) = re.findall(r"pub const MAX_DECODE_REQUESTS: u32 = ([\d_]+);", source)
     assert int(bound) == predict.MAX_DECODE_REQUESTS
 

@@ -40,7 +40,7 @@ The `get_<kind>_times` / `count_missing_<kind>` names are **generated** — one
 pair per registered kernel kind (see "Adding a kernel"). Callers do not hand-write
 wrappers.
 
-**The Rust simulator** is the primary caller. `simulator/src/timing/bridge`
+**The Rust simulator** is the primary caller. `simulator/kernel/bridge`
 imports `profiling.perf_api` over PyO3 and calls `get_{kind}_times(specs,
 backend=, gpu_name=)`, deriving the function name with `format!("get_{kind}_times")`.
 This is why `KernelKind` strings must match exactly across the boundary (below).
@@ -120,8 +120,9 @@ Rows record `causal-conv1d <version>` as `backend_version`.
 first records 10 real callable launches, computes
 `ceil(min_duration_ms / estimate_mean_ms)`, then records exactly that many
 launches in one uninterrupted CUPTI activity window. The default budget is
-2000 ms; `min_rep` floors the formal launch count and `max_rep` caps it when the
-active-time estimate requests more launches. The default cap is 50,000 launches.
+300 ms, and 2000 ms more when the kernel ran into the power cap or the GPU was too
+idle to tell; 10,000 launches at most. `cycle` rounds the count up to whole rounds of
+a callable that goes round several inputs.
 By default, both passes run a
 read-only reduction over a 64 MiB (or
 `2 × reported L2`, whichever is larger) FP32 tensor before every logical
@@ -196,7 +197,7 @@ db/                L1b core: cache, registry, schema, scheduling.
 
 kernels/           One file per kernel kind. Each declares KIND + <Kind>Args and
                    calls register(...) at import. __init__ is the barrel that
-                   imports them all. Mirrors simulator/src/timing/kernels/ for
+                   imports them all. Mirrors simulator/kernel/kernels/ for
                    every kind the simulator consumes; a kind may exist here
                    alone while it is still only being measured.
 
@@ -349,7 +350,9 @@ for the first time creates its file, which `git add` must pick up.
 The files are tracked in git, so each stores each repeated value once (schema v3,
 `profiling/db/storage.py`). A row's provenance — profiler git hash, CUDA, driver
 and backend versions — is a `run_key` into `_profile_run`; `profiler_run_at` and
-`created_at` are epoch seconds. Readers still get the v2 columns: `Table.rows_for`
+`created_at` are epoch seconds. The backend version ends in the image that
+measured the row (`image vllm:<inputs hash>`), whose hash covers the engine's base
+and patches; a derived image adds its own suffix. Readers still get the v2 columns: `Table.rows_for`
 and `storage.logical_select(conn, table)` join the run and render the timestamps.
 Ad-hoc SQL does the same:
 
@@ -395,7 +398,7 @@ python -m launcher kernel-profile query         <table> --backend <b> [--spec '{
 python -m launcher kernel-profile count-missing <table> --backend <b> ...
 python -m launcher kernel-profile run           <table> --backend <b> [--force | --fresh] ...
 python -m launcher kernel-profile measure       <table> --backend <b> --spec '{...}' [--output-dir DIR] [--duration-s 10] [--telemetry-hz 20] [--no-clear-l2] [--cuda-graph]
-python -m launcher kernel-profile merge-db LEFT RIGHT --output MERGED [--report REPORT.json]
+python -m launcher kernel-profile merge-db LEFT RIGHT --output MERGED [--report REPORT.json] [--replace KIND/BACKEND]... [--drop-specs FILE]
 python -m launcher kernel-profile migrate-db DIR
 python -m launcher kernel-profile split-db LEGACY.db --output DIR [--json]
 python -m launcher kernel-profile audit-provenance [--db DIR] [--json]
@@ -439,6 +442,21 @@ is published: the command returns `1` and writes both versions to
 insertion-only `created_at` do not create conflicts. Existing outputs are never
 overwritten, and there is deliberately no broad `--force` policy.
 
+`--replace KIND/BACKEND` is for a backend measured again, after its image or
+library changed: on every GPU RIGHT has rows of it for, RIGHT's rows take the
+place of all of LEFT's; other GPUs and backends merge as above. The merge is
+refused (nothing published, exit `1`) when RIGHT's rows of the group carry more
+than one version, or when RIGHT lacks a spec LEFT has. A version is the row's
+`backend_version` without a runner's `anchor=` note, plus `cuda_version`; rows
+that record no `backend_version` count as one version, so check those yourself.
+To give up a spec the new version cannot run, name it: `--drop-specs FILE` takes
+a JSON list in the form of the report's `missing_specs`, and an entry that is
+not missing is an error.
+
+The report's `mixed_versions` lists every group (kind, backend, GPU) of the
+result that holds more than one version, with row counts; `mixed_by_merge` marks
+those this merge added one to, which the command also prints.
+
 New measurements stamp a bare profiler commit only when `profiling/` is clean;
 staged, unstaged, or untracked profiler code produces `<sha>-dirty` instead.
 `audit-provenance` conservatively checks historical rows against the kernel
@@ -456,9 +474,24 @@ to the resource metadata/legacy payload; it never guesses a profiling resource
 from `curve.json`, `summary.json`, or managed-job metadata.
 
 `single_gemm` uses a GEMM-local extension of the shared token axis: measured
-points `m=1,2,4,8,16` precede the common `m=32..65536` grid. Dense decode must
+points `m=1,2,4,8,16` precede the common `m=32..1048576` grid. Dense decode must
 therefore use direct/interior small-batch samples rather than extrapolating the
 first `[32,64]` segment. Other token-shaped kernels retain the shared axis.
+
+**Rows at the power limit depend on the card.** A kernel that would draw more than
+the card's limit runs at the clock the limit leaves, and that clock differs from
+card to card. Measured on two B200s, four runs each about a minute apart, 2026-12-29:
+
+| kernel | one card, largest run / smallest | one card / the other |
+| --- | --- | --- |
+| fused MoE, paged attention prefill, GEMM (6 shapes, 440 to 2,970 us) | up to 1.0% | up to 0.6% |
+| DeepGEMM paged MQA logits (2 shapes, 1.5 and 3.2 ms) | up to 1.2% | 2.5 and 2.7% |
+
+A difference of this size between two rows of such a kernel can be the card alone.
+One earlier pair of single runs of the 3.2 ms shape was 7% apart (3,156 and
+3,396 us); eleven later runs on four cards read 3,185 to 3,335 us, and the cause of
+the 7% is not known. Temperature does not explain the difference between cards: in
+the test above the slower card was the cooler one.
 
 `measure` is a **cache-free diagnostic** (it never touches `profile.db`). For one
 CUPTI-timed compute spec it runs a sustained ~`duration_s` capture in a single

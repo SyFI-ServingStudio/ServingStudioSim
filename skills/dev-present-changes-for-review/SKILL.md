@@ -65,10 +65,12 @@ defines *how many rounds and when*.
 3. **Bucket every changed file by module/layer.** For ServingStudio Sim map each path to:
    - **Launcher / user entry** (`launcher/`) — CLI flags, schema, sweep,
      validation: the invocation surface the user drives.
-   - **Deployment** (`simulator/src/deployment/`) — config + per-pool flow build.
-   - **Simulator core, by layer** — L4 arch (`arch/`), L3 worklet (`worklet/`),
-     L2 op, L1 timing/kernels (`timing/kernels/`), bridge (`timing/bridge/`),
-     the eval engine; and derive macros (`*-derive/`).
+   - **Deployment** (`simulator/deployment/`) — config + per-pool flow build.
+   - **Simulator core, by layer** — arch selectors (`arch_selector/`, a model's `archs/`), L4
+     (`language/compile/`, `arch_selector/programs.rs`, `contract/`),
+     L3 model programs (`model/`), L2 ops (`op/`), L1 kernels
+     (`kernel/kernels/`), bridge (`kernel/bridge/`); and derive macros
+     (`simulator/*-derive/`).
    - **Analyzer** — Rust compute (`analyzer/rust/src/breakdown/…`) + Python render.
    - **Profiling / capability** (`profiling/`).
    - **Tests** (`tests/`), **docs** (`doc/`, `README*`), **skills / memory**.
@@ -128,8 +130,7 @@ For every isolated item and every step of every chunk, go file by file:
   knows the safety net that exists.
 - Distinguish committed, staged, unstaged, untracked, and nested-repository work;
   verify the exact staged or archived snapshot before calling it self-contained.
-- Flag open questions / intentional design deviations for explicit sign-off
-  (see memory `feedback_surface_design_deviations`).
+- Flag open questions / intentional design deviations for explicit sign-off.
 
 ## Output
 

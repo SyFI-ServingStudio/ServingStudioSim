@@ -208,3 +208,21 @@ def test_validate_registry_rejects_empty_dtype_set():
     )
     with pytest.raises(ValueError, match="empty compute dtype set"):
         _validate_registry([bad])
+
+
+def test_backends_compute_rejects_a_backend_of_another_format():
+    # The simulator's build-time guard (Kernel::build -> perf_api.backends_compute): a
+    # config of one numeric format may only list backends registered for it.
+    from profiling.perf_api import backends_compute
+
+    assert backends_compute(
+        "mega_moe", ["deepgemm_nvfp4_sm100", "deepgemm_sm100"], "nvfp4_e2m1", None
+    ) == [True, False]
+    assert backends_compute(
+        "nvfp4_fused_moe",
+        ["flashinfer_trtllm_routed_sm100", "flashinfer_trtllm_sm100_mxfp4"],
+        "nvfp4_e2m1",
+        None,
+    ) == [True, False]
+    # A kernel without a compute dtype is not checked.
+    assert backends_compute("mega_moe", ["deepgemm_sm100"], None, None) == [True]

@@ -1,7 +1,7 @@
 """FlashInfer MNNVL two-sided MoE all-to-all kernel kind.
 
 Wire string: ``"moe_alltoall"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/moe_alltoall.rs``.
+``simulator/kernel/kernels/moe_alltoall.rs``.
 
 This is the transfer vLLM actually runs for expert parallelism when started with
 ``--all2all-backend=flashinfer_nvlink_two_sided``: ``MnnvlMoe.mnnvl_moe_alltoallv``
@@ -10,7 +10,7 @@ on the way out and ``mnnvl_moe_alltoallv_combine`` on the way back, one
 sends and receives simultaneously, the rows it moves are gathered by index out
 of a workspace staged in fabric memory, and the achieved bandwidth is
 correspondingly well below a two-rank NCCL ``send``/``recv``. Pricing it off the
-``p2p_intra`` curve under-predicted a measured 8k-token GLM-5.2 prefill layer by
+``p2p_intra`` curve under-predicted a measured 8k-token prefill layer by
 ~1.4x even after the payload width was corrected, which is why this kind exists.
 
 The measured call is ``moe_comm`` itself, not the Python wrapper: combine's
@@ -48,6 +48,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "moe_alltoall"
 
@@ -97,11 +98,7 @@ DOC = KernelDoc(
         "busbw = algbw",
     ),
     default_metric="time_ms",
-    method=(
-        "Mean time per call from CUDA events around 20 replays of a CUDA graph "
-        "that captures 4 to 100 moe_comm calls, fewer for larger transfers. Ten "
-        "eager calls and two replays warm up first. Rank 0's time is kept."
-    ),
+    method=COLLECTIVE_METHOD,
     caveats=(
         "Combine's zero fill and top-k sum, which vLLM runs around the transfer, "
         "are not included; the simulator prices them as separate elementwise "

@@ -248,6 +248,9 @@ def normalize_arch(arch: dict, registry: Registry) -> dict:
         raise ValueError(f"no arch contract provides {arch.get('type')!r}")
     out = copy.deepcopy(arch)
     _normalize_slots(iter_arch_slots(registry, contract, out))
+    # Standalone predictions supply the build limits normally taken from a worker.
+    inputs = registry.arch_providers[contract][arch["type"]].get("worker_inputs", [])
+    _normalize_slots(Slot(out, p["name"], p, ("arch", p["name"])) for p in inputs)
     return out
 
 

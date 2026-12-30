@@ -11,7 +11,7 @@ Use timing-predict to cost explicit batch shapes without running the
 discrete-event simulator. It builds the selected model CostTree and evaluates
 each case once. There is no request trace, scheduler, simulation clock, or SLO.
 
-Read `launcher/timing_predict.py` and `simulator/src/timing_predict.rs` when the
+Read `launcher/timing_predict.py` and `simulator/commands/timing_predict.rs` when the
 config or cases grammar is unclear.
 
 ## 1. Choose the selector
@@ -48,10 +48,15 @@ The cases file is a top-level JSON array:
   `decode_kv_lens` or `decode_count` plus `average_decode_length`.
 - `speculative_iter`: like `iter`, but decodes are exact `decode_requests`
   `[kv_len, query_len]` pairs or `decode_count` plus `average_decode_length`
-  (each request `[average_decode_length, draft_tokens + 1]`).
+  (each request `[average_decode_length, draft_tokens + 1]`). `committed_rows`
+  gives the rows each of those requests accepts, one entry per request; without
+  it every draft is accepted. The cost log does not record accepted rows, so a
+  case rebuilt from one lacks them. They move the price only of a model that
+  folds accepted rows into recurrent state (KDA).
 - `ffn`: each case contains `tokens_per_group`, one value per expected DP group.
 
-Do not mix exact decode lengths with the average-length shorthand. A group holds
+Every field is used or refused with its name in the error. Do not mix exact
+decode lengths with the average-length shorthand. A group holds
 at most 65536 decode requests in either form (`MAX_DECODE_REQUESTS`). The number of
 groups must match the selected architecture; use the validation error rather
 than guessing the parallel degree.
@@ -74,6 +79,14 @@ and the per-case iteration breakdown. `--analyzer-essential-only` runs only the
 iteration breakdown and `kernel-time-share`, in milliseconds instead of about a
 second; `--no-analyze` runs neither. `--no-plot` keeps the full analysis but
 draws no PNGs.
+
+To see which kernels one case launches, with their inputs and candidate backends, pass a
+preset and the case to `launcher export` (no `profile.db`, no GPU; `launcher/README.md`):
+
+```bash
+uv run python -m launcher export presets/unified_aime.yaml \
+  --batch '{"groups": [{"prefill_chunk_pairs": [[0, 4096]], "decode_kv_lens": [900]}]}'
+```
 
 Run `--dry-run` first on a new config. It builds the model, checks every case
 against it, and prints one line per kernel with the `profile.db` specs a real

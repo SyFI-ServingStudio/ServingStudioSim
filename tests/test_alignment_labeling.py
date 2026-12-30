@@ -270,10 +270,10 @@ def kernel(name, label=None):
 
 MAPPED_NORM = {
     "status": "mapped",
-    "operation": "attention.q_a_rms_norm",
+    "operation": "attention.q_a_norm",
     "type": "attention",
-    "role": "q_a_rms_norm",
-    "simulated_slots": ["unified.body.layer.attention.q_a_rms_norm"],
+    "role": "q_a_norm",
+    "simulated_slots": ["unified.stage0.attention.q_a_norm"],
     "cross_rank": "independent",
 }
 
@@ -321,10 +321,10 @@ def document():
 
 
 SLOTS = [
-    ("unified.body.layer.attention.q_a_rms_norm", "rms_norm"),
-    ("unified.body.layer.moe.router.router_gemm_bf16_proxy", "single_gemm"),
-    ("unified.body.dense.moe.router.router_gemm_bf16_proxy", "single_gemm"),
-    ("unified.postprocess.lm_head", "single_gemm"),
+    ("unified.stage0.attention.q_a_norm", "rms_norm"),
+    ("unified.stage1.moe.router", "single_gemm"),
+    ("unified.stage0.moe.router", "single_gemm"),
+    ("unified.stage1.lm_head", "single_gemm"),
 ]
 
 
@@ -386,10 +386,10 @@ def test_walk_stops_predecessors_at_a_track_edge():
     assert "track1" in positions[2].coordinate
 
 
-def test_slots_ending_collects_every_layer_variant_and_rejects_a_stale_suffix():
-    assert slots_ending(SLOTS, "router.router_gemm_bf16_proxy") == [
-        "unified.body.dense.moe.router.router_gemm_bf16_proxy",
-        "unified.body.layer.moe.router.router_gemm_bf16_proxy",
+def test_slots_ending_collects_every_matching_slot_and_rejects_a_stale_suffix():
+    assert slots_ending(SLOTS, "moe.router") == [
+        "unified.stage0.moe.router",
+        "unified.stage1.moe.router",
     ]
     with pytest.raises(ValueError, match="no simulated slot"):
         slots_ending(SLOTS, "attention.renamed_away")
@@ -400,7 +400,7 @@ def test_target_rule_does_not_absorb_matching_mtp_slots():
         "name": "gemm", "operation": "target.head", "type": "model", "role": "target head",
         "slot_suffixes": ["lm_head"], "excluded_slot_prefixes": ["unified.mtp."],
     })
-    slots = [("unified.lm_head", "gemm"), ("unified.mtp.step_0.lm_head", "gemm")]
+    slots = [("unified.lm_head", "gemm"), ("unified.mtp.lm_head", "gemm")]
     assert label_body(rule, slots)["simulated_slots"] == ["unified.lm_head"]
 
 
@@ -411,7 +411,7 @@ def test_a_rule_chain_labels_the_reduce_that_follows_the_gemm_it_reduces(documen
             operation="moe.router.router_gemm",
             type="moe",
             role="moe router gemm",
-            slot_suffixes=("router.router_gemm_bf16_proxy",),
+            slot_suffixes=("moe.router",),
         ),
         # Only fires because the GEMM above was labeled in the same pass.
         Rule(
@@ -419,7 +419,7 @@ def test_a_rule_chain_labels_the_reduce_that_follows_the_gemm_it_reduces(documen
             operation="moe.router.router_gemm",
             type="moe",
             role="moe router gemm",
-            slot_suffixes=("router.router_gemm_bf16_proxy",),
+            slot_suffixes=("moe.router",),
             after="moe.router.router_gemm",
         ),
     ]
@@ -429,8 +429,8 @@ def test_a_rule_chain_labels_the_reduce_that_follows_the_gemm_it_reduces(documen
     labels = [position.label for position in walk_kernels(document)]
     assert labels[2]["operation"] == "moe.router.router_gemm"
     assert labels[2]["simulated_slots"] == [
-        "unified.body.dense.moe.router.router_gemm_bf16_proxy",
-        "unified.body.layer.moe.router.router_gemm_bf16_proxy",
+        "unified.stage0.moe.router",
+        "unified.stage1.moe.router",
     ]
     # Bookkeeping stays unmapped: no rule claims it and none invents coverage.
     assert labels[3] == {}
@@ -452,7 +452,7 @@ def test_a_phase_rule_separates_the_lm_head_from_the_decoder_tile(document):
             operation="attention.q_absorb",
             type="attention",
             role="q_absorb",
-            slot_suffixes=("router.router_gemm_bf16_proxy",),
+            slot_suffixes=("moe.router",),
         ),
     ]
     apply_rules(document, rules, SLOTS)
@@ -484,7 +484,7 @@ def test_a_stream_role_rule_separates_reused_kernels_on_concurrent_tracks():
             operation="moe.shared_expert.gate_up_proj",
             type="model",
             role="concurrent projection",
-            slot_suffixes=("router.router_gemm_bf16_proxy",),
+            slot_suffixes=("moe.router",),
             stream_role="concurrent",
         )
     ]
@@ -503,14 +503,14 @@ def test_a_before_rule_uses_a_mapped_successor_from_an_earlier_pass(document):
         operation="moe.router.router_gemm",
         type="model",
         role="router reduction",
-        slot_suffixes=("router.router_gemm_bf16_proxy",),
+        slot_suffixes=("moe.router",),
     )
     producer = Rule(
         name="nvjet_tile_TNT",
         operation="moe.router.router_gemm",
         type="model",
         role="router producer",
-        slot_suffixes=("router.router_gemm_bf16_proxy",),
+        slot_suffixes=("moe.router",),
         before="moe.router.router_gemm",
     )
 
@@ -528,14 +528,14 @@ def test_an_already_mapped_position_is_kept_and_reported_rather_than_overwritten
             operation="attention.something_else",
             type="attention",
             role="something else",
-            slot_suffixes=("attention.q_a_rms_norm",),
+            slot_suffixes=("attention.q_a_norm",),
         )
     ]
     report = apply_rules(document, rules, SLOTS)
     assert report.applied == {}
     assert len(report.conflicts) == 1
-    assert "attention.q_a_rms_norm kept" in report.conflicts[0]
-    assert list(walk_kernels(document))[0].operation == "attention.q_a_rms_norm"
+    assert "attention.q_a_norm kept" in report.conflicts[0]
+    assert list(walk_kernels(document))[0].operation == "attention.q_a_norm"
 
     overwriting = [
         Rule(
@@ -543,7 +543,7 @@ def test_an_already_mapped_position_is_kept_and_reported_rather_than_overwritten
             operation="attention.something_else",
             type="attention",
             role="something else",
-            slot_suffixes=("attention.q_a_rms_norm",),
+            slot_suffixes=("attention.q_a_norm",),
             overwrite=True,
         )
     ]
@@ -559,7 +559,7 @@ def test_check_reports_one_operation_that_ended_up_with_two_label_bodies(documen
                 "operation": "attention.q_absorb",
                 "type": "attention",
                 "role": "q_absorb" if index == 0 else "q absorb",
-                "simulated_slots": ["unified.postprocess.lm_head"],
+                "simulated_slots": ["unified.stage1.lm_head"],
                 "cross_rank": "independent",
             }
         )
@@ -577,7 +577,7 @@ def test_check_reports_a_label_with_no_cross_rank(document):
             "operation": "attention.q_absorb",
             "type": "attention",
             "role": "q_absorb",
-            "simulated_slots": ["unified.postprocess.lm_head"],
+            "simulated_slots": ["unified.stage1.lm_head"],
         }
     )
     errors = [finding for finding in check(document) if finding.severity == "error"]
@@ -592,7 +592,7 @@ def test_check_flags_one_operation_spread_across_two_phases(document):
         "operation": "attention.q_absorb",
         "type": "attention",
         "role": "q_absorb",
-        "simulated_slots": ["unified.body.layer.moe.router.router_gemm_bf16_proxy"],
+        "simulated_slots": ["unified.stage1.moe.router"],
         "cross_rank": "independent",
     }
     for position in walk_kernels(document):
@@ -723,7 +723,7 @@ def _rule(operation: str, **keys) -> Rule:
             "operation": operation,
             "type": "ffn",
             "role": "gemm",
-            "slot_suffixes": ["gate_up_proj"],
+            "slot_suffixes": ["gate_up"],
             **keys,
         }
     )
@@ -817,7 +817,7 @@ def test_an_exact_name_rule_claims_only_the_anonymous_kernel_not_every_name_cont
     }
     exact = _rule("attention.qk_rmsnorm", name="kernel", name_exact=True, before_name="quant_1280")
     fragment = _rule("attention.qk_rmsnorm", name="kernel", before_name="quant_1280")
-    slots = [("unified.layer0.gate_up_proj", "gemm")]
+    slots = [("unified.dense_ffn.gate_up", "gemm")]
 
     exact_doc = copy.deepcopy(document)
     apply_rules(exact_doc, [exact], slots)

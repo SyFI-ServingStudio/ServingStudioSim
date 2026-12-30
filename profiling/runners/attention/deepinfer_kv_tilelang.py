@@ -24,10 +24,12 @@ is a separate backend (``profiling.runners.elementwise.torch``).
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import Copies
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -78,6 +80,8 @@ def _measure(
     bytes_accessed: int,
     *,
     kernel_name: str | None = None,
+    copies: Copies | None = None,
+    other_kernels_left_out: str | None = None,
 ) -> ComputeMetrics:
     """Check, build the timed callable, JIT it once, then time with CUPTI."""
     try:
@@ -89,7 +93,13 @@ def _measure(
             ) from exc
         run_once = build()
         run_once()  # TileLang JIT, outside timing.
-        time_ms = Timer.cupti(run_once, warmup=3, kernel_name=kernel_name)
+        time_ms = Timer.cupti(
+            run_once,
+            warmup=3,
+            kernel_name=kernel_name,
+            copies=copies,
+            other_kernels_left_out=other_kernels_left_out,
+        )
         energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
     except (ProfilerNotImplemented, KernelLaunchFailed):
         raise
@@ -227,12 +237,37 @@ def profile_fused_norm_rope_cast_tilelang(
 
 
 def profile_rms_norm_mxfp8_tilelang(
-    num_tokens: int, hidden: int, return_bf16: bool, dtype: DType | str
+    num_tokens: int,
+    hidden: int,
+    return_bf16: bool,
+    dtype: DType | str,
+    residual: bool | None = None,
+    extra_sf_layout: str | None = None,
+    nvfp4_out: bool | None = None,
 ) -> ComputeMetrics:
     _bf16("rms_norm_mxfp8", dtype)
     _positive("rms_norm_mxfp8", num_tokens=num_tokens, hidden=hidden)
+    has_residual = bool(residual)
+    extra = extra_sf_layout or "none"
+    if extra not in ("none", "mega_moe"):
+        raise ValueError(f"rms_norm_mxfp8 extra_sf_layout must be none or mega_moe, got {extra!r}")
+    if extra == "mega_moe" and hidden % 128:
+        raise ValueError(f"mega_moe scales pack 128 elements per int32, hidden {hidden}")
+    nvfp4 = bool(nvfp4_out)
+    if nvfp4 and (hidden % 16 or not return_bf16):
+        raise ValueError(
+            "rms_norm_mxfp8 nvfp4_out needs hidden % 16 == 0 and return_bf16 (the MegaMoE "
+            f"gate reads the bf16 rows), got hidden {hidden}, return_bf16 {return_bf16}"
+        )
     torch = _need_torch()
     nm = _import("norm")
+    if nvfp4:
+        import inspect
+
+        if "nvfp4_out" not in inspect.signature(nm.norm).parameters:
+            raise ProfilerNotImplemented(
+                "this DeepInfer norm has no nvfp4_out (needs deepinfer_norm_nvfp4_env)"
+            )
     linear = _import_linear()
     cast = linear.get_fp8_cast_params()
     layout = (
@@ -242,17 +277,135 @@ def profile_rms_norm_mxfp8_tilelang(
         cast["use_packed_ue8m0"],
     )
 
+    block_m = _MEGA_MOE_TIMED_BLOCK_M
+
+    def extra_kwargs(t: int = num_tokens) -> dict[str, Any]:
+        if extra == "none":
+            return {}
+        # MegaMoE's shared-expert scale tensor: int32 [rows, hidden/128] with
+        # stride (1, rows); rows = cdiv(T, block_m) * align(block_m, 128).
+        rows_out = -(-t // block_m) * (-(-block_m // 128) * 128)
+        base = torch.full((hidden // 128, rows_out), -1, dtype=torch.int32, device="cuda")
+        return {"extra_sf_layout": "mega_moe", "extra_sf_out": base.mT[:t],
+                "extra_sf_block_m": block_m}
+
     def check() -> None:
-        nm.test_norm(hidden, False, (layout, 0, bool(return_bf16), False))
+        nm.test_norm(hidden, has_residual, (layout, 0, bool(return_bf16), False))
+        if extra == "none":
+            return
+        # The extra copy must hold exactly the primary scales at MegaMoE's rows.
+        t = min(num_tokens, 512)
+        x = torch.randn(t, hidden, dtype=torch.bfloat16, device="cuda")
+        res = torch.randn_like(x) if has_residual else None
+        weight = torch.empty(hidden, dtype=torch.bfloat16, device="cuda").normal_(1.0, 0.1)
+        rows_out = -(-t // block_m) * (-(-block_m // 128) * 128)
+        base = torch.full((hidden // 128, rows_out), -1, dtype=torch.int32, device="cuda")
+        out = nm.norm(x, weight, residual=res.clone() if res is not None else None, eps=1e-6,
+                      extra_sf_layout="mega_moe", extra_sf_out=base.mT[:t], extra_sf_block_m=block_m,
+                      **cast)
+        q_sf = out[0] if has_residual else out
+        sf = q_sf[1]
+        m = torch.arange(t, device="cuda")
+        loc = m % block_m
+        row = (m // block_m) * (-(-block_m // 128) * 128) + (loc // 128) * 128 + (loc % 32) * 4 + (loc % 128) // 32
+        if not torch.equal(base.mT[row], sf.contiguous().view(t, -1)):
+            raise KernelLaunchFailed("rms_norm_mxfp8 mega_moe extra scales differ from the primary scales")
+
+    def check_nvfp4() -> None:
+        # Every output the launch already wrote is bitwise unchanged by nvfp4_out, and
+        # the NVFP4 copy is MegaMoE's reference quantization of the kernel's own bf16
+        # rows: scales and per-token factors bitwise, E2M1 values >= 99.9 %.
+        from profiling.runners.moe.mega_moe_nvfp4_reference import FP4_MAX, FP8_MAX, nvfp4_quant
+
+        t = min(num_tokens, 4096)
+        g = torch.Generator(device="cuda").manual_seed(t)
+        x = torch.randn(t, hidden, dtype=torch.bfloat16, device="cuda", generator=g)
+        res = torch.randn(t, hidden, dtype=torch.bfloat16, device="cuda", generator=g) if has_residual else None
+        weight = torch.empty(hidden, dtype=torch.bfloat16, device="cuda").normal_(1.0, 0.1, generator=g)
+        q4 = torch.empty(t, hidden // 2, dtype=torch.int8, device="cuda")
+        sf4 = torch.empty(t, hidden // 16, dtype=torch.float8_e4m3fn, device="cuda")
+        ts = torch.empty(t, dtype=torch.float32, device="cuda")
+
+        def run(with_nvfp4: bool) -> list[Any]:
+            kw = extra_kwargs(t)
+            extra_out = kw.get("extra_sf_out")
+            out = nm.norm(x, weight, residual=res.clone() if res is not None else None, eps=1e-6,
+                          return_bf16=True, **cast, **kw,
+                          **({"nvfp4_out": (q4, sf4, ts)} if with_nvfp4 else {}))
+            flat: list[Any] = []
+
+            def walk(o: Any) -> None:
+                if isinstance(o, (tuple, list)):
+                    for i in o:
+                        walk(i)
+                else:
+                    flat.append(o)
+
+            walk(out)
+            if extra_out is not None:
+                flat.append(extra_out)
+            return flat
+
+        base, fused = run(False), run(True)
+        same = len(base) == len(fused) and all(
+            torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+            for a, b in zip(base, fused)
+        )
+        bf16 = fused[2]  # ((q, sf), bf16[, residual])
+        assert bf16.dtype == torch.bfloat16 and bf16.shape == (t, hidden), "unexpected norm outputs"
+        ts_ref = (bf16.float().abs().amax(dim=1) / (FP4_MAX * FP8_MAX)).clamp_min(1e-12)
+        q_ref, sf_ref = nvfp4_quant(bf16, ts_ref)
+
+        def nibbles(p: Any) -> Any:
+            v = torch.stack([p & 0xF, (p >> 4) & 0xF], -1).view(t, -1)
+            return torch.where(v == 8, torch.zeros_like(v), v)  # -0 has the value of +0
+
+        values = float((nibbles(q4) == nibbles(q_ref)).float().mean())
+        sf_ok = torch.equal(sf4.view(torch.uint8), sf_ref.view(torch.uint8))
+        ts_ok = torch.equal(ts, ts_ref)
+        print(
+            f"VIBESIM_DIAG rms_norm_mxfp8 nvfp4_out T={num_tokens} checked_T={t} "
+            f"existing_equal={same} sf4_bitwise={sf_ok} ts_bitwise={ts_ok} values_eq={values:.5f}",
+            file=sys.stderr, flush=True,
+        )
+        if not (same and sf_ok and ts_ok and values >= 0.999):
+            raise KernelLaunchFailed(
+                f"rms_norm_mxfp8 nvfp4_out check failed: existing_equal={same} sf4={sf_ok} "
+                f"ts={ts_ok} values_eq={values:.5f}"
+            )
 
     def build() -> Callable[[], Any]:
         torch.manual_seed(0)
         x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device="cuda")
+        res = torch.randn_like(x) if has_residual else None
         weight = torch.empty(hidden, dtype=torch.bfloat16, device="cuda").normal_(1.0, 0.1)
-        return lambda: nm.norm(x, weight, eps=1e-6, return_bf16=bool(return_bf16), **cast)
+        kw = extra_kwargs()
+        if nvfp4:
+            kw["nvfp4_out"] = (
+                torch.empty(num_tokens, hidden // 2, dtype=torch.int8, device="cuda"),
+                torch.empty(num_tokens, hidden // 16, dtype=torch.float8_e4m3fn, device="cuda"),
+                torch.empty(num_tokens, dtype=torch.float32, device="cuda"),
+            )
+        return lambda: nm.norm(
+            x, weight, residual=res, eps=1e-6, return_bf16=bool(return_bf16), **cast, **kw
+        )
 
-    out = num_tokens * hidden * (1 + (2 if return_bf16 else 0)) + num_tokens * hidden // 32
-    return _measure("rms_norm_mxfp8", check, build, 2 * num_tokens * hidden + out)
+    rows = num_tokens * hidden
+    read = 2 * rows * (2 if has_residual else 1)
+    out = rows * (1 + (2 if return_bf16 else 0) + (2 if has_residual else 0)) + rows // 32
+    out += rows // 32 if extra == "mega_moe" else 0
+    out += rows // 2 + rows // 16 + 4 * num_tokens if nvfp4 else 0
+
+    def checks() -> None:
+        check()
+        if nvfp4:
+            check_nvfp4()
+
+    return _measure("rms_norm_mxfp8", checks, build, read + out)
+
+
+# MegaMoE block_m the extra scale copy is timed at (see the kind's caveats).
+_MEGA_MOE_TIMED_BLOCK_M = 128
 
 
 def _import_linear() -> Any:
@@ -594,8 +747,7 @@ def profile_candidate_index_restore_tilelang(
         work, compact = state["work"], state["compact"]
 
         def run_once() -> None:
-            # In place: refresh the compact indices (a memcpy, not a kernel record)
-            # so every timed launch restores the same input.
+            # In place, so every timed launch gets its input back.
             work.copy_(compact)
             cb.restore_candidate_indices_inplace(
                 work, state["blocks"], block_size, state["offsets"]
@@ -603,12 +755,16 @@ def profile_candidate_index_restore_tilelang(
 
         return run_once
 
+    # The copy is a memcpy, or a kernel when topk_tokens is not a multiple of 8.
+    restores = "gives the in-place kernel its input back"
     return _measure(
         "candidate_index_restore",
         check,
         build,
         8 * num_rows * topk_tokens + 4 * num_rows * (topk_blocks + 1),
         kernel_name="restore_candidate",
+        copies=Copies(left_out=restores),
+        other_kernels_left_out=restores,
     )
 
 

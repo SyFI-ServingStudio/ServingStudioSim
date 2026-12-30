@@ -83,8 +83,6 @@ them.
 
 The two that matter most here:
 
-- Files under `profiling/runners/attention/dsa_persistent_topk_native/upstream/`
-  are byte-identical vLLM v0.23.0 source under **Apache-2.0**.
 - `alignment/load_generator/req-frontend` is a git submodule. Its contents are
   fetched from its own repository and are not stored in this repository.
 - `reference_engines/*/patches/` are patches to vLLM and SGLang and stay under

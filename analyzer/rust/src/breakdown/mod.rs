@@ -16,18 +16,18 @@
 //!
 //! Rendering choices (clean tree, per user):
 //! - **No kernel config/shapes**: leaves show `short_name (kind)`, not the
-//!   `backends=… hidden=… dtype=…` config blob; worklet nodes strip the trailing
+//!   `backends=… hidden=… dtype=…` config blob; labeled nodes strip the trailing
 //!   ` [tp=4; …]` shape bracket off their `node_labels` entry.
 //! - **No `Leaf#N` indices**.
 //! - **Scale passthrough**: a `Scale{n}` stays as one line (`layer ×94`) but the
-//!   ×n is pushed into its subtree, so `disp(idx) = node_time(idx) × scale_above`
+//!   ×n is pushed into its subtree, so `disp(idx) = node_time_ns(idx) × scale_above`
 //!   and per-layer percentages are meaningful against the whole iteration (not
 //!   ~1/94 fragments).
 //! - **Repeated parallel siblings collapse** to one representative + `×N`; for a
 //!   `Max` parent the representative's time column shows the max (bottleneck) member
 //!   and the `×N` line trails `avg … us` — the gap is the expert-load skew signal
 //!   (cf. the MoE per-rank-load v1 floor).
-//! - **Critical path** = greedy max-`node_time` child descent from the root, flagged
+//! - **Critical path** = greedy max-`node_time_ns` child descent from the root, flagged
 //!   with a `▸` gutter (and bold when colored); other rows get a blank gutter. When
 //!   colored, the timing cell is tinted by node type: non-leaf blue, leaf white.
 
@@ -45,7 +45,7 @@ use crate::session::{
     col, collect, column_f64, register_cost_log, require_columns, value_f32_list, value_f64,
     value_groups, value_string, GroupInput, COST_LOG_TABLE,
 };
-use crate::trace::manifest::{node_time, FlatCostNode, Manifest};
+use crate::trace::manifest::{FlatCostNode, Manifest};
 
 /// Columns the breakdown reads from `cost_log` (drift-guarded). `groups` (the
 /// per-HP-group arch input) is the one column `analyze trace` doesn't need.
@@ -279,19 +279,18 @@ async fn scalar_count(ctx: &SessionContext, where_clause: &str) -> Result<usize>
 
 // ── time fold ──────────────────────────────────────────────────────────────
 
-// `node_time` (the local cost fold: Leaf=slot, Sum=Σ, Max=max/overlap,
-// Scale=n×child) now lives in `crate::trace::manifest` — shared with
-// `trace::place`'s critical-path collapse — and is imported at the top.
+// The local cost fold is `Manifest::node_time_ns` (the `cost-tree` crate), shared
+// with `trace::place`'s critical-path collapse and the simulator.
 
 // ── labels ─────────────────────────────────────────────────────────────────
 
-/// Last dotted segment of a slot name (`unified.pre_attn.qkv_proj` → `qkv_proj`).
+/// Last dotted segment of a slot name (`unified.attn_block.qkv_proj` → `qkv_proj`).
 fn leaf_short(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
-/// Strip a trailing ` [..]` shape bracket off a worklet label
-/// (`unified.attn_block (AttnBlockTpWorklet) [tp=4; …]` → `… (AttnBlockTpWorklet)`).
+/// Strip a trailing ` [..]` shape bracket off a node label
+/// (`unified.attn_block (AttnBlock) [tp=4; …]` → `… (AttnBlock)`).
 fn strip_brackets(label: &str) -> &str {
     label
         .split_once(" [")
@@ -299,9 +298,9 @@ fn strip_brackets(label: &str) -> &str {
         .unwrap_or(label)
 }
 
-/// Strip a trailing ` (Xxx)` parenthetical (the worklet struct name) off a label
-/// (`unified.attn_block (AttnBlockTpWorklet)` → `unified.attn_block`).
-fn strip_worklet(label: &str) -> &str {
+/// Strip a trailing ` (Xxx)` parenthetical off a label
+/// (`unified.attn_block (AttnBlock)` → `unified.attn_block`).
+fn strip_parenthetical(label: &str) -> &str {
     if label.ends_with(')') {
         if let Some((head, _)) = label.rsplit_once(" (") {
             return head;
@@ -310,10 +309,10 @@ fn strip_worklet(label: &str) -> &str {
     label
 }
 
-/// Display-clean a worklet node label: drop both the ` [shape]` bracket and the
-/// ` (WorkletStructName)` parenthetical, leaving just the dotted name.
+/// Display-clean a node label: drop both the ` [shape]` bracket and the
+/// ` (Name)` parenthetical, leaving just the dotted name.
 fn clean_label(label: &str) -> &str {
-    strip_worklet(strip_brackets(label))
+    strip_parenthetical(strip_brackets(label))
 }
 
 fn node_label(m: &Manifest, idx: usize) -> Option<&str> {
@@ -335,7 +334,7 @@ fn us(ns: i64) -> i64 {
 
 /// The clean display label for node `idx`. Root (idx 0) → `total` (the arch
 /// header already names the model). Leaf → `short (kind)` (no config). Sum/Max →
-/// the bracket-stripped worklet label, else the operator. Scale → `{label} ×{n}`.
+/// the bracket-stripped node label, else the operator. Scale → `{label} ×{n}`.
 fn base_label(m: &Manifest, idx: usize) -> String {
     if idx == 0 {
         return "total".to_string();
@@ -350,9 +349,14 @@ fn base_label(m: &Manifest, idx: usize) -> String {
         FlatCostNode::Max { overlap, .. } => lbl
             .map(str::to_string)
             .unwrap_or_else(|| format!("Max{{overlap={}}}", fmt_overlap(*overlap))),
-        FlatCostNode::Parallel { overlap, .. } => lbl
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Parallel{{overlap={}}}", fmt_overlap(*overlap))),
+        FlatCostNode::Parallel {
+            overlap,
+            contention,
+            ..
+        } => lbl.map(str::to_string).unwrap_or_else(|| match contention {
+            Some(contention) => format!("Parallel{{{contention}}}"),
+            None => format!("Parallel{{overlap={}}}", fmt_overlap(*overlap)),
+        }),
         FlatCostNode::Scale { n, .. } => format!("{} ×{}", lbl.unwrap_or("scale"), n),
     }
 }
@@ -383,9 +387,13 @@ fn signature(m: &Manifest, idx: usize) -> String {
                 sig_children(m, children)
             )
         }
-        FlatCostNode::Parallel { overlap, children } => {
+        FlatCostNode::Parallel {
+            overlap,
+            contention,
+            children,
+        } => {
             format!(
-                "P[{lbl}|{}]({})",
+                "P[{lbl}|{}|{contention:?}]({})",
                 fmt_overlap(*overlap),
                 sig_children(m, children)
             )
@@ -426,7 +434,7 @@ fn rep_of(m: &Manifest, g: &Group, is_max: bool, slot_ns: &[i64]) -> usize {
     if is_max {
         *g.members
             .iter()
-            .max_by_key(|&&c| node_time(m, c, slot_ns))
+            .max_by_key(|&&c| m.node_time_ns(c, slot_ns))
             .unwrap()
     } else {
         g.members[0]
@@ -439,7 +447,7 @@ fn rep_of(m: &Manifest, g: &Group, is_max: bool, slot_ns: &[i64]) -> usize {
 /// so its char count is its visible width); `time_ns` is the scale-applied
 /// "whole-iteration contribution". `is_leaf` tints the row (non-leaf blue, leaf
 /// white); `critical` adds bold + the `▸` gutter. `node`, `depth`, `label`,
-/// `own_ns` (the node's own [`node_time`], one instance) and `repeat` are the
+/// `own_ns` (the node's own [`Manifest::node_time_ns`], one instance) and `repeat` are the
 /// same row in fields, for the JSON twin.
 struct Line {
     plain: String,
@@ -488,7 +496,7 @@ impl<'a> Renderer<'a> {
         repeat: Option<Repeat>,
         out: &mut Vec<Line>,
     ) {
-        let own = node_time(self.m, idx, self.slot_ns);
+        let own = self.m.node_time_ns(idx, self.slot_ns);
         let disp = own.saturating_mul(scale);
         let pct = if self.root_ns > 0 {
             disp as f64 / self.root_ns as f64 * 100.0
@@ -547,19 +555,18 @@ impl<'a> Renderer<'a> {
                     FlatCostNode::Max { .. } | FlatCostNode::Parallel { .. }
                 );
                 let groups = collapse(self.m, children.clone());
-                // Critical child = the group whose representative has the max
-                // node_time (siblings share scale, so node_time orders them).
-                let crit = groups
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, g)| {
-                        node_time(
-                            self.m,
-                            rep_of(self.m, g, is_max, self.slot_ns),
-                            self.slot_ns,
-                        )
-                    })
-                    .map(|(gi, _)| gi);
+                // The group on the critical path: a `Max` / `Parallel` ends with its critical
+                // child; in a `Sum`, the longest (siblings share scale).
+                let crit = if is_max && !children.is_empty() {
+                    let critical = self.m.critical_child(idx, self.slot_ns);
+                    groups.iter().position(|g| g.members.contains(&critical))
+                } else {
+                    groups
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, g)| self.m.node_time_ns(g.members[0], self.slot_ns))
+                        .map(|(gi, _)| gi)
+                };
                 let n_groups = groups.len();
                 for (gi, g) in groups.iter().enumerate() {
                     let last = gi + 1 == n_groups;
@@ -593,7 +600,7 @@ impl<'a> Renderer<'a> {
         let times: Vec<i64> = g
             .members
             .iter()
-            .map(|&c| node_time(self.m, c, self.slot_ns).saturating_mul(scale))
+            .map(|&c| self.m.node_time_ns(c, self.slot_ns).saturating_mul(scale))
             .collect();
         times.iter().sum::<i64>() / times.len() as i64
     }
@@ -601,7 +608,7 @@ impl<'a> Renderer<'a> {
 
 /// One iteration's tree rows (header excluded), root first, in display order.
 fn tree_lines(m: &Manifest, slot_ns: &[i64]) -> Vec<Line> {
-    let root_ns = node_time(m, 0, slot_ns);
+    let root_ns = m.node_time_ns(0, slot_ns);
     let r = Renderer {
         m,
         slot_ns,
@@ -822,16 +829,16 @@ mod tests {
         let m = mixed();
         // a=10, b=8, c=4, d=5. Max{2}[8,4]=4; Scale{3}(4)=12; Sum(10,12,5)=27.
         let slot_ns = [10i64, 8, 4, 5];
-        assert_eq!(node_time(&m, 0, &slot_ns), 27);
-        assert_eq!(node_time(&m, 4, &slot_ns), 4, "Max{{2}}[8,4]");
-        assert_eq!(node_time(&m, 2, &slot_ns), 12, "Scale{{3}}(4)");
+        assert_eq!(m.node_time_ns(0, &slot_ns), 27);
+        assert_eq!(m.node_time_ns(4, &slot_ns), 4, "Max{{2}}[8,4]");
+        assert_eq!(m.node_time_ns(2, &slot_ns), 12, "Scale{{3}}(4)");
     }
 
     #[test]
     fn scale_passthrough_makes_layer_full_contribution() {
         let m = mixed();
         let slot_ns = [10i64, 8, 4, 5];
-        let root_ns = node_time(&m, 0, &slot_ns);
+        let root_ns = m.node_time_ns(0, &slot_ns);
         let r = Renderer {
             m: &m,
             slot_ns: &slot_ns,
@@ -887,14 +894,14 @@ mod tests {
     }
 
     #[test]
-    fn clean_label_drops_shape_and_worklet_name() {
-        // Full worklet label → just the dotted name.
+    fn clean_label_drops_shape_and_parenthetical() {
+        // Full label → just the dotted name.
         assert_eq!(
-            clean_label("unified.attn_block (AttnBlockTpWorklet) [tp=4; qo 64→16]"),
+            clean_label("unified.attn_block (AttnBlock) [tp=4; qo 64→16]"),
             "unified.attn_block"
         );
         assert_eq!(
-            clean_label("unified.moe_router (MoeRouterLocalWorklet)"),
+            clean_label("unified.moe_router (MoeRouter)"),
             "unified.moe_router"
         );
         // No parenthetical / no bracket → untouched.
@@ -929,7 +936,7 @@ mod tests {
     fn collapses_identical_siblings_with_avg() {
         let m = two_experts();
         let slot_ns = [10i64, 6]; // expert times differ (skew)
-        let root_ns = node_time(&m, 0, &slot_ns);
+        let root_ns = m.node_time_ns(0, &slot_ns);
         let r = Renderer {
             m: &m,
             slot_ns: &slot_ns,
@@ -956,7 +963,7 @@ mod tests {
     fn critical_path_is_the_max_child_chain() {
         let m = mixed();
         let slot_ns = [10i64, 8, 4, 5];
-        let root_ns = node_time(&m, 0, &slot_ns);
+        let root_ns = m.node_time_ns(0, &slot_ns);
         let r = Renderer {
             m: &m,
             slot_ns: &slot_ns,

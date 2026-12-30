@@ -5,7 +5,7 @@ Wire string: ``"candidate_index_restore"``.
 
 One ``_restore_candidate_indices_inplace_kernel`` launch maps each row's
 top-k compact indices back to key indices through its candidate blocks and
-adds the row's key offset, in place. DeepSeek-V4.1 prefill runs it after each
+adds the row's key offset, in place. Prefill runs it after each
 top-k chunk of a candidate consumer layer (``index_attn.py``
 ``_get_prefill_metadata``).
 

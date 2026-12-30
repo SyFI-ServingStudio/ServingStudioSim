@@ -24,6 +24,9 @@ pub(super) struct BaseRungs {
     pub(super) sustained_limit: f64,
     pub(super) achievable_limit: f64,
     pub(super) hardware_limit: f64,
+    /// The part of `busy - balanced` that is routed-expert imbalance inside
+    /// fused EP MoE leaves (the rest is rank `Max` stragglers). Not a rung.
+    pub(super) routing_imbalance: f64,
 }
 
 impl BaseRungs {
@@ -35,6 +38,7 @@ impl BaseRungs {
         self.sustained_limit += other.sustained_limit;
         self.achievable_limit += other.achievable_limit;
         self.hardware_limit += other.hardware_limit;
+        self.routing_imbalance += other.routing_imbalance;
     }
 
     fn enforce_monotonicity(&mut self) {
@@ -44,6 +48,10 @@ impl BaseRungs {
         self.sustained_limit = self.sustained_limit.min(self.per_config_best).max(0.0);
         self.achievable_limit = self.achievable_limit.min(self.sustained_limit).max(0.0);
         self.hardware_limit = self.hardware_limit.min(self.achievable_limit).max(0.0);
+        self.routing_imbalance = self
+            .routing_imbalance
+            .min(self.busy - self.balanced)
+            .max(0.0);
     }
 }
 
@@ -85,6 +93,7 @@ pub(super) fn assemble_tiers(workers: &[WorkerFoldAccumulator]) -> TierAggregate
             rungs.sustained_limit = anchor_factor * worker.sampled_rungs_ms[2];
             rungs.achievable_limit = anchor_factor * worker.sampled_rungs_ms[3];
             rungs.hardware_limit = anchor_factor * worker.sampled_rungs_ms[4];
+            rungs.routing_imbalance = anchor_factor * worker.sampled_routing_imbalance_ms;
         } else {
             // No sampled rows for this worker: leave R2..R5 = R1 (all lower buckets
             // 0) rather than 0 (which would over-attribute to imbalance).
@@ -258,7 +267,7 @@ fn level_entry_json(
         None
     };
 
-    json!({
+    let mut entry = json!({
         "level": level,
         "key": key,
         "label": label,
@@ -267,7 +276,13 @@ fn level_entry_json(
         "rungs": rung_obj,
         "optimality_ratio": ratio(rungs.hardware_limit, total),
         "necessary_ratio": necessary_ratio,
-    })
+    });
+    if rungs.routing_imbalance > 0.0 {
+        // Part of the `imbalance` bucket, so outside `buckets` (they sum to the
+        // total); absent when no leaf reported routing imbalance.
+        entry["imbalance_routing"] = json!(ms_to_s(rungs.routing_imbalance));
+    }
+    entry
 }
 
 /// Exact iteration waterfall for one selected worker. Unlike the run-level
@@ -338,6 +353,9 @@ pub(super) fn rung_report_json(rungs: &BaseRungs, floor: Option<Floors>) -> Valu
         buckets["hardware_optimal"] = bucket_ms(rungs.hardware_limit);
     }
     report["buckets"] = buckets;
+    if rungs.routing_imbalance > 0.0 {
+        report["imbalance_routing"] = bucket_ms(rungs.routing_imbalance);
+    }
     report
 }
 
@@ -355,6 +373,7 @@ mod tests {
             sustained_limit: 5_800.0,
             achievable_limit: 5_500.0,
             hardware_limit: 5_000.0,
+            routing_imbalance: 0.0,
         };
         let report = rung_report_json(
             &rungs,

@@ -1,83 +1,59 @@
 # Architecture
 
-ServingStudio Sim is organised as a strict seven-layer stack. Each layer answers exactly one
-question, consumes only the layer directly below it, and hides everything under it
-from the layer above. Two properties fall out of that discipline:
+ServingStudio Sim is a stack of seven layers. Each layer answers one question, uses the layer below it, and hides everything under it.
 
-- **Timing flows up, state lives at the top.** L1 is the only layer that produces a
-  number; L2–L4 compose those numbers into a per-iteration cost with no simulation
-  state of their own; mutable simulation state first appears at L5 and above.
-- **Parallelism is invisible below L4.** L1–L3 see only per-rank shapes. Which
-  ranks exist, and how a request is partitioned across them, is decided at L3's
-  `resolve_config` and consumed at L4; the ops and kernels underneath never read a
-  parallel config.
+- **Only L1 produces numbers.** L2 to L4 combine them and hold no simulation state. State begins at L5.
+- **A model is code that runs once.** Its forward is recorded when the deployment is built and compiled into a fixed cost structure. An
+  iteration only fills in numbers.
 
-## The layer stack
+## The layers
 
 ### L1 — Kernel / Profiling
 
-The measured floor. L1 turns a *kernel shape* into *metrics* (time, flops, bytes,
-energy) and it is the only layer that ever produces a number. It splits into two
-halves that meet at a PyO3 bridge:
+How long does one kernel take on one GPU?
 
-- **Profiling (Python, `profiling/`)** launches the real kernel on a real GPU and
-  records a row into `profile.db`, keyed by kernel kind and shape. The `perf_api`
-  facade is the single entry point the Rust side calls.
-- **Timing (Rust, `simulator/src/timing/`)** fits an interpolating cache over the
-  profiled samples once at build time, then evaluates that cache millions of times.
-  It also owns the **CostTree** — the compile-once / evaluate-per-iteration
-  structure that every layer above uses to compose leaf metrics into one total.
+- **Profiling (Python, `profiling/`)** launches the real kernel on a real GPU and stores a row in `profile.db`, keyed by kernel kind, GPU, backend and
+  arguments. `profiling.perf_api` is its only entry point.
+- **Timing (Rust, `simulator/kernel/`)** loads the rows of a kernel once, builds an interpolating cache over them, and answers per-shape queries.
+  It also holds the cost tree, which adds slot costs up to one total.
 
-*Sees:* a kernel config + a per-call shape, and `profile.db`.
+*Sees:* a kernel config, a per-call shape, `profile.db`.
 *Doesn't see:* ops, models, parallelism, or the simulation.
 
 ### L2 — Op
 
-The first layer that gives a cost leaf a **semantic name** (`model.attn.o_proj`).
-An op is a named composition of one or more L1 kernels with `compile` / `eval`
-entry points into the CostTree. Atomic ops (`qkv`, `o_proj`, `gate_up`, `down`,
-`rms_norm`) are a generic single-kernel wrapper instantiated at the L4 wiring site
-with no file of their own; a **compound op** (e.g. `FlashInferAttentionOp`) gets a
-file because one logical operation fans out to several kernels with op-specific
-cost math.
+What does this step of a model launch? An op is a function such as `op::gemm`. Calling it records one step; its description links the step to the L1
+kernels that price it.
 
-*Sees:* per-rank shapes; forwards to L1 kernels.
-*Doesn't see:* parallel config, simulation state, or which worklet called it.
+*Sees:* tensors with per-rank shapes, the GPU name.
+*Doesn't see:* the parallel layout, the layer it is in, simulation state.
 
-### L3 — Worklet
+### L3 — Model program
 
-One model-module-level unit of a decoder layer (pre-attention, the attention
-block, the MLP block) assembled from ops. L3 is where a parallelism scheme's
-**per-rank partition is derived** (`resolve_config` does the Megatron sharding) and
-where cross-op composition — sum, overlap, pipeline — is expressed. The group
-suffix names the sync grain: `Local` (one GPU, no collective) vs `TP` (one
-tensor-parallel sync section whose boundary is an all-reduce). A worklet still
-returns only metrics; it owns no simulation state.
+What does the model run, in what order, on which rank and stream? The forward is a Rust method in the Unison DSL that calls ops. Running it once under
+`dsl::record` gives a recording. Tensor-parallel shapes, ranks that run side by side, overlap and batch-dependent branches are all written here.
 
-*Sees:* the global config + parallelism degree, and its ops.
-*Doesn't see:* an op's sub-kernels; simulation state; the model as a whole.
+*Sees:* the model config, the parallel layout, ops.
+*Doesn't see:* kernel times, a concrete batch, the KV pool, the clock.
 
-### L4 — Model arch
+### L4 — Compiled model
 
-Wires worklets into a full model or one disaggregated model section and compiles
-its stable CostTree section(s) **once**. A homogeneous iter-wise decoder layer is
-folded with `Scale{num_layers}` rather than materialised N times. L4 exposes
-separate typed contracts for whole-iteration, layer-wise attention, and
-layer-wise FFN cost queries, plus the topology/KV/transfer facts L5 needs.
+What does one iteration cost, and what does it launch? The recording is compiled once into a cost tree, a block DAG, and a listing of kernels, tensors and
+memory. The model around it turns a worker's input into the program's batch and declares the KV layout, the weights and the GPU count.
 
-*Sees:* worklets, the model config, the parallel config.
-*Doesn't see:* the KV pool, admission, or the clock — those are the worker's.
+*Sees:* the recording, candidate backends, one iteration's batch.
+*Doesn't see:* the KV pool, admission, or the clock.
 
 ### L5 — Worker
 
 The first stateful layer. A worker composition is
 `<KV, Admission<Selection>, Execution> × Shell(cadence)`. KV owns resource
 lifecycle; selection policy is the sole owner of fresh pending membership;
-execution lowers state into a typed L4 input; the concrete shell owns cadence,
+execution turns state into a typed L4 input; the concrete shell owns cadence,
 overlap, and completion. Production shells cover whole-iteration, pull+decode,
 layer-slot attention, and buffered FFN timelines.
 
-*Sees:* one arch contract, its selected components, request state, and local clock.
+*Sees:* one model contract, its selected components, request state, and local clock.
 *Doesn't see:* other workers, or how requests reach it.
 
 ### L6 — Orchestrator
@@ -97,7 +73,7 @@ The deployment-agnostic run machinery: the single-threaded tick loop with one
 global clock (`run_sim`), the trace frontend that replays a request arrival trace,
 the streaming parquet logging, and the launcher that presents all of this as a run
 interface. The **deployment layer** sits at the L6/L7 seam: a `Deployment` trait
-plus a `build_flow` dispatch is the single `dyn` erasure point that turns a preset
+plus a `build_flow` dispatch is the one place that turns a preset
 into the concrete orchestrator + workers L7 then drives.
 
 *Sees:* a `Flow`, a clock, an arrival trace, the log sink.
@@ -105,24 +81,25 @@ into the concrete orchestrator + workers L7 then drives.
 
 ## Module → layer map
 
-Which directory implements which layer. The Rust core is `simulator/src/`; the
+Which directory implements which layer. The Rust core is `simulator/`, one folder per layer ([simulator/README.md](../simulator/README.md)); the
 Python profiling and the launcher live at the repo top level, and the analyzer is a
 standalone crate.
 
 | Directory | Layer | What it holds |
 |---|---|---|
 | `profiling/` | L1 (Python) | Kernel runners + `profile.db` + the `perf_api` facade; the only source of measured numbers. |
-| `simulator/src/timing/` | L1 (Rust) | Kernel caches, the PyO3 bridge, and the CostTree (`compile`/`eval`, flatten/aggregate). |
-| `simulator/src/op/` | L2 | Atomic `Op<K>` (no file) and compound ops: `attention/` (FlashInfer, DSA indexer, sparse MLA), `moe/` (dispatch, combine, grouped FP8 GEMM), `gemm/`; `comm/` and `ssm/` are still module-header stubs. |
-| `simulator/src/worklet/` | L3 | Per-module sync sections (`pre_attn_local`, `attn_block_tp`, `mlp_block_tp`, …). |
-| `simulator/src/arch/` | L4 | Iter-wise and layer-wise model assembly (Llama3, Qwen3-MoE, GLM-5.2 DSA/MoE); compiled CostTree sections and model contracts. |
-| `simulator/src/worker/` | L5 | KV/admission/execution components, concrete cadence shells, build recipes, and per-worker logging. |
-| `simulator/src/orchestrator/` | L6 | Deployment → pool → group → worker hierarchy; the `Flow` trait; pool-local vs inter-pool routing. |
-| `simulator/src/deployment/` | L6/L7 seam | The `Deployment` trait + `build_flow` dispatch — the single `dyn` erasure point. |
-| `simulator/src/sim/` | L7 | `run_sim` tick loop, the trace frontend, the run summary. |
-| `simulator/src/log/` | L7 | Streaming parquet writer, the cost-log + manifest sidecar. |
-| `simulator/src/schema/` | cross-cutting | The preset/config schema shared across layers. |
-| `simulator/src/common/`, `introspect/` | cross-cutting | Shared helpers; the kernel-query / introspection subcommands. |
+| `simulator/kernel/`, `simulator/cost-tree/` | L1 (Rust) | Kernel caches, the PyO3 bridge, and the cost tree. |
+| `simulator/op/` | L2 | Op functions and the kernels behind them; multi-kernel cost math in `op/compound/`. |
+| `simulator/models/`, `simulator/language/recording/` | L3 | The model programs; the recording language and the batch symbols they are written in. |
+| `simulator/language/compile/` | L4 | Compiler, block DAG, listing, memory, traces, execution IR. |
+| `simulator/arch_selector/` | L4 | The `arch:` block: the list of selector tags, and `programs.rs`, from a selector to a compiled model. A tag's parameters and its build are in `simulator/models/<name>/archs/<type>.rs`. |
+| `simulator/contract/` | L4/L5 seam | What a worker asks a model: cost traits, KV cache layout, weight layout. |
+| `simulator/worker/` | L5 | KV/admission/execution components, concrete cadence shells, build recipes, and per-worker logging. |
+| `simulator/orchestrator/` | L6 | Deployment → pool → group → worker hierarchy; the `Flow` trait; pool-local vs inter-pool routing. |
+| `simulator/deployment/` | L6/L7 seam | The `Deployment` trait + `build_flow` dispatch: deployment tag to `Flow`. |
+| `simulator/sim/` | L7 | `run_sim` tick loop, the trace frontend, the run summary and reports. |
+| `simulator/log/` | L7 | Streaming parquet writer, the cost-log + manifest sidecar. Workers write to it, so it is below L5 in the code. |
+| `simulator/common/`, `simulator/commands/` | cross-cutting | Shared types and the parameter schema; the subcommands other than a simulation. |
 | `launcher/` (top level) | L7 run interface | Builds the release binary + PyO3 env, prewarms the cache, expands sweeps, validates presets. |
 | `gpu/spec.json` (top level) | cross-cutting | Per-GPU peaks, bandwidth, and the alias table every component normalizes GPU names against. |
 | `model/` (top level) | outside the stack | HF `config/*.json` (verbatim downloads) plus `work/`, an **independent** necessary-work accountant: theoretical-minimum FLOPs/bytes derived from a model config alone. |
@@ -134,24 +111,24 @@ The last three sit **outside** the seven layers on purpose. `analyzer/` and
 `model/work/` never reads the simulator's kernel tree — a lower bound derived
 from the sim's own decomposition could not detect the sim doing redundant work.
 
-## The spine: build once, evaluate per iteration
+## Build once, evaluate per iteration
 
-Every cost layer (L1 timing through L4 arch) shares one shape. At **build** time
-the arch walks its worklets and ops, each op mints its fixed leaf slot(s) into a
-`CostTreeBuilder`, and the result is flattened once into a `Vec<FlatCostNode>` plus
-a `CostManifest` sidecar that carries the human-readable names. At **eval** time —
-the hot path, run every simulated iteration — each leaf interpolates its cache for
-the current batch shape, the evaluator streams those metrics into the slot buffer
-in visit order, and a single reverse pass aggregates them to one total. Names never
-touch the hot path; the analyzer replays the taxonomy from the manifest afterwards.
+At **build** time the program is recorded, every distinct kernel is built through the bridge, and the slots are laid out. Names go into a
+`CostManifest` beside the run's logs. At **eval** time, each simulated iteration looks up every slot for its batch and folds the slots into one total.
+Nothing is recorded, built or named there; the analyzer rebuilds the breakdown from the manifest after the run.
 
-This is what lets a run evaluate millions of iterations cheaply: the expensive
-structural work happens once, and each iteration is pure interpolation plus a
-bottom-up fold.
+## What else a recording gives
+
+The recording that prices a model also says what an engine has to launch:
+
+- `python -m launcher export` lists one iteration call by call, for the whole program or for one rank, with the memory it uses and a static address for
+  each buffer whose size is known (`launcher/README.md`).
+- `python -m alignment.kernel_order` compares that list with an engine capture (`alignment/README.md`).
+- `profiling/program_exec` launches the real kernels of a GLM-5.3-Flash program on a GPU, also at those static addresses (`profiling/program_exec/README.md`).
 
 ## The cross-language boundary
 
-The only language seam is the PyO3 bridge inside L1, between `simulator/src/timing/`
+The only language seam is the PyO3 bridge inside L1, between `simulator/kernel/`
 (Rust) and `profiling/` (Python). Identity is carried by a string that must stay
 equal on both sides: a kernel's `KernelSpec::KIND` equals its Python `profile.db`
 table name equals its Python facade stem, and the bridge derives the call name as

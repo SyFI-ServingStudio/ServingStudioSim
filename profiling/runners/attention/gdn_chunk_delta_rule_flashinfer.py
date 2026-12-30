@@ -46,6 +46,8 @@ _CALLABLE_NAME = "chunk_gated_delta_rule"
 # FlashInfer chooses its own chunk width internally; this constant only sizes
 # the semantic FLOP estimate below, never the launch.
 _SEMANTIC_CHUNK = 64
+# vLLM v0.36.0 `_FI_GDN_PREFILL_CP_MIN_TOKENS`.
+_CP_MIN_TOKENS = 8192
 
 
 @dataclass(frozen=True)
@@ -117,7 +119,7 @@ def profile_gdn_chunk_delta_rule_flashinfer(
     value_head_dim: int,
     dtype: DType | str,
 ) -> ComputeMetrics:
-    """Profile FlashInfer's GDN prefill delta rule exactly as vLLM calls it."""
+    """The call with separate initial states and final states."""
     args = _validate_args(
         num_tokens,
         max_sequence_length,
@@ -127,6 +129,52 @@ def profile_gdn_chunk_delta_rule_flashinfer(
         value_head_dim,
         dtype,
     )
+    return _profile(args, state_pool=False)
+
+
+def profile_gdn_chunk_delta_rule_flashinfer_state_pool(
+    num_tokens: int,
+    max_sequence_length: int,
+    num_key_heads: int,
+    num_heads: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    dtype: DType | str,
+) -> ComputeMetrics:
+    """The call of vLLM v0.36.0: states are read and written in the pool by index."""
+    args = _validate_args(
+        num_tokens,
+        max_sequence_length,
+        num_key_heads,
+        num_heads,
+        key_head_dim,
+        value_head_dim,
+        dtype,
+    )
+    return _profile(args, state_pool=True)
+
+
+def _state_pool_arguments(torch: Any, args: _Args, states: Any) -> dict[str, Any]:
+    """``_forward_flashinfer_prefill``'s arguments beside the operands. ``states`` has one
+    row per sequence, all continuing. The context-parallel route is only allowed from
+    ``_CP_MIN_TOKENS`` tokens on, with fewer (sequence, head) tiles than SMs; it takes no
+    separate write rows."""
+    sms = torch.cuda.get_device_properties(states.device).multi_processor_count
+    cp = args.num_tokens >= _CP_MIN_TOKENS and states.shape[0] * args.num_heads < sms
+    rows = torch.arange(states.shape[0], dtype=torch.int32, device=states.device)
+    output = torch.empty(
+        args.num_tokens, args.num_heads, args.value_head_dim, dtype=torch.bfloat16, device=states.device
+    )
+    return {
+        "output": output,
+        "output_state": states,
+        "state_indices": rows,
+        "output_state_indices": None if cp else rows,
+        "use_cp": "auto" if cp else False,
+    }
+
+
+def _profile(args: _Args, *, state_pool: bool) -> ComputeMetrics:
     try:
         import torch
     except ImportError as exc:
@@ -174,6 +222,8 @@ def profile_gdn_chunk_delta_rule_flashinfer(
         )
         cu_seqlens = torch.tensor(boundaries, dtype=torch.int64, device=device)
 
+        extra = _state_pool_arguments(torch, args, initial_state) if state_pool else {}
+
         def kernel() -> Any:
             return fused_callable(
                 q=query,
@@ -185,11 +235,12 @@ def profile_gdn_chunk_delta_rule_flashinfer(
                 output_final_state=True,
                 cu_seqlens=cu_seqlens,
                 backend="flashinfer",
+                **extra,
             )
 
-        # `initial_state` is read-only here (`output_final_state=True` returns a
-        # fresh state tensor rather than updating in place), so repeated calls
-        # need no reset between launches.
+        # Without a state pool `initial_state` is read-only. With one, each call starts
+        # from the last call's states; the decay keeps them bounded and the time does not
+        # depend on their values. Neither needs a reset between launches.
         time_ms = Timer.cupti(kernel, warmup=5, kernel_name=None)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
@@ -197,7 +248,7 @@ def profile_gdn_chunk_delta_rule_flashinfer(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops = _semantic_flops(args)
     logical_bytes = _logical_bytes(args)

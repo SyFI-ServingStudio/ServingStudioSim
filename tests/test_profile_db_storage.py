@@ -457,3 +457,51 @@ def test_dbs_with_and_without_an_optional_column_merge(tmp_path: Path, wide_side
         [_kv_append_args(), _kv_append_args(head_dim_v=96)], backend="vllm_cuda", gpu_name=GPU
     )
     assert (old.time_ms, asym.time_ms) == (0.0042, 0.006)
+
+
+# ── exposed launch time ─────────────────────────────────────────────────────
+
+
+def _exposed_row(table: Table, m: int, time_ms: float, exposed_ms: float | None) -> ProfileRow:
+    return ProfileRow(
+        args=table.profiler_spec.args_schema(m=m, n=6144, k=4096, dtype=DType.BF16),
+        metrics=ComputeMetrics(
+            time_ms=time_ms, tflops=1.0, memory_bandwidth_gbps=1.0, exposed_time_ms=exposed_ms
+        ),
+        gpu_name=GPU,
+        backend="torch",
+        profiler_git_hash="abc",
+        profiler_run_at="2026-09-26T00:00:00+00:00",
+        cuda_version="12.9",
+        driver_version="580.1",
+    )
+
+
+def test_a_table_that_reports_exposed_time_stores_and_returns_it(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    table = Table(replace(_spec("single_gemm"), reports_exposed_time=True), tmp_path / "db")
+    table.insert([_exposed_row(table, 1, 0.02, 0.005)])
+    [metrics] = table.query(
+        [table.profiler_spec.args_schema(m=1, n=6144, k=4096, dtype=DType.BF16)],
+        gpu_name=GPU,
+        backend="torch",
+    )
+    assert (metrics.time_ms, metrics.exposed_time_ms) == (0.02, 0.005)
+    with pytest.raises(ValueError, match="measured kernel interval"):
+        table.insert([_exposed_row(table, 2, 0.02, 0.03)])
+    with pytest.raises(ValueError, match="measured kernel interval"):
+        table.insert([_exposed_row(table, 3, 0.02, None)])
+
+
+def test_a_table_without_exposed_time_refuses_it(tmp_path: Path) -> None:
+    table = Table(_spec("single_gemm"), tmp_path / "db")
+    with pytest.raises(ValueError, match="does not store exposed time"):
+        table.insert([_exposed_row(table, 1, 0.02, 0.01)])
+    table.insert([_exposed_row(table, 1, 0.02, None)])
+    [metrics] = table.query(
+        [table.profiler_spec.args_schema(m=1, n=6144, k=4096, dtype=DType.BF16)],
+        gpu_name=GPU,
+        backend="torch",
+    )
+    assert metrics.exposed_time_ms is None

@@ -43,6 +43,10 @@ shape/iteration contract and expose whether any fallback was required.
 An independent row that cannot be labeled is returned as ``{"error": ...}``;
 other rows in the same batch remain available.
 
+A request ``{"layer_stacks": ["<pool_tag>", ...]}`` asks for no floor but for which
+decoder layers the rows of each stack belong to (:func:`layer_stacks`): Rust matches
+the calls of a recorded program to location maps by layer number.
+
 **Pipeline parallelism.** Either request may carry ``"pipeline_stages":
 {"<pool_tag>/<worker_id>": [start, end], ...}`` — every stage worker of every
 pipelined pool and the ``[start, end)`` decoder layers it runs, read by Rust from
@@ -89,6 +93,8 @@ floors. The row stays in the label so location maps still name it.
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import sys
 from dataclasses import replace as replace_dataclass
 from functools import cache
@@ -107,13 +113,56 @@ from .registry import load_model
 
 def _floor_label(model, workload, **kwargs):
     """``model.label(workload)`` with routed-expert rows at zero work: the floors
-    take their work from the routed MoE leaves (see the module docstring)."""
+    take their work from the routed MoE leaves (see the module docstring).
+
+    A deployment whose routed MoE leaf also runs the shared expert (DeepGEMM
+    MegaMoE) takes the shared rows' work from that leaf too: its R5 already
+    holds the shared expert's FLOPs and weight reads, so keeping the rows here
+    would count them twice. :func:`_model_for_spec` marks such models.
+    """
     label = model.label(workload, **kwargs)
+    fused = getattr(model, _FUSED_SHARED_ROWS, frozenset())
     label.segments = [
-        replace_dataclass(segment, flops=0.0, bytes=0.0) if segment.routed else segment
+        replace_dataclass(segment, flops=0.0, bytes=0.0)
+        if segment.routed or segment.name in fused
+        else segment
         for segment in label.segments
     ]
     return label
+
+
+#: Attribute naming the shared-expert rows whose work a model's routed MoE leaf
+#: carries (a frozenset on a copy :func:`_with_fused_shared_expert` made).
+_FUSED_SHARED_ROWS = "_floor_fused_shared_rows"
+
+#: Arch types whose ``moe_path: mega_moe`` (their default) runs the shared
+#: expert inside the routed ``mega_moe`` leaf.
+_MEGA_MOE_SHARED_ARCHS = frozenset(
+    {
+        "minimax_m4_tp_attn_ep_moe_dspark",
+        "minimax_m4_dp_attn_ep_moe_dspark",
+        "minimax_m4_owner_attn_ep_moe_dspark",
+        "minimax_m4_cp_prefill_ep_moe",
+        "minimax_m4_pp",
+    }
+)
+
+
+def _with_fused_shared_expert(model):
+    """``model`` (a copy) whose MoE stacks' shared-expert rows take their work
+    from the routed leaf (see :func:`_floor_label`)."""
+    from .ffn.moe import MoE
+
+    names = frozenset(
+        f"{stack.tag}.{group.name}"
+        for stack in model.layers
+        if isinstance(stack.ffn, MoE) and stack.ffn.shared_intermediate > 0
+        for group in stack.ffn.matmul_groups()
+        if group.bucket == "shared_expert"
+    )
+    copy = replace_dataclass(model)
+    setattr(copy, _FUSED_SHARED_ROWS, names)
+    return copy
 
 
 @cache
@@ -151,6 +200,7 @@ _FP4_ARCHS = frozenset(
         "glm52_vllm_nvfp4_dsa_moe_speculative",
         "glm52_sglang_nvfp4_tp_dsa_moe",
         "glm53_vllm_nvfp4_dsa_moe_dflash2",
+        "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm52_vllm_nvfp4_pp_dsa_moe",
         "glm52_vllm_nvfp4_dp_attn_dsa_moe",
         # GLM-5.3-Flash NVFP4; its config's kv_cache_scheme already sets the FP8 cache.
@@ -182,26 +232,35 @@ _SPECULATIVE_ARCHS = frozenset(
         "deepseek_v41_vllm_dp_attn_ep_moe_dspark",
         "glm52_vllm_nvfp4_dsa_moe_speculative",
         "glm53_vllm_nvfp4_dsa_moe_dflash2",
+        "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
         "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark",
         "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
+        "minimax_m4_tp_attn_ep_moe_dspark",
+        "minimax_m4_dp_attn_ep_moe_dspark",
+        "minimax_m4_owner_attn_ep_moe_dspark",
         "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative",
     }
 )
 
-#: Each speculative arch's ``draft_tokens`` serde default (``simulator/src/arch/
-#: config.rs``): params.json records the run config as written, so an omitted
-#: depth must resolve to what the simulator ran, not another arch's default.
+#: Each speculative arch's ``draft_tokens`` serde default
+#: (``simulator/arch_selector/config.rs``): params.json records the run config as
+#: written, so an omitted depth must resolve to what the simulator ran, not another
+#: arch's default.
 _DEFAULT_DRAFT_TOKENS = {
     "deepseek_v41_vllm_dspark": 5,
     "deepseek_v41_vllm_dp_attn_ep_moe_dspark": 5,
     "glm52_vllm_nvfp4_dsa_moe_speculative": 5,
     "glm53_vllm_nvfp4_dsa_moe_dflash2": 7,
+    "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
     "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": 7,
     "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark": 7,
     "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark": 8,
+    "minimax_m4_tp_attn_ep_moe_dspark": 7,
+    "minimax_m4_dp_attn_ep_moe_dspark": 7,
+    "minimax_m4_owner_attn_ep_moe_dspark": 7,
     "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative": 3,
 }
 
@@ -210,6 +269,7 @@ _DEFAULT_DRAFT_TOKENS = {
 #: target's config; the draft is fixed by the arch.
 _DRAFT_CONFIGS = {
     "glm53_vllm_nvfp4_dsa_moe_dflash2": "model/config/glm53_dflash2.json",
+    "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2": "model/config/glm53_dflash2.json",
     "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2": "model/config/glm53_flash_dflash2.json",
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": "model/config/glm53_flash_dflash2.json",
 }
@@ -288,6 +348,11 @@ def _dflash2_model(config_path: str, draft_config_path: str, sliding_window: int
     return dflash2.attach(target, draft, kv_dtype_bytes=kv_bytes)
 
 
+@cache
+def _fused_shared_model(config_path: str):
+    return _with_fused_shared_expert(_model(config_path))
+
+
 def _model_for_spec(spec: dict):
     arch_type = spec.get("arch_type")
     if arch_type in _DRAFT_CONFIGS:
@@ -297,6 +362,8 @@ def _model_for_spec(spec: dict):
             spec.get("draft_sliding_window"),
         )
     model = _model(spec["config"])
+    if arch_type in _MEGA_MOE_SHARED_ARCHS and (spec.get("moe_path") or "mega_moe") == "mega_moe":
+        return _fused_shared_model(spec["config"])
     if arch_type in _FP8_KV_CACHE_ARCHS and spec.get("kv_cache_dtype", "fp8") == "fp8":
         model = _with_fp8_kv_cache(model)
     if arch_type in _FP8_INDEX_CACHE_ARCHS and spec.get("indexer_kv_dtype", "fp8") == "fp8":
@@ -335,8 +402,18 @@ def _model_for_spec(spec: dict):
     return model
 
 
+def _runs_speculatively(spec: dict) -> bool:
+    """Whether a pool's runs draft and verify.
+
+    A speculative arch run at ``draft_tokens: 0`` (MiniMax-M4's target-only
+    decode) executes one row per request through the target alone and logs
+    ordinary per-request geometry, so it is labelled as a plain causal LM.
+    """
+    return spec.get("arch_type") in _SPECULATIVE_ARCHS and spec.get("draft_tokens") != 0
+
+
 def _validate_speculative_totals(spec: dict, totals: dict) -> None:
-    if spec.get("arch_type") not in _SPECULATIVE_ARCHS:
+    if not _runs_speculatively(spec):
         if totals.get("speculative_geometry"):
             raise ValueError("speculative geometry requires a speculative architecture")
         return
@@ -376,6 +453,7 @@ def _pool_specs(log_dir: Path) -> dict[str, dict]:
             "draft_sliding_window": arch.get("draft_sliding_window"),
             "kv_cache_dtype": arch.get("kv_cache_dtype", "fp8"),
             "indexer_kv_dtype": arch.get("indexer_kv_dtype", "fp8"),
+            "moe_path": arch.get("moe_path"),
             "config": arch["model_config"],
             # `gpu` is a group-level field (the arch block carries model/tp/fp8).
             "gpu": group["gpu"],
@@ -447,6 +525,7 @@ def _spec_for_level(level_key: str, pool_specs: dict[str, dict]) -> dict:
                 s.get("draft_sliding_window"),
                 s.get("kv_cache_dtype"),
                 s.get("indexer_kv_dtype"),
+                s.get("moe_path"),
             )
             for s in pool_specs.values()
         }
@@ -1187,15 +1266,28 @@ def _geometry_columns(
     their dtypes were never resolved, so the group is reduced directly instead.
     """
     names = tuple(sorted(expected))
-    flops = np.empty((len(rows), len(names)), dtype=np.float64)
-    bytes_ = np.empty((len(rows), len(names)), dtype=np.float64)
-    workloads = [_aggregate_workload(shapes.totals(int(row))) for row in rows]
-    for index, segments in enumerate(model.geometry_segments_batch(workloads)):
-        work = {segment.name: (segment.flops_total, segment.bytes_total) for segment in segments}
-        if work.keys() != expected:
-            return None
-        for column, name in enumerate(names):
-            flops[index, column], bytes_[index, column] = work[name]
+
+    def geometry_work(chunk: np.ndarray) -> np.ndarray | None:
+        """``[flops or bytes, row, name]`` of the chunk's rows."""
+        work = np.empty((2, len(chunk), len(names)), dtype=np.float64)
+        workloads = [_aggregate_workload(shapes.totals(int(row))) for row in chunk]
+        for index, segments in enumerate(model.geometry_segments_batch(workloads)):
+            row_work = {
+                segment.name: (segment.flops_total, segment.bytes_total) for segment in segments
+            }
+            if row_work.keys() != expected:
+                return None
+            for column, name in enumerate(names):
+                work[:, index, column] = row_work[name]
+        return work
+
+    chunks = [
+        rows[at : at + _GEOMETRY_CHUNK_ROWS] for at in range(0, len(rows), _GEOMETRY_CHUNK_ROWS)
+    ]
+    parts = list(_map_forked(geometry_work, chunks))
+    if any(part is None for part in parts):
+        return None
+    flops, bytes_ = np.concatenate(parts, axis=1)
     return names, flops, bytes_
 
 
@@ -1403,10 +1495,30 @@ def _direct_group_stage_views(
     )
 
 
+#: Processes that label one group's shapes, unless :data:`_PROCESSES_VARIABLE` says
+#: otherwise. An analysis runs two labelers at once, and a sweep many analyses, so
+#: this stays far below the host's cores.
+_LABEL_PROCESSES = 8
+_PROCESSES_VARIABLE = "MODEL_WORK_PROCESSES"
+#: Shapes one process takes at a time. A group that fits in one chunk is labelled in this process.
+_LABEL_CHUNK_ROWS = 256
+#: Larger for rows a model evaluates as arrays (`geometry_segments_batch`).
+_GEOMETRY_CHUNK_ROWS = 1024
+
+
+def _label_process_count(chunk_count: int) -> int:
+    requested = int(os.environ.get(_PROCESSES_VARIABLE, _LABEL_PROCESSES))
+    return max(1, min(requested, os.cpu_count() or 1, chunk_count))
+
+
 def _reduce_direct_group(
     model, shapes: _ShapeColumns, rows: np.ndarray, spec: dict, peak, bandwidth_gbps: float
 ) -> tuple[float, float, dict[str, dict]]:
     """Correct fallback for a model whose work is not affine in a basis.
+
+    Each shape is labelled on its own, in a few forked processes when there are many.
+    The labels are added here, in row order, so the result does not depend on the
+    number of processes, down to the last bit.
 
     `peak` / `bandwidth_gbps` are passed in rather than rebuilt per shape: the
     resolver memoizes per dtype, so constructing one per shape threw the memo
@@ -1415,8 +1527,37 @@ def _reduce_direct_group(
     fused_seconds = 0.0
     segmented_seconds = 0.0
     segments_by_name: dict[str, dict] = {}
-    default_dtype = spec["dtype"]
-    for row in rows:
+    chunks = [rows[at : at + _LABEL_CHUNK_ROWS] for at in range(0, len(rows), _LABEL_CHUNK_ROWS)]
+
+    def label(chunk: np.ndarray):
+        return _label_rows(model, shapes, chunk, spec["dtype"], peak, bandwidth_gbps)
+
+    for fused, segmented, segments in _map_forked(label, chunks):
+        fused_seconds = _add_in_order(fused_seconds, fused)
+        segmented_seconds = _add_in_order(segmented_seconds, segmented)
+        for (name, compute_dtype), columns in segments.items():
+            segment = {"name": name, "compute_dtype": compute_dtype}
+            aggregate = _empty_aggregate(segments_by_name, segment)
+            for quantity, column in columns.items():
+                aggregate[quantity] = _add_in_order(aggregate[quantity], column)
+    return fused_seconds, segmented_seconds, segments_by_name
+
+
+def _add_in_order(total: float, terms: np.ndarray) -> float:
+    """``total`` plus each term in turn, rounded as a loop would (``np.sum`` adds in pairs)."""
+    return float(np.cumsum(np.concatenate(([total], terms)))[-1])
+
+
+def _label_rows(
+    model, shapes: _ShapeColumns, rows: np.ndarray, default_dtype: str, peak, bandwidth_gbps: float
+) -> tuple[np.ndarray, np.ndarray, dict[tuple[str, str], dict[str, np.ndarray]]]:
+    """Each row's label times its occurrences: fused seconds, segmented seconds, and
+    per (segment, dtype) its quantities. A segment a row does not have is zero there.
+    """
+    fused = np.zeros(len(rows))
+    segmented = np.zeros(len(rows))
+    segments: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    for position, row in enumerate(rows):
         occurrences = int(shapes.occurrences[row])
         label = _floor_label(model, _aggregate_workload(shapes.totals(int(row)), model))
         payload = _payload_from_segment_work(
@@ -1428,14 +1569,42 @@ def _reduce_direct_group(
             peak,
             bandwidth_gbps,
         )
-        fused_seconds += payload["necessary"] * occurrences
-        segmented_seconds += payload["segmented"] * occurrences
+        fused[position] = payload["necessary"] * occurrences
+        segmented[position] = payload["segmented"] * occurrences
         for segment in payload["segments"]:
-            aggregate = _empty_aggregate(segments_by_name, segment)
-            aggregate["flops"] += segment["flops"] * occurrences
-            aggregate["bytes"] += segment["bytes"] * occurrences
-            aggregate["necessary"] += segment["necessary"] * occurrences
-    return fused_seconds, segmented_seconds, segments_by_name
+            key = (segment["name"], segment["compute_dtype"])
+            columns = segments.get(key)
+            if columns is None:
+                columns = segments[key] = {
+                    quantity: np.zeros(len(rows)) for quantity in ("flops", "bytes", "necessary")
+                }
+            for quantity, column in columns.items():
+                column[position] = segment[quantity] * occurrences
+    return fused, segmented, segments
+
+
+#: The function the forked processes of :func:`_map_forked` call. They inherit it, so
+#: its model and shapes are never pickled.
+_forked_function = None
+
+
+def _call_forked_function(item):
+    return _forked_function(item)
+
+
+def _map_forked(function, items: list):
+    """``map(function, items)``, in order, in forked processes when there are several items."""
+    global _forked_function
+    processes = _label_process_count(len(items))
+    if processes == 1:
+        yield from map(function, items)
+        return
+    _forked_function = function
+    try:
+        with multiprocessing.get_context("fork").Pool(processes) as pool:
+            yield from pool.imap(_call_forked_function, items)
+    finally:
+        _forked_function = None
 
 
 def _empty_aggregate(target: dict[str, dict], segment: dict) -> dict:
@@ -1591,7 +1760,7 @@ def _compose_locked(
         _validate_speculative_totals(spec, {})
     nonpositive = np.flatnonzero(shapes.occurrences <= 0)
     first_nonpositive = int(nonpositive[0]) if len(nonpositive) else len(shapes)
-    if spec.get("arch_type") in _SPECULATIVE_ARCHS or shapes.carries_speculative_geometry():
+    if _runs_speculatively(spec) or shapes.carries_speculative_geometry():
         # Up to and including the first bad count, so the error a caller
         # sees is the first bad row's, whichever check it fails.
         for row in range(min(first_nonpositive + 1, len(shapes))):
@@ -1660,12 +1829,51 @@ def _compose_locked(
     ]
 
 
+def layer_stacks(log_dir: Path, pools: list[str]) -> dict[str, dict]:
+    """Which layers each semantic row prefix covers, per pool.
+
+    A row is named ``<stack tag>.<row>``; ``layers`` are that stack's checkpoint
+    layers. An MTP proposer's pass ``p`` counts as layer ``num_layers + p``, the number
+    a recording gives it. ``layers`` is null for a stack that names none: another
+    proposer's, or a model's that does not declare them. It is empty for a stage the
+    deployment never runs (recurrent passes at one draft token).
+    """
+    from .speculative import DRAFT_FIRST_STAGE, DRAFT_RECURRENT_STAGE
+
+    pool_specs = _pool_specs(log_dir)
+    out: dict[str, dict] = {}
+    for pool_tag in pools:
+        try:
+            spec = pool_specs[pool_tag]
+            model = _model_for_spec(spec)
+            passes = range(model.num_layers, model.num_layers + (spec.get("draft_tokens") or 0))
+            stage_layers = {DRAFT_FIRST_STAGE: passes[:1], DRAFT_RECURRENT_STAGE: passes[1:]}
+            stacks = []
+            for stack in model.layers:
+                layers = list(stage_layers.get(stack.stage, stack.layers))
+                if not stack.tag:
+                    continue
+                idle = stack.stage in stage_layers and not layers
+                if idle or (stack.stage is not None and not _runs_speculatively(spec)):
+                    stacks.append({"tag": stack.tag, "layers": []})
+                    continue
+                stacks.append({"tag": stack.tag, "layers": layers or None})
+            out[pool_tag] = {"stacks": stacks}
+        except Exception as error:  # noqa: BLE001 - isolate independent pools
+            out[pool_tag] = {"error": f"{type(error).__name__}: {error}"}
+    return out
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
         raise SystemExit("usage: python -m model.work.floors <log_dir>  (scalars on stdin)")
     log_dir = Path(argv[0])
     request = json.load(sys.stdin)
+    if "layer_stacks" in request:
+        json.dump({"pools": layer_stacks(log_dir, request["layer_stacks"])}, sys.stdout)
+        sys.stdout.write("\n")
+        return
     pipeline_stages = request.get("pipeline_stages")
     if "locked_compositions" in request:
         floors = compute_locked_compositions(

@@ -24,7 +24,7 @@ long-kv ragged calls; fa3 self-tunes and keeps the single default plan. The spli
 set is internal to profiling, not a wire/cache axis.
 
 Shared op-agnostic mechanics (tensor/indptr/fp8 construction, dtype/backend
-helpers, do_bench + metrics) live in ``_common``. The heavy libs (``flashinfer`` /
+helpers, timing + metrics) live in ``_common``. The heavy libs (``flashinfer`` /
 ``torch``) are imported lazily inside the functions; this module is only loaded
 inside the profiling worker subprocess via ``RunnerRef``.
 """

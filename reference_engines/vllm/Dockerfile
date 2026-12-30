@@ -9,8 +9,7 @@
 # system tools, the capture interpreter, the req-frontend binary, then the
 # patches and the Sim code. A patch-only or Sim-only change reuses everything
 # above them. The official image already carries vLLM's wheel at that commit
-# (system Python: /usr/bin/python3, 3.14 since mid-November 2026, its
-# dist-packages), FlashInfer with
+# (system Python 3.14: /usr/bin/python3 and its dist-packages), FlashInfer with
 # every cubin and its AOT JIT cache, and nvtx.
 
 ARG BASE_IMAGE
@@ -34,12 +33,12 @@ FROM ${BASE_IMAGE}
 
 # Nsight Systems at the version the host captures use, from the CUDA apt
 # repository the base already configures (/opt/nvidia/nsight-systems/2025.5.2);
-# gdb and ps for a watchdog's hang stacks.
+# gdb and ps for a watchdog's hang stacks; git to apply the patches.
 ARG NSYS_PACKAGE=nsight-systems-2025.5.2
 ARG NSYS_VERSION=2025.5.2.266-255236693005v0
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        "${NSYS_PACKAGE}=${NSYS_VERSION}" gdb procps \
+        "${NSYS_PACKAGE}=${NSYS_VERSION}" gdb git procps \
     && rm -rf /var/lib/apt/lists/* \
     && /opt/nvidia/nsight-systems/2025.5.2/bin/nsys --version
 
@@ -52,17 +51,10 @@ RUN uv venv --python /usr/bin/python3.12 /opt/vibesim-capture/.venv \
         -r /opt/vibesim-capture/requirements.txt "py-spy==${PY_SPY_VERSION}" \
     && uv pip check --python /opt/vibesim-capture/.venv/bin/python
 
-# The official image is vLLM's CI image, which turns on its GPU-sync checker
-# (wrappers on every tensor copy) for tests. A release image does not, and a
-# measurement must not: drop it at interpreter start, since a Dockerfile cannot
-# unset an inherited ENV and vLLM rejects an empty value. FlashInfer creates lock
-# files beside its cubins as whichever user runs the worker, so their
-# directories are writable (the files themselves are not copied).
-RUN python3 -c "import site; open(site.getsitepackages()[0] + '/vibesim_drop_ci_env.pth', 'w').write('import os; os.environ.pop(\"VLLM_GPU_SYNC_CHECK\", None)\n')" \
-    && python3 -c "import os; assert 'VLLM_GPU_SYNC_CHECK' not in os.environ" \
-    && find "$(python3 -c 'import flashinfer_cubin; print(flashinfer_cubin.get_cubin_dir())')" \
-        -type d -exec chmod a+rwx {} + \
-    && python3 -c "import importlib.metadata as m; assert m.version('nvtx') == '0.2.15', m.version('nvtx')"
+# FlashInfer creates lock files beside its cubins as whichever user runs the
+# worker, so their directories are writable (the files themselves are not copied).
+RUN find "$(python3 -c 'import flashinfer_cubin; print(flashinfer_cubin.get_cubin_dir())')" \
+        -type d -exec chmod a+rwx {} +
 
 # Autotuning is a hard error unless the parent set VIBESIM_AUTOTUNE=allow, in
 # every process of the engine's interpreter (reference_engines/autotune_guard.py,
@@ -101,8 +93,8 @@ COPY reference_engines/autotune_guard.py /opt/vibesim/reference_engines/autotune
 
 # The envs images.py assigns this image (`selfcheck` loads their runners).
 ARG VIBESIM_PROFILE_ENVS
-# torch 2.14+cu132 since c5db9bd; a 580 driver (CUDA 13.0) runs it under CUDA's
-# minor-version compatibility.
+# A 580 driver (CUDA 13.0) runs torch's cu132 build under CUDA's minor-version
+# compatibility; a new major version needs a newer driver.
 RUN python3 -c "import torch; assert torch.version.cuda == '13.2', torch.version.cuda" \
     && python3 -m profiling.container.selfcheck ${VIBESIM_PROFILE_ENVS}
 

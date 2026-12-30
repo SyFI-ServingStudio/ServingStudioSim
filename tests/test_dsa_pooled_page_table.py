@@ -34,9 +34,7 @@ _PT_ARGS = dict(
     block_size=64,
     index_dtype="int32",
 )
-_LG_ARGS = dict(
-    _PT_ARGS, logits_row_stride=1 << 18, logits_dtype="fp32", context_mode="uniform_measured"
-)
+_LG_ARGS = dict(_PT_ARGS, logits_row_stride=1 << 18, logits_dtype="fp32")
 
 
 def test_args_fields_are_the_runner_kwargs() -> None:
@@ -75,9 +73,7 @@ def test_rejects_shapes_the_kernels_are_not_built_for(override: dict) -> None:
         _LG(**{**_LG_ARGS, **override})
 
 
-@pytest.mark.parametrize(
-    "override", [{"context_mode": "uniform"}, {"logits_row_stride": 602}, {"logits_dtype": "bf16"}]
-)
+@pytest.mark.parametrize("override", [{"logits_row_stride": 602}, {"logits_dtype": "bf16"}])
 def test_logits_runner_rejects_bad_logits_layouts(override: dict) -> None:
     with pytest.raises(ValueError):
         _LG(**{**_LG_ARGS, **override})

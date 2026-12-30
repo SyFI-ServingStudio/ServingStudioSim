@@ -4,6 +4,7 @@ status parsing, ssh arguments, and the node-side job runner."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -56,6 +57,20 @@ def test_the_version_follows_content_and_commit(repo):
     assert source.tree_version(repo, files, "h1") == first
     assert source.tree_version(repo, files, "h2") != first
     (repo / "a.py").write_text("A = 2\n")
+    assert source.tree_version(repo, files, "h1") != first
+
+
+def test_trace_data_is_versioned_by_size_and_mtime_not_content(repo):
+    files = source.shipped_files(repo)
+    trace = repo / "trace" / "big.csv"
+    first = source.tree_version(repo, files, "h1")
+    stat = trace.stat()
+    # Same size, mtime put back: the content is not read.
+    trace.write_text("y\n")
+    os.utime(trace, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert source.tree_version(repo, files, "h1") == first
+    # A regenerated trace has a new mtime.
+    os.utime(trace, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
     assert source.tree_version(repo, files, "h1") != first
 
 
@@ -359,13 +374,18 @@ def _snapshot(root: Path) -> dict[str, bytes]:
 
 
 def test_a_remote_jobs_rows_merge_into_the_local_database(tmp_path, monkeypatch):
+    import shutil
+
     from launcher.remote import run
     from profiling.db import layout
 
-    repo_db = source.REPO_ROOT / "profiling" / "profile_db"
+    # Three kinds of the repository's DB: the merge works kind by kind, and all of them take minutes
+    # of copying and merging on a busy host.
+    repo_db = tmp_path / "repo_db"
+    repo_db.mkdir()
+    for kind in ("single_gemm", "rms_norm", "elementwise"):
+        shutil.copy(layout.kind_file(source.REPO_ROOT / "profiling" / "profile_db", kind), repo_db)
     local = tmp_path / "profile_db"
-    import shutil
-
     shutil.copytree(repo_db, local)
     local.chmod(0o775)
     job_db = tmp_path / "job_db"
@@ -568,3 +588,44 @@ def test_a_stop_before_the_job_starts_still_records_an_exit_code(tmp_path, monke
             signal.signal(signum, handler)
     assert (jobdir / "exit_code").read_text() == f"{128 + signal.SIGTERM}\n"
     assert not (tmp_path / "node" / "vibesim-job-j").exists()
+
+
+@pytest.mark.parametrize(
+    ("local", "remote", "zstd"),
+    [("3.2.7", "3.4.1", True), ("3.2.7", "3.1.3", False), ("3.1.3", "3.2.7", False)],
+)
+def test_rsync_compresses_with_zstd_only_when_both_ends_take_it(monkeypatch, local, remote, zstd):
+    from launcher.remote import transport as transport_module
+
+    transport = Transport(_remote(ssh=Ssh(f"me@zstd-{local}-{remote}")))
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        asks_version = argv[:2] == ["rsync", "--version"]
+        out = f"rsync  version {local}  protocol version 31\n" if asks_version else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(transport_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        Transport,
+        "run",
+        lambda self, script, **kwargs: subprocess.CompletedProcess(
+            script, 0, stdout=f"rsync  version v{remote}  protocol version 31\n", stderr=""
+        ),
+    )
+    transport.rsync("a/", transport.remote_spec("/w/a", directory=True))
+    transport.rsync("b/", transport.remote_spec("/w/b", directory=True))
+    copies = [argv for argv in calls if "-a" in argv]
+    assert len(copies) == 2
+    assert all(("--compress-choice=zstd" in argv) == zstd for argv in copies)
+    # The versions are asked once per connection.
+    assert sum(argv[:2] == ["rsync", "--version"] for argv in calls) == 1
+
+
+def test_rsync_version_reads_the_first_line():
+    from launcher.remote.transport import rsync_version
+
+    assert rsync_version("rsync  version 3.2.7  protocol version 31\n") == (3, 2)
+    assert rsync_version("rsync  version v3.4.1  protocol version 32\n") == (3, 4)
+    assert rsync_version("bash: rsync: command not found\n") is None

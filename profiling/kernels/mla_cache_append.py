@@ -53,17 +53,13 @@ DOC = KernelDoc(
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
-        "torch is timed with CUDA events: five warm-up calls, then a loop of "
-        "back-to-back calls, taking the median of three runs, so the gap "
-        "between its two launches is included. vllm_cuda and sglang_cuda use "
-        "CUPTI kernel time with the L2 cache flushed before each launch: "
+        "CUPTI kernel time with the L2 cache flushed before each call. torch "
+        "counts both of its launches after five warm-up calls. "
         "vllm_cuda counts only concat_and_cache_mla_kernel, after checking that"
         " every slot holds its row, and sglang_cuda counts every launch of its "
         "call after one setup call."
     ),
     caveats=(
-        "torch rows are warm-cache elapsed time and CUPTI rows are cold-cache "
-        "kernel time, so the backends are not directly comparable.",
         "sglang_cuda scatters bytes that are already FP8; vllm_cuda can convert"
         " BF16 input to an FP8 cache as it writes.",
         "GB/s counts logical source bytes, cache bytes and one 8-byte slot "

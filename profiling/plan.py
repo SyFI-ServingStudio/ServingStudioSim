@@ -140,7 +140,7 @@ class WorkCollector:
                 bucket.append(spec)
 
     def units(self) -> list[WorkUnit]:
-        """One unit per ``(kind, backend, gpu_name, gpu_count)``.
+        """One unit per ``(kind, backend, gpu_name, gpu_count, env)``.
 
         ``gpu_count`` is per spec, not per kernel -- the collective kinds derive
         it from the spec's own ``num_gpus``/``ep_size`` -- so one backend can
@@ -153,10 +153,14 @@ class WorkCollector:
 
         units = []
         for (kernel_kind, backend, gpu_name), specs in self._specs.items():
-            by_gpu_count: dict[int, list[dict[str, Any]]] = {}
+            profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
+            # A unit also runs in one image: a backend's batch_env may send some
+            # of its specs to another one.
+            groups: dict[tuple[int, str | None], list[dict[str, Any]]] = {}
             for spec in specs:
-                by_gpu_count.setdefault(_gpu_count(kernel_kind, backend, spec), []).append(spec)
-            for gpu_count, group in by_gpu_count.items():
+                key = (_gpu_count(kernel_kind, backend, spec), profiler_spec.env_for_specs([spec]))
+                groups.setdefault(key, []).append(spec)
+            for (gpu_count, _env), group in groups.items():
                 units.append(WorkUnit(kernel_kind, backend, tuple(group), gpu_count, gpu_name))
         return sorted(units, key=lambda unit: -unit.size)
 

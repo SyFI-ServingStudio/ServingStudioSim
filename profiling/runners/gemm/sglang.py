@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -32,7 +33,8 @@ def _measure(
     # CuTe-DSL and JIT initialization are not part of a serving invocation.
     kernel()
     torch.cuda.synchronize()
-    time_ms = Timer.cupti(kernel, interval_union=True)
+    # At some shapes cuBLASLt fills a workspace first.
+    time_ms = Timer.cupti(kernel, interval_union=True, copies=COUNT_COPIES)
     energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     elapsed_s = time_ms / 1000.0
     flops = 2 * m * n * k

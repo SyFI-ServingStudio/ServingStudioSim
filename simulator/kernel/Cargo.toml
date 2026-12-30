@@ -1,0 +1,22 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2021"
+description = "L1: kernels priced by measurement, their query caches and the bridge to the Python profiler"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow = "1"
+common = { path = "../common" }
+cost-tree = { path = "../cost-tree" }
+inventory = "0.3"
+pyo3 = { version = "0.20", features = ["auto-initialize"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+timing-kernel-derive = { path = "../derive/timing-kernel-derive" }
+tracing = "0.1"

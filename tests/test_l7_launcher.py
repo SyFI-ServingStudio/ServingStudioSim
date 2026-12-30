@@ -12,6 +12,7 @@ metadata, and the sweep aggregator contract.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import sys
 
@@ -25,7 +26,6 @@ from launcher.exec import (
     _cargo_build_env,
     _launcher_python,
     _run_capture,
-    binary_path,
     run_analysis,
     run_essential_analysis,
     run_iter_breakdown,
@@ -45,7 +45,7 @@ from launcher.schema import (
     validate_params,
     validate_unique_log_dirs,
 )
-from launcher.schema.loader import SchemaNotFound, load_schema, schema_from_dict
+from launcher.schema.loader import load_schema, schema_from_dict
 from launcher.sweep import (
     COMPLETE_MARKER,
     _aggregate,
@@ -86,7 +86,7 @@ _FIXTURE = {
         },
         "worker": {
             "iter_wise": {
-                "barebone": {
+                "whole_prompt": {
                     "params": [
                         {
                             "name": "attn_gpu_memory_gb",
@@ -131,7 +131,6 @@ _FIXTURE = {
             "description": "",
         },
         {"name": "num_layers", "type": "int", "required": False, "description": ""},
-        {"name": "sim_num_layers", "type": "int", "required": False, "description": ""},
         {"name": "fp8", "type": "bool", "default": False, "affects_cache": True, "description": ""},
     ],
     "group_common": [
@@ -187,8 +186,6 @@ _FIXTURE = {
                 "choices": ["trace", "debug", "info", "warn", "error"],
                 "description": "",
             },
-            {"name": "quiet", "type": "bool", "default": False, "description": ""},
-            {"name": "force_cache_build", "type": "bool", "default": False, "description": ""},
         ],
     },
 }
@@ -201,10 +198,10 @@ def schema():
 
 def _base(*, arch=None, worker=None, log_dir="logs/x", **extra):
     """A minimal valid `unified` config tree. `arch` / `worker` overlay the
-    default llama3_dense + barebone providers; `extra` merges into the root."""
+    default llama3_dense + whole_prompt providers; `extra` merges into the root."""
     arch_node = {"type": "llama3_dense", "model_config": "m.json"}
     arch_node.update(arch or {})
-    worker_node = {"type": "barebone"}
+    worker_node = {"type": "whole_prompt"}
     worker_node.update(worker or {})
     preset = {
         "deployment": "unified",
@@ -532,7 +529,7 @@ def test_validate_rejects_placeholder_arch_tag(schema):
 
 
 def test_validate_rejects_placeholder_worker_tag(schema):
-    errs = validate_params(_base(worker={"type": "${wk}"}, sweep={"wk": ["barebone"]}), schema)
+    errs = validate_params(_base(worker={"type": "${wk}"}, sweep={"wk": ["whole_prompt"]}), schema)
     assert any("worker.type='${wk}'" in e and "structure" in e for e in errs)
 
 
@@ -915,6 +912,27 @@ def test_validate_expanded_rejects_dynamic_tag_missing_required(schema):
     # the tag now concrete, the missing required param must be flagged.
     cand = _base(worker={"type": "chunked_prefill"})  # no max_batch_tokens
     assert any("max_batch_tokens" in e and "required" in e for e in validate_expanded(cand, schema))
+
+
+def test_a_missing_choice_is_refused_with_what_may_be_written():
+    """The error names the param, its choices for this arch and what they mean."""
+    document = copy.deepcopy(_FIXTURE)
+    routing = {
+        "name": "routing",
+        "type": "string",
+        "required": True,
+        "choices": ["uniform", "popularity"],
+        "description": "Which experts tokens go to.",
+    }
+    document["providers"]["arch"]["iter_wise"]["llama3_dense_tp"]["params"].append(routing)
+    schema = schema_from_dict(document)
+    missing = _base(arch={"type": "llama3_dense_tp", "model_config": "m.json"})
+    (error,) = validate_expanded(missing, schema)
+    assert "groups.0.arch.routing" in error
+    assert "one of ['uniform', 'popularity']. Which experts tokens go to." in error
+    # An arch that routes nothing refuses the param.
+    dense = _base(arch={"type": "llama3_dense", "model_config": "m.json", "routing": "uniform"})
+    assert any("routing" in error for error in validate_expanded(dense, schema))
 
 
 def test_main_rejects_placeholder_dynamic_tag_missing_required(tmp_path, schema, monkeypatch):
@@ -1414,7 +1432,7 @@ def test_readme_worked_example(schema):
                 "groups": [
                     grp(
                         ("${decode_tp}", "${decode_replicas}"),
-                        {"type": "barebone", "attn_gpu_memory_gb": 80.0},
+                        {"type": "whole_prompt", "attn_gpu_memory_gb": 80.0},
                     )
                 ]
             },
@@ -1447,7 +1465,6 @@ def test_normalize_fills_defaults(schema):
     assert out["workload"]["duration_ms"] == 5000.0
     assert out["workload"]["request_rate"] == 10.0
     assert out["io"]["log_level"] == "info"
-    assert out["io"]["quiet"] is False
 
 
 def test_normalize_coerces_types(schema):
@@ -1458,9 +1475,8 @@ def test_normalize_coerces_types(schema):
 
 def test_normalize_omits_absent_optionals(schema):
     out = normalize_params(_base(), schema)
-    # num_layers / sim_num_layers have no default → stay absent (serde Option).
+    # num_layers has no default → stays absent (serde Option).
     assert "num_layers" not in _arch(out)
-    assert "sim_num_layers" not in _arch(out)
 
 
 # ── argv (writes a concrete config file) ────────────────────────────────────
@@ -1512,11 +1528,25 @@ def test_cache_key_distinguishes_arch_type(schema):
     assert cache_key(a, schema) != cache_key(b, schema)
 
 
-def test_cache_key_from_real_schema():
-    try:
-        real = load_schema("debug")
-    except SchemaNotFound:
-        pytest.skip("simulator not built")
+def test_worker_limits_key_model_builds(debug_sim_bin):
+    registry = load_schema("debug")
+    cfg = _base(
+        arch={"type": "deepseek_v41_vllm", "model_config": "m.json"},
+        worker={"type": "chunked_prefill", "max_batch_tokens": 2048, "max_num_seqs": 64},
+    )
+    arch = {p["name"] for p in registry.arch_params("iter_wise", "deepseek_v41_vllm")}
+    assert arch.isdisjoint({"max_num_seqs", "max_num_batched_tokens"})
+    keys = dict(cache_key(cfg, registry))
+    assert keys["pools.main.groups.0.worker.max_num_seqs"] == 64
+    assert keys["pools.main.groups.0.worker.max_batch_tokens"] == 2048
+    group = cfg["pools"]["main"]["groups"][0]
+    predictor = registry.prediction_arch(group["arch"], group["worker"])
+    assert predictor == {**group["arch"], "max_num_batched_tokens": 2048, "max_num_seqs": 64}
+    assert registry.run_arch(predictor) == group["arch"]
+
+
+def test_cache_key_from_real_schema(debug_sim_bin):
+    real = load_schema("debug")
     cfg = normalize_params(
         _base(
             arch={"type": "llama3_dense_tp", "model_config": "m.json", "tp_size": 4},
@@ -1785,10 +1815,8 @@ def test_launcher_python_collapses_venv_spellings_without_leaving_the_venv(
         assert _launcher_python() == str(bin_dir / "python")
 
 
-def test_logged_process_captures_stdout(tmp_path):
-    binary = binary_path("debug")
-    if not binary.is_file():
-        pytest.skip("simulator not built")
+def test_logged_process_captures_stdout(tmp_path, debug_sim_bin):
+    binary = debug_sim_bin
     # A config pointing at a nonexistent trace fails fast; we just verify the
     # wrapper spawns, captures stdout, and reports the non-zero exit.
     cfg = tmp_path / "cfg.json"
@@ -1806,8 +1834,6 @@ def test_logged_process_captures_stdout(tmp_path):
                 "io": {
                     "log_dir": str(tmp_path),
                     "log_level": "info",
-                    "quiet": False,
-                    "force_cache_build": False,
                 },
                 "pools": {
                     "main": {
@@ -1821,7 +1847,7 @@ def test_logged_process_captures_stdout(tmp_path):
                                     "model_config": "model/config/llama3_8b.json",
                                     "fp8": False,
                                 },
-                                "worker": {"type": "barebone", "attn_gpu_memory_gb": 80.0},
+                                "worker": {"type": "whole_prompt", "attn_gpu_memory_gb": 80.0},
                             }
                         ],
                     }
@@ -1895,10 +1921,7 @@ def test_public_run_entrypoints_require_explicit_schema():
         run_sweep([_base()], _base(), None)
 
 
-def test_failed_run_leaves_no_marker(tmp_path, schema):
-    binary = binary_path("debug")
-    if not binary.is_file():
-        pytest.skip("simulator not built")
+def test_failed_run_leaves_no_marker(tmp_path, schema, debug_sim_bin):
     log_dir = tmp_path / "run"
     params = normalize_params(
         _base(
@@ -1990,6 +2013,38 @@ def test_backends_block_is_control_not_unknown(schema):
     assert errs == []
 
 
+def test_an_optional_block_is_walked_only_where_its_deployment_takes_it():
+    # `network` is a block `pd` lists; its params are walked (and defaulted)
+    # only when the preset has the block, and other deployments reject it.
+    import copy
+
+    raw = copy.deepcopy(_FIXTURE)
+    raw["deployments"]["pd"]["blocks"] = ["network"]
+    raw["common"]["network"] = [
+        {
+            "name": "inter_fabric",
+            "type": "string",
+            "default": "infiniband",
+            "choices": ["infiniband", "roce"],
+            "description": "",
+        },
+        {"name": "nvl_domains", "type": "int_list", "required": False, "description": ""},
+    ]
+    registry = schema_from_dict(raw)
+    pd = _base(network={"inter_fabric": "ethernet", "nic": 1})
+    pd["deployment"] = "pd"
+    pool = pd["pools"].pop("main")
+    pd["pools"] = {"prefill": pool, "decode": copy.deepcopy(pool)}
+    errs = validate_params(pd, registry)
+    assert "unknown key 'network.nic' for deployment 'pd'" in errs
+    assert any(e.startswith("network.inter_fabric='ethernet' is not one of") for e in errs)
+    assert validate_params(_base(network={}), registry) == [
+        "unknown key 'network' for deployment 'unified'"
+    ]
+    del pd["network"]
+    assert not any(e.startswith("network") for e in validate_params(pd, registry))
+
+
 def test_backends_unflatten_and_substitute(schema):
     from launcher.__main__ import _merge_backends_file
 
@@ -2021,6 +2076,47 @@ def test_backends_file_merge(tmp_path, schema):
     preset = _merge_backends_file(preset, str(tmp_path / "preset.yml"))
     assert "backends_file" not in preset
     assert preset["backends"] == {"main": {"unified.attn.qkv": ["fa2", "fa3"]}}
+
+
+def test_backends_file_rename(tmp_path, schema):
+    from launcher.__main__ import PresetError, _merge_backends_file
+
+    (tmp_path / "backends.yaml").write_text(
+        "backends:\n  stage/pp.kda.chunk_prefill: [fast]\n  stage/pp_activation_transfer: [nccl]\n"
+    )
+    preset = _base(backends_file={"path": "backends.yaml", "rename": {"stage/pp.": "prefill/pd."}})
+    # A key no prefix maps (the PP-only transfer) is refused, not dropped.
+    with pytest.raises(PresetError, match="matches no `rename` prefix"):
+        _merge_backends_file(preset, str(tmp_path / "preset.yml"))
+    preset = _base(
+        backends_file={
+            "path": "backends.yaml",
+            "rename": {"stage/pp.": "prefill/pd.", "stage/pp_activation_transfer": None},
+        }
+    )
+    preset = _merge_backends_file(preset, str(tmp_path / "preset.yml"))
+    # null drops the keys under its prefix.
+    assert preset["backends"] == {"prefill": {"pd.kda.chunk_prefill": ["fast"]}}
+    # The longest matching prefix applies.
+    preset = _base(
+        backends_file={
+            "path": "backends.yaml",
+            "rename": {"stage/": "x/", "stage/pp.": "prefill/pd.", "stage/pp_": None},
+        }
+    )
+    preset = _merge_backends_file(preset, str(tmp_path / "preset.yml"))
+    assert preset["backends"] == {"prefill": {"pd.kda.chunk_prefill": ["fast"]}}
+
+
+@pytest.mark.parametrize(
+    "file_ref",
+    [{"rename": {}}, {"path": "b.yaml", "extra": 1}, {"path": "b.yaml", "rename": {"a": 3}}],
+)
+def test_backends_file_mapping_is_checked(tmp_path, schema, file_ref):
+    from launcher.__main__ import PresetError, _merge_backends_file
+
+    with pytest.raises(PresetError, match="backends_file"):
+        _merge_backends_file(_base(backends_file=file_ref), str(tmp_path / "preset.yml"))
 
 
 def test_backends_file_wins_over_inline(tmp_path, schema):
@@ -2076,15 +2172,12 @@ def test_backends_written_through_to_config(tmp_path):
 # ── integration with the real Rust-generated schema ─────────────────────────
 
 
-def test_real_schema_shape():
-    try:
-        real = load_schema("debug")
-    except SchemaNotFound:
-        pytest.skip("simulator not built; run `uv run cargo build` + list-params first")
+def test_real_schema_shape(debug_sim_bin):
+    real = load_schema("debug")
     assert "unified" in real.deployments
     assert real.roles("unified") == {"main": "iter_wise"}
     assert "llama3_dense_tp" in real.arch_tags("iter_wise")
-    assert "barebone" in real.worker_tags("iter_wise")
+    assert "whole_prompt" in real.worker_tags("iter_wise")
     tp = next(p for p in real.arch_params("iter_wise", "llama3_dense_tp") if p["name"] == "tp_size")
     assert tp["affects_cache"] is True
 

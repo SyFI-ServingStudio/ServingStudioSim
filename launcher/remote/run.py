@@ -488,13 +488,15 @@ class Session:
                 f"{where} has no profiler image manifest at {IMAGE_MANIFEST}"
                 + (": it does not run a profiler image" if pod else "")
             )
-        inputs = tag.rpartition(":")[2]
+        from profiling.container.images import manifest_identity
+
+        manifest_env, inputs = manifest_identity(env_name, tag)
         if pod and manifest.get("inputs") != inputs:
             raise RemoteRunError(
                 f"{env_name} needs image {tag}, but {self.remote.name} runs an image "
                 f"with inputs {manifest.get('inputs')}"
             )
-        if env_name not in manifest.get("envs", ()):
+        if manifest_env not in manifest.get("envs", ()):
             raise RemoteRunError(
                 f"{env_name} needs image {tag}, but its manifest serves {manifest.get('envs')}"
             )
@@ -825,6 +827,11 @@ def _timing_predict(session: Session, argv: list[str]) -> int:
     return exit_code
 
 
+def _display_path(path: Path) -> Path:
+    """`path` below the repository when it lies there; VIBESIM_PROFILE_DB may point elsewhere."""
+    return path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+
+
 def _merge_profile_db(job_db: Path, report: Path) -> str:
     """Fold a remote job's profile DB into this checkout's, under its write lease."""
 
@@ -847,7 +854,15 @@ def _merge_profile_db(job_db: Path, report: Path) -> str:
             )
         replace_directory(merged, target)
     inserted = sum(table.inserted_rows for table in result.tables)
-    return f"{inserted} new row(s) merged into {target.relative_to(REPO_ROOT)}"
+    mixed = [
+        f"{group.kind}/{group.backend} on {group.gpu_name}"
+        for group in result.mixed_versions
+        if group.mixed_by_merge
+    ]
+    message = f"{inserted} new row(s) merged into {_display_path(target)}"
+    if mixed:
+        message += f"; now of more than one version: {', '.join(mixed)} (see {report})"
+    return message
 
 
 def _fold_job_db(session: Session, job_id: str, output_dir: Path) -> tuple[str, bool]:
@@ -889,7 +904,7 @@ def _kernel_fill(session: Session, args) -> int:
     by_env: dict[str, list[dict]] = {}
     for unit in units:
         profiler_spec = find_kernel_profiler_spec(unit["kernel_kind"], unit["backend"])
-        env_name = (profiler_spec.subprocess_env if profiler_spec else None) or "default_env"
+        env_name = (profiler_spec.env_for_specs(unit["specs"]) if profiler_spec else None) or "default_env"
         by_env.setdefault(env_name, []).append(unit)
     if not by_env:
         _say(f"{args.work}: nothing to measure")
@@ -990,7 +1005,8 @@ def _kernel_profile(session: Session, argv: list[str]) -> int:
     )
     specs = _load_specs(args.spec, args.specs)
     profiler_spec = _resolve_profiler_spec(args.table, args.backend)
-    image = container_image(profiler_spec.subprocess_env)
+    env_name = profiler_spec.env_for_specs(specs) or "default_env"
+    image = container_image(env_name)
     if session.remote.slurm is not None:
         gpus = max(session.remote.slurm.gpus, _spec_gpu_count(profiler_spec, specs))
         session.remote = dataclasses.replace(
@@ -1025,7 +1041,6 @@ def _kernel_profile(session: Session, argv: list[str]) -> int:
     session.push_files([*extra, *seeds])
     for seed in seeds:
         seed.unlink()
-    env_name = profiler_spec.subprocess_env or "default_env"
     # One container of the image (or the pod that is it) runs controller and
     # workers on the image's interpreter; nothing is built on the remote.
     image_id = session.prepare_image_job(

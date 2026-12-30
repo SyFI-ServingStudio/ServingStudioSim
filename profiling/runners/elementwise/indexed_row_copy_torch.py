@@ -162,7 +162,7 @@ def profile_indexed_row_copy(
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{_BACKEND} ran out of CUDA memory") from exc
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_s = time_ms / 1000.0
     nbytes = logical_bytes(num_rows, row_elements, dtype, operation)

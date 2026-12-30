@@ -61,7 +61,8 @@ DOC = KernelDoc(
         "deepgemm_mega_nonshifted also picks its K-split count from num_tokens "
         "and steps at each switch and wave. Its GB/s counts one pass over the "
         "call's tensors plus the second read of the updated streams; the K-split "
-        "partials are left out. No vLLM model dispatches it yet.",
+        "partials are left out. SSEngine runs it and vLLM does not, so it is measured "
+        "at the DeepGEMM revision SSEngine pins (e1f418c2a4f2), not at vLLM's.",
         "cuda_one_launch is built for hidden 4096 and hc_mult 4. It runs as many "
         "clusters as fit (at most ceil(num_tokens / TM)), with token tiles of TM = "
         "ceil(num_tokens / clusters) capped at 16 up to 96 tokens and at 32 above "
@@ -151,12 +152,14 @@ register(
             compute=frozenset({DType.BF16}),
             sm_targets=frozenset({"sm_100f"}),
         ),
-        subprocess_env="vllm_env",
+        subprocess_env="vllm_deepgemm_e1f418c2_env",
         doc=BackendDoc(
             summary=(
                 "One DeepGEMM mega_mhc launch without the shifted collapse (post, "
                 "TF32 pre GEMM, Sinkhorn mixes, collapse with this call's pre mix "
-                "and RMSNorm), the same math as vllm_tilelang."
+                "and RMSNorm), the same math as vllm_tilelang. Eight stored B200 rows "
+                "timed again in this image agree within 1.1% from 1729 tokens up and "
+                "read 3-5% (under 1 us) higher at 576 tokens and fewer."
             ),
             url="https://github.com/deepseek-ai/DeepGEMM",
         ),

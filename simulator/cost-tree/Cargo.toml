@@ -1,0 +1,14 @@
+[package]
+name = "cost-tree"
+version = "0.1.0"
+edition = "2021"
+description = "The only implementation of the timing rules: cost tree nodes, evaluation, attribution, contention, and the DAG of blocks. Shared by the simulator and the analyzer, without PyO3"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

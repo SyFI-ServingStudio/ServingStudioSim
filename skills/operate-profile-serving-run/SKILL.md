@@ -189,6 +189,13 @@ At node level each kernel node inside the graph is recorded individually, with
 its own `correlationId`, so replayed kernels join to enclosing ranges exactly
 like normal launches do (Step 5).
 
+A collective may start late in such a capture. NCCL kernels in replayed graphs
+began 3-14 us after the last rank was ready, depending on the kernel before them.
+This was seen in nsys captures only: the same calls in a graph of our own, traced
+through CUPTI or not, show no such gap. The cause was not found. A collective's
+profile row holds the kernel without the gap, so compare it with the captured
+kernel's own duration, not with ready-to-done.
+
 Two adjacent flags decide whether the rows appear at all:
 
 - **`--trace-fork-before-exec=true`** when the CUDA-owning process is a *child*
@@ -212,9 +219,10 @@ the kernel table exists, is non-empty, and has rows whose timestamps fall
 capture is unusable — re-capture, do not analyze around the hole.
 
 For launcher-managed SGLang, the CUDA capture boundary and the evidence boundary
-are independent contracts. Every `profile_kind: nsys` capture mode must persist
-both `--alignment-nvtx-ranges` and `--alignment-iteration-records` in the server
-argv. The first makes kernels attributable; the second preserves the batch
+are independent contracts. Every `profile_kind: nsys` capture mode must start
+the server with both `SGLANG_ENABLE_NVTX_SCHEDULER=1` and
+`SGLANG_ENABLE_VIBESIM_ALIGNMENT=1` (`alignment/profiler/sglang_server.py` sets
+them). The first makes kernels attributable; the second preserves the batch
 geometry used by normalization and timing-predict. Do not omit either merely
 because CUPTI starts through the profiler API rather than an NVTX trigger.
 

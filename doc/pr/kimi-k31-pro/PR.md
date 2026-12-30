@@ -17,7 +17,7 @@ two deployments and checks each one against a vLLM capture of
 What it adds:
 
 - **Arch.** `kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark` with its worklets
-  (`simulator/src/worklet/kimi_k31_local.rs`). It covers:
+  (`simulator/worklet/kimi_k31_local.rs`). It covers:
   - KDA RecoverSSM verify and conv decode
   - ShardQ sparse-MLA prefill under attention TP
   - the GateLinear router

@@ -85,7 +85,7 @@ def measure_kernel(
         raise MeasureError("no idle GPU found for measure")
     gpu_index = idle_gpus[0]
 
-    profiler_env = resolve_profile_env(profiler_spec.subprocess_env)
+    profiler_env = resolve_profile_env(profiler_spec.env_for_specs([spec]))
     profiler_env.validate()
 
     response = _run_worker(

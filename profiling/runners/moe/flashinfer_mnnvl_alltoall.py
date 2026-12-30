@@ -37,10 +37,6 @@ Every rank derives the whole ``ep_size x ep_size`` matrix from the same spec, so
 the plans agree by construction — rank ``r``'s send count to ``d`` is rank ``d``'s
 recv count from ``r``, which is what keeps the collective from deadlocking.
 
-The same rule governs the *number* of calls, which is the easier one to get
-wrong: anything deciding how many transfers to launch has to be a function of
-the spec, never of a measurement. See ``_iters_per_graph``.
-
 ``direction`` decides the read-side reuse, the one way the two legs genuinely
 differ: dispatch gathers a token row once per distinct destination it reaches
 (fan-out ``_destinations_per_token``), combine reads each expert-output row
@@ -59,8 +55,8 @@ run back to back with the ranks already locked to each other. So the graph is
 not a trick for a smaller number — it is the mode the alignment target actually
 runs in, and the eager floor is an artefact this benchmark invented.
 
-Capturing N iterations into one graph and replaying it reproduces that, and the
-floor goes away (H200, 8 ranks, tokens/rank on the left):
+Capturing the calls into one graph and replaying it (``comm/_graph``) reproduces that,
+and the floor goes away (H200, 8 ranks, tokens/rank on the left):
 
     prepare   8 tok: eager 78.05 -> graph 15.51 us   (trace: 15.60, -0.6%)
     combine   8 tok: eager 36.22 -> graph 12.22 us   (trace: 15.12)
@@ -91,6 +87,7 @@ from __future__ import annotations
 from typing import Any
 
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -397,103 +394,6 @@ def _rank_plan(torch, plan: list[list[int]], rank: int, ep_size: int, input_rows
     )
 
 
-# Graph sizing. One captured graph should hold enough iterations that the replay
-# launch is negligible, and the whole measurement should stay short enough that a
-# few hundred shapes finish in a coffee break. One call spans ~8 us at decode and
-# ~13 ms at the top of the row axis, so a fixed count cannot serve both ends.
-#
-# The count comes from the bytes the shape moves, which the spec already states.
-# It could instead come from timing the call first, and an earlier version did
-# exactly that — and deadlocked: each rank timed its own eager loop, two ranks
-# landed on either side of a rounding boundary, captured different iteration
-# counts, and the ones that finished early spun inside the transfer waiting for
-# peers that never came. Anything deciding HOW MANY collectives to launch must be
-# a function of the spec, which every rank has, and not of a measurement, which
-# is per-rank by nature. Deriving it from bytes removes the failure mode instead
-# of synchronising around it.
-#
-# The budget only has to be right to an order of magnitude: the sweep spans 16
-# doublings and this picks the plateau, not the value.
-_GRAPH_BYTE_BUDGET = 8.0 * 1024**3
-_MIN_ITERS_PER_GRAPH = 4
-_MAX_ITERS_PER_GRAPH = 100
-_REPLAYS = 20
-
-
-def _graph_time_ms(torch, run_once, warmup: int, bytes_per_call: int) -> float:
-    """Mean per-call time under CUDA-graph replay.
-
-    See the module docstring for why a graph and not an eager loop.
-
-    Capture needs its warmup on a side stream (torch requires the allocator to
-    have seen the shapes before it starts recording), and a barrier on both
-    sides: capture itself launches nothing, but the replays must start together
-    or the first collective absorbs the skew.
-
-    `bytes_per_call` comes from the spec, so every rank captures the same number
-    of iterations without having to agree on anything at run time — see
-    `_iters_per_graph`.
-
-    A capture failure raises rather than falling back to eager timing. The eager
-    number is not a degraded version of this one — it is 5x larger at decode
-    scale — so a silent fallback would put a floor back into the curve with
-    nothing in the row to say so.
-    """
-    import torch.distributed as dist
-
-    iters_per_graph = _iters_per_graph(bytes_per_call)
-
-    side_stream = torch.cuda.Stream()
-    side_stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side_stream):
-        for _ in range(warmup):
-            run_once()
-    torch.cuda.current_stream().wait_stream(side_stream)
-    torch.cuda.synchronize()
-    dist.barrier()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(iters_per_graph):
-            run_once()
-
-    for _ in range(2):
-        graph.replay()
-    torch.cuda.synchronize()
-    dist.barrier()
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(_REPLAYS):
-        graph.replay()
-    end.record()
-    torch.cuda.synchronize()
-    elapsed_ms = start.elapsed_time(end)
-
-    del graph
-    torch.cuda.empty_cache()
-    return elapsed_ms / (_REPLAYS * iters_per_graph)
-
-
-def _iters_per_graph(bytes_per_call: int) -> int:
-    """How many calls to capture into one graph, from the bytes one call moves.
-
-    Pure, and a function of the spec alone — that is the whole design constraint.
-    Every rank must capture the same length or the replays launch different
-    numbers of collectives and the group deadlocks, so this must not depend on
-    anything measured, sampled, or rank-local.
-
-    Small shapes get the maximum, which is where amortising the replay launch
-    actually matters; large ones get few, which keeps the sweep's wall clock
-    bounded (the top of the row axis moves ~800 MB per call).
-    """
-    if bytes_per_call <= 0:
-        return _MAX_ITERS_PER_GRAPH
-    affordable = int(_GRAPH_BYTE_BUDGET // bytes_per_call)
-    return max(_MIN_ITERS_PER_GRAPH, min(_MAX_ITERS_PER_GRAPH, affordable))
-
-
 def _bandwidths(moved_bytes: int, time_ms: float) -> tuple[float, float]:
     """algbw from the payload this rank moves; p2p-style, so busbw is the same."""
     latency_s = time_ms / 1000.0
@@ -501,26 +401,14 @@ def _bandwidths(moved_bytes: int, time_ms: float) -> tuple[float, float]:
     return algbw_gbps, algbw_gbps
 
 
-# The transfer's own warmup is short: it is one kernel with no autotuning, and
-# every extra eager call pays the rendezvous floor for nothing.
-_WARMUP_CALLS = 10
-
-
 def _alltoall_per_rank_batch(
     *,
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each spawned rank. No per-shape try/except: the ranks must
-    stay in lockstep or the transfer deadlocks (see `comm/_batch`).
-
-    `warmup`/`rep` are the framework's eager-loop knobs and are ignored — the
-    graph path sizes its capture from the spec's byte count, and `rep`'s 100
-    would reserve tens of gigabytes at the top of the row axis.
-    """
+    stay in lockstep or the transfer deadlocks (see `comm/_batch`)."""
     torch, mnnvl_moe, workspace, _prepare_workspace = _mnnvl_session(rank, world_size)
     from flashinfer.comm.trtllm_alltoall import moe_comm
 
@@ -595,20 +483,7 @@ def _time_one_transfer(torch, moe_comm, workspace, spec: dict, rank: int, world_
             world_size,
         )
 
-    # Sizing takes the busier of the two sides at the CELL level — the spec's own
-    # two maxima — never this rank's `send_total`/`recv_total`.
-    #
-    # Those two ARE rank-dependent, by construction: `_transfer_matrix` hands rank
-    # 0 the whole skew (`sum(plan[0]) == max_send_rows`) and gives its peers less.
-    # Feeding them to `_iters_per_graph` made ranks capture different iteration
-    # counts, so they replayed different numbers of collectives: rank 0 ran out
-    # first and sat in the barrier below while ranks 1-7 spun inside a transfer
-    # whose last peer never arrived (GPU 0 at 0% util, 1-7 at 100%, forever).
-    #
-    # The maxima are the right budget anyway — they bound the busiest rank's
-    # traffic, which is what the capture has to fit.
-    graph_budget_bytes = max(max_send_rows, max_recv_rows) * hidden_bytes
-    time_ms = _graph_time_ms(torch, run_once, _WARMUP_CALLS, graph_budget_bytes)
+    time_ms = collective_time_ms(torch, run_once)
     algbw_gbps, busbw_gbps = _bandwidths(send_total * hidden_bytes, time_ms)
     return {"time_ms": time_ms, "algbw_gbps": algbw_gbps, "busbw_gbps": busbw_gbps}
 
@@ -618,8 +493,6 @@ def _prepare_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Times the metadata pass alone — the five index kernels plus the exchange.
 
@@ -680,12 +553,7 @@ def _time_one_prepare(
             top_k,
         )
 
-    # Unlike the transfer, prepare allocates its outputs, so every captured
-    # iteration keeps a `tokens x ep_size x top_k` expert table and an equally
-    # sized scale table alive in the graph's private pool. That, not the routing
-    # table it reads, is what bounds the capture.
-    allocated_bytes_per_call = tokens * world_size * top_k * (4 + 4)
-    time_ms = _graph_time_ms(torch, run_once, _WARMUP_CALLS, allocated_bytes_per_call)
+    time_ms = collective_time_ms(torch, run_once)
     # The metadata pass moves the routing table, not the activations.
     index_bytes = tokens * top_k * 4
     algbw_gbps, busbw_gbps = _bandwidths(index_bytes, time_ms)
@@ -787,8 +655,6 @@ def _two_sided_alltoall_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """As `_alltoall_per_rank_batch`, timing `kernels.alltoallv`."""
     torch, kernels, memories, workspace, _prepare_workspace = _two_sided_session(rank, world_size)
@@ -815,8 +681,6 @@ def _two_sided_prepare_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """As `_prepare_per_rank_batch`, timing `kernels.prepare`."""
     torch, kernels, memories, _workspace, prepare_workspace = _two_sided_session(rank, world_size)

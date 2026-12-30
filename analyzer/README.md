@@ -225,6 +225,38 @@ enrichment resolves the catalog by exact case-insensitive name/aliases and never
 fabricates a line for a missing dtype/GPU. Legacy snapshots are discovered as
 `kp_legacy_<hash>` / `km_legacy_<hash>` with no hardware limits.
 
+## Viewing results without the full stack
+
+`python -m launcher analyzer view <dir> [<dir> ...]` (`launcher/analyzer_view.py`)
+serves one or more finished results in the ServingStudio UI with nothing else
+running:
+
+- it starts `target/release/analyze serve --logs-root <experiment root>` on
+  `HOST:PORT+1` (the experiment root is the directory directly under `logs/`
+  holding `<dir>`; when the way down crosses a symlinked directory, which
+  discovery does not follow, the symlink target is served instead);
+- a small Python server on `HOST:PORT` serves the built UI bundle, proxies
+  `/api/analyzer/v1/` and `/api/dev/` to the Analyzer, and answers
+  `/api/agent/v1/` with a JSON 404, so the UI shows no conversations or
+  workspace files while every result view works;
+- it finds `<dir>` in the catalog by `display_name` (the path relative to the
+  root), preferring a sweep, then prediction, alignment, run, kernel profile and
+  kernel measurement (a one-run "sweep" yields to its run), and prints the deep
+  link `http://<host>:PORT/#/result/<kind-slug>/<percent-encoded id>?w=<workspace>`
+  (the grammar of `ServingStudioUI/app/src/location/format.ts`). An unmatched
+  path links the result list of its root.
+
+Defaults: bind `127.0.0.1` (`--host` overrides; the printed `ssh -N -L` line is
+the tunnel to run on a laptop), UI port = first free pair from
+`VIBESIM_PORT_BASE + 10` (`--port` overrides; the full stack owns the three ports
+at the base). The UI bundle is `ServingStudioUI/app/dist`, or `--ui-dir` /
+`SERVINGSTUDIO_VIEW_UI_DIR`; when that dist is missing or older than the UI
+repository's HEAD commit, HEAD is exported to `$TMPDIR/analyzer-view-ui/<sha>/`
+and built there with Vite (seconds; the UI checkout, including uncommitted
+work, is not touched). Ctrl-C stops both servers; `--background` detaches them
+and records pids in `$TMPDIR/analyzer-view-<uid>/<port>.json`, `--list` shows
+them, and `analyzer view --stop [--port N]` stops them.
+
 ## Subjects (the unit of analysis)
 
 A **subject** is one analysis that emits a `(report, payload)` pair. A

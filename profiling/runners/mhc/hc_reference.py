@@ -26,6 +26,11 @@ def hc_combine_reference(
     return (streams + coeff * block.float()[:, None, :]).flatten(-2).to(residual.dtype)
 
 
+def gated_sum_reference(first: Any, second: Any, gate: Any) -> Any:
+    """``first + sigmoid(gate) * second`` in FP32, one gate logit per row."""
+    return first.float() + gate.float().sigmoid() * second.float()
+
+
 def hc_combine_norm_reference(
     torch: Any, residual: Any, block: Any, injection: Any, weight: Any, eps: float, hc_mult: int
 ) -> tuple[Any, Any]:
@@ -33,9 +38,18 @@ def hc_combine_norm_reference(
     return combined, gemma_rms_norm_reference(torch, combined, weight, eps, hc_mult)
 
 
-def hc_gate_mix_reference(torch: Any, x: Any, gate: Any, hc_mult: int) -> Any:
-    """Mean over the streams of ``sigmoid(gate) * x``."""
-    mixed = torch.sigmoid(gate.float()) * x.float()
+def hc_down_silu_reference(
+    torch: Any, x: Any, weight: Any, low_rank: int, hc_mult: int
+) -> tuple[Any, Any]:
+    """The low-rank rows after ``SiLU(z / hc_mult)``, and the injection logits."""
+    projected = x.float() @ weight[: low_rank + hc_mult].float().T
+    low, injection = projected.split((low_rank, hc_mult), dim=-1)
+    return scaled_silu_reference(torch, low.to(x.dtype), hc_mult), injection.to(x.dtype)
+
+
+def hc_up_gate_mix_reference(torch: Any, low: Any, x: Any, weight: Any, hc_mult: int) -> Any:
+    """Mean over the streams of ``sigmoid(low @ weight.T) * x``."""
+    mixed = torch.sigmoid(low.float() @ weight.float().T) * x.float()
     return mixed.unflatten(-1, (hc_mult, -1)).mean(-2).to(x.dtype)
 
 
@@ -44,8 +58,10 @@ def scaled_silu_reference(torch: Any, x: Any, divisor: float) -> Any:
 
 
 __all__ = [
+    "gated_sum_reference",
     "hc_combine_norm_reference",
     "hc_combine_reference",
-    "hc_gate_mix_reference",
+    "hc_down_silu_reference",
+    "hc_up_gate_mix_reference",
     "scaled_silu_reference",
 ]

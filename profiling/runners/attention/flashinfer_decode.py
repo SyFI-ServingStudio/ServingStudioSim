@@ -4,7 +4,7 @@ Decode processes one query token per request, attending to ``avg_len`` cached
 tokens, across ``batch_size`` requests. It uses a different wrapper than
 prefill/rect (``BatchDecodeWithPagedKVCacheWrapper``, paged), so it lives in its
 own file with its own caller; only the op-agnostic mechanics (paged-KV
-construction, dtype/backend helpers, do_bench + metrics) are shared via
+construction, dtype/backend helpers, timing + metrics) are shared via
 ``_common``.
 
 ``fa2`` keeps FlashInfer's ordinary eager plan. ``fa2_cudagraph`` uses the same

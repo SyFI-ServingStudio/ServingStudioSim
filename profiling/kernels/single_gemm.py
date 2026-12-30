@@ -5,7 +5,7 @@ string ``KIND``, the ``SingleGemmArgs`` schema, and the ``register(...)`` call
 that wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"single_gemm"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/single_gemm.rs`` and the Python facade stem used
+``simulator/kernel/kernels/single_gemm.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_single_gemm_times`` /
 ``count_missing_single_gemm``.
 
@@ -294,7 +294,9 @@ register(
                 "vLLM's FlashInferFP8ScaledMMLinearKernel after its activation "
                 "quantization: flashinfer bmm_fp8(backend='auto') on fp8 A and the "
                 "column-major fp8 weight, one FP32 scale each, bf16 output, tactic "
-                "autotuned per hybrid token bucket. SM10x only."
+                "autotuned per hybrid token bucket. Timed as replays of a CUDA graph, "
+                "because the cuDNN kernels the tuner picks for some buckets need about "
+                "80 us of host work a call. SM10x only."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/scaled_mm/flashinfer.py",
         ),
@@ -360,8 +362,8 @@ register(
                 "vLLM's unquantized BF16 linear with --linear-backend=flashinfer_cutedsl: "
                 "flashinfer mm_bf16(backend='cute-dsl') on the [n, k] weight, tactic "
                 "autotuned once per hybrid token bucket and loaded from the persisted "
-                "tactic file (single_gemm.flashinfer_cutedsl_bf16). SM10x only; k must be "
-                "a multiple of 128, otherwise vLLM runs F.linear."
+                "tactic file (single_gemm.flashinfer_cutedsl_bf16). SM10x only; m must be "
+                "at most 32 and k a multiple of 128, otherwise vLLM runs F.linear."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/utils.py",
         ),

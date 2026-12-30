@@ -37,6 +37,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention import deepinfer_indexer_common as common
 from profiling.runners.attention import deepinfer_paged_indexer_common as paged
+from profiling.runners.attention.distinct_rows import distinct_block_tokens
 from profiling.runners.attention.sparse_mqa_logits_prefill_deepgemm import ROW_NOISE
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
@@ -102,17 +103,20 @@ def candidate_tokens(
 def build_candidates(
     torch: Any, batch_size: int, next_n: int, context_len: int, num_blocks: int, block_size: int
 ) -> Any:
-    """int32 [rows, num_blocks] ascending sequence-local candidate blocks, -1 padded."""
+    """int32 [rows, num_blocks] ascending sequence-local candidate blocks, -1 padded.
+
+    Drawn on the CPU from a fixed seed, so the args alone rebuild a launch's blocks.
+    """
     width = row_valid_blocks(context_len, block_size)
     take = min(num_blocks, width)
-    out = torch.full((batch_size * next_n, num_blocks), -1, dtype=torch.int32, device="cuda")
+    out = torch.full((batch_size * next_n, num_blocks), -1, dtype=torch.int32)
     requests_per_slice = max(1, _RANK_SLICE // max(1, next_n * width))
-    generator = torch.Generator(device="cuda").manual_seed(1)
+    generator = torch.Generator().manual_seed(1)
     for start in range(0, batch_size, requests_per_slice):
         stop = min(batch_size, start + requests_per_slice)
         n = stop - start
-        base = torch.randn(n, 1, width, device="cuda", generator=generator)
-        score = base + ROW_NOISE * torch.randn(n, next_n, width, device="cuda", generator=generator)
+        base = torch.randn(n, 1, width, generator=generator)
+        score = base + ROW_NOISE * torch.randn(n, next_n, width, generator=generator)
         score[..., width - 1] = float("inf")
         top = score.topk(take, dim=-1).indices.sort(dim=-1).values
         out[start * next_n : stop * next_n, :take] = top.view(n * next_n, take).to(torch.int32)
@@ -134,7 +138,9 @@ class _Operands:
             block_size=block_size,
         )
         self.klen = self.base.context_lens.view(-1).contiguous()
-        self.blocks = build_candidates(torch, batch_size, next_n, context_len, num_blocks, cblock)
+        self.blocks = build_candidates(
+            torch, batch_size, next_n, context_len, num_blocks, cblock
+        ).cuda()
         self.num_blocks, self.cblock = num_blocks, cblock
 
     def metadata(self, deep_gemm: Any) -> Any:
@@ -195,6 +201,41 @@ def _failed(exc: Exception, what: str) -> Exception:
     return KernelLaunchFailed(f"{BACKEND} {what} failed: {exc}")
 
 
+def _keys_read(torch: Any, args: tuple[int, int, int, int, int, int], blocks: Any) -> int:
+    """Distinct keys in the candidate blocks: a key scored for several rows of
+    its request is read once."""
+    batch_size, context_len, next_n, _, _, cblock = args
+    request = torch.arange(batch_size, device=blocks.device).repeat_interleave(next_n)
+    width = row_valid_blocks(context_len, cblock)
+    ids = torch.where(blocks >= 0, blocks.long() + request[:, None] * width, -1)
+    visible = (context_len - blocks.long() * cblock).clamp(0, cblock)
+    return distinct_block_tokens(torch, ids, visible)
+
+
+def _logical_bytes(
+    args: tuple[int, int, int, int, int, int], num_heads: int, head_dim: int, keys_read: int
+) -> int:
+    """FP4 queries and keys with their scales, bf16 weights and bf16 logits."""
+    batch_size, _, next_n, _, candidate_blocks, cblock = args
+    rows = batch_size * next_n
+    return (
+        rows * num_heads * (head_dim // 2 + 4)
+        + keys_read * (head_dim // 2 + 4)
+        + 2 * rows * num_heads
+        + 2 * rows * candidate_blocks * cblock
+    )
+
+
+def moved_bytes(*, backend: str, num_heads: int, head_dim: int, **args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    import torch
+
+    values = validate(**args)
+    batch_size, context_len, next_n, _, num_blocks, cblock = values
+    blocks = build_candidates(torch, batch_size, next_n, context_len, num_blocks, cblock)
+    return _logical_bytes(values, num_heads, head_dim, _keys_read(torch, values, blocks))
+
+
 def profile_sparse_mqa_logits_decode_deepgemm(
     batch_size: int,
     context_len: int,
@@ -235,15 +276,9 @@ def profile_sparse_mqa_logits_decode_deepgemm(
     except Exception as exc:
         raise _failed(exc, "sparse_mqa_logits_decode") from exc
 
-    rows = args[0] * args[2]
     tokens = candidate_tokens(args[0], args[1], args[2], args[4], args[5])
     flops = 2 * tokens * num_heads * head_dim
-    bytes_accessed = (
-        rows * num_heads * (head_dim // 2 + 4)
-        + tokens * (head_dim // 2 + 4)
-        + 2 * rows * num_heads
-        + 2 * rows * args[4] * args[5]
-    )
+    bytes_accessed = _logical_bytes(args, num_heads, head_dim, _keys_read(torch, args, ops.blocks))
     elapsed_s = time_ms / 1000.0
     return ComputeMetrics(
         time_ms=float(time_ms),

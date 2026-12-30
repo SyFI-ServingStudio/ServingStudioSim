@@ -1,26 +1,23 @@
 # KV cache groups — decision record
 
-Status: implemented 2026-10-11 (branch `kv-cache-groups`). The design now lives
-in `L4.md` (KV cache layout) and `L5.md` (§3 store, §3.1 KV accounting, §3.2
-resume positions and the soft tier, §4 chunk alignment, §7–§11). This file
-keeps only what was decided and the engine evidence behind it.
+The design is in `L4.md` (KV cache layout) and `L5.md` (§3 store, §3.1 KV
+accounting, §3.2 resume positions and the soft tier, §4 chunk alignment, §7–§11).
+This file keeps what was decided and the engine evidence behind it.
 
 ## Problem
 
-Each arch described its persistent state with one per-token byte count (plus
-an optional per-request recurrent state), and two stores, one for full
-attention and one for hybrids, worked in tokens of it. That counted sliding windows at full length
-(Inkling capacity about 3.9x too small at 131072 tokens per request), left out
-DeepSeek-V4.1's SWA and compressor rings, ignored GQA head replication when TP
-exceeds `num_kv_heads`, and gave the prefix cache no per-cache-type hit rule.
-The hybrid store also lacked the PD and AFD capabilities.
+One per-token byte count cannot describe a hybrid model's state. It counts
+sliding windows at full length (Inkling capacity about 3.9x too small at 131072
+tokens per request), leaves out DeepSeek-V4.1's SWA and compressor rings, ignores
+GQA head replication when TP exceeds `num_kv_heads`, and gives the prefix cache no
+hit rule per kind of state.
 
 ## Decisions
 
-- The arch declares its state as `KvCacheLayout`: `KvCachePart`s growing
+- The model declares its state as `KvCacheLayout`: `KvCachePart`s growing
   `PerToken { tokens_per_entry }`, `SlidingWindow { window_tokens }`, or
   `PerRequest`, with bytes summed over one KV partition's ranks. The contract
-  method is required; the scalar methods are gone.
+  method is required.
 - The simulator models structure, not an allocator: no block ids, hashing,
   layer grouping, page unification, or 16-token block rounding. Engine terms
   that move capacity are declared separately (`PartOverhead`, `EngineOverhead`)
@@ -38,18 +35,6 @@ The hybrid store also lacked the PD and AFD capabilities.
   admission or `kv_usage`.
 - SGLang (separate SWA and mamba pools, decode reservation) is out of scope; it
   would be another `KvOverhead` value.
-
-## Where the code differs from the proposal
-
-- Names: `KvClass`/`KvExtent`/`granule` became `KvCachePart`/`KvGrowth`/`entry`;
-  `KvCharge` became `KvAccounting`; `engine | ideal` became
-  `kv_overhead: vllm | none`; `prefix_retention` became `prefix_resume_points`
-  (`prompt_end`, `response_end`, `prompt_and_response_end`, `every_block`).
-- No default `kv_cache_layout()`; every arch migrated at once.
-- Without a declared engine block nothing is block-rounded, so the proposal's
-  example hits read 8500 / 7999 rather than 8496 / 7984 (L5.md §3.2).
-- `run_meta.json` v6 `kv_pools` records `capacity_units`, `bytes_per_unit`,
-  and `kv_overhead`, not capacity under both modes.
 
 ## vLLM evidence (fork 892da082)
 
@@ -82,16 +67,16 @@ The hybrid store also lacked the PD and AFD capabilities.
 | Inkling-NVFP4 | TP8, 73.85 GiB, 8k to 512k | 56.00 / 45.6 / 37.61 / 27.9 / 18.3x | test |
 | Inkling-Small-NVFP4 | TP4, 106.11 GiB | 69.6 / 45.25x at 8k / 128k | test |
 | Qwen3.6 | TP1, 9216 | 367.67 / 237.17x; 294.13x with prefix caching | test |
-| MiMo-V2.6-Flash | TP4, 128k, 110.52 GiB | 118.76x | reproduced by hand; arch unmerged |
+| MiMo-V2.6-Flash | TP4, 128k, 110.52 GiB | 118.76x | test |
 
-Every test asserts within 0.5% (`kv_cache_layout_reproduces_*` in each arch).
+The tests assert within 0.5%.
 The logs come from the fork the alignment captures pin (892da082) or one with
 the same allocator. Two corrections came out of them:
 
 - GLM-5.2 / 5.3 NVFP4 gives an index key only to the 21 layers that compute
   top-k, plus the MTP layer. Logs before about 2026-09-08 (an older vLLM)
-  show one on all 78 layers; the old 341,120-token test pinned that. SGLang
-  still allocates all 78, so its arch keeps that layout.
+  show one on all 78 layers. SGLang allocates all 78, so its model keeps that
+  layout.
 - vLLM sizes the pool from the smallest rank's free memory. A log line
   printed by one rank can overstate it (GLM-5.2's TP0 printed 37.84 GiB for a
   pool sized from 34.78).

@@ -34,6 +34,7 @@ from profiling.artifacts import (
 )
 from profiling.db.args import KernelArgs
 from profiling.db.batch import ProfileProvenance
+from profiling.db.merge import VersionStamp, merge_profile_databases, parse_replace_group
 from profiling.db.registry import KernelProfilerSpec, iter_kernel_profiler_specs
 from profiling.db.table import MissingEntry
 from profiling.exec.local import set_allow_autotune
@@ -226,6 +227,22 @@ def build_parser(*, prog: str = "python -m profiling") -> argparse.ArgumentParse
         type=Path,
         help="JSON report path. Defaults to <output>.merge-report.json.",
     )
+    merge_parser.add_argument(
+        "--replace",
+        action="append",
+        default=[],
+        metavar="KIND/BACKEND",
+        help="Take this backend's rows whole from RIGHT, on each GPU RIGHT measured it on, "
+        "instead of LEFT's. Refused if RIGHT's rows carry more than one version or lack a "
+        "spec LEFT has. Repeatable.",
+    )
+    merge_parser.add_argument(
+        "--drop-specs",
+        type=Path,
+        metavar="FILE",
+        help="JSON list of the specs a --replace may lose, as the merge report's "
+        "`missing_specs` writes them.",
+    )
     merge_parser.add_argument("--json", action="store_true", help="Emit the report as JSON.")
     merge_parser.set_defaults(command_fn=_cmd_merge_db)
 
@@ -331,21 +348,28 @@ def _cmd_split_db(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_merge_db(args: argparse.Namespace) -> int:
-    from profiling.db.merge import merge_profile_databases
+def _stamp_text(stamp: VersionStamp) -> str:
+    return (
+        f"{stamp.backend_version or 'no version recorded'}, "
+        f"CUDA {stamp.cuda_version or 'not recorded'}: {stamp.rows} rows"
+    )
 
+
+def _cmd_merge_db(args: argparse.Namespace) -> int:
     report = merge_profile_databases(
         args.left,
         args.right,
         args.output,
         report_path=args.report,
+        replace_groups=[parse_replace_group(text) for text in args.replace],
+        drop_specs=json.loads(args.drop_specs.read_text()) if args.drop_specs else [],
     )
     payload = report.to_dict()
     if args.json:
         print(json.dumps({"ok": report.published, **payload}, indent=2, sort_keys=True))
     else:
         summary = payload["summary"]
-        status = "published" if report.published else "not published: conflicts require review"
+        status = "published" if report.published else "not published: review the report"
         report_path = (
             args.report.resolve()
             if args.report is not None
@@ -358,8 +382,32 @@ def _cmd_merge_db(args: argparse.Namespace) -> int:
             "Rows: "
             f"{summary['inserted_rows']} inserted, "
             f"{summary['duplicate_rows']} duplicates, "
-            f"{summary['conflict_rows']} conflicts"
+            f"{summary['conflict_rows']} conflicts, "
+            f"{summary['replaced_rows']} replaced"
         )
+        for group in report.replacements:
+            print(
+                f"{'Refused' if group.refused else 'Replaced'} {group.kind}/{group.backend} on "
+                f"{group.gpu_name}: {group.left_rows} rows by {group.right_rows}, "
+                f"{len(group.dropped_specs)} specs dropped as named"
+            )
+            if len(group.right_versions) != 1:
+                print("  its new rows carry more than one version:")
+                for stamp in group.right_versions:
+                    print(f"    {_stamp_text(stamp)}")
+            if group.missing_specs:
+                print("  specs the new rows lack:")
+                for spec in group.missing_specs:
+                    print(f"    {json.dumps(spec, sort_keys=True)}")
+        added = [group for group in report.mixed_versions if group.mixed_by_merge]
+        print(
+            f"Groups with more than one version: {len(report.mixed_versions)}, "
+            f"{len(added)} of them given another one by this merge"
+        )
+        for group in added:
+            print(f"  {group.kind}/{group.backend} on {group.gpu_name}")
+            for stamp in group.versions:
+                print(f"    {_stamp_text(stamp)}")
     return 0 if report.published else 1
 
 

@@ -7,9 +7,9 @@ capture window runs; ``align_telemetry`` then bins per-launch runtimes onto the
 telemetry timeline, and ``summarize_telemetry`` reports per-metric ranges and
 (lagged) correlations against runtime.
 
-Telemetry is best-effort: if ``pynvml`` or a physical NVML handle is unavailable
+Telemetry is best-effort: if a physical NVML handle is unavailable
 the sampler stays ``enabled=False`` and collects nothing, so the runtime trend is
-still emitted. ``torch`` / ``pynvml`` are imported lazily so this module is safe
+still emitted. ``torch`` is imported lazily so this module is safe
 to import on a CPU-only host; ``numpy`` (a CPU-only core dependency) is imported
 at module scope for the analysis helpers.
 """
@@ -23,11 +23,13 @@ from typing import Any
 
 import numpy as np
 
+from profiling.profilers import nvml
 
-def _safe_nvml(pynvml: Any, call: Any, *args: Any) -> Any | None:
+
+def _safe_nvml(call: Any, *args: Any) -> Any | None:
     try:
         return call(*args)
-    except pynvml.NVMLError:
+    except nvml.NVMLError:
         return None
 
 
@@ -49,7 +51,6 @@ class NvmlTelemetrySampler:
         self.samples: list[dict[str, Any]] = []
         self.enabled = False
         self.error: BaseException | None = None
-        self._pynvml: Any | None = None
         self._handle: object | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -57,7 +58,6 @@ class NvmlTelemetrySampler:
 
     def __enter__(self) -> NvmlTelemetrySampler:
         try:
-            import pynvml
             import torch
 
             from profiling.profilers.energy import _nvml_handle_for_cuda_device
@@ -66,9 +66,9 @@ class NvmlTelemetrySampler:
             return self
 
         try:
-            pynvml.nvmlInit()
+            nvml.nvmlInit()
             device_idx = torch.cuda.current_device()
-            handle = _nvml_handle_for_cuda_device(pynvml, torch, device_idx)
+            handle = _nvml_handle_for_cuda_device(torch, device_idx)
         except Exception as exc:  # noqa: BLE001 - telemetry is best-effort
             self.error = exc
             return self
@@ -76,7 +76,6 @@ class NvmlTelemetrySampler:
         if handle is None:
             return self
 
-        self._pynvml = pynvml
         self._handle = handle
         self.enabled = True
         self._origin_s = time.perf_counter()
@@ -93,9 +92,9 @@ class NvmlTelemetrySampler:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=max(0.5, self.interval_s * 2))
-        if self._pynvml is not None:
+        if self._handle is not None:
             try:
-                self._pynvml.nvmlShutdown()
+                nvml.nvmlShutdown()
             except Exception:  # noqa: BLE001 - shutdown must never raise on exit
                 pass
 
@@ -111,29 +110,26 @@ class NvmlTelemetrySampler:
             next_sample_s += self.interval_s
 
     def _sample(self, elapsed_s: float) -> dict[str, Any]:
-        pynvml: Any = self._pynvml
         handle: Any = self._handle
-        utilization = _safe_nvml(pynvml, pynvml.nvmlDeviceGetUtilizationRates, handle)
-        power_mw = _safe_nvml(pynvml, pynvml.nvmlDeviceGetPowerUsage, handle)
-        power_limit_mw = _safe_nvml(pynvml, pynvml.nvmlDeviceGetPowerManagementLimit, handle)
+        utilization = _safe_nvml(nvml.nvmlDeviceGetUtilizationRates, handle)
+        power_mw = _safe_nvml(nvml.nvmlDeviceGetPowerUsage, handle)
+        power_limit_mw = _safe_nvml(nvml.nvmlDeviceGetPowerManagementLimit, handle)
         return {
             "time_s": elapsed_s,
             "power_w": None if power_mw is None else float(power_mw) / 1000.0,
             "power_limit_w": None if power_limit_mw is None else float(power_limit_mw) / 1000.0,
-            "sm_clock_mhz": _safe_nvml(
-                pynvml, pynvml.nvmlDeviceGetClockInfo, handle, pynvml.NVML_CLOCK_SM
-            ),
+            "sm_clock_mhz": _safe_nvml(nvml.nvmlDeviceGetClockInfo, handle, nvml.NVML_CLOCK_SM),
             "memory_clock_mhz": _safe_nvml(
-                pynvml, pynvml.nvmlDeviceGetClockInfo, handle, pynvml.NVML_CLOCK_MEM
+                nvml.nvmlDeviceGetClockInfo, handle, nvml.NVML_CLOCK_MEM
             ),
             "gpu_util_pct": None if utilization is None else int(utilization.gpu),
             "memory_util_pct": None if utilization is None else int(utilization.memory),
             "temperature_c": _safe_nvml(
-                pynvml, pynvml.nvmlDeviceGetTemperature, handle, pynvml.NVML_TEMPERATURE_GPU
+                nvml.nvmlDeviceGetTemperature, handle, nvml.NVML_TEMPERATURE_GPU
             ),
-            "pstate": _safe_nvml(pynvml, pynvml.nvmlDeviceGetPerformanceState, handle),
+            "pstate": _safe_nvml(nvml.nvmlDeviceGetPerformanceState, handle),
             "clock_throttle_reasons": _safe_nvml(
-                pynvml, pynvml.nvmlDeviceGetCurrentClocksThrottleReasons, handle
+                nvml.nvmlDeviceGetCurrentClocksThrottleReasons, handle
             ),
         }
 
@@ -237,11 +233,7 @@ def _strongest_lagged_correlation(
 
 
 def _decode_throttle_reasons(reason: int) -> list[str]:
-    try:
-        import pynvml
-    except ImportError:  # pragma: no cover - only hit without the NVML runtime
-        return [str(reason)]
-    if reason == int(pynvml.nvmlClocksThrottleReasonNone):
+    if reason == int(nvml.nvmlClocksThrottleReasonNone):
         return ["None"]
     names = []
     for name in (
@@ -255,7 +247,7 @@ def _decode_throttle_reasons(reason: int) -> list[str]:
         "HwPowerBrakeSlowdown",
         "DisplayClockSetting",
     ):
-        bit = int(getattr(pynvml, f"nvmlClocksThrottleReason{name}"))
+        bit = int(getattr(nvml, f"nvmlClocksThrottleReason{name}"))
         if reason & bit:
             names.append(name)
     return names

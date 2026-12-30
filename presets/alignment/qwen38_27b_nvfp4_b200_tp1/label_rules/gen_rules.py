@@ -67,32 +67,29 @@ GATE_QUANT = "triton_poi_fused__to_copy_clamp_mul_reciprocal_sigmoid_view_"
 QK_ROPE = "_fused_qk_rmsnorm_rope_gate_kernel"
 
 # ---------------------------------------------------------------- norms
-first_norm = op("model.first_input_norm", "model", "embedding gather + layer-0 input RMSNorm + FP8 row (Inductor)",
-                ["gdn_first.input_norm"])
-first_norm(NORM_FIRST)
-gdn_norm = op("gdn.input_norm", "attention", "residual add + input RMSNorm + FP8 row of a GDN layer (Inductor)",
-              ["gdn.input_norm"])
-gdn_norm(NORM_FP8, before="gdn.qkvz")
-gqa_norm = op("gqa.input_norm", "attention", "residual add + input RMSNorm + FP8 row of a GQA layer (Inductor)",
-              ["gqa.input_norm"])
-gqa_norm(NORM_FP8, before="gqa.qkv_proj")
+input_norm = op("input_norm", "model", "input RMSNorm + FP8 row (Inductor), fused with the embedding gather in layer 0 "
+                "and with the residual add in later layers", ["input_norm"])
+input_norm(NORM_FIRST)
+input_norm(NORM_FP8, before="gdn.qkvz")
+input_norm(NORM_FP8, before="gqa.qkv_proj")
 op("ffn.post_attention_norm", "ffn", "post-attention add + RMSNorm (Inductor)",
    ["post_attention_norm"])(NORM_POST)
 op("model.final_norm", "model", "final residual add + RMSNorm (Inductor)", ["final_norm"])(NORM_FINAL)
 
 # ---------------------------------------------------------------- GDN
-qkvz = op("gdn.qkvz", "attention", "in_proj_qkvz static FP8 GEMM", ["gdn.qkvz"])
+qkvz = op("gdn.qkvz", "attention", "in_proj_qkvz static FP8 GEMM", ["gdn.qkvz_proj"])
 for gemm in FP8_GEMMS:
     for ba in BF16_GEMMS:
         qkvz(gemm, before_name=ba)
 ba = op("gdn.ba", "attention", "in_proj_ba BF16 GEMM (cuBLASLt nvjet / CUTLASS sm80, with its split-K reduce)",
-        ["gdn.ba"])
+        ["gdn.ba_proj"])
 for gemm in BF16_GEMMS:
     ba(gemm, after="gdn.qkvz")
 ba(SPLITK_REDUCE, after="gdn.ba")
 op("gdn.core_output_zero", "attention", "core_attn_out torch.zeros (Inductor)",
    ["gdn.core_output_zero"])("triton_poi_fused_zeros_", after="gdn.ba")
-ba_copy = op("gdn.ba_contiguous", "attention", "b.contiguous() and a.contiguous()", ["gdn.ba_contiguous"])
+ba_copy = op("gdn.ba_contiguous", "attention", "b.contiguous() and a.contiguous()",
+             ["gdn.ba_contiguous.beta", "gdn.ba_contiguous.gate"])
 ba_copy(BF16_COPY, after="gdn.core_output_zero")
 ba_copy(BF16_COPY, after="gdn.ba_contiguous", before_name="_causal_conv1d_")
 op("gdn.decode.causal_conv", "attention", "causal_conv1d_update (decode-only step)",
@@ -105,7 +102,7 @@ op("gdn.prefill.post_conv", "attention", "post-conv split / gating of the prefil
    ["gdn.prefill.post_conv"])("_fused_post_conv_kernel")
 dec_copy = op("gdn.decode_qkv_rearrange", "attention",
               "rearrange_mixed_qkv of a mixed step's decode rows: q / k / v copies and their cat",
-              ["gdn.decode_qk_copy", "gdn.decode_v_copy", "gdn.decode_qkv_cat"])
+              ["gdn.decode_qk_copy.query", "gdn.decode_qk_copy.key", "gdn.decode_v_copy", "gdn.decode_qkv_cat"])
 dec_copy(BF16_COPY, after_name="_fused_post_conv_kernel")
 dec_copy(BF16_COPY, after="gdn.decode_qkv_rearrange", before_name=BF16_COPY)
 dec_copy(BF16_COPY, after="gdn.decode_qkv_rearrange", before_name=CAT)
@@ -118,7 +115,7 @@ dec_copy(BF16_COPY, after_name="<none>", before_name="<none>",
 op("gdn.mixed_decode_recurrent", "attention", "sigmoid-gating delta-rule update of a mixed step's decode rows",
    ["gdn.mixed_decode_recurrent"])("fused_sigmoid_gating_delta_rule_update_kernel")
 op("gdn.prefill_index_copy", "attention", "int32 -> int64 copies of the prefill state indices / masks",
-   ["gdn.prefill_index_copy"])(INDEX_COPY)
+   [f"gdn.prefill_index_copy.{i}" for i in range(3)])(INDEX_COPY)
 gather = op("gdn.state_gather", "attention", "ssm_state[prefill_state_indices] (index or gather)",
             ["gdn.state_gather"])
 gather("index_kernel_impl<at::native::OpaqueType<(int)4>>", after="gdn.prefill_index_copy")

@@ -71,7 +71,7 @@ def test_max_ragged_topology_is_request_contiguous_and_correctness_is_independen
     max_model_len = 96
     actual = torch.empty((3, max_model_len), dtype=torch.float32)
     for request_index in range(3):
-        expected = _expected_logits_row(torch, operands, request_index)
+        expected, _sizes = _expected_logits_row(torch, operands, request_index)
         actual[request_index, : expected.numel()] = expected
     _check_output(torch, actual, operands, max_model_len)
 
@@ -121,6 +121,6 @@ def test_multi_token_rows_share_their_request_context():
     max_model_len = 96
     actual = torch.empty((4, max_model_len), dtype=torch.float32)
     for request_index in range(2):
-        expected = _expected_logits_row(torch, operands, request_index)
+        expected, _sizes = _expected_logits_row(torch, operands, request_index)
         actual[request_index * 2, : expected.numel()] = expected
     _check_output(torch, actual, operands, max_model_len)

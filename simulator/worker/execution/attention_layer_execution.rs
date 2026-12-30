@@ -1,0 +1,101 @@
+//! Layer-wise attention input construction and cost evaluation for AFD workers.
+
+use crate::worker::kv::KvCacheStore;
+use std::sync::Arc;
+
+use common::{RequestId, SharedRequests, Time};
+use contract::{ArchGroupInput, AttnArchInput, AttnLayerwiseModel};
+use crate::worker::cost_buffers::CostBuffers;
+use crate::worker::shared::advance_scope::AdvanceScope;
+
+pub struct AttentionLayerExecution<M: AttnLayerwiseModel> {
+    model: Arc<M>,
+    cost: CostBuffers,
+}
+
+impl<M: AttnLayerwiseModel> AttentionLayerExecution<M> {
+    pub(crate) fn new(model: Arc<M>, cost: CostBuffers) -> Self {
+        Self { model, cost }
+    }
+
+    pub(crate) fn num_layers(&self) -> u16 {
+        self.model.num_layers() as u16
+    }
+
+    pub(crate) fn attn_to_ffn_bytes_per_token(&self) -> u64 {
+        self.model.attn_to_ffn_bytes_per_token()
+    }
+
+    pub(crate) fn build_slot_input(
+        &self,
+        scope: AdvanceScope<'_>,
+        kv_store: &KvCacheStore,
+        _requests: &SharedRequests,
+        output: &mut AttnArchInput,
+    ) -> u64 {
+        let request_ids: &[RequestId] = match scope {
+            AdvanceScope::RequestSubset { request_ids, .. } => request_ids,
+            AdvanceScope::WholePartition(_) => {
+                debug_assert!(false, "attention slot input requires a request subset");
+                &[]
+            }
+        };
+
+        if output.groups.is_empty() {
+            output.groups.push(ArchGroupInput::default());
+        }
+        output.groups.truncate(1);
+        let group = &mut output.groups[0];
+        group.clear();
+
+        for &request in request_ids {
+            if kv_store.has_reservation(request) {
+                let resolved_prefill = kv_store.resolved_prefill_context(request);
+                group.prefill_chunk_pairs.push((
+                    resolved_prefill.resident_prefix_tokens(),
+                    resolved_prefill.prefill_tokens_to_compute(),
+                ));
+                group.prefill_tokens += resolved_prefill.prefill_tokens_to_compute();
+                group.batch_tokens += resolved_prefill.prefill_tokens_to_compute();
+            } else {
+                let current_kv = kv_store.current_kv(0, request).unwrap_or(0) as u32;
+                group.decode_kv_lens.push(current_kv);
+                group.decode_tokens += 1;
+                group.batch_tokens += 1;
+                group.total_kv_len += current_kv;
+            }
+        }
+        group.batch_tokens as u64
+    }
+
+    pub(crate) fn evaluate_attention_layer(
+        &mut self,
+        layer: u16,
+        slot: u8,
+        input: &AttnArchInput,
+        iteration: u64,
+        now: Time,
+    ) -> Time {
+        let model = Arc::clone(&self.model);
+        let cache_key = [iteration as u32, (iteration >> 32) as u32, slot as u32];
+        self.cost.run_section(
+            "attn",
+            layer as i16,
+            iteration,
+            slot as u64,
+            &input.groups,
+            Some(&cache_key),
+            now,
+            |slots, scratch, captured_inputs| match captured_inputs {
+                Some(captured_inputs) => model.attn_cost_with_inputs(
+                    layer as usize,
+                    input,
+                    slots,
+                    scratch,
+                    captured_inputs,
+                ),
+                None => model.attn_cost(layer as usize, input, slots, scratch),
+            },
+        )
+    }
+}

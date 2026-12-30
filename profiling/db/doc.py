@@ -121,6 +121,7 @@ class MetricDoc:
 #: (``profiling/runners/metrics.py``), by name.
 METRICS: dict[str, MetricDoc] = {
     "time_ms": MetricDoc("Time", "ms"),
+    "exposed_time_ms": MetricDoc("Incremental device busy time", "ms"),
     "tflops": MetricDoc("Throughput", "TFLOPS"),
     "memory_bandwidth_gbps": MetricDoc("Memory bandwidth", "GB/s"),
     "algbw_gbps": MetricDoc("Algorithm bandwidth", "GB/s"),
@@ -189,8 +190,26 @@ class BackendDoc:
 #: How ``Timer.cupti`` measures with its defaults (``profiling/profilers/timer.py``).
 CUPTI_METHOD = (
     "GPU kernel time from CUPTI activity records, averaged over repeated launches "
-    "in one capture. The L2 cache is flushed before each launch, so the numbers are "
-    "cold-cache times."
+    "in one capture. The L2 cache is cleared before each launch by reading at least "
+    "twice its size, so the kernel finds none of its data there and nothing it has to "
+    "write back. If the launch before it had left the whole L2 modified, a kernel of 5 "
+    "to 10 us would take longer: 19 to 30% on an H200 and 13 to 23% on a B200, over "
+    "three shapes of two kernels. Where kernels in a real server lie between the two "
+    "has not been checked."
+)
+
+#: Follows :data:`CUPTI_METHOD` where several launches are timed with ``capture_graph``
+#: (``profiling/runners/cuda_graph.py``), as the fused MoE calls are.
+MOE_GRAPH_METHOD = (
+    "Overlapping launches count once, by the time the GPU is busy. The call is "
+    "captured in a CUDA graph and its replays are timed, because vLLM and SGLang "
+    "replay graphs in decode, and in prefill up to 8,192 tokens by default; the "
+    "routing kernel then overlaps the first GEMM, which it does not when the host "
+    "launches each kernel. Larger prefill steps are launched from the host, but are "
+    "timed the same way here. On a B200 a replay took 2 to 12% less time at 1 token, "
+    "up to 6% less at 64, and within 1.6% of the time from 384 to 1,048,576 tokens. "
+    "Rows of more than 512 tokens measured before 2026-12-29 were launched from the "
+    "host, and are kept within that 1.6%."
 )
 
 
@@ -229,7 +248,7 @@ class ConfigView:
 #: Expert compute split over expert-parallel ranks. The simulator folds each
 #: step's routed demand onto the EP ranks and orders the ranks by active
 #: experts, then routed rows (``fold_layerwise_expert_counts`` in
-#: ``simulator/src/timing/routing.rs``); it builds one config per position in
+#: ``simulator/kernel/routing.rs``); it builds one config per position in
 #: that order (``folded_rank_position``), all from one ``expert_demand``.
 EP_RANKS_BY_LOAD = ConfigView(
     title="EP ranks by load",

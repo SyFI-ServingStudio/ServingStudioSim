@@ -1,4 +1,4 @@
-# Routing: uniform; this arch reads no capture.
+# Routing: the Thinking-2507 FP8 capture; no capture of this checkpoint exists.
 checkpoint: Qwen/Qwen3-235B-A22B-FP8
 gpu: NVIDIA H200
 arch:
@@ -7,7 +7,8 @@ arch:
   attn_tp_size: ${attn_tp_size}
   ep_size: ${ep_size}
   nvl_num_gpu: ${ep_size}
-  routing: uniform
+  routing: popularity
+  expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json
 sweep:
   attn_tp_size: [2, 4]
   ep_size: [4, 8]

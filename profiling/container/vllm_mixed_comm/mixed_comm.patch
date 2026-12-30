@@ -1,0 +1,11 @@
+--- a/mixed_comm.py
++++ b/mixed_comm.py
+@@ -1450,7 +1450,7 @@
+     return x_out
+ 
+ 
+-@supported_compute_capability([90, 100])
++@supported_compute_capability([90, 100, 103])
+ def _common_check(
+     op: MixedCommOp,
+     handler: MixedCommHandler,

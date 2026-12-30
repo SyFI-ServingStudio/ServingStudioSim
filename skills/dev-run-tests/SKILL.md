@@ -13,7 +13,7 @@ they encode the env gotchas (notably the libpython `LD_LIBRARY_PATH` the Rust
 test binary needs) so you don't re-derive them.
 
 Run everything under `uv` (pins the 3.12 venv; bare python/cargo links system 3.9
-and crashes — see memory `vibesim_pyo3_build_python_pin`).
+and crashes).
 
 ## Tiers
 
@@ -37,8 +37,8 @@ Install once: `cargo install just`. Then from the repo root:
 
 ```bash
 just              # = test-cpu (the fast default gate)
-just test-cpu     # Rust --lib tests beside mocked pytest, ~20 s (no GPU)
-just test-presets # every public predict/sim preset member built through the binary, ~45 s
+just test-cpu     # Rust --lib tests beside mocked pytest, a few minutes (no GPU)
+just test-presets # every public predict/sim preset member built through the binary
 just test-gpu     # gpu tier (throughput regression, cupti, …) on a CUDA box
 just test-agent   # Codex skill-test harness (tests/skill_tests/*.md)
 just test-all     # cpu + presets + gpu
@@ -53,10 +53,23 @@ just test-all
 just test-bench
 ```
 
+`just test-presets` runs 32 workers; `just test-presets 48` on a big host. The raw equivalent, which also
+builds the release binary first: `uv run pytest -m presets -n 48 --dist loadgroup`.
+
 Raw pytest equivalents (when you need `-k` / `-x`): `uv run pytest -m gpu`,
 `uv run pytest -m "not gpu and not agent and not bench and not presets"`, `uv run pytest -m presets`, etc. Rust tests need
 the libpython dir on `LD_LIBRARY_PATH` (the recipes set it; do the same by hand:
-`` LD_LIBRARY_PATH="$(uv run python -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH" uv run cargo test -p simulator --lib ``).
+`` LD_LIBRARY_PATH="$(uv run python -c 'import sysconfig;print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH" uv run cargo test -p common -p kernel -p contract -p language -p op -p 'model-*' -p simulator --lib --test compiler ``).
+
+The Rust tests are in one crate per layer up to the models (`simulator/README.md`), one per model family (`simulator/models/`), and
+`simulator` (the rest). The compiler's tests call real ops, so they are an integration test of `language`: `--test compiler`. While working on a model, `cargo test -p model-qwen35 --lib` builds neither the other models
+nor the simulator.
+
+## Arch goldens
+
+`tests/golden/arch/` freezes what each deployment computes, per kernel. `just test-arch-golden [filter]` checks it (CPU,
+needs `profile.db`), `just update-arch-golden [filter]` re-records it and prints what changed. Run the check after changing a
+model program, an op or `profile.db` rows. Format, re-recording and coverage: `tests/golden/arch/README.md`.
 
 ## Per-GPU goldens (hardware-dependent metrics)
 
@@ -138,13 +151,15 @@ registry behavior in shared infra tests.
 
 - Pure logic → no marker (cpu). Keep it deterministic and mock the GPU.
 - Builds every public preset member (seconds per member through the binary) →
-  `@pytest.mark.presets`, so `test-cpu` stays near 20 s.
-- Needs the binary / a CUDA device / warm db → add `@pytest.mark.needs_binary` /
+  `@pytest.mark.presets`, so `test-cpu` stays the quick one.
+- Runs the simulator in the cpu tier → take the `debug_sim_bin` fixture (its path) or
+  `debug_build` (launcher code that asks for release gets it). Both build the current sources.
+- Needs the release binary / a CUDA device / warm db → add `@pytest.mark.needs_binary` /
   `gpu` / `needs_db` (module-level `pytestmark` if the whole file is one tier).
 - A hardware-dependent number → compare to `golden("<metric>")[key]`, skip if
   unrecorded, record with `--update-golden` (copy the `_warn_vs_golden` pattern;
   warn vs hard-fail is a per-metric call).
-- A new GPU-only Rust test → `simulator/tests/` with `#[ignore = "gpu"]` so
+- A Rust microbench → a `#[cfg(test)]` test with `#[ignore = "<how to run it>"]`, so
   `cargo test --lib` stays fast; the `bench` recipe runs `--ignored`.
 
 ## Reference
@@ -154,5 +169,5 @@ registry behavior in shared infra tests.
 - Recipes: `justfile`. Worked example: `tests/test_throughput_regression.py`
   (+ `tests/fixtures/gen_throughput_trace.py`).
 - Structured run metrics: the simulator writes `<log_dir>/summary.json`
-  (`RunSummary` in `simulator/src/sim/run.rs`) — what the throughput test reads.
+  (`RunSummary` in `simulator/sim/run.rs`) — what the throughput test reads.
 - Agent tier details: `tests/skill_tests/README.md`.

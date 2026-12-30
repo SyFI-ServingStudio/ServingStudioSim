@@ -92,6 +92,8 @@ def _validate(
 
     for name in ("x", "weight", "state"):
         tensor = tensors[name]
+        if name == "weight" and tensor.dtype is torch.float32:
+            continue  # GLM-5.3-Flash and Kimi-K3.1 keep the filter in fp32
         if tensor.dtype is not torch.bfloat16:
             raise TypeError(f"{name} dtype must be torch.bfloat16, got {tensor.dtype}")
     if slot_indices.dtype is not torch.int32:

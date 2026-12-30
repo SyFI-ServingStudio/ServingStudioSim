@@ -1,7 +1,7 @@
 """Profile the PLE dilated short convolution (``ple_short_conv``).
 
 ``vllm_triton`` times one call of the fork's ``ple_conv``
-(``models/qwen4_exp/nvidia/ops/ple.py``) in the requested mode, with every
+(``models/qwen4_exp/common/ops/ple.py``) in the requested mode, with every
 launch it issues counted. The state pool uses production's default SD layout
 (``[slots, window, channels]``) viewed as ``[slot, channel, window]``, as
 ``Qwen4ExpPLELayer._short_conv`` canonicalizes it. Its window is the
@@ -121,7 +121,7 @@ def profile_ple_short_conv_vllm_triton(
     validate_args(batch_size, query_len, channels, kernel_size, dilation, mode, dtype)
     try:
         import torch
-        from vllm.models.qwen4_exp.nvidia.ops.ple import ple_conv
+        from vllm.models.qwen4_exp.common.ops.ple import ple_conv
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{KIND}:vllm_triton requires the vLLM fork") from exc
     try:

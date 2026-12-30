@@ -42,8 +42,8 @@
 //! fold a **stride-sampled** set of rows (a location's rates are near-constant
 //! across iterations) and are anchored to the exact R1 by their sampled ratio, so
 //! the ladder stays monotone and the buckets stay exact. Each rung substitutes its
-//! leaf values and re-evaluates the row's tree once (`trace::manifest::BalancedFold`):
-//! rank `Max` → mean, stream `Parallel` → max/overlap. The same walk attributes the
+//! leaf values and re-evaluates the row's tree once (`cost_tree::Attribution`):
+//! rank `Max` → mean, stream `Parallel` → its contended max. The same walk attributes the
 //! value to its leaves, which gives the additive per-kernel attribution for the
 //! kernel-level bars.
 //!
@@ -72,12 +72,15 @@
 //!   level/report JSON.
 //! - `kernel.rs` — the kernel tier: per-location bars, per-worker kernel ladders,
 //!   and analyzer-owned pool/cluster ladder rollups.
+//! - `call_locations.rs` — names a recorded (Unison DSL) tree's slots by their semantic
+//!   locations, from the slots' origins and the location map.
 //! - `grid_peaks.rs` — the R3 grid-peak ceiling sidecar.
 //! - `achievable.rs` — the R4b best-measured GEMM / large-copy ceiling sidecar.
 //! - `spec.rs` — the R5 GPU-spec compute/bandwidth ceilings and the R4a
 //!   sustained rates.
 
 mod achievable;
+mod call_locations;
 mod compute_dtype;
 mod floors;
 mod fold;

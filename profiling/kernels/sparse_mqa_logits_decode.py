@@ -1,7 +1,7 @@
 """DeepGEMM's FP4 candidate-restricted decode indexer logits over paged keys.
 
 Wire string: ``"sparse_mqa_logits_decode"`` -- matches Rust
-``KernelSpec::KIND`` in ``simulator/src/timing/kernels/sparse_mqa_logits_decode.rs``.
+``KernelSpec::KIND`` in ``simulator/kernel/kernels/sparse_mqa_logits_decode.rs``.
 
 ``deep_gemm.fp8_fp4_paged_sparse_mqa_logits((q, q_sf), kv_cache, weights,
 metadata, candidate_blocks, candidate_block_size)`` as DeepInfer's candidate
@@ -39,6 +39,9 @@ from profiling.db.registry import (
 )
 
 KIND = "sparse_mqa_logits_decode"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.sparse_mqa_logits_decode_deepgemm", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,9 @@ DOC = KernelDoc(
     method=CUPTI_METHOD + " Rows of the first and last request are checked against fp32 math"
     " on the dequantized operands first.",
     caveats=(
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "Real candidate sets come from the source layer's scores; the measured rows "
         "share a per-request block ranking perturbed per row.",
         "Every request holds context_len keys in unique, scattered pages.",

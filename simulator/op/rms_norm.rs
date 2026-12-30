@@ -1,0 +1,203 @@
+//! rms_norm → L1 `rms_norm` (inference and training forward), `rms_norm_backward` (training), `sigmoid_gated_rms_norm` (KDA's output norm).
+
+use kernel::bridge::DType;
+use kernel::kernels::{
+    RmsNormBackwardKernelConfig, RmsNormBackwardKernelInput, RmsNormKernelConfig, RmsNormKernelInput, SigmoidGatedRmsNormKernelConfig, SigmoidGatedRmsNormKernelInput,
+};
+use kernel::kernels::{RmsNormBackwardSpec, RmsNormSpec, SigmoidGatedRmsNormSpec};
+use language::batch::{IterationBatch, RowCountSource};
+use language::dsl::{self, Extent, NewOutput, Tensor};
+use language::math::OpMath;
+use crate::{OperandNames, SingleKernelOp};
+use language::workspace::{Workspace, WorkspaceQuery};
+
+/// Inference RMSNorm: output = input / rms(input) · weight. hidden and dtype come from input.
+/// eps is only written into the recording and does not affect the price; None means it is not wired from the model's config yet.
+pub fn rms_norm(name: &str, input: Tensor, weight: Tensor, eps: Option<f64>) -> Tensor {
+    let input_info = dsl::tensor_info(input);
+    let hidden = input_info.last_fixed_dimension().clone();
+    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: the norm weight's width differs from the input's");
+    let op_description = RmsNorm {
+        config: RmsNormKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            hidden,
+            dtype: input_info.dtype,
+        },
+        row_count_source: input_info.row_count_source(),
+        heads_per_row: 1,
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
+    dsl::record_op_with_math(name, Box::new(op_description), OpMath::RmsNorm { eps }, vec![input, weight], vec![output], vec![])[0]
+}
+
+/// RMSNorm with one row per head (QK norm): input is [rows, heads·head_dim], weight is [head_dim] (shared by the heads); L1's row count is
+/// rows·heads. When several layers' heads are normalized together in one row, weight is [layers, head_dim] and heads covers all layers.
+pub fn per_head_rms_norm(name: &str, input: Tensor, weight: Tensor) -> Tensor {
+    let input_info = dsl::tensor_info(input);
+    let head_dim = weight.last_dim();
+    let width = input_info.last_fixed_dimension().get();
+    assert_eq!(width % head_dim.get(), 0, "{name}: {} has width {width}, not a multiple of head_dim {}", input_info.name, head_dim.get());
+    let op_description = RmsNorm {
+        heads_per_row: width / head_dim.get(),
+        config: RmsNormKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), hidden: head_dim, dtype: input_info.dtype },
+        row_count_source: input_info.row_count_source(),
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
+    dsl::record_op(name, Box::new(op_description), vec![input, weight], vec![output], vec![])[0]
+}
+
+/// Per-head RMSNorm with a sigmoid gate: output = rmsnorm(input) · weight · sigmoid(gate). input and gate are [rows, heads·head_dim],
+/// weight is [head_dim] (shared by the heads); one row per head, so L1's row count is rows·heads.
+pub fn sigmoid_gated_rms_norm(name: &str, input: Tensor, gate: Tensor, weight: Tensor, eps: Option<f64>) -> Tensor {
+    let input_info = dsl::tensor_info(input);
+    let head_dim = dsl::tensor_info(weight).shape[0].fixed().clone();
+    let width = input_info.last_fixed_dimension().get();
+    assert_eq!(width % head_dim.get(), 0, "{name}: {} has width {width}, not a multiple of head_dim {}", input_info.name, head_dim.get());
+    dsl::expect_shape(name, gate, &input_info.shape);
+    let op_description = SigmoidGatedRmsNormOp {
+        config: SigmoidGatedRmsNormKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            hidden: head_dim.clone(),
+            dtype: input_info.dtype,
+        },
+        row_count_source: input_info.row_count_source(),
+        heads_per_row: width / head_dim.get(),
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
+    dsl::record_op_with_math(name, Box::new(op_description), OpMath::SigmoidGatedRmsNorm { eps }, vec![input, gate, weight], vec![output], vec![])[0]
+}
+
+/// The training forward's RMSNorm: [`rms_norm`] that also outputs each row's rstd ([rows] fp32) for backward. Priced as inference
+/// `rms_norm` (same L1 kind and config): rstd's 4 bytes per row are negligible beside the hidden·2 bytes of output. Returns (output, rstd).
+pub fn rms_norm_with_rstd(name: &str, input: Tensor, weight: Tensor) -> (Tensor, Tensor) {
+    let input_info = dsl::tensor_info(input);
+    let hidden = input_info.last_fixed_dimension().clone();
+    assert_eq!(dsl::tensor_info(weight).shape[0].fixed(), &hidden, "{name}: the norm weight's width differs from the input's");
+    let op_description = RmsNorm {
+        config: RmsNormKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            hidden,
+            dtype: input_info.dtype,
+        },
+        row_count_source: input_info.row_count_source(),
+        heads_per_row: 1,
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
+    let rstd = NewOutput { name: format!("{name}.rstd"), shape: vec![input_info.shape[0].clone()], dtype: DType::Fp32 };
+    let outputs = dsl::record_op(name, Box::new(op_description), vec![input, weight], vec![output, rstd], vec![]);
+    (outputs[0], outputs[1])
+}
+
+/// RMSNorm backward: reads output_grad, forward's input and rstd, and weight; outputs a new input_grad. The weight's gradient
+/// accumulates in place in weight_gradient (the fp32 gradient buffer; Transformer Engine's `rmsnorm_bwd` reduces it by token blocks).
+pub fn rms_norm_backward(name: &str, output_grad: Tensor, input: Tensor, rstd: Tensor, weight: Tensor, weight_gradient: Tensor) -> Tensor {
+    let input_info = dsl::tensor_info(input);
+    let hidden = input_info.last_fixed_dimension().clone();
+    dsl::expect_shape(name, output_grad, &input_info.shape);
+    dsl::expect_shape(name, rstd, &[input_info.shape[0].clone()]);
+    dsl::expect_shape(name, weight_gradient, &[Extent::Fixed(hidden.clone())]);
+    let op_description = RmsNormBackward {
+        config: RmsNormBackwardKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            hidden,
+            dtype: input_info.dtype,
+        },
+        row_count_source: input_info.row_count_source(),
+    };
+    let input_grad = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
+    dsl::record_op(name, Box::new(op_description), vec![output_grad, input, rstd, weight, weight_gradient], vec![input_grad], vec![weight_gradient])[0]
+}
+
+/// [`rms_norm_backward`] that writes the weight's gradient to a new fp32 [hidden]: under FSDP the weight is a temporary tensor
+/// from an all-gather with no resident full gradient buffer, and the full gradient is later reduce-scattered into the sharded
+/// buffer. Same price (same L1 kind and config). Returns (input_grad, weight_grad).
+pub fn rms_norm_backward_new_gradient(name: &str, output_grad: Tensor, input: Tensor, rstd: Tensor, weight: Tensor) -> (Tensor, Tensor) {
+    let input_info = dsl::tensor_info(input);
+    let hidden = input_info.last_fixed_dimension().clone();
+    dsl::expect_shape(name, output_grad, &input_info.shape);
+    dsl::expect_shape(name, rstd, &[input_info.shape[0].clone()]);
+    let op_description = RmsNormBackward {
+        config: RmsNormBackwardKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            hidden: hidden.clone(),
+            dtype: input_info.dtype,
+        },
+        row_count_source: input_info.row_count_source(),
+    };
+    let input_grad = NewOutput { name: format!("{name}.output"), shape: input_info.shape.clone(), dtype: input_info.dtype };
+    let weight_grad = NewOutput { name: format!("{name}.weight_grad"), shape: vec![Extent::Fixed(hidden)], dtype: DType::Fp32 };
+    let outputs = dsl::record_op(name, Box::new(op_description), vec![output_grad, input, rstd, weight], vec![input_grad, weight_grad], vec![]);
+    (outputs[0], outputs[1])
+}
+
+#[derive(Clone, Debug)]
+struct RmsNormBackward {
+    config: RmsNormBackwardKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for RmsNormBackward {
+    type Spec = RmsNormBackwardSpec;
+
+    fn config(&self) -> &RmsNormBackwardKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> RmsNormBackwardKernelInput {
+        RmsNormBackwardKernelInput { m: batch.resolve_row_count(self.row_count_source) }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RmsNorm {
+    config: RmsNormKernelConfig,
+    row_count_source: RowCountSource,
+    heads_per_row: u32,
+}
+
+impl SingleKernelOp for RmsNorm {
+    type Spec = RmsNormSpec;
+
+    fn config(&self) -> &RmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> RmsNormKernelInput {
+        RmsNormKernelInput { m: batch.resolve_row_count(self.row_count_source) * self.heads_per_row }
+    }
+    /// vLLM `csrc/layernorm_kernels.cu`, `rms_norm`: one launch on its operands (only an input strided along its last dimension is copied first).
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        (query.backend == "vllm_cuda").then(Vec::new)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SigmoidGatedRmsNormOp {
+    config: SigmoidGatedRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+    heads_per_row: u32,
+}
+
+impl SingleKernelOp for SigmoidGatedRmsNormOp {
+    type Spec = SigmoidGatedRmsNormSpec;
+
+    fn config(&self) -> &SigmoidGatedRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> SigmoidGatedRmsNormKernelInput {
+        let m = batch.resolve_row_count(self.row_count_source) * self.heads_per_row;
+        SigmoidGatedRmsNormKernelInput { m }
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["input", "gate", "weight"], writes: &["output"] }
+    }
+    /// vLLM `third_party/flash_linear_attention/ops/kda.py`: `rstd`, one fp32 per row and head.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let rows = u64::from(query.batch.resolve_row_count(self.row_count_source) * self.heads_per_row);
+        (query.backend == "vllm_fla_triton").then(|| vec![Workspace::during_launch("rstd", rows * 4)])
+    }
+}
+

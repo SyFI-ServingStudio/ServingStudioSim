@@ -74,6 +74,7 @@ def test_args_field_order_and_dtype_coercion() -> None:
         "logits_dtype",
         "index_dtype",
         "span_mode",
+        "queries_per_key",
     ]
     args = coerce_args(DsaTopkPrefillArgs, _BASE_SPEC)
     assert args == DsaTopkPrefillArgs(
@@ -92,7 +93,13 @@ def test_registration_support_and_facades() -> None:
     spec = find_kernel_profiler_spec(KIND, _BACKEND)
 
     assert KIND == "dsa_topk_prefill"
-    assert known_backends(KIND) == [_BACKEND, _VLLM_BACKEND, _DEEP_SELECT_BACKEND, _SGLANG_BACKEND]
+    assert known_backends(KIND) == [
+        _BACKEND,
+        _VLLM_BACKEND,
+        _DEEP_SELECT_BACKEND,
+        "flashinfer_gvr2",
+        _SGLANG_BACKEND,
+    ]
     assert spec.kernel_kind == spec.table_name == KIND
     assert spec.args_schema is DsaTopkPrefillArgs
     assert spec.metric_family is MetricFamily.COMPUTE
@@ -132,15 +139,16 @@ def test_vllm_registration_reuses_schema_table_family_support_and_facades() -> N
     assert hasattr(perf_api, "count_missing_dsa_topk_prefill")
 
 
-def test_deep_select_runs_in_the_vllm_env_on_sm10x_only() -> None:
-    spec = find_kernel_profiler_spec(KIND, _DEEP_SELECT_BACKEND)
+@pytest.mark.parametrize("backend", [_DEEP_SELECT_BACKEND, "flashinfer_gvr2"])
+def test_sm10x_backends_run_in_the_vllm_env(backend) -> None:
+    spec = find_kernel_profiler_spec(KIND, backend)
 
     assert spec.args_schema is DsaTopkPrefillArgs
     assert spec.subprocess_env == "vllm_env"
     assert spec.supports.allows(DType.FP32, gpu="NVIDIA B200")
     assert not spec.supports.allows(DType.FP32, gpu="NVIDIA H200")
     assert not spec.supports.allows(DType.BF16, gpu="NVIDIA B200")
-    assert spec.runner_ref.function_name == "profile_dsa_topk_prefill_deep_select"
+    assert spec.runner_ref.function_name == f"profile_dsa_topk_prefill_{backend}"
 
 
 def test_deep_select_rejects_out_of_contract_shapes_before_loading(monkeypatch) -> None:
@@ -428,6 +436,24 @@ def _selected_value_map(logits, starts, ends, indices):
     return selected
 
 
+def test_score_scale_keeps_sglang_below_its_rescan_at_every_length() -> None:
+    from statistics import NormalDist
+
+    from profiling.runners.attention.dsa_topk_prefill import _LOGITS_STD
+
+    # SGLang's first pass bins FP16 scores four to an octave and rescans the row
+    # when the bin holding the 2,048th score has 4,096 keys or more.
+    rescan, top_k = 4096, 2048
+    above = [(1 + step / 4) * 2.0**octave for octave in range(-14, 4) for step in range(4)]
+    edges = [-edge for edge in reversed(above)] + [0.0] + above
+    normal = NormalDist(0.0, _LOGITS_STD)
+    share = [1 - normal.cdf(edge) for edge in edges]
+    for num_keys in [round(4096 * 2 ** (i / 32)) for i in range(8 * 32 + 1)]:
+        cutoff = max(i for i, tail in enumerate(share) if num_keys * tail >= top_k)
+        in_bin = num_keys * (share[cutoff] - share[cutoff + 1])
+        assert in_bin + 6 * in_bin**0.5 < rescan, num_keys
+
+
 def test_vectorized_composite_matches_reference_and_preserves_inputs() -> None:
     from profiling.runners.attention.dsa_topk_prefill import (
         _build_operands,
@@ -521,7 +547,7 @@ def test_profile_translates_runtime_failure(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         runner.Timer,
-        "cuda_event",
+        "cupti",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("synthetic failure")),
     )
     with pytest.raises(KernelLaunchFailed, match="synthetic failure"):

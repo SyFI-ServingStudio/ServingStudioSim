@@ -6,7 +6,7 @@ wire string ``KIND``, the ``FlashinferAttnRectArgs`` schema, and the
 ``profiling.db.registry``.
 
 Wire string ``"flashinfer_attn_rect"`` matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/flashinfer_attn_rect.rs`` and the facade stem
+``simulator/kernel/kernels/flashinfer_attn_rect.rs`` and the facade stem
 ``get_flashinfer_attn_rect_times`` / ``count_missing_flashinfer_attn_rect``.
 
 Rect is the **non-causal** sibling of ``flashinfer_attn_prefill`` (``causal=False``

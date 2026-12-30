@@ -1,7 +1,7 @@
 """Intra-domain point-to-point kernel kind.
 
 Wire string ``"p2p_intra"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/p2p_intra.rs`` and the facade stem
+``simulator/kernel/kernels/p2p_intra.rs`` and the facade stem
 ``get_p2p_intra_times`` / ``count_missing_p2p_intra``.
 
 The intra-NVL-domain leg of the MoE network model (ref's
@@ -27,6 +27,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "p2p_intra"
 
@@ -58,10 +59,9 @@ DOC = KernelDoc(
     ),
     default_metric="busbw_gbps",
     method=(
-        "CUDA-event time around 100 repeated transfers after 50 warm-up "
-        "transfers and a barrier. Rank 0's mean per-transfer time is kept. "
-        "NCCL times dist.send to rank 1; NVSHMEM times put followed by quiet "
-        "on the sender's stream."
+        "NCCL times dist.send to rank 1 and its receive; NVSHMEM times put followed by quiet on"
+        " the sender's stream. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "The runner rounds the requested byte count down to whole dtype elements, "
@@ -78,7 +78,8 @@ _BACKEND_DOCS = {
     "nvshmem": BackendDoc(
         summary=(
             "nvshmem4py put from rank 0 into rank 1's symmetric memory, then quiet "
-            "to wait for completion."
+            "to wait for completion. Small puts read 4-5 us higher in a CUDA graph than "
+            "in the eager loop used before; the cause is not established."
         )
     ),
 }
