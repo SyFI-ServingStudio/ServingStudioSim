@@ -51,6 +51,18 @@ impl KernelSpec for GdnPrefillPostConvSpec {
         CacheKind::Cache1DLinear
     }
 
+    /// The kernel addresses a mixed QKV row as `token * stride + column` in int32
+    /// (`fused_gdn_prefill_post_conv.py`): past `i32::MAX` it reads outside the
+    /// tensor, a fault on H100 at 262144 tokens of stride 10240. No such step can
+    /// run, so its cell is not measured.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        let key_width = u64::from(config.num_qk_heads.get()) * u64::from(config.key_head_dim.get());
+        let value_width =
+            u64::from(config.num_value_heads.get()) * u64::from(config.value_head_dim.get());
+        let stride = 2 * key_width + value_width;
+        grid.expand_1d(|num_tokens| num_tokens as u64 * stride > 1 << 31)
+    }
+
     fn enumerate(
         config: &Self::Config,
         grid: &SweepGrid,
@@ -185,7 +197,15 @@ mod tests {
             1
         );
         assert_eq!(grid.axes()[0][4..7], [16.0, 17.0, 32.0]);
-        assert!(GdnPrefillPostConvSpec::infeasible_mask(&cfg, &grid).is_empty());
+        // Stride 8192: 262144 rows end exactly at i32::MAX, so every cell runs.
+        assert!(!GdnPrefillPostConvSpec::infeasible_mask(&cfg, &grid).contains(&true));
+        // Stride 10240: the last cell would index past it.
+        let wide = GdnPrefillPostConvKernelConfig {
+            num_value_heads: 48.into(),
+            ..config()
+        };
+        let mask = GdnPrefillPostConvSpec::infeasible_mask(&wide, &grid);
+        assert_eq!(mask.iter().rposition(|&masked| !masked), Some(mask.len() - 2));
     }
 
     #[test]
