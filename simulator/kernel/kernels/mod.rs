@@ -39,6 +39,9 @@ pub mod copy_engine_batch;
 pub mod cute_gemm_rs;
 pub mod deep_select_logits_topk;
 pub mod deep_select_topk;
+pub mod dense_indexer_select;
+pub mod dense_indexer_select_decode;
+pub mod dense_indexer_select_prefill;
 pub mod dsa_compressed_mqa_logits_prefill;
 pub mod dsa_compressed_topk_prefill;
 pub mod dsa_fp32_split_state_update;
@@ -63,8 +66,8 @@ pub mod engram_gate;
 pub mod engram_lookup;
 pub mod expand_swa_index;
 pub mod expert_weighted_silu_and_mul;
+pub mod fa3_varlen_attention;
 pub mod fa4_varlen_attention;
-pub mod fa4_varlen_projection;
 pub mod flashinfer_attn_decode;
 pub mod flashinfer_attn_prefill;
 pub mod flashinfer_attn_rect;
@@ -158,6 +161,7 @@ pub mod paged_attn_batch_prefill;
 pub mod paged_kv_cache_load;
 pub mod paged_kv_cache_store;
 pub mod paged_mqa_logits_metadata;
+pub mod paged_sparse_mla;
 pub mod paired_rms_norm;
 pub mod recurrent_state_copy;
 pub mod speculative_rejection_sample;
@@ -197,6 +201,7 @@ pub mod sparse_mqa_logits_metadata;
 pub mod sparse_mqa_logits_prefill;
 pub mod sparse_shared_kv_mqa_attention;
 pub mod static_fp8_quant;
+pub mod varlen_projection;
 pub mod vllm_fused_moe;
 pub mod vllm_mla_rope;
 
@@ -290,6 +295,19 @@ pub use dsa_compressed_mqa_logits_prefill::{
     DsaCompressedMqaLogitsPrefillKernel, DsaCompressedMqaLogitsPrefillKernelConfig,
     DsaCompressedMqaLogitsPrefillSpec, DsaCompressedPrefillKernelInput,
 };
+pub use dense_indexer_select::DenseIndexSelection;
+pub use dense_indexer_select_decode::{
+    DenseIndexerSelectDecodeKernel, DenseIndexerSelectDecodeKernelConfig,
+    DenseIndexerSelectDecodeKernelInput, DenseIndexerSelectDecodeSpec,
+};
+pub use dense_indexer_select_prefill::{
+    DenseIndexerSelectPrefillKernel, DenseIndexerSelectPrefillKernelConfig,
+    DenseIndexerSelectPrefillKernelInput, DenseIndexerSelectPrefillSpec,
+};
+pub use paged_sparse_mla::{
+    PagedQueryRows, PagedSparseMlaKernel, PagedSparseMlaKernelConfig, PagedSparseMlaKernelInput,
+    PagedSparseMlaSpec, SwaVisibility,
+};
 pub use dsa_compressed_topk_prefill::{
     DsaCompressedTopkPrefillKernel, DsaCompressedTopkPrefillKernelConfig,
     DsaCompressedTopkPrefillSpec,
@@ -367,6 +385,10 @@ pub use expand_swa_index::{
 pub use expert_weighted_silu_and_mul::{
     ExpertWeightedSiluAndMulKernel, ExpertWeightedSiluAndMulKernelConfig, ExpertWeightedSiluAndMulKernelInput,
     ExpertWeightedSiluAndMulSpec,
+};
+pub use fa3_varlen_attention::{
+    Fa3VarlenAttentionKernel, Fa3VarlenAttentionKernelConfig, Fa3VarlenAttentionKernelInput,
+    Fa3VarlenAttentionSpec,
 };
 pub use fa4_varlen_attention::{
     Fa4VarlenAttentionKernel, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput,

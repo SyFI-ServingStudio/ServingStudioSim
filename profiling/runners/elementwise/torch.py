@@ -116,7 +116,8 @@ def profile_elementwise(
         # runner), but torch still resolves its TensorIterator config and any
         # lazy allocator growth on the first launch, so a short warmup keeps
         # those off the measurement.
-        time_ms = Timer.cupti(run_once, warmup=5, kernel_name=None)
+        # A reduction split into several passes clears its output first, with a memset.
+        time_ms = Timer.cupti(run_once, warmup=5, kernel_name=None, copies=COUNT_COPIES)
         energy_j = Energy.perf(run_once, warmup=5, per_iter_time_ms=time_ms)
 
         # Bandwidth-bound byte mover (read input + write output), same

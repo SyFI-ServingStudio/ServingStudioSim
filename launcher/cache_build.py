@@ -18,9 +18,10 @@ Rust schema tags with `affects_cache` (keyed by dotted path). When Rust adds a
 kernel-shaping param it
 tags it, and the launcher picks it up with no Python edit. See `param_def.rs`
 for the safe-direction rule (when unsure, tag it — over-tagging only costs extra
-prebuild passes; under-tagging reintroduces the contention bug). The one
-exception is the provider tags (the deployment, and each group's arch and worker
-`type`): they are no ParamDefs, so `cache_key` keys them itself.
+prebuild passes; under-tagging reintroduces the contention bug). The
+exceptions are the provider tags (the deployment, and each group's arch and worker
+`type`) and the `backends` override, which picks the backend whose rows each
+kernel reads: they are no ParamDefs, so `cache_key` keys them itself.
 """
 
 from __future__ import annotations
@@ -51,7 +52,8 @@ def cache_key(config: dict, registry: Registry) -> tuple:
 
     The deployment and each group's arch and worker `type` are keyed too: they
     are provider tags, not ParamDefs, and they pick the kernels the params feed
-    (two Qwen arch tags take the same params and build different kernels)."""
+    (two Qwen arch tags take the same params and build different kernels). So is
+    the `backends` override: two choices for one kernel read different rows."""
     items: list[tuple[str, object]] = [("deployment", config.get("deployment"))]
     for slot in iter_slots(registry, config):
         if slot.pdef.get("affects_cache") and slot.present:
@@ -65,6 +67,8 @@ def cache_key(config: dict, registry: Registry) -> tuple:
                 provider = group.get(block) if isinstance(group, dict) else None
                 if isinstance(provider, dict) and "type" in provider:
                     items.append((f"pools.{role}.groups.{gi}.{block}.type", provider["type"]))
+    if config.get("backends"):
+        items.append(("backends", json.dumps(config["backends"], sort_keys=True)))
     return tuple(sorted(items))
 
 

@@ -140,58 +140,43 @@ def build_rules() -> list[dict]:
         )
 
     # ---------------- Attention fused-AG QKV (forward) ----------------
-    # When M >= VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS (2048), QKV runs chunked GEMMs
-    # overlapped with symmetric-memory peer reads bracketed by barrier_kernel on primary +
-    # concurrent streams. Marked independent because chunked GEMMs and splitK reduces
-    # are local launches (not per-launch cross-rank barriers).
-    R(
-        "c10d::symmetric_memory::barrier_kernel",
-        "attn.wqkv_fused_ag",
-        ["wqkv_fused_ag"],
-        "attention",
-        "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
+    # When M >= VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS (2048), the all-gather and the QKV GEMM are one
+    # call: barrier kernels, then one GEMM per GPU's rows, each but the first after a copy from that peer.
+    # The call is one L1 kernel (fused_ag_gemm), timed from the last rank's arrival to the last rank's end,
+    # so every kernel of it is synchronizing and the analyzer takes the run of them as one barrier. A copy
+    # is not a kernel: with the kernels independent, the waits for the copies would count as idle.
+    TST = "nvjet_sm100_tst_"
+    REDUCE = "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16"
+    BARRIER = "c10d::symmetric_memory::barrier_kernel"
+    FUSED_AG = dict(
+        op="attn.wqkv_fused_ag",
+        slots=["wqkv_fused_ag"],
+        typ="attention",
+        role="fused symmetric-memory all-gather + QKV GEMM (barriers, one GEMM per GPU's rows)",
+        sync=True,
     )
-    for frag in ("nvjet_sm100_tst_", "cublasLt::splitKreduce_kernel<"):
-        R(
-            frag,
-            "attn.wqkv_fused_ag",
-            ["wqkv_fused_ag"],
-            "attention",
-            "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
-            stream_role="concurrent",
-        )
+    WQKV = dict(
+        op="attn.wqkv_gemm",
+        slots=["wqkv_gemm"],
+        typ="attention",
+        role="unfused attention QKV BF16 GEMM (following SP all-gather)",
+    )
+    R(BARRIER, **FUSED_AG)
+    for prev in ("<none>", BARRIER, TST, "cublasLt::splitKreduce_kernel<"):
+        R(TST, **FUSED_AG, stream_role="concurrent", after_name=prev)
     for m in (
-        {"after_name": "symmetric_memory::barrier_kernel"},
-        {"before_name": "symmetric_memory::barrier_kernel"},
-        {"after_name": "nvjet_sm100_tst_"},
-        {"before_name": "nvjet_sm100_tst_"},
+        {"after_name": BARRIER},
+        {"before_name": BARRIER},
+        {"after_name": TST},
+        {"before_name": TST},
         {"after_name": "<none>", "before_name": "<none>"},
         {"after_name": "<none>", "before_name": "cublasLt::splitKreduce_kernel<"},
         {"after_name": "cublasLt::splitKreduce_kernel<", "before_name": "cublasLt::splitKreduce_kernel<"},
         {"after_name": "cublasLt::splitKreduce_kernel<", "before_name": "<none>"},
     ):
-        R(
-            "nvjet_sm100_tst_",
-            "attn.wqkv_fused_ag",
-            ["wqkv_fused_ag"],
-            "attention",
-            "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
-            stream_role="primary",
-            **m,
-        )
-    for nxt in ("nvjet_sm100_tst_", "symmetric_memory::barrier_kernel", "<none>"):
-        R(
-            "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
-            "attn.wqkv_fused_ag",
-            ["wqkv_fused_ag"],
-            "attention",
-            "fused symmetric-memory all-gather + QKV GEMM (barrier + chunked nvjet_sm100_tst)",
-            stream_role="primary",
-            before_name=nxt,
-        )
+        R(TST, **FUSED_AG, stream_role="primary", **m)
 
     # ---------------- Attention unfused QKV GEMM (forward) ----------------
-    WQKV_ROLE = "unfused attention QKV BF16 GEMM (following SP all-gather)"
     for prev, nxt in (
         ("mnnvl_lamport_all_gather", "_qk_norm_rope_kernel"),
         ("mnnvl_lamport_all_gather", "triton_red_fused_0"),
@@ -199,26 +184,16 @@ def build_rules() -> list[dict]:
         ("ncclDevKernel_AllGather", "_qk_norm_rope_kernel"),
         ("ncclDevKernel_AllGather", "triton_red_fused_0"),
     ):
-        R(
-            "nvjet_sm100_tst_",
-            "attn.wqkv_gemm",
-            ["wqkv_gemm"],
-            "attention",
-            WQKV_ROLE,
-            stream_role="primary",
-            after_name=prev,
-            before_name=nxt,
-        )
+        R(TST, **WQKV, after_name=prev, before_name=nxt)
+
+    # A GEMM's split-K reduce belongs to the GEMM before it. Where the folded sequence ends right after
+    # the reduce, only the GEMM's own label tells the two operations apart.
+    for nxt in (TST, BARRIER):
+        R(REDUCE, **FUSED_AG, before_name=nxt)
     for nxt in ("_qk_norm_rope_kernel", "triton_red_fused_0"):
-        R(
-            "cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, __nv_bfloat16",
-            "attn.wqkv_gemm",
-            ["wqkv_gemm"],
-            "attention",
-            WQKV_ROLE,
-            stream_role="primary",
-            before_name=nxt,
-        )
+        R(REDUCE, **WQKV, before_name=nxt)
+    for call in (FUSED_AG, WQKV):
+        R(REDUCE, **call, after=call["op"], before_name="<none>")
 
     # ---------------- Attention QK-Norm+RoPE, KV append, prefill & decode (forward) ----------------
     for frag in ("_qk_norm_rope_kernel", "triton_red_fused_0"):

@@ -18,7 +18,9 @@ indexer projects),
 ``sglang_bf16_auto`` and ``sglang_fused_a_auto`` (SGLang's
 production BF16 dispatches, SM100 only), ``deepgemm`` (FP8 dense GEMM,
 ``dtype = fp8_e4m3``), ``flashinfer_fp8_tensor`` (vLLM's static per-tensor FP8
-linear on SM10x, ``dtype = fp8_e4m3``), ``flashinfer_cutedsl`` (vLLM's default NVFP4 W4A4
+linear on SM10x, ``dtype = fp8_e4m3``), ``vllm_cutlass_fp8_tensor`` (the same
+linear on SM90), ``vllm_marlin_nvfp4`` (vLLM's weight-only NVFP4 linear on SM90,
+``dtype = nvfp4_e2m1``), ``flashinfer_cutedsl`` (vLLM's default NVFP4 W4A4
 linear on SM10x, ``dtype = nvfp4_e2m1``), and ``flashinfer_mxfp8`` (MXFP8 dense
 linear: activation quant + FlashInfer CuTe-DSL block-scaled GEMM,
 ``dtype = mxfp8_e4m3``), ``flashinfer_mxfp8_prequantized`` (the same linear
@@ -402,6 +404,69 @@ register(
                 "80 us of host work a call. SM10x only."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/scaled_mm/flashinfer.py",
+        ),
+    )
+)
+
+# vLLM's static per-tensor FP8 linear (ModelOpt FP8) on SM90, where the FlashInfer
+# kernel above does not run: ops.cutlass_scaled_mm, which launches
+# cutlass_3x_gemm_sm90_fp8.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_cutlass_fp8_tensor",
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            sm_targets=frozenset({"sm_90a"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.vllm_cutlass_fp8_tensor",
+            function_name="profile_single_gemm_vllm_cutlass_fp8_tensor",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's CutlassFP8ScaledMMLinearKernel after its activation quantization: "
+                "ops.cutlass_scaled_mm on fp8 A and the column-major fp8 weight, one FP32 "
+                "scale each, bf16 output. Hopper path."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/scaled_mm/cutlass.py",
+        ),
+    )
+)
+
+# vLLM's NVFP4 (ModelOpt) dense linear on GPUs without FP4 tensor cores:
+# MarlinNvFp4LinearKernel, weight-only W4A16. The bf16 activation is not quantized;
+# Marlin dequantizes the packed E2M1 weight in-register.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_marlin_nvfp4",
+        supports=BackendSupport(
+            compute=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_90a"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.vllm_marlin_nvfp4",
+            function_name="profile_single_gemm_vllm_marlin_nvfp4",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's MarlinNvFp4LinearKernel: apply_fp4_marlin_linear on the bf16 "
+                "activation and the Marlin-repacked E2M1 weight (per-16 E4M3 scales, "
+                "FP32 global scale), bf16 output; no activation quantization (W4A16). "
+                "Hopper path for NVFP4 checkpoints."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/nvfp4/marlin.py",
         ),
     )
 )

@@ -25,7 +25,7 @@ use crate::kernels::{
     DsaMqaLogitsPrefillKernelInput, DsaPagedMqaLogitsDecodeKernelInput,
     DsaPersistentTopkDecodeKernelInput, DsaPersistentTopkDecodeRequests, DsaSparseIndexRemapKernelInput,
     DsaSparseMlaAttentionKernelInput, DsaSparseMlaPrefillKernelInput, DsaTopkPrefillKernelInput,
-    ElementwiseKernelInput, Fa4VarlenAttentionKernelInput, FlashinferAttnDecodeKernelInput, FlashinferAttnPrefillKernelInput,
+    ElementwiseKernelInput, Fa3VarlenAttentionKernelInput, Fa4VarlenAttentionKernelInput, FlashinferAttnDecodeKernelInput, FlashinferAttnPrefillKernelInput,
     FlashinferAttnRectKernelInput, Fp8BlockQuantKernelInput, Fp8BlockscaleGroupedGemmKernelInput,
     Fp8PerTokenGroupQuantKernelInput, GdnCausalConvDecodeKernelInput,
     GdnCausalConvPrefillKernelInput, GdnChunkDeltaRuleKernelInput, GdnGatedRmsNormKernelInput,
@@ -55,6 +55,9 @@ use crate::kernels::DsaPooledTopkPageTableKernelInput;
 use crate::kernels::SparseMlaNormRopeCastPrefillKernelInput;
 use crate::kernels::EmbeddingRowGatherKernelInput;
 use crate::kernels::EngramLookupKernelInput;
+use crate::kernels::{
+    DenseIndexerSelectDecodeKernelInput, DenseIndexerSelectPrefillKernelInput, PagedSparseMlaKernelInput,
+};
 use crate::kernels::QkNormRopeFp8KvWritePooledIndexKernelInput;
 use crate::kernels::Fp32RowSplitLayerNormKernelInput;
 use crate::kernels::HadamardFp8QuantKernelInput;
@@ -289,6 +292,9 @@ log_inputs! {
     SparseMlaNormRopeCastPrefill => SparseMlaNormRopeCastPrefillKernelInput,
     QPadKvRopeMxfp8Insert => QPadKvRopeMxfp8InsertKernelInput,
     EngramLookup => EngramLookupKernelInput,
+    DenseIndexerSelectDecode => DenseIndexerSelectDecodeKernelInput,
+    DenseIndexerSelectPrefill => DenseIndexerSelectPrefillKernelInput,
+    PagedSparseMla => PagedSparseMlaKernelInput,
     EmbeddingRowGather => EmbeddingRowGatherKernelInput,
     PleNgramIds => PleNgramIdsKernelInput,
     PleGate => PleGateKernelInput,
@@ -298,6 +304,7 @@ log_inputs! {
     MoeSinkGateSelect => MoeSinkGateSelectKernelInput,
     GemmFp32Output => GemmFp32OutputKernelInput,
     RelBiasAttention => RelBiasAttentionKernelInput,
+    Fa3VarlenAttention => Fa3VarlenAttentionKernelInput,
     Fa4VarlenAttention => Fa4VarlenAttentionKernelInput,
     PagedAttnBatchDecode => PagedAttnBatchDecodeKernelInput,
     PagedAttnBatchPrefill => PagedAttnBatchPrefillKernelInput,

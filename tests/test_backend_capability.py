@@ -84,6 +84,7 @@ def test_supported_backends_filters_options_by_dtype():
         "sglang_triton_block32_fp8",
         "deepgemm",
         "flashinfer_fp8_tensor",
+        "vllm_cutlass_fp8_tensor",
     ]
     # bmm_fp8's SM10x runners: per-tensor FP8 is not offered on Hopper.
     assert "flashinfer_fp8_tensor" not in supported_backends(
@@ -92,6 +93,17 @@ def test_supported_backends_filters_options_by_dtype():
     assert "flashinfer_fp8_tensor" in supported_backends(
         "single_gemm", DType.FP8_E4M3, gpu="NVIDIA B200"
     )
+    # vLLM's quantized linears on SM90: one backend per format, neither on SM10x.
+    for dtype, backend in (
+        (DType.FP8_E4M3, "vllm_cutlass_fp8_tensor"),
+        (DType.NVFP4_E2M1, "vllm_marlin_nvfp4"),
+    ):
+        for gpu in ("NVIDIA H100", "NVIDIA H200"):
+            assert backend_supports("single_gemm", backend, dtype, gpu=gpu)
+        assert not backend_supports("single_gemm", backend, dtype, gpu="NVIDIA B200")
+    assert supported_backends("single_gemm", DType.NVFP4_E2M1, gpu="NVIDIA H200") == [
+        "vllm_marlin_nvfp4"
+    ]
     assert supported_backends("single_gemm", DType.BF16) == [
         "torch",
         "torch_linear_vllm",
@@ -114,16 +126,20 @@ def test_trtllm_gen_paged_attention_is_blackwell_gated():
     # trtllm-gen cubins ship for the SM10x family (sm_100f), so fp8 is legal on
     # B200/B300 but NOT on H200. An unknown GPU (None) skips the axis.
     fp8 = DType.FP8_E4M3
-    for kind, sglang in (
-        ("paged_attn_batch_prefill", "sglang_trtllm_gen"),
-        ("paged_attn_batch_decode", "sglang_trtllm_gen_kv_splits32"),
+    for kind, sglang_backends in (
+        ("paged_attn_batch_prefill", ["sglang_trtllm_gen"]),
+        (
+            "paged_attn_batch_decode",
+            ["sglang_trtllm_gen_kv_splits32", "sglang_trtllm_gen_kv_splits_auto"],
+        ),
     ):
-        expected = ["flashinfer_trtllm_gen", sglang]
+        expected = ["flashinfer_trtllm_gen", *sglang_backends]
         for gpu in ("NVIDIA B200", "NVIDIA B300", None):
             assert supported_backends(kind, fp8, fp8, gpu=gpu) == expected
         assert supported_backends(kind, fp8, fp8, gpu="NVIDIA H200") == []
-        assert not backend_supports(kind, sglang, DType.BF16, fp8, gpu="NVIDIA B200")
-        assert not backend_supports(kind, sglang, fp8, DType.BF16, gpu="NVIDIA B200")
+        for sglang in sglang_backends:
+            assert not backend_supports(kind, sglang, DType.BF16, fp8, gpu="NVIDIA B200")
+            assert not backend_supports(kind, sglang, fp8, DType.BF16, gpu="NVIDIA B200")
 
 
 def test_vllm_mla_rope_is_bf16_on_sm80_and_newer():

@@ -10,7 +10,7 @@
 //!
 //! The batch projects to `(num_decode_requests, prefill_tokens,
 //! equivalent_context)` by the shared FA4 varlen projection
-//! (`fa4_varlen_projection`); this file holds the FA4 rules it is
+//! (`varlen_projection`); this file holds the FA4 rules it is
 //! parameterized by, read from the FA4 cute interface vLLM pins (flash-attention
 //! 9cd61de, `vllm/vllm_flash_attn/cute/interface.py`):
 //!
@@ -44,8 +44,8 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
-use crate::kernels::fa4_varlen_projection::{
-    canonical_pairs, counts, global_context_axis, project, Fa4VarlenCall, VarlenTiling,
+use crate::kernels::varlen_projection::{
+    canonical_pairs, counts, global_context_axis, project, CtaSchedule, VarlenCall, VarlenTiling,
     CONTEXT_TILE_OFFSET,
 };
 use crate::sweep::{Axis, Coords, SweepGrid};
@@ -269,7 +269,7 @@ fn split_cliff_prefills(config: &Fa4VarlenAttentionKernelConfig) -> [u32; 3] {
     [first_with_at_most(2), one - 1, one]
 }
 
-impl Fa4VarlenCall for Fa4VarlenAttentionKernelConfig {
+impl VarlenCall for Fa4VarlenAttentionKernelConfig {
     fn sms(&self) -> u32 {
         sm_count(&self.gpu_name).expect("validate_config checks the SM count")
     }
@@ -298,8 +298,8 @@ impl Fa4VarlenCall for Fa4VarlenAttentionKernelConfig {
     /// `is_static_persistent`, grid `min(SMs, tiles)`), any other varlen
     /// launch is one CTA per tile (`SingleTileVarlenScheduler`). A mixed
     /// step's chunk CTAs alone outnumber the SMs at 2048 tokens.
-    fn whole_waves(&self) -> bool {
-        true
+    fn schedule(&self) -> CtaSchedule {
+        CtaSchedule::Waves
     }
 
     /// A window layer splits each request by its full context
@@ -338,7 +338,7 @@ impl Fa4VarlenCall for Fa4VarlenAttentionKernelConfig {
     /// A chunk within the first q_stage-2 M tile runs that one tile whatever
     /// its length; past it the count is the coordinate (no bucketing: vLLM
     /// passes the exact `max_query_len`).
-    fn prefill_coordinate(&self, prefill: u32) -> u32 {
+    fn prefill_coordinate(&self, _decodes: u32, prefill: u32) -> u32 {
         match prefill {
             0 => 0,
             prefill => prefill.max(self.first_tile_tokens()),
@@ -389,7 +389,8 @@ impl Fa4VarlenCall for Fa4VarlenAttentionKernelConfig {
         let total_m_blocks = launched * self.num_kv_heads.get() * m_blocks;
         let (static_count, tile_n) = static_splits(self, total_m_blocks, max_kv, sms);
         VarlenTiling {
-            tile_tokens: (TILE_M * q_stage / g).max(1),
+            tile_rows: TILE_M * q_stage,
+            rows_per_token: g,
             splits: request_splits(self, pairs, launched, static_count, tile_n, sms),
         }
     }
@@ -526,7 +527,7 @@ register_kernel!(Fa4VarlenAttentionKernel, Fa4VarlenAttentionSpec);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::fa4_varlen_projection::makespan;
+    use crate::kernels::varlen_projection::makespan;
     use serde_json::Value;
 
     /// The two TP4 attention layers the kind was built for:
@@ -730,7 +731,7 @@ mod tests {
                     (d, a),
                     (
                         f64::from(decodes),
-                        f64::from(cfg.prefill_coordinate(prefill))
+                        f64::from(cfg.prefill_coordinate(0, prefill))
                     )
                 );
                 // The model is flat in the context where nothing moves (past a
@@ -791,9 +792,9 @@ mod tests {
         // Defect caught: a 3-token chunk interpolated toward the empty-prefill
         // plane though it runs a whole M tile.
         let cfg = config(false);
-        assert_eq!(cfg.prefill_coordinate(3), 16);
-        assert_eq!(cfg.prefill_coordinate(40), 40);
-        assert_eq!(config(true).prefill_coordinate(20), 32);
+        assert_eq!(cfg.prefill_coordinate(0, 3), 16);
+        assert_eq!(cfg.prefill_coordinate(0, 40), 40);
+        assert_eq!(config(true).prefill_coordinate(0, 20), 32);
     }
 
     #[test]

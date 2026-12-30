@@ -33,6 +33,8 @@ from profiling.kernels import (
     cute_gemm_rs,  # noqa: F401
     deep_select_logits_topk,  # noqa: F401
     deep_select_topk,  # noqa: F401
+    dense_indexer_select_decode,  # noqa: F401
+    dense_indexer_select_prefill,  # noqa: F401
     dsa_compressed_mqa_logits_prefill,  # noqa: F401
     dsa_compressed_topk_prefill,  # noqa: F401
     dsa_fp32_split_state_update,  # noqa: F401
@@ -56,6 +58,7 @@ from profiling.kernels import (
     engram_lookup,  # noqa: F401
     expand_swa_index,  # noqa: F401
     expert_weighted_silu_and_mul,  # noqa: F401
+    fa3_varlen_attention,  # noqa: F401
     fa4_varlen_attention,  # noqa: F401
     fixed_collective,  # noqa: F401
     flash_attention_train_backward,  # noqa: F401
@@ -161,6 +164,7 @@ from profiling.kernels import (
     paged_kv_cache_load,  # noqa: F401
     paged_kv_cache_store,  # noqa: F401
     paged_mqa_logits_metadata,  # noqa: F401
+    paged_sparse_mla,  # noqa: F401
     paired_rms_norm,  # noqa: F401
     partial_output_all_to_all,  # noqa: F401
     ple_gate,  # noqa: F401

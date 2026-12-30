@@ -227,6 +227,11 @@ def test_kernel_detail_joins_docs_args_and_backends(client: TestClient) -> None:
     assert kernel["view"] is None
 
 
+def test_every_kinds_reference_source_is_in_the_repo() -> None:
+    for kind in {spec.kernel_kind for spec in iter_kernel_profiler_specs()}:
+        KernelLibrary._reference(kernel_doc(kind).reference)
+
+
 def test_a_backends_gpus_follow_its_compute_capability() -> None:
     sm10x = library._supports(BackendSupport(compute=None, sm_targets=frozenset({"sm_100f"})))
     assert sm10x["sm_targets"] == ["sm_100f"]

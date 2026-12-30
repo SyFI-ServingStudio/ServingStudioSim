@@ -558,8 +558,16 @@ def _sglang_decode_sm_count(
     return sms if splits < 2 else max(sms, base * splits)
 
 
-def build_sglang_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workload, Any]:
-    """SGLang Ergo decode and fixed-width target verify, separate P64 K/V."""
+def build_sglang_decode(
+    torch: Any, shape: _DecodeShape, device: Any, *, raise_kv_splits: bool = True
+) -> tuple[_Workload, Any]:
+    """SGLang Ergo decode and fixed-width target verify, separate P64 K/V.
+
+    ``raise_kv_splits`` asks for 32 KV splits on full attention
+    (SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS=32, minimum batch 1). Without it the
+    call keeps FlashInfer's own count, ``max(1, SMs // (batch * kv_heads))``:
+    SGLang 9d547e19 leaves the variable at 0.
+    """
     from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
     decode, _ = _import_flashinfer(_DECODE)
@@ -575,7 +583,11 @@ def build_sglang_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_
         max(8192, shape.query_tokens), max(64, geometry.num_qo_heads), native_sms
     )
     counters = torch.zeros(size, dtype=torch.uint8, device=device)
-    sms = _sglang_decode_sm_count(shape, native_sms, workspace.numel(), size)
+    sms = (
+        _sglang_decode_sm_count(shape, native_sms, workspace.numel(), size)
+        if raise_kv_splits
+        else native_sms
+    )
     kwargs = {"q_len_per_req": shape.q_len} if shape.q_len > 1 else {}
 
     def run() -> Any:
@@ -746,10 +758,20 @@ def profile_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
 
 def profile_sglang_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
     """SGLang FP8 decode or fixed-width target verification with 32 full KV splits."""
+    return _profile_decode(build_sglang_decode, _sglang_decode_shape(kwargs))
+
+
+def profile_sglang_paged_attn_batch_decode_auto_kv_splits(**kwargs: Any) -> ComputeMetrics:
+    """The same call with FlashInfer choosing the KV splits."""
+    build = partial(build_sglang_decode, raise_kv_splits=False)
+    return _profile_decode(build, _sglang_decode_shape(kwargs))
+
+
+def _sglang_decode_shape(kwargs: dict[str, Any]) -> _DecodeShape:
     shape = validate_decode_args(**kwargs)
     if shape.geometry.q_dtype != DType.FP8_E4M3:
-        raise ProfilerNotImplemented("sglang_trtllm_gen_kv_splits32 requires FP8 Q and KV")
-    return _profile_decode(build_sglang_decode, shape)
+        raise ProfilerNotImplemented("SGLang trtllm_mha decode requires FP8 Q and KV")
+    return shape
 
 
 def _profile_decode(build: Any, shape: _DecodeShape) -> ComputeMetrics:

@@ -1,6 +1,6 @@
 """The serving engines alignment captures and L1 kernels run: an official base plus our patches.
 
-Each engine is a directory beside this file (`vllm/`, `sglang/`, `deepinfer/`):
+Each engine is a directory beside this file (`vllm/`, `sglang/`, `sglang-ergo/`, `deepinfer/`):
 
 - `BASE.yaml`: the upstream commit the patches apply to and the official image
   built from it, pinned by one digest per platform (`read_base`).
@@ -29,7 +29,7 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parent
-ENGINES = ("vllm", "sglang", "deepinfer")
+ENGINES = ("vllm", "sglang", "sglang-ergo", "deepinfer")
 
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -262,7 +262,12 @@ def format_base(base: Base, header: str) -> str:
 # above all, would build into an image that silently lacks it.
 # DeepInfer has no official image: its image builds the whole patched tree from
 # source (native extensions included), so every path is installed.
-_INSTALLED = {"vllm": ("vllm/",), "sglang": ("python/sglang/",), "deepinfer": ("",)}
+_INSTALLED = {
+    "vllm": ("vllm/",),
+    "sglang": ("python/sglang/",),
+    "sglang-ergo": ("python/sglang/",),
+    "deepinfer": ("",),
+}
 _NOT_RUN = re.compile(r"(^|/)(tests?|docs)/|\.md$")
 _RENAME_LINE = re.compile(r"(?:rename|copy) (?:from|to) (.+)")
 _ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}

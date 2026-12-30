@@ -2,14 +2,24 @@
 //! that touches those pages, independently of projections and the draft.
 
 use super::*;
-use config::{ResidualLayout, TargetAttention};
+use config::{DecodeKvSplits, ResidualLayout, TargetAttention};
 use contract::kv_layout::{KvPrecision, PartStorage};
 use serde_json::{json, Value};
 
 pub(super) fn target(layout: ResidualLayout, draft_tokens: u32) -> UnisonErgoModel {
+    built(TargetAttention::PagedFp8, None, layout, draft_tokens).unwrap()
+}
+
+fn built(
+    attention: TargetAttention,
+    decode_kv_splits: Option<DecodeKvSplits>,
+    layout: ResidualLayout,
+    draft_tokens: u32,
+) -> Result<UnisonErgoModel, BuildError> {
     let model = load_target();
     let deployment = ErgoParallel {
-        attention: TargetAttention::PagedFp8,
+        attention,
+        decode_kv_splits,
         residual: layout,
         graphs: CudaGraphs::from_split_sizes(&[64, 256], &[4, 8], draft_tokens + 1),
         ..parallel(8, 1, draft_tokens)
@@ -24,7 +34,6 @@ pub(super) fn target(layout: ResidualLayout, draft_tokens: u32) -> UnisonErgoMod
         LayerFolding::AllIdentical,
         &PerfApiBridge::structure_only(),
     )
-    .unwrap()
 }
 
 /// A folded layer group shares one slot. Compare every group, including
@@ -73,7 +82,7 @@ fn check_reads(
     let mut seen = [false; 2];
     for (config, input) in reads {
         let backend = if kind == "paged_attn_batch_decode" {
-            "sglang_trtllm_gen_kv_splits32"
+            "sglang_trtllm_gen_kv_splits_auto"
         } else {
             "sglang_trtllm_gen"
         };
@@ -238,4 +247,48 @@ fn ordinary_decode_uses_one_query_per_request_and_no_draft_pool() {
         json!({"batch_size":4, "max_kv_len":1024, "total_kv_len":4096}),
         None,
     );
+}
+
+/// The split count picks the measured decode call of every target layer, and only `paged_fp8` has it.
+#[test]
+fn decode_kv_splits_select_the_paged_fp8_decode_rows() {
+    let backends = |splits| {
+        let model = built(TargetAttention::PagedFp8, splits, ResidualLayout::Replicated, 8).unwrap();
+        let slots = &model.forward_program().tree().slots;
+        let decodes = slots.iter().filter(|slot| slot.kind == "paged_attn_batch_decode");
+        let backends: Vec<_> = decodes.map(|slot| slot.kernel_config["backends"].clone()).collect();
+        assert!(backends.len() >= 2 && backends.iter().all(|backend| *backend == backends[0]), "{backends:?}");
+        backends[0].clone()
+    };
+    assert_eq!(backends(Some(DecodeKvSplits::FlashinferCount)), json!(["sglang_trtllm_gen_kv_splits_auto"]));
+    assert_eq!(backends(Some(DecodeKvSplits::RaisedTo32)), json!(["sglang_trtllm_gen_kv_splits32"]));
+    assert_eq!(backends(None), backends(Some(DecodeKvSplits::FlashinferCount)));
+    for splits in [DecodeKvSplits::FlashinferCount, DecodeKvSplits::RaisedTo32] {
+        let refused = built(TargetAttention::MixedKv, Some(splits), ResidualLayout::SequenceParallel, 8).err().unwrap().to_string();
+        assert!(refused.contains("decode_kv_splits"), "{refused}");
+    }
+}
+
+/// Decoding 8 requests of 9 rows, 8 query heads and one KV head per rank. The first and the sliding-window MoE layers rotate q and k, the global ones do not.
+#[test]
+fn paged_fp8_normalizes_query_and_key_apart_and_rotates_only_windowed_layers() {
+    for layout in [ResidualLayout::SequenceParallel, ResidualLayout::Replicated] {
+        let model = target(layout, 8);
+        let batch = model.rules.speculative(&step(vec![], vec![1024; 8])).unwrap();
+        let program = model.forward_program();
+        let slots: Vec<_> = program.tree().slots.iter().zip(program.slot_launches(&batch)).filter(|(slot, _)| !slot.name.contains("draft")).collect();
+        let launched = |name: &str, field: &str| -> Vec<Value> {
+            let of_name = slots.iter().filter(|(slot, _)| slot.name.ends_with(&format!(".{name}")));
+            of_name.flat_map(|(_, launches)| launches.as_ref().unwrap().inputs.iter().map(|input| serde_json::to_value(input).unwrap()[field].clone())).collect()
+        };
+        assert!(!launched("q_copy", "num_tokens").is_empty());
+        for (name, field, rows) in [("q_copy", "num_tokens", 72), ("k_copy", "num_tokens", 72), ("q_norm", "m", 72 * 8), ("k_norm", "m", 72), ("qk_rope", "num_tokens", 72)] {
+            assert!(launched(name, field).iter().all(|value| *value == json!(rows)), "{name}: {:?}", launched(name, field));
+        }
+        assert!(launched("qk_norm_rope", "num_tokens").is_empty());
+        let backends = |name: &str| &slots.iter().find(|(slot, _)| slot.name.ends_with(name)).unwrap().0.kernel_config["backends"];
+        assert_eq!((backends(".k_copy"), backends(".k_norm")), (&json!(["torch_strided_copy_vllm"]), &json!(["sglang_triton"])));
+        // Three groups of alike layers: the first, the windowed and the global MoE layers.
+        assert_eq!((launched("q_norm", "m").len(), launched("qk_rope", "num_tokens").len()), (3, 2));
+    }
 }

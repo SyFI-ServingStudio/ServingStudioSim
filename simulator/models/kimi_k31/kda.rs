@@ -63,7 +63,7 @@ impl KdaAttentionBlock {
     /// input: [PaddedTokens, hidden]. Returns an output with the same rows, not yet summed over TP.
     pub fn forward(&self, input: Tensor) -> Tensor {
         let value = self.heads.clone() * self.head_dim.clone();
-        let projected = op::gemm_quantizing_input("kda.in_proj", input, self.in_proj);
+        let projected = op::gemm_with_quantized_weight("kda.in_proj", input, self.in_proj);
         dsl::define_parts(projected, &[("qkv", 3 * value.clone()), ("output_gate", value.clone()), ("f_a", self.head_dim.clone()), ("beta", self.heads.clone())]);
         let beta = dsl::part(projected, "beta");
         let decay_gate = op::gemm("kda.f_b", dsl::part(projected, "f_a"), self.f_b.transposed(), GemmOutput::New);
@@ -82,6 +82,6 @@ impl KdaAttentionBlock {
             op::elementwise("kda.prefill_glue", &[prefill_rows], vec![value.clone()], DType::Bf16);
         });
         let normed = op::sigmoid_gated_rms_norm("kda.gated_norm", attended, dsl::part(projected, "output_gate"), self.output_norm, Some(FUSED_RMS_NORM_GATED_EPS));
-        op::gemm_quantizing_input("kda.o_proj", normed, self.o_proj)
+        op::gemm_with_quantized_weight("kda.o_proj", normed, self.o_proj)
     }
 }

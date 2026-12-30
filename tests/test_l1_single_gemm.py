@@ -148,6 +148,8 @@ def test_single_gemm_known_backends_include_framework_dispatches():
         "sglang_triton_block32_fp8",
         "deepgemm",
         "flashinfer_fp8_tensor",
+        "vllm_cutlass_fp8_tensor",
+        "vllm_marlin_nvfp4",
         "flashinfer_cutedsl",
         "flashinfer_mxfp8",
         "flashinfer_mxfp8_prequantized",
@@ -1646,6 +1648,7 @@ def test_documented_profile_env_registry_complete():
         "flashinfer_kda_env",
         "msa2_env",
         "sglang_env",
+        "sglang_ergo_env",
         "vllm_deepgemm_e1f418c2_env",
         "vllm_env",
     }

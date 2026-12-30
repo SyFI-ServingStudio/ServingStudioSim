@@ -17,6 +17,9 @@ def replay_delta(before: dict, after: dict) -> dict:
     }
     left_positions = before["accepted_per_position"]
     right_positions = after["accepted_per_position"]
+    # No position before the first draft (vLLM's Rust frontend): each has counted zero.
+    if not left_positions and before["num_drafts"] == 0:
+        left_positions = dict.fromkeys(right_positions, 0)
     if left_positions.keys() != right_positions.keys():
         raise ValueError("spec-decode position population changed across replay")
     positions = {

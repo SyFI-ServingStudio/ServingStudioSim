@@ -116,6 +116,16 @@ It answers:
   routing). A configuration can run a capture missing from this map.
 - `error`: why it does not build, or null.
 
+A preset with a `gpu` axis is offered on several GPUs, and the request must give
+one, spelled as the axis does; there is no default. The two Ergo presets have
+this axis since they run on the B300 too: add `"gpu": "NVIDIA B200"` to an older
+request for them.
+
+```bash
+curl -s --get "$API/simulations/presets/Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark_speculative" \
+  --data-urlencode "gpu=NVIDIA B200" -d replicas=1 | jq '{params, gpus}'
+```
+
 A combination that misses an axis, gives a value off an axis, or that the
 constraints drop answers 400 with `{message, axes, derived, constraints}`; the
 message names the axis or the constraints that refuse it.

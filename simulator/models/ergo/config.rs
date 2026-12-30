@@ -4,8 +4,10 @@ use contract::kv_layout::{
     EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
 use kernel::bridge::DType;
+use op::AllReducePath;
 use model_shared::cuda_graphs::CudaGraphs;
 use model_shared::dspark_draft::DsparkConfig;
+use model_shared::logits_exchange::LogitsExchange;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -151,10 +153,9 @@ pub struct ErgoBackends {
     pub mega_moe: Vec<&'static str>,
     pub sandwich_norm: Vec<&'static str>,
     pub draft_attn: Vec<&'static str>,
-    /// The draft's fused all-reduce + norm launch; empty runs every draft TP
-    /// all-reduce on `draft_ar_large` (NCCL), small messages included.
-    pub draft_ar_fusion: Vec<&'static str>,
-    pub draft_ar_large: Vec<&'static str>,
+    /// [`AllReduceKernels::FlashinferThenNccl`]'s two families; every TP all-reduce uses them, the draft's and the target's.
+    pub all_reduce_fusion: Vec<&'static str>,
+    pub all_reduce: Vec<&'static str>,
 }
 
 impl Default for ErgoBackends {
@@ -175,10 +176,21 @@ impl Default for ErgoBackends {
             mega_moe: vec!["deepgemm_sm100"],
             sandwich_norm: vec!["vllm_triton"],
             draft_attn: vec!["vllm_fa4_split32"],
-            draft_ar_fusion: vec!["flashinfer_mnnvl"],
-            draft_ar_large: vec!["nccl"],
+            all_reduce_fusion: vec!["flashinfer_mnnvl"],
+            all_reduce: vec!["nccl"],
         }
     }
+}
+
+/// What the TP all-reduces run on: the draft's, and the target's when it keeps a replicated residual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllReduceKernels {
+    /// FlashInfer's kernels up to their message limits, NCCL above.
+    #[default]
+    FlashinferThenNccl,
+    /// SGLang's communicator, which picks its kernel by message size itself.
+    SglangCommunicator,
 }
 
 /// The target's attention kernel family also determines how it writes and stores KV.
@@ -207,6 +219,20 @@ impl TargetAttention {
     }
 }
 
+/// How many CTAs a `paged_fp8` decode call splits the KV of one (request, KV head) over on global-attention layers. Sliding-window
+/// layers always take FlashInfer's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodeKvSplits {
+    /// FlashInfer's own count, `max(1, SMs / (batch · KV heads))`: SGLang without `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS`.
+    #[default]
+    FlashinferCount,
+    /// Raised to 32 where FlashInfer's count is lower, as far as SGLang's workspace allows: SGLang with that variable at 32 and
+    /// `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS` at 1.
+    #[serde(rename = "raised_to_32")]
+    RaisedTo32,
+}
+
 /// How each TP rank stores the residual between sublayers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,6 +241,21 @@ pub enum ResidualLayout {
     SequenceParallel,
     Replicated,
 }
+
+/// How the routed experts' output reaches every rank of a replicated residual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpertExchange {
+    /// Each rank runs its own experts, and an all-reduce sums the ranks' outputs.
+    #[default]
+    AllReduceAfterExperts,
+    /// Each rank routes its share of the rows, and one kernel sends them to the experts, computes, and writes the result to every rank.
+    /// The shared expert runs outside it, split over the TP ranks.
+    InMoeKernel,
+}
+
+/// Rows per rank in one launch of [`ExpertExchange::InMoeKernel`]: SGLang's `SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK` default.
+pub(super) const EXCHANGE_ROWS_PER_LAUNCH: u32 = 1920;
 
 #[derive(Clone, Debug)]
 pub struct ErgoParallel {
@@ -228,11 +269,25 @@ pub struct ErgoParallel {
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
     pub residual: ResidualLayout,
+    /// Only a replicated residual has this choice; None is its default.
+    pub expert_exchange: Option<ExpertExchange>,
     pub attention: TargetAttention,
+    /// Only `paged_fp8` has this choice; None is its default.
+    pub decode_kv_splits: Option<DecodeKvSplits>,
+    pub all_reduce: AllReduceKernels,
+    /// The target's and the draft's.
+    pub logits_exchange: LogitsExchange,
     pub backends: ErgoBackends,
 }
 
 impl ErgoParallel {
+    pub(super) fn all_reduce_path(&self) -> AllReducePath {
+        match self.all_reduce {
+            AllReduceKernels::FlashinferThenNccl => AllReducePath::FusionThenCommunicator { max_rows: self.max_step_rows() },
+            AllReduceKernels::SglangCommunicator => AllReducePath::Communicator,
+        }
+    }
+
     /// TP1 has no residual exchange and uses the same program for both layouts.
     pub(super) fn layout(&self) -> ResidualLayout {
         if self.tp_size == 1 {
