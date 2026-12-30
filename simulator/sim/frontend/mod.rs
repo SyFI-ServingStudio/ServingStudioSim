@@ -15,6 +15,7 @@ mod pinned_prefix;
 mod release;
 mod repeat;
 mod schema;
+mod server;
 
 use std::path::PathBuf;
 
@@ -36,6 +37,7 @@ pub use arrival::{
 pub use release::{ArrivalMode, ArrivalSchedule, CapacityLimit, IdleCaps};
 pub use repeat::TraceRepeat;
 pub use schema::{InputFileFormat, InputFileSchema, RequestFamily, SourceIdentities, TraceTag};
+pub use server::ServerFrontEnd;
 
 /// A trace's rows decoded on demand (the mapped trace cache).
 trait LazyRows<Definition: RequestDefinition>: std::fmt::Debug {
@@ -57,7 +59,7 @@ impl LazyRows<TextGenerationDefinition> for cache::CachedTrace {
 /// row by row as replay releases them.
 #[derive(Debug)]
 enum Rows<Definition: RequestDefinition> {
-    Parsed(Vec<ScheduledRequest<Definition>>),
+    Parsed(std::sync::Arc<Vec<ScheduledRequest<Definition>>>),
     Cached(std::sync::Arc<dyn LazyRows<Definition>>),
 }
 
@@ -100,6 +102,7 @@ pub struct TraceFrontend<Definition: RequestDefinition = TextGenerationDefinitio
     emitted: usize,
     completed: u64,
     replay_scheduler: ReplayScheduler,
+    front_end: Option<server::FrontEndQueue>,
     /// Source-to-dense identifier mapping, kept so a run can be reported in the
     /// trace's own names rather than in this simulator's storage ordinals.
     source_identities: SourceIdentities,
@@ -121,6 +124,17 @@ impl<Definition: RequestDefinition> TraceFrontend<Definition> {
 }
 
 impl TraceFrontend<TextGenerationDefinition> {
+    /// Charge chat templating and tokenization after client send and before L6.
+    pub fn with_server_front_end(mut self, front_end: Option<ServerFrontEnd>) -> Result<Self> {
+        if let Some(spec) = front_end {
+            self.replay_scheduler.check_front_end()?;
+            if spec.has_cost() {
+                self.front_end = Some(server::FrontEndQueue::new(spec, &self));
+            }
+        }
+        Ok(self)
+    }
+
     /// What a check of the whole trace reads of every text request, in row
     /// order: dense id, declared prefix, prompt and output tokens, and the
     /// length of a by-position accept-rate vector. A cached trace answers
@@ -254,21 +268,34 @@ impl<Definition: RequestDefinition> TraceFrontend<Definition> {
     pub fn drain_due(&mut self, now: Time, mut emit: impl FnMut(Request<Definition>)) {
         loop {
             let in_flight = self.in_flight();
-            let Some((index, arrival_time)) =
+            let (index, arrival_time, sent_time) = if let Some(queue) = &mut self.front_end {
                 self.replay_scheduler
-                    .next_ready(&self.releases, in_flight, now)
-            else {
-                break;
+                    .send_to_front_end(&self.releases, in_flight, now, queue);
+                let Some(event) = queue.pop_due(now) else {
+                    break;
+                };
+                (event.index, event.done, Some(event.sent))
+            } else {
+                let Some((index, time)) =
+                    self.replay_scheduler
+                        .next_ready(&self.releases, in_flight, now)
+                else {
+                    break;
+                };
+                (index, time, None)
             };
             self.emitted += 1;
-            emit(self.scheduled_requests.get(index).realize_at(arrival_time));
+            let mut request = self.scheduled_requests.get(index).realize_at(arrival_time);
+            request.core.sent_time = sent_time;
+            emit(request);
         }
     }
 
     /// Whether a request will still arrive although none completes. Asked after
     /// [`Self::drain_due`].
     pub fn time_releases_more(&mut self) -> bool {
-        self.replay_scheduler.time_releases_more(&self.releases)
+        self.front_end.as_ref().is_some_and(|queue| queue.len() > 0)
+            || self.replay_scheduler.time_releases_more(&self.releases)
     }
 
     pub fn record_completion(&mut self, request: RequestId, now: Time) {
@@ -539,7 +566,7 @@ fn assemble_parsed<Definition: RequestDefinition>(
 ) -> Result<TraceFrontend<Definition>> {
     let releases = Releases::Owned(rows.iter().map(|request| request.release).collect());
     assemble(
-        Rows::Parsed(rows),
+        Rows::Parsed(rows.into()),
         None,
         releases,
         graph,
@@ -577,6 +604,7 @@ fn assemble<Definition: RequestDefinition>(
         emitted: 0,
         completed: 0,
         replay_scheduler,
+        front_end: None,
         source_identities,
     })
 }
@@ -741,6 +769,8 @@ fn validate_arrival_order<Definition: RequestDefinition>(
 
 #[cfg(test)]
 mod tests {
+    mod server_front_end;
+
     use super::*;
     use common::{
         AcceptanceProfile, AudioExtent, DecodingStrategy, ImageExtent, OmniInputSegment,
