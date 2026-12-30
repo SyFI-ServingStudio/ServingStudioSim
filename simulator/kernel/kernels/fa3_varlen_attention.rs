@@ -589,6 +589,19 @@ mod tests {
     }
 
     #[test]
+    fn many_short_prompts_are_not_one_long_chunk() {
+        // Defect caught: the triangle of one 8192-token chunk charged to 64 fresh
+        // prompts of 128, whose work is below that of the shortest step past the graph.
+        let at = |count: usize| project(&config(), &vec![(128, 128); count], 0);
+        assert_eq!(at(64), [0.0, 2049.0, 1.0]);
+        let [_, prefill, context] = at(8);
+        assert!(prefill < 1024.0 && context == 1.0, "{prefill}");
+        // One chunk is itself.
+        assert_eq!(project(&config(), &[(1024, 1024)], 0)[2], 1.0);
+        assert_eq!(project(&config(), &[(2048, 2048)], 0), [0.0, 2048.0, 1.0]);
+    }
+
+    #[test]
     fn a_batch_of_many_lengths_costs_more_than_one_long_request() {
         // Defect caught: a key of (batch, longest, total), which cannot tell these
         // two batches of 64 requests apart. The first has eight near the longest.

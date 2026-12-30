@@ -470,11 +470,11 @@ pub(crate) fn project<C: VarlenCall>(
     pairs: &[(u32, u32)],
     padded_requests: u32,
 ) -> [f64; 3] {
-    // Known limit: several prefill requests in one step are projected as one
-    // chunk of their summed query tokens. When the real batch has less work
-    // than that chunk at C = 1 (eight fresh 256-token prompts against one
-    // 2048-token chunk), the context clamps to C = 1 and the step is
-    // overpriced.
+    // Several prefill requests in one step are projected as one chunk of their
+    // summed query tokens. The real batch can have less work than that chunk at
+    // C = 1 (eight fresh 256-token prompts against one 2048-token chunk): the
+    // context clamps to C = 1, and a call with a prefill axis takes the shorter
+    // chunk of equal work. Known limit: without one the step is overpriced.
     let sms = call.sms();
     let (decodes, prefill) = counts(pairs);
     let prefill = call.prefill_coordinate(decodes, prefill);
@@ -483,11 +483,71 @@ pub(crate) fn project<C: VarlenCall>(
     // padding` decodes is launched over the same `launched` requests.
     let decodes = decodes + (launched - pairs.len() as u32);
     let context = equivalent_context(call, pairs, launched, decodes, prefill, sms);
+    let prefill = match context {
+        1.0 => shorter_chunk(call, pairs, launched, decodes, prefill, sms),
+        _ => prefill,
+    };
     [
         decode_coordinate(call, decodes, prefill, context, sms),
         prefill_position(call, decodes, prefill, context, sms),
         context,
     ]
+}
+
+/// The makespan the context inversion charges.
+fn scheduled_makespan<C: VarlenCall>(
+    call: &C,
+    pairs: &[(u32, u32)],
+    launched: u32,
+    sms: u32,
+) -> f64 {
+    match call.schedule() {
+        CtaSchedule::Even => makespan(call, pairs, launched, sms),
+        CtaSchedule::Waves => wave_makespan(call, pairs, launched, sms),
+        CtaSchedule::BatchOrder => queue_makespan(call, pairs, launched, sms),
+    }
+}
+
+/// The prefill tokens, at most `prefill`, whose chunk without a prefix has the
+/// real batch's makespan beside `decodes` one-token contexts. It stays among the
+/// grid points of the step's own kernel ([`VarlenCall::prefill_axis`]).
+fn shorter_chunk<C: VarlenCall>(
+    call: &C,
+    pairs: &[(u32, u32)],
+    launched: u32,
+    decodes: u32,
+    prefill: u32,
+    sms: u32,
+) -> u32 {
+    let Some(axis) = call.prefill_axis(decodes, prefill) else {
+        return prefill;
+    };
+    let target = scheduled_makespan(call, pairs, launched, sms);
+    let cost = |prefill: u32| {
+        let pairs = canonical_pairs(call, decodes, prefill, 1).expect("the chunk is not empty");
+        scheduled_makespan(call, &pairs, pairs.len() as u32, sms)
+    };
+    let shortest = axis
+        .iter()
+        .map(|&at| call.prefill_tokens(decodes, at))
+        .find(|&tokens| tokens > 0)
+        .unwrap_or(prefill);
+    let (mut lo, mut hi) = (shortest, prefill);
+    if lo >= hi || cost(hi) <= target {
+        return prefill;
+    }
+    if cost(lo) >= target {
+        return lo;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if cost(mid) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
 }
 
 /// The context at which the canonical batch has the real batch's makespan.
@@ -499,11 +559,7 @@ fn equivalent_context<C: VarlenCall>(
     prefill: u32,
     sms: u32,
 ) -> f64 {
-    let cost = |pairs: &[(u32, u32)], launched: u32| match call.schedule() {
-        CtaSchedule::Even => makespan(call, pairs, launched, sms),
-        CtaSchedule::Waves => wave_makespan(call, pairs, launched, sms),
-        CtaSchedule::BatchOrder => queue_makespan(call, pairs, launched, sms),
-    };
+    let cost = |pairs: &[(u32, u32)], launched: u32| scheduled_makespan(call, pairs, launched, sms);
     let target = cost(pairs, launched);
     let canonical = |context: f64| {
         let pairs = canonical_pairs(call, decodes, prefill, context.round() as u32)

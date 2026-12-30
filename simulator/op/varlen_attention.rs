@@ -55,7 +55,7 @@ pub struct VarlenKvCache {
 }
 
 /// FA3's variable-length causal attention, bf16 out. page_size is the tokens of a KV page; graph_tokens is the longest step the
-/// deployment replays as a CUDA graph, which decides the split count the engine passes.
+/// deployment replays as a CUDA graph, decodes and prefill together, which decides the split count the engine passes.
 pub fn fa3_varlen_attention(name: &str, query: Tensor, heads: &AttentionHeads, kv_dtype: DType, page_size: u32, graph_tokens: u32) -> Tensor {
     let query_info = dsl::tensor_info(query);
     assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query must be query_heads·head_dim wide");
