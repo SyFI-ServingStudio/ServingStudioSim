@@ -18,6 +18,8 @@ pub(crate) struct BackendCache {
     axes: Vec<Vec<f64>>,
     /// Whether overshoots of several axes multiply: see [`Extrapolation`].
     product: bool,
+    /// Allocated only for a kernel that requests a one-dimensional upper-band fit.
+    upper_band: Option<Box<UpperBand>>,
     /// [`PeakRates::network_bytes_per_flop`] and `network_bytes_per_byte`,
     /// read from the raw samples, because the fitted cells keep only FLOPs and
     /// HBM bytes.
@@ -28,6 +30,52 @@ pub(crate) struct BackendCache {
     /// Answers the inputs whose surrounding cells all name no shape: see
     /// [`Self::fill_gaps`].
     filled: Option<Box<dyn Cache>>,
+}
+
+/// Extend the measured edge with the slope of a least-squares line. The
+/// fitted intercept is deliberately discarded so the price is continuous.
+#[derive(Clone)]
+struct UpperBand {
+    edge: Metrics4,
+    slope: Metrics4,
+}
+
+impl UpperBand {
+    fn fit(xs: &[f64], samples: &[KernelMetrics], top: f64) -> Option<Self> {
+        let band: Vec<_> = xs
+            .iter()
+            .copied()
+            .zip(samples)
+            .filter(|(x, sample)| *x >= top * 0.25 && sample.is_finite())
+            .map(|(x, sample)| (x, Metrics4::from_sample(sample)))
+            .collect();
+        if band.len() < 3 {
+            return None;
+        }
+        let n = band.len() as f64;
+        let mean_x = band.iter().map(|(x, _)| x).sum::<f64>() / n;
+        let sxx = band.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f64>();
+        if !sxx.is_finite() || sxx <= 0.0 {
+            return None;
+        }
+        let slope_of = |value: fn(Metrics4) -> f32| {
+            let mean = band.iter().map(|&(_, m)| f64::from(value(m))).sum::<f64>() / n;
+            let sxy = band.iter().map(|&(x, m)| (x - mean_x) * (f64::from(value(m)) - mean)).sum::<f64>();
+            (sxy / sxx) as f32
+        };
+        let time_ms = slope_of(|m| m.time_ms);
+        if !time_ms.is_finite() || time_ms <= 0.0 {
+            return None;
+        }
+        let edge = band.iter().find(|(x, _)| *x == top)?.1;
+        let slope = Metrics4 {
+            time_ms,
+            flops: slope_of(|m| m.flops),
+            bytes: slope_of(|m| m.bytes),
+            energy_j: slope_of(|m| m.energy_j),
+        };
+        Some(Self { edge, slope })
+    }
 }
 
 /// One prediction of [`BackendCache::held_out`].
@@ -82,12 +130,24 @@ impl BackendCache {
                 bounds,
                 axes: axes.iter().map(|points| sorted(points)).collect(),
                 product: matches!(cache_kind, CacheKind::Cache2DLinear(Extrapolation::Product) | CacheKind::Cache3DLinear(Extrapolation::Product)),
+                upper_band: None,
                 network_ratios: network_ratios(samples),
                 reach: None,
                 filled: None,
             },
             warnings,
         )
+    }
+
+    /// The band ends at the largest measured coordinate, even when the
+    /// declared grid has larger cells that the backend could not profile.
+    pub(crate) fn fit_upper_band(&mut self, grid: &SweepGrid, samples: &[KernelMetrics]) {
+        let [xs] = grid.axes() else { return };
+        self.upper_band = UpperBand::fit(xs, samples, self.bounds[0].1).map(Box::new);
+    }
+
+    pub(crate) fn uses_upper_band(&self, sweep: &[f64]) -> bool {
+        self.upper_band.is_some() && sweep[0] > self.bounds[0].1
     }
 
     /// Cover the inputs of a 2D grid whose surrounding cells all name no shape
@@ -177,8 +237,10 @@ impl BackendCache {
                     sub_samples.push(samples[cell].clone());
                 }
             });
-            let (cache, warnings) =
+            let (mut cache, warnings) =
                 Self::fit(cache_kind, &SweepGrid::new(sub_axes), &sub_samples);
+            // Restriction only removes unmeasured cells, so the same fit applies.
+            cache.upper_band = self.upper_band.clone();
             (Some(Box::new(cache)), warnings)
         } else {
             (None, Vec::new())
@@ -285,7 +347,7 @@ impl BackendCache {
         }
     }
 
-    /// The one rule for every input past the measured range, from the nearest edge point.
+    /// Continue from the nearest measured edge, using the fitted upper band when available.
     ///
     /// Above the grid a launch is a start and work: the start is what the first point of the axis takes beyond its own share of the
     /// work, the last point's remaining time is its work, and n times the size is n times that work at that speed. Several axes past
@@ -299,6 +361,11 @@ impl BackendCache {
     /// Bounds: above, never below the edge; below, never above the edge and never below the edge scaled by size, and a launch is
     /// never free. Flagged `EXTRAPOLATED`.
     pub(crate) fn eval_past_grid(&self, sweep: &[f64]) -> LeafMetrics {
+        if let Some(band) = self.upper_band.as_ref().filter(|_| self.uses_upper_band(sweep)) {
+            let mut m = band.edge;
+            m.add_scaled(band.slope, (sweep[0] - self.bounds[0].1) as f32);
+            return LeafMetrics { m: m.clamped(), coverage: CoverageFlags::EXTRAPOLATED, ..LeafMetrics::ZERO };
+        }
         let clamped = self.clamp(sweep);
         let mut out = self.eval_inside(&clamped);
         if out.coverage.contains(CoverageFlags::NO_COVERAGE) {
@@ -367,7 +434,7 @@ impl BackendCache {
 
     /// Test [`Self::eval_past_grid`] on this table itself: along every line of every axis, leave out the points within 4x of an end
     /// and predict the end from the rest.
-    pub(crate) fn held_out(&self) -> Vec<HeldOut> {
+    pub(crate) fn held_out(&self, upper_band: bool) -> Vec<HeldOut> {
         const REACH: f64 = 4.0;
         let mut out = Vec::new();
         for axis in 0..self.axes.len() {
@@ -393,7 +460,11 @@ impl BackendCache {
                     }
                     let grid = SweepGrid::new(vec![kept.iter().map(|(x, _)| *x).collect()]);
                     let samples: Vec<_> = kept.iter().map(|(_, time_ms)| KernelMetrics { time_ms: *time_ms, energy_j: 0.0, ..KernelMetrics::non_finite() }).collect();
-                    let predicted = Self::fit(CacheKind::Cache1DLinear, &grid, &samples).0.eval_past_grid(&[end.0]).m.time_ms;
+                    let (mut cache, _) = Self::fit(CacheKind::Cache1DLinear, &grid, &samples);
+                    if upper_band && self.axes.len() == 1 && above {
+                        cache.fit_upper_band(&grid, &samples);
+                    }
+                    let predicted = cache.eval_past_grid(&[end.0]).m.time_ms;
                     out.push(HeldOut { axis, above, ratio: f64::from(predicted) / end.1 });
                 }
             });
@@ -517,6 +588,45 @@ mod tests {
         assert_eq!(read(&cache), before);
         assert_eq!(before[1], (2.0, false));
         assert!(before[2].1);
+    }
+
+    #[test]
+    fn upper_band_uses_only_measured_points_and_clamps_falling_metrics() {
+        let grid = SweepGrid::new(vec![vec![8., 1., 2., 4., 6., 64.]]);
+        let samples = [8., 7., 2., 4., f64::NAN, f64::NAN].map(|t| KernelMetrics {
+            energy_j: 9.0 - t,
+            ..sample(t)
+        });
+        let (mut cache, _) = BackendCache::fit(CacheKind::Cache1DLinear, &grid, &samples);
+        cache.fit_upper_band(&grid, &samples);
+        let leaf = cache.eval(&[16.0]);
+        assert_eq!(leaf.m.time_ms, 16.0);
+        assert_eq!(leaf.m.energy_j, 0.0);
+        assert_eq!(leaf.m.flops, 16e9);
+        assert_eq!(leaf.m.bytes, 32e6);
+    }
+
+    #[test]
+    fn upper_band_falls_back_to_trend_for_thin_flat_or_falling_bands() {
+        let grid = SweepGrid::new(vec![vec![1., 4., 6., 8.]]);
+        for times in [[1., f64::NAN, 5., 8.], [1., 8., 8., 8.], [1., 8., 7., 6.]] {
+            let samples = times.map(sample);
+            let (mut cache, _) = BackendCache::fit(CacheKind::Cache1DLinear, &grid, &samples);
+            let trend = cache.eval(&[16.]).m.time_ms;
+            cache.fit_upper_band(&grid, &samples);
+            assert!(!cache.uses_upper_band(&[16.]));
+            assert_eq!(cache.eval(&[16.]).m.time_ms, trend);
+        }
+    }
+
+    #[test]
+    fn upper_band_ignores_multidimensional_grids() {
+        let grid = SweepGrid::new(vec![vec![1., 2.], vec![2., 4., 8.]]);
+        let samples = [1., 3., 9., 2., 6., 18.].map(sample);
+        let (mut cache, _) = BackendCache::fit(CacheKind::Cache2DLinear(Extrapolation::Product), &grid, &samples);
+        let trend = cache.eval(&[3., 16.]).m.time_ms;
+        cache.fit_upper_band(&grid, &samples);
+        assert_eq!(cache.eval(&[3., 16.]).m.time_ms, trend);
     }
 
     #[test]

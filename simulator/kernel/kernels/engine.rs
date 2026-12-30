@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bridge::{ArgsPayload, ConfigGrid, KernelKind, KernelMetrics, PerfApiBridge};
 use crate::cache::interp::{CoverageFlags, LeafMetrics};
-use crate::cache::{BackendCache, CacheKind, OutlierKind, PeakRates};
+use crate::cache::{BackendCache, CacheKind, OutlierKind, OutlierWarning, PeakRates};
 use crate::lookup_warn::{self, FireContext, LookupSite, SiteInfo};
 use crate::result::CacheProbe;
 use crate::sweep::{SweepCoords, SweepGrid};
@@ -315,6 +315,9 @@ impl BackendGrid {
 pub enum PastGrid<C: 'static, I: 'static> {
     /// Every such input follows the table's trend ([`BackendCache::eval_past_grid`]).
     Trend(Basis),
+    /// Fit each metric over [x_max / 4, x_max] for one-dimensional overshoots.
+    /// Below the grid, on other grids or without a usable fit, keep the ordinary trend.
+    UpperBand(Basis),
     /// The kernel is known to behave otherwise for some inputs; the function's comment says how it is known.
     /// It is given the kind's grid ([`KernelSpec::sweep_grid`]) as built with the kernel, so that no price builds it again.
     ByInput(fn(&C, &SweepGrid, &I, &'static str) -> OffGrid<I>),
@@ -323,7 +326,7 @@ pub enum PastGrid<C: 'static, I: 'static> {
 impl<C, I> PastGrid<C, I> {
     fn answer(&self, config: &C, grid: &SweepGrid, input: &I, backend: &'static str) -> OffGrid<I> {
         match self {
-            PastGrid::Trend(_) => OffGrid::Trend,
+            PastGrid::Trend(_) | PastGrid::UpperBand(_) => OffGrid::Trend,
             PastGrid::ByInput(rule) => rule(config, grid, input, backend),
         }
     }
@@ -374,7 +377,7 @@ impl<I> OffGrid<I> {
 /// What the trend of `S` rests on; `None` when `S` has a rule of its own.
 const fn basis<S: KernelSpec>() -> Option<Basis> {
     match S::PAST_GRID {
-        PastGrid::Trend(basis) => Some(basis),
+        PastGrid::Trend(basis) | PastGrid::UpperBand(basis) => Some(basis),
         PastGrid::ByInput(_) => None,
     }
 }
@@ -398,6 +401,7 @@ trait ConfiguredSpec {
     fn backend_grid(&self, backend: &'static str) -> Option<BackendGrid>;
     fn backend_coords(&self, kind_coords: &Coords) -> Coords;
     fn cache_kind(&self, backend: &'static str) -> CacheKind;
+    fn fit_backend(&self, kind: CacheKind, grid: &SweepGrid, samples: &[KernelMetrics]) -> (BackendCache, Vec<OutlierWarning>);
     fn cache_coord_field_names(&self) -> &'static [&'static str];
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool;
     fn backend_limit(&self, backend: &'static str) -> Option<String>;
@@ -452,6 +456,13 @@ impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     }
     fn backend_coords(&self, kind_coords: &Coords) -> Coords {
         S::backend_coords(self.0, kind_coords)
+    }
+    fn fit_backend(&self, kind: CacheKind, grid: &SweepGrid, samples: &[KernelMetrics]) -> (BackendCache, Vec<OutlierWarning>) {
+        let (mut cache, warnings) = BackendCache::fit(kind, grid, samples);
+        if matches!(S::PAST_GRID, PastGrid::UpperBand(_)) {
+            cache.fit_upper_band(grid, samples);
+        }
+        (cache, warnings)
     }
     fn cache_kind(&self, backend: &'static str) -> CacheKind {
         S::cache_kind_for_config(self.0, backend)
@@ -828,7 +839,7 @@ impl KernelCaches {
                     }
                 })
                 .collect();
-            let (mut cache, mut warnings) = BackendCache::fit(cache_kind, sweep_grid, &samples);
+            let (mut cache, mut warnings) = spec.fit_backend(cache_kind, sweep_grid, &samples);
             if own.is_some() && (0..samples.len()).any(|cell| !cells.is_asked(cell)) {
                 cache.fill_gaps(cache_kind, sweep_grid, &samples);
             }
@@ -956,6 +967,10 @@ impl KernelCaches {
                 ("inside the grid, but not read from the cells around the input".to_string(), None)
             } else {
                 let policy = match off_grid(backend) {
+                    OffGrid::Trend if cache.uses_upper_band(coords) => {
+                        let policy = "least-squares slope over the upper band [x_max / 4, x_max]";
+                        basis.map_or_else(|| policy.to_string(), |basis| format!("{policy} ({basis:?})"))
+                    }
                     OffGrid::Trend => match basis {
                         Some(basis) => format!("the table's start plus its last point's work rate ({basis:?})"),
                         None => "the table's start plus its last point's work rate".to_string(),
@@ -1134,7 +1149,8 @@ where
     }
 
     fn held_out(&self) -> Vec<crate::cache::HeldOut> {
-        self.caches.backend_caches.iter().flat_map(BackendCache::held_out).collect()
+        let upper_band = matches!(S::PAST_GRID, PastGrid::UpperBand(_));
+        self.caches.backend_caches.iter().flat_map(|cache| cache.held_out(upper_band)).collect()
     }
 }
 
@@ -2110,6 +2126,80 @@ mod tests {
             busbw_gbps: None,
             energy_j: time_ms,
         }
+    }
+
+    #[derive(serde::Deserialize, crate::SweepCoords)]
+    struct RowCount {
+        rows: u32,
+    }
+
+    struct Line<const BAND: bool>;
+
+    impl<const BAND: bool> KernelSpec for Line<BAND> {
+        type Config = DefaultCoordsConfig;
+        type Input = RowCount;
+        const KIND: KernelKind = "upper_band_test";
+        const PAST_GRID: PastGrid<Self::Config, Self::Input> = if BAND {
+            PastGrid::UpperBand(Basis::Untested)
+        } else {
+            PastGrid::Trend(Basis::Untested)
+        };
+
+        fn sweep_grid(_: &Self::Config) -> SweepGrid {
+            SweepGrid::new(vec![(1..=8).map(f64::from).collect()])
+        }
+
+        fn cache_kind(_: &'static str) -> CacheKind {
+            CacheKind::Cache1DLinear
+        }
+
+        fn enumerate(_: &Self::Config, grid: &SweepGrid, _: &'static str) -> Vec<ArgsPayload> {
+            grid.expand(|at| ArgsPayload::new().with("rows", at[0] as u32))
+        }
+    }
+
+    /// Use the production fit and lookup paths with a noisy final measurement.
+    fn line<const BAND: bool>() -> Kernel<Line<BAND>> {
+        use super::ConfiguredSpec;
+        let config = DefaultCoordsConfig { backends: vec!["test"], gpu_name: "test-gpu".into() };
+        let spec = Configured::<Line<BAND>>(&config);
+        let grid = spec.sweep_grid();
+        let samples = [1., 2., 3., 4., 5., 6., 7., 9.].map(metrics);
+        let (cache, _) = spec.fit_backend(spec.cache_kind("test"), &grid, &samples);
+        Kernel {
+            config,
+            caches: KernelCaches {
+                grid: Some(std::sync::Arc::new(grid)),
+                backend_caches: vec![cache],
+                own: Vec::new(),
+                answers_misses: false,
+            },
+            name: "test.line".into(),
+            lookup: std::sync::OnceLock::new(),
+            _spec: PhantomData,
+        }
+    }
+
+    #[test]
+    fn upper_band_is_opt_in_for_kernel_and_coordinate_queries() {
+        use crate::CacheProbe;
+        let (trend, fit) = (line::<false>(), line::<true>());
+        for rows in [0, 4, 8] {
+            let point = RowCount { rows };
+            assert_eq!(fit.eval(&point).m.time_ms, trend.eval(&point).m.time_ms);
+        }
+        let far = RowCount { rows: 16 };
+        // Trend clamps the inferred start to zero, so doubling the size doubles 9 ms.
+        assert_eq!(trend.eval(&far).m.time_ms, 18.0);
+        // The seven points 2..=8 give slope 31/28. The line starts at (8, 9).
+        let expected = 9.0 + 8.0 * 31.0 / 28.0;
+        let leaf = fit.eval(&far);
+        assert!((leaf.m.time_ms - expected).abs() < 1e-5);
+        assert_eq!(leaf.coverage, CoverageFlags::EXTRAPOLATED);
+        assert_eq!(leaf.backend_index, 0);
+        assert_eq!(fit.eval_coords(&[16.0]).unwrap().m.time_ms, leaf.m.time_ms);
+        assert_eq!(fit.eval_coords(&[7.5]).unwrap().m.time_ms, 8.0);
+        assert!((fit.eval_coords(&[8.001]).unwrap().m.time_ms - 9.0).abs() < 0.002);
     }
 
     /// One backend per sample time; NaN drops every cell, so that backend
