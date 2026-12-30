@@ -27,6 +27,10 @@ rank's last kernel. The row is the median over the calls and the replays.
   2.5 us and more than 2% of the row. The KDA state exchange over 4 B200s takes 9-18 us
   longer under CUPTI.
 
+Nothing else that spans several GPUs may run on the machine. With two groups of ranks side by
+side on 8 B200s, 10 of the rows left the limits below that each group kept when alone, 9 were
+refused, and some calls stood still for milliseconds. The cause is not known.
+
 CUPTI gives the records of all GPUs on one clock, the host's. Its error between two GPUs was
 not measured by itself, but it is in the row, and a time that needs one GPU's clock only
 bounds it: (call, call, meeting) less (call, meeting), by events and without CUPTI, for
