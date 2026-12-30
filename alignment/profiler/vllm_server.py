@@ -354,7 +354,8 @@ def _parse_spec_decode_metrics(text: str) -> dict:
             else:
                 name = names[sample.name]
                 totals[name] = totals.get(name, 0) + int(value)
-    if set(totals) != set(names.values()) or not positions:
+    # The Rust frontend exports a position only once it has counted it: none before the first draft.
+    if set(totals) != set(names.values()) or (not positions and totals["num_drafts"]):
         raise ValueError("missing required spec-decode Prometheus counters")
     return {**totals, "accepted_per_position": positions}
 
