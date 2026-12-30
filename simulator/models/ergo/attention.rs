@@ -5,7 +5,7 @@ use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Extent, Tensor};
-use op::{self, AttentionHeads, PagedKvCache, VarlenAttentionHeads};
+use op::{self, AttentionHeads, DecodeWindow, PagedKvCache, VarlenAttentionHeads};
 
 use super::batch::{has_rows, CACHED_PREFIX_ROWS, DECODE_LONG, DECODE_LONGEST, DECODE_MAIN};
 use super::config::TargetAttention;
@@ -65,7 +65,10 @@ impl AttentionBlock {
     fn decode_batch(&self, batch: &'static str, name: &str, query: Tensor, kv_dtype: DType, attended: Tensor) {
         dsl::on_batch(batch, || {
             let rows = |value: Tensor, local: &str| dsl::view_with_rows(value, RowCountSource::PaddedTokens, &format!("{name}.{local}"));
-            op::paged_batch_decode(name, rows(query, "query"), kv_dtype, rows(attended, "attended"), self.rows_per_request, self.sliding_window, None, &self.heads);
+            // SGLang passes cache_seqlens_int32 unchanged and sets window_left = 511.
+            // The mixed-KV path only uses these sub-batches for global attention.
+            let window = self.sliding_window.map_or(DecodeWindow::Global, DecodeWindow::Masked);
+            op::paged_batch_decode(name, rows(query, "query"), kv_dtype, rows(attended, "attended"), self.rows_per_request, window, None, &self.heads);
         });
     }
 

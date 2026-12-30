@@ -98,6 +98,18 @@ fn check_reads(
     assert_eq!(seen, [true, true]);
 }
 
+// Both kernels receive the same full sequence lengths. Only SWA sets the window mask.
+fn check_decode(model: &UnisonErgoModel, batch: &IterationBatch, input: Value, width: Option<u32>) {
+    check_reads(
+        model,
+        batch,
+        "paged_attn_batch_decode",
+        input.clone(),
+        input,
+        width,
+    );
+}
+
 #[test]
 fn paged_fp8_uses_one_store_and_no_prefix_dequantization_in_either_residual_layout() {
     for layout in [ResidualLayout::SequenceParallel, ResidualLayout::Replicated] {
@@ -135,12 +147,10 @@ fn paged_fp8_uses_one_store_and_no_prefix_dequantization_in_either_residual_layo
             json!({"requests":[[511,15],[90,1]]}),
             None,
         );
-        check_reads(
+        check_decode(
             &model,
             &mixed,
-            "paged_attn_batch_decode",
             json!({"batch_size":2, "max_kv_len":1024, "total_kv_len":1280}),
-            json!({"batch_size":2, "max_kv_len":520, "total_kv_len":776}),
             Some(9),
         );
     }
@@ -170,12 +180,10 @@ fn verify_pads_requests_but_an_extend_of_the_same_width_uses_the_token_graph() {
         .unwrap();
     check_write(&model, &verify, 72);
     assert!(inputs(&model, &verify, "paged_attn_batch_prefill").is_empty());
-    check_reads(
+    check_decode(
         &model,
         &verify,
-        "paged_attn_batch_decode",
         json!({"batch_size":8, "max_kv_len":1024, "total_kv_len":7177}),
-        json!({"batch_size":8, "max_kv_len":520, "total_kv_len":3649}),
         Some(9),
     );
 }
@@ -197,12 +205,10 @@ fn clipped_verify_only_approximates_the_attention_query_width() {
     // The worker ran two rows and the piecewise graph pads to 64.
     // The fixed-width generation kernel still prices the nine-row query.
     check_write(&model, &batch, 64);
-    check_reads(
+    check_decode(
         &model,
         &batch,
-        "paged_attn_batch_decode",
         json!({"batch_size":1, "max_kv_len":1048575, "total_kv_len":1048575}),
-        json!({"batch_size":1, "max_kv_len":520, "total_kv_len":520}),
         Some(9),
     );
 }
@@ -226,12 +232,10 @@ fn ordinary_decode_uses_one_query_per_request_and_no_draft_pool() {
         })
         .unwrap();
     check_write(&model, &batch, 4);
-    check_reads(
+    check_decode(
         &model,
         &batch,
-        "paged_attn_batch_decode",
         json!({"batch_size":4, "max_kv_len":1024, "total_kv_len":4096}),
-        json!({"batch_size":4, "max_kv_len":512, "total_kv_len":2048}),
         None,
     );
 }

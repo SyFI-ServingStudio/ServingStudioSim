@@ -57,12 +57,32 @@ impl SingleKernelOp for FusedFp8QkvKvCache {
     }
 }
 
-/// One launch for the current batch's decode requests, rows_per_request query rows each. sliding_window includes the query's own
+/// A window can shorten the lengths passed to the kernel or mask keys inside it.
+/// Both methods limit reads, but the launch geometry can depend on the full lengths.
+#[derive(Clone, Copy, Debug)]
+pub enum DecodeWindow {
+    Global,
+    Cropped(u32),
+    Masked(u32),
+}
+
+impl From<Option<u32>> for DecodeWindow {
+    fn from(window: Option<u32>) -> Self {
+        window.map_or(Self::Global, Self::Cropped)
+    }
+}
+
+/// One launch for the current batch's decode requests, rows_per_request query rows each. The window includes the query's own
 /// row, so a request reads at most `sliding_window + rows_per_request − 1` keys. output is the attention output of all rows
 /// (query's shape), of which this launch writes these requests' rows. Writes zero without decode requests. launched_requests is
 /// the launched request count: above the real count when the deployment pads to a capture size, None without padding.
-pub fn paged_batch_decode(name: &str, query: Tensor, kv_dtype: DType, output: Tensor, rows_per_request: u32, sliding_window: Option<u32>, launched_requests: Option<RowCountSource>, heads: &AttentionHeads) {
+pub fn paged_batch_decode(name: &str, query: Tensor, kv_dtype: DType, output: Tensor, rows_per_request: u32, window: impl Into<DecodeWindow>, launched_requests: Option<RowCountSource>, heads: &AttentionHeads) {
     let (query_dtype, output_dtype) = check_query(name, query, output, heads);
+    let (sliding_window, length_cap) = match window.into() {
+        DecodeWindow::Global => (None, u32::MAX),
+        DecodeWindow::Cropped(size) => (Some(size), size.saturating_add(rows_per_request - 1)),
+        DecodeWindow::Masked(size) => (Some(size), u32::MAX),
+    };
     let description = PagedBatchDecode {
         config: PagedAttnBatchDecodeKernelConfig {
             backends: Vec::new(),
@@ -76,7 +96,7 @@ pub fn paged_batch_decode(name: &str, query: Tensor, kv_dtype: DType, output: Te
             sliding_window,
             q_len: (rows_per_request > 1).then_some(rows_per_request),
         },
-        longest_read: sliding_window.map_or(u32::MAX, |window| window.saturating_add(rows_per_request - 1)),
+        length_cap,
         launched_requests,
     };
     dsl::record_op(name, Box::new(description), vec![query], vec![], vec![output]);
@@ -92,8 +112,8 @@ fn check_query(name: &str, query: Tensor, output: Tensor, heads: &AttentionHeads
 #[derive(Clone, Debug)]
 struct PagedBatchDecode {
     config: PagedAttnBatchDecodeKernelConfig,
-    /// The most keys one request reads.
-    longest_read: u32,
+    /// Upper bound on the length passed to the kernel for each request.
+    length_cap: u32,
     launched_requests: Option<RowCountSource>,
 }
 
@@ -104,11 +124,11 @@ impl SingleKernelOp for PagedBatchDecode {
         &self.config
     }
     fn input(&self, batch: &IterationBatch) -> PagedAttnBatchDecodeKernelInput {
-        let reads = || batch.decode_requests.iter().map(|request| request.kv_len.min(self.longest_read));
+        let lengths = || batch.decode_requests.iter().map(|request| request.kv_len.min(self.length_cap));
         let input = PagedAttnBatchDecodeKernelInput {
             batch_size: self.launched_requests.map_or_else(|| batch.decode_request_count(), |rows| batch.resolve_row_count(rows)),
-            max_kv_len: reads().max().unwrap_or(0),
-            total_kv_len: reads().map(|read| u64::from(read.max(1))).sum(),
+            max_kv_len: lengths().max().unwrap_or(0),
+            total_kv_len: lengths().map(|len| u64::from(len.max(1))).sum(),
         };
         input
     }
