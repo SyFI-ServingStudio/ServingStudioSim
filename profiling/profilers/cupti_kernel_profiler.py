@@ -11,9 +11,11 @@ import hashlib
 import os
 import site
 import sys
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import cached_property
 from math import ceil, sqrt
 from pathlib import Path
 from statistics import fmean, median, stdev
@@ -72,8 +74,9 @@ class KernelRecord:
     duration_ns: int
 
 
-# Copies between host and device are issued by the host, not by the operation's kernels.
-_ON_DEVICE_COPIES = ("memcpy_DtoD", "memcpy_PtoP", "memset_Device")
+# Copies between host and device are issued by the host, not by the operation's kernels. CUPTI
+# does not say what memory a memset inside a CUDA graph fills: ``memset_other``.
+_HOST_COPIES = ("memcpy_HtoD", "memcpy_DtoH")
 
 # What the GPU idles between two graph replays, at most: 3.6-6.1 us a kernel, the L2 clear
 # being the second one (B200, one-kernel graphs).
@@ -84,18 +87,31 @@ def _is_copy(record: KernelRecord) -> bool:
     return record.name.startswith(("memcpy_", "memset_"))
 
 
-def _require_no_device_copies(records: list[KernelRecord]) -> None:
-    """Fail when a copy inside device memory is not declared: the time read would lack it."""
-    copies = [record for record in records if record.name in _ON_DEVICE_COPIES]
-    if copies:
-        copy_us = sum(record.duration_ns for record in copies) / 1e3
-        kernel_us = sum(r.duration_ns for r in records if not _is_copy(r)) / 1e3
-        raise RuntimeError(
-            f"the timed callable copies or fills device memory outside a kernel"
-            f" ({', '.join(sorted({record.name for record in copies}))}: {copy_us:.1f} us next"
-            f" to {kernel_us:.1f} us of kernels) and the runner does not say whether that counts:"
-            f" pass copies=COUNT_COPIES, or copies=Copies(left_out=REASON)"
-        )
+def _device_copies(records: Sequence[KernelRecord]) -> list[KernelRecord]:
+    return [record for record in records if _is_copy(record) and record.name not in _HOST_COPIES]
+
+
+def _require_no_device_copies(
+    records: Sequence[KernelRecord], clear: Sequence[KernelRecord] = (), clears: int = 0
+) -> None:
+    """Fail when a copy inside device memory is not declared: the time read would lack it.
+
+    ``clears`` L2 clears lie between the launches, and ``clear`` holds the records of one
+    alone. It fills a scalar of its own; what is there beyond that is the callable's.
+    """
+    copies = _device_copies(records)
+    kinds = Counter(record.name.partition("_")[0] for record in copies)
+    if kinds == Counter(r.name.partition("_")[0] for r in _device_copies(clear) * clears):
+        return
+    copy_us = sum(record.duration_ns for record in copies) / 1e3
+    kernel_us = sum(r.duration_ns for r in records if not _is_copy(r)) / 1e3
+    between = f", {clears} L2 clears among them," if clears else ""
+    raise RuntimeError(
+        f"the timed callable copies or fills device memory outside a kernel"
+        f" ({', '.join(sorted({record.name for record in copies}))}: {copy_us:.1f} us next"
+        f" to {kernel_us:.1f} us of kernels{between}) and the runner does not say whether that"
+        f" counts: pass copies=COUNT_COPIES, or copies=Copies(left_out=REASON)"
+    )
 
 
 @dataclass(frozen=True)
@@ -158,9 +174,7 @@ def _resolve_cupti_paths() -> tuple[Path, Path]:
         # to Triton's bundled CUPTI 12, which rejects SM103 (B300) with
         # CUPTI_ERROR_INVALID_DEVICE.
         cu13 = root / "nvidia" / "cu13"
-        if (cu13 / "include" / "cupti.h").exists() and any(
-            (cu13 / "lib").glob("libcupti.so*")
-        ):
+        if (cu13 / "include" / "cupti.h").exists() and any((cu13 / "lib").glob("libcupti.so*")):
             candidates.append((cu13 / "include", cu13 / "lib"))
         include_dir = root / "nvidia" / "cuda_cupti" / "include"
         lib_dir = root / "nvidia" / "cuda_cupti" / "lib"
@@ -394,14 +408,9 @@ def _prepare_launch_pattern(
 
     clear_records: list[KernelRecord] = []
     if clear_l2_between_launches:
+        counted = profiler.copies == COUNT_COPIES
         clear_records = _ordered_records(
-            profiler.capture_once(
-                lambda: profiler._clear_buffer.sum(),
-                launches_per_run=1,
-                clear_l2_before_run=False,
-                clear_l2_between_launches=False,
-                callable_alone=False,
-            )
+            [record for record in profiler._clear_records if counted or not _is_copy(record)]
         )
         if not clear_records:
             raise RuntimeError("No CUPTI kernel records captured for the L2 clear")
@@ -631,6 +640,14 @@ class CuptiKernelProfiler:
     def clear_l2_cache(self) -> None:
         clear_l2_cache(self._clear_buffer)
 
+    @cached_property
+    def _clear_records(self) -> list[KernelRecord]:
+        """One L2 clear alone, the memset in it included."""
+        self._profiler.start()
+        self._clear_buffer.sum()
+        _require_torch().cuda.synchronize(self.device)
+        return _records_from_dicts(self._profiler.stop())
+
     def _run_launch_burst(
         self,
         fn: Callable[[], object],
@@ -689,7 +706,6 @@ class CuptiKernelProfiler:
         clear_l2_before_run: bool = True,
         clear_l2_between_launches: bool = True,
         board: BoardWindow | None = None,
-        callable_alone: bool | None = None,
     ) -> list[KernelRecord]:
         if launches_per_run <= 0:
             raise ValueError("launches_per_run must be positive")
@@ -711,12 +727,9 @@ class CuptiKernelProfiler:
         if board is not None:
             board.drained()
         records = _records_from_dicts(self._profiler.stop())
-        # The L2 clear makes a memset of its own, so only a window without it shows whether the
-        # callable copies. Every multi-launch capture is preceded by such a one-launch window.
-        if callable_alone is None:
-            callable_alone = launches_per_run == 1 or not clear_l2_between_launches
-        if self.copies is None and callable_alone:
-            _require_no_device_copies(records)
+        if self.copies is None:
+            clears = launches_per_run - 1 if clear_l2_between_launches else 0
+            _require_no_device_copies(records, self._clear_records if clears else (), clears)
         if self.copies == COUNT_COPIES:
             return records
         return [record for record in records if not _is_copy(record)]

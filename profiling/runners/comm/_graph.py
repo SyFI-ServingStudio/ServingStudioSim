@@ -21,11 +21,16 @@ rank's last kernel. The row is the median over the calls and the replays.
 * A call that computes too, as the mega MoE, slows down when it meets the power limit. The
   graph is replayed for 0.3 s before anything is timed, and CUPTI records all replays in one
   window: with a window for each, the GPUs rested in between, and a mega MoE of 1,024 tokens
-  read 795, 800 and 984 us in three replays in a row.
+  read 795, 800 and 984 us in three replays in a row. The window starts with such replays as
+  well: with two of 20 ms, that MoE read 793-865 us and 19-50 us less than without CUPTI.
 * CUPTI may slow a call. The graph is therefore replayed without it as well, timed by two
-  events in it, and the row is refused if a call and a meeting then differ by more than
-  2.5 us and more than 2% of the row. The KDA state exchange over 4 B200s takes 9-18 us
-  longer under CUPTI.
+  events in it, and so is one without the calls. What CUPTI adds to a turn, less what it adds
+  to a turn without the call, may be 2.5 us or 2% of the row; past that the row is refused.
+  The KDA state exchange over 4 B200s takes 9-18 us longer under CUPTI. On another machine
+  with 8 B200s it added 3-4 us to a turn with a mega MoE of 4 or 24 tokens, and as much to
+  the meetings and the L2 clear alone. The row itself is CUPTI's, with nothing taken off.
+* A rank without a call only meets. Its records tell whether the meeting held, but the time
+  runs from the last to leave of the ranks that call: another may leave later still.
 
 Nothing else that spans several GPUs may run on the machine. With two groups of ranks side by
 side on 8 B200s, 10 of the rows left the limits below that each group kept when alone, 9 were
@@ -58,9 +63,10 @@ import math
 from collections.abc import Callable
 from functools import lru_cache
 from statistics import median
-from typing import Any
+from typing import Any, NamedTuple
 
 from profiling.profilers.board import wait_for_full_clock
+from profiling.profilers.timer import append_trace
 from profiling.runners.metrics import RefusedTime
 
 GRAPH_CALLS = 24
@@ -119,17 +125,20 @@ def collective_time_ms(
 
     start = torch.cuda.Event(enable_timing=True, external=True)
     end = torch.cuda.Event(enable_timing=True, external=True)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        between()
-        for i in range(GRAPH_CALLS):
-            if run_once is not None:
-                run_once()
+
+    def turning(call: Callable[[], None] | None):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
             between()
-            # The first turn is untimed: it brings the ranks to where the others start.
-            if i == 0:
-                start.record()
-        end.record()
+            for i in range(GRAPH_CALLS):
+                if call is not None:
+                    call()
+                between()
+                # The first turn is untimed: it brings the ranks to where the others start.
+                if i == 0:
+                    start.record()
+            end.record()
+        return graph
 
     def replay(graph, count: int) -> None:
         for _ in range(count):
@@ -139,7 +148,7 @@ def collective_time_ms(
             graph.replay()
             torch.cuda.synchronize()
 
-    def turns(count: int) -> list[float]:
+    def turns(graph, count: int) -> list[float]:
         """Microseconds a turn, of each replay."""
         times = []
         for _ in range(count):
@@ -163,80 +172,135 @@ def collective_time_ms(
         return len(profiler.stop())
 
     sizes = records_of(between), records_of(meet)
+    graph, idle = turning(run_once), turning(None)
     # Each rank waits for its own GPU; the first barrier then holds them all.
     wait_for_full_clock()
-    turn_us = max(gather(turns(2)[-1]))
-    replay(graph, min(_MAX_LEAD, math.ceil(_LEAD_US / (turn_us * GRAPH_CALLS))))
-    without = turns(_REPLAYS)
-    # One window for all replays: closing one takes long enough for the clock to recover.
+    idle_without = turns(idle, _REPLAYS)
     profiler.start()
-    slowed = turns(_DROPPED_REPLAYS + _REPLAYS)
-    records = sorted(profiler.stop(), key=lambda item: item["start_ns"])
-    each = len(records) // len(slowed)
-    spans = [
-        _spans(records[i * each : (i + 1) * each], *sizes)
-        for i in range(_DROPPED_REPLAYS, len(slowed))
-    ]
-    return _row_ms(gather((without, slowed[_DROPPED_REPLAYS:], spans)))
+    idle_slowed = turns(idle, _DROPPED_REPLAYS + _REPLAYS)[_DROPPED_REPLAYS:]
+    profiler.stop()
+    turn_us = max(gather(turns(graph, 2)[-1]))
+    lead = min(_MAX_LEAD, math.ceil(_LEAD_US / (turn_us * GRAPH_CALLS)))
+    replay(graph, lead)
+    without = turns(graph, _REPLAYS)
+    # One window for all replays: to open or close one takes long enough for the clock to
+    # recover, so a call that computes gets its lead again inside.
+    dropped = max(_DROPPED_REPLAYS, lead) if reads_weights else _DROPPED_REPLAYS
+    profiler.start()
+    slowed = turns(graph, dropped + _REPLAYS)
+    replays = _replays(profiler.stop(), len(slowed), *sizes)
+    mine = _Rank(
+        run_once is not None,
+        (idle_without, idle_slowed, without, slowed[dropped:]),
+        replays[dropped:],
+    )
+    row_ms, trace = _row_ms(gather(mine))
+    if dist.get_rank(group) == 0:
+        append_trace(trace)
+    return row_ms
 
 
-#: One turn on one rank: the first start and the last end of the meeting before the call, and
-#: the last end of the call's own kernels, None on a rank without any.
-_Span = tuple[int, int, int | None]
+class _Turn(NamedTuple):
+    """One turn on one rank, in ns: the first start and the last end of the meeting before the
+    call, and the first start and the last end of the call's own kernels, None without any."""
+
+    arrived: int
+    met: int
+    started: int | None
+    done: int | None
 
 
-def _spans(records: list[dict], between: int, meeting: int) -> list[_Span] | str:
+class _Rank(NamedTuple):
+    """What one rank measured."""
+
+    calls: bool  # False: it only meets.
+    # Microseconds a turn, of each replay: without a call and with it, each without CUPTI and with.
+    turns_us: tuple[list[float], list[float], list[float], list[float]]
+    replays: list[list[_Turn] | str]  # Or what is wrong with a replay's records.
+
+
+def _replays(
+    records: list[dict], count: int, between: int, meeting: int
+) -> list[list[_Turn] | str]:
+    """The turns of each of ``count`` replays in one CUPTI window."""
+    each, rest = divmod(len(records), count)
+    if rest:
+        return [f"{len(records)} records in {count} replays"] * count
+    records = sorted(records, key=lambda item: item["start_ns"])
+    return [_turns(records[i * each : (i + 1) * each], between, meeting) for i in range(count)]
+
+
+def _turns(records: list[dict], between: int, meeting: int) -> list[_Turn] | str:
     """The turns of one replay on this rank, or what is wrong with its records. ``between``
     records lie between two calls, the last ``meeting`` of them the meeting."""
     turn, rest = divmod(len(records) - between, GRAPH_CALLS)
     if rest or not 0 < meeting <= between <= turn:
         return f"{len(records)} records in {GRAPH_CALLS} turns, {between} between two calls"
     names = [item["name"] for item in records]
-    spans = []
+    turns = []
     for at in range(0, len(records) - between, turn):
         met = records[at + between - meeting : at + between]
         call = records[at + between : at + turn]
         if names[at : at + between] != names[-between:]:
             return f"{names[at]} where a meeting should be"
-        spans.append(
-            (
+        turns.append(
+            _Turn(
                 met[0]["start_ns"],
                 max(item["end_ns"] for item in met),
+                min((item["start_ns"] for item in call), default=None),
                 max((item["end_ns"] for item in call), default=None),
             )
         )
-    return spans
+    return turns
 
 
-def _row_ms(ranks: list[tuple[list[float], list[float], list[list[_Span] | str]]]) -> float:
-    """The row from every rank's turns without and with CUPTI, and its spans, or why there
-    is none."""
-    times = []
-    for replayed in zip(*(spans for _, _, spans in ranks), strict=True):
-        wrong = [spans for spans in replayed if isinstance(spans, str)]
+def _row_ms(ranks: list[_Rank]) -> tuple[float, dict[str, Any]]:
+    """The row, or why there is none, and what else the ranks' records say about it."""
+    trace: dict[str, Any] = {"timer": "collective", "ranks": len(ranks)}
+    if not any(rank.calls for rank in ranks):
+        return RefusedTime("no rank has a call"), trace
+    times, held, left, started = [], [], [], []
+    for replay in zip(*(rank.replays for rank in ranks), strict=True):
+        wrong = [turns for turns in replay if isinstance(turns, str)]
         if wrong:
-            return RefusedTime(f"CUPTI's records do not fit the graph: {wrong[0]}")
+            return RefusedTime(f"CUPTI's records do not fit the graph: {wrong[0]}"), trace
         # The first turn starts as the ranks arrive from the host.
-        for turn in list(zip(*replayed, strict=True))[1:]:
-            arrived, met, done = zip(*turn, strict=True)
-            if min(met) < max(arrived):
-                return RefusedTime(
-                    "a GPU left a meeting before the last one came: the GPUs' clocks disagree"
-                )
-            times.append((max(end for end in done if end is not None) - max(met)) / 1e3)
+        for turn in list(zip(*replay, strict=True))[1:]:
+            held.append((min(one.met for one in turn) - max(one.arrived for one in turn)) / 1e3)
+            trace["ranks_are_in_the_meeting_together_us"] = [median(held), min(held)]
+            if held[-1] < 0:
+                why = "a GPU left a meeting before the last one came: the GPUs' clocks disagree"
+                return RefusedTime(why), trace
+            calls = [one for one, rank in zip(turn, ranks, strict=True) if rank.calls]
+            if any(one.done is None for one in calls):
+                return RefusedTime("CUPTI has no kernel of a rank's call"), trace
+            met, starts = [one.met for one in calls], [one.started for one in calls]
+            times.append((max(one.done for one in calls) - max(met)) / 1e3)
+            left.append((max(met) - min(met)) / 1e3)
+            started.append((max(starts) - min(starts)) / 1e3)
+    if min(times) <= 0:
+        return RefusedTime(f"a call of {min(times):.1f} us"), trace
     row = median(times)
-    without, slowed = (
-        median(max(turns) for turns in zip(*(rank[i] for rank in ranks), strict=True))
-        for i in (0, 1)
+    # The ranks end a replay together: its slowest rank's turn is the turn.
+    idle, idle_slowed, turn, turn_slowed = (
+        median(max(us) for us in zip(*(rank.turns_us[i] for rank in ranks), strict=True))
+        for i in range(4)
     )
-    if abs(slowed - without) > max(_SLOWED_US, _SLOWED_SHARE * row):
-        return RefusedTime(
-            f"a call and a meeting take {slowed:.1f} us under CUPTI and {without:.1f} us"
-            f" without, so its {row:.1f} us are not the call's time"
-        )
-    if row <= 0:
-        return RefusedTime(f"invalid collective time {row} us")
-    return row / 1e3
+    whole, alone = turn_slowed - turn, idle_slowed - idle
+    limit = max(_SLOWED_US, _SLOWED_SHARE * row)
+    trace |= {
+        "row_us": row,
+        "cupti_adds_to_a_turn_us": whole,
+        "cupti_adds_to_a_turn_without_the_call_us": alone,
+        "cupti_adds_to_the_call_us": whole - alone,
+        "kept_by_the_difference_only": abs(whole) > limit >= abs(whole - alone),
+        "ranks_leave_the_meeting_within_us": [median(left), max(left)],
+        "ranks_start_the_call_within_us": [median(started), max(started)],
+    }
+    if abs(whole - alone) > limit:
+        why = f"CUPTI changes a call by {whole - alone:.1f} us: its {row:.1f} us are not the time"
+        return RefusedTime(why), trace
+    return row / 1e3, trace
 
 
 @lru_cache(maxsize=8)

@@ -520,11 +520,9 @@ def test_cupti_multi_launch_unit_splits_target_and_l2_clear_records(
         )
 
     def capture_once(fn, *, launches_per_run: int, **kwargs):
-        del kwargs
-        if launches_per_run == 1 and fn is target_fn:
-            return [record("target_a", 0, 1_000_000), record("target_b", 1, 2_000_000)]
+        del fn, kwargs
         if launches_per_run == 1:
-            return [record("l2_clear", 0, 500_000)]
+            return [record("target_a", 0, 1_000_000), record("target_b", 1, 2_000_000)]
         assert launches_per_run == 3
         names = [
             ("target_a", 1_000_000),
@@ -539,6 +537,8 @@ def test_cupti_multi_launch_unit_splits_target_and_l2_clear_records(
         return [record(name, ordinal, duration) for ordinal, (name, duration) in enumerate(names)]
 
     profiler.capture_once = capture_once
+    profiler.copies = None
+    profiler._clear_records = [record("memset_Device", 0, 100), record("l2_clear", 1, 500_000)]
     summary = cupti.CuptiKernelProfiler.profile_until_converged(
         profiler,
         target_fn,
@@ -847,6 +847,43 @@ def test_a_copy_in_device_memory_must_be_declared():
     for name in ("memcpy_DtoD", "memset_Device"):
         with pytest.raises(RuntimeError, match=rf"{name}: 1\.0 us next to 1\.0 us of kernels"):
             _require_no_device_copies([kernel, record(name, 2000)])
+
+
+def test_a_copy_between_launches_with_l2_clears_must_be_declared(monkeypatch):
+    """The clear fills a scalar of its own, which hid a copy no one-launch window had shown."""
+    from profiling.profilers import cupti_kernel_profiler as cupti
+
+    fake = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda device: None))
+    monkeypatch.setattr(cupti, "_require_torch", lambda: fake)
+    names: list[str] = []
+    clear = ["memset_Device", "reduce"]
+    profiler = object.__new__(cupti.CuptiKernelProfiler)
+    profiler.device, profiler.copies, profiler._series = 0, None, None
+    profiler._clear_buffer = SimpleNamespace(sum=lambda: names.extend(clear))
+    profiler._profiler = SimpleNamespace(start=names.clear, stop=lambda: list(names))
+    monkeypatch.setattr(
+        cupti,
+        "_records_from_dicts",
+        lambda found: [
+            cupti.KernelRecord(name, 0, 7, i, i, i + 1, 1) for i, name in enumerate(found)
+        ],
+    )
+
+    def window(*calls):
+        left = iter(calls)
+        records = profiler.capture_once(
+            lambda: names.extend(next(left)), launches_per_run=2, clear_l2_before_run=False
+        )
+        return [record.name for record in records]
+
+    assert window(["op"], ["op"]) == ["op", "reduce", "op"]
+    assert window(["op", "memcpy_HtoD"], ["op"]) == ["op", "reduce", "op"]
+    for copy in ("memcpy_DtoD", "memset_Device", "memset_other"):
+        with pytest.raises(RuntimeError, match="copies or fills device memory"):
+            window(["op"], ["op", copy])
+    # A clear replayed in a CUDA graph names its memset otherwise.
+    clear[0] = "memset_other"
+    assert window(["op"], ["op"]) == ["op", "reduce", "op"]
 
 
 def test_a_kernel_beside_the_named_one_must_be_declared():

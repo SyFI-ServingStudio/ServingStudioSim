@@ -408,7 +408,20 @@ def _emit_trace(
     mean_ms: float,
     full_wall_s: float,
 ) -> None:
-    """Append one budget decision to ``CUPTI_TRACE_ENV``, when that is set.
+    """Append one budget decision."""
+
+    append_trace(
+        trace
+        | {
+            "full_reps": reps,
+            "mean_ms": mean_ms,
+            "full_wall_s": round(full_wall_s, 4),
+        }
+    )
+
+
+def append_trace(record: dict[str, Any]) -> None:
+    """Append one line to ``CUPTI_TRACE_ENV``, when that is set.
 
     Several worker processes share the path, so each locks it for its one line. A failed
     write is swallowed -- a diagnostic must never be the reason a measurement run dies.
@@ -417,11 +430,6 @@ def _emit_trace(
     path = os.environ.get(CUPTI_TRACE_ENV)
     if not path:
         return
-    record = trace | {
-        "full_reps": reps,
-        "mean_ms": mean_ms,
-        "full_wall_s": round(full_wall_s, 4),
-    }
     try:
         with open(path, "a", encoding="utf-8") as sink:
             fcntl.flock(sink, fcntl.LOCK_EX)
