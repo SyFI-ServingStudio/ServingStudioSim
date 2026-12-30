@@ -16,6 +16,9 @@ from profiling.db.registry import (
 )
 
 KIND = "dsa_compressed_mqa_logits_prefill"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.dsa_compressed_mqa_logits_prefill_deepgemm", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
@@ -52,8 +55,10 @@ DOC = KernelDoc(
         "per compress_ratio context tokens: the ReLU of each head's query-key "
         "dot product, weighted and summed over the heads, times the key's "
         "scale. query_context_pairs sets each request's query count and "
-        "context. When the gathered keys or the logits buffer (max_logits_bytes)"
-        " would overflow, the batch is split into several calls, as vLLM does."
+        "context. vLLM takes requests into one call while their queries times "
+        "their gathered keys fit the FP32 logits buffer (max_logits_bytes) and the "
+        "keys fit theirs; a single request too large for the logits buffer runs "
+        "its queries in slices. One row times all the calls of its batch."
     ),
     category="Attention",
     subcategory="DSA",
@@ -61,7 +66,8 @@ DOC = KernelDoc(
         "logit(i, j) = Σ_heads weight(i, h) · ReLU(q(i, h) · (k(j) · key_scale(j)))",
         "valid_key_pairs = Σ_i (row_end(i) − row_start(i)), over all chunks",
         "TFLOPS = 2 · valid_key_pairs · 64 · 128 / time",
-        "GB/s = (total_queries · 64 · 128 + valid_key_pairs · (128 + 4 + 4) + "
+        "keys_read = keys at least one query of a chunk scores, summed over the chunks",
+        "GB/s = (total_queries · 64 · 128 + keys_read · (128 + 4) + valid_key_pairs · 4 + "
         "total_queries · (64 · 4 + 8)) / time",
     ),
     default_metric="tflops",
@@ -73,8 +79,9 @@ DOC = KernelDoc(
     caveats=(
         "Queries and keys are deterministic FP8 values; projection, "
         "quantization and key gathering are not included.",
-        "GB/s counts logical bytes for the valid query-key pairs, not physical "
-        "memory transactions.",
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
     ),
     reference=None,
 )

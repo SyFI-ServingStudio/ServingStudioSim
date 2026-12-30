@@ -52,6 +52,7 @@ pools:
         worker:
           type: chunked_prefill
           max_batch_tokens: ${max_batch_tokens}
+          max_num_seqs: ${max_num_seqs}
           gpu_time_multiplier: ${gpu_time_multiplier}
           dp_placement: vllm-least-loaded
           pending_order: ${pending_order}
@@ -63,6 +64,6 @@ pools:
           back_rows: ${back_rows}
 compound:
   member:
-    vllm: {engine: vllm, max_batch_tokens: 2048, gpu_time_multiplier: 1.0611, pending_order: fifo, srpt: false, square_lambda_per_s: 0.0, square_tokens_per_s: 0.0, attn_gpu_memory_gb: 79.220672, back_flush: "off", back_rows: vllm-chunk}
-    deepinfer: {engine: deepinfer, max_batch_tokens: 16384, gpu_time_multiplier: 1.0422, pending_order: fifo, srpt: false, square_lambda_per_s: 0.0, square_tokens_per_s: 0.0, attn_gpu_memory_gb: 67.498, back_flush: every-step, back_rows: chunk-tail}
-    deepinfer_best: {engine: deepinfer, max_batch_tokens: 16384, gpu_time_multiplier: 1.0422, pending_order: shortest-prefill-first, srpt: true, square_lambda_per_s: 10.0, square_tokens_per_s: 83000.0, attn_gpu_memory_gb: 67.498, back_flush: every-step, back_rows: chunk-tail}
+    vllm: {engine: vllm, max_num_seqs: 64, max_batch_tokens: 2048, gpu_time_multiplier: 1.0611, pending_order: fifo, srpt: false, square_lambda_per_s: 0.0, square_tokens_per_s: 0.0, attn_gpu_memory_gb: 79.220672, back_flush: "off", back_rows: vllm-chunk}
+    deepinfer: {engine: deepinfer, max_num_seqs: 124, max_batch_tokens: 16384, gpu_time_multiplier: 1.0422, pending_order: fifo, srpt: false, square_lambda_per_s: 0.0, square_tokens_per_s: 0.0, attn_gpu_memory_gb: 67.498, back_flush: every-step, back_rows: chunk-tail}
+    deepinfer_best: {engine: deepinfer, max_num_seqs: 124, max_batch_tokens: 16384, gpu_time_multiplier: 1.0422, pending_order: shortest-prefill-first, srpt: true, square_lambda_per_s: 10.0, square_tokens_per_s: 83000.0, attn_gpu_memory_gb: 67.498, back_flush: every-step, back_rows: chunk-tail}

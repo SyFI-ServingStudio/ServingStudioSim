@@ -359,7 +359,7 @@ def profile_gdn_prefill_post_conv_vllm_triton(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops = _semantic_flops(
         num_tokens=args.num_tokens,

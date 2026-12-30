@@ -1,0 +1,51 @@
+# MiniMax-M4 study (B300, report deployment): decode_official/agentx_dcp8_k7. Source runs: /scratch/kanzhu/20261207_m4_dcp_cmp/runs/agentx_dcp8_k7_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 10800000
+  input_file_format: text-generation-independent
+  input_file_tags:
+  - speculative
+  request_rate: 10.0
+  run_to_end: false
+  trace_files:
+  - trace/m4/decode/agentx_full_k7.csv
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/decode_official/agentx_dcp8_k7/c{concurrency}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 71
+  kv_log_stride: 1024
+  log_level: info
+  log_output_token_times: true
+  log_stage_transitions: false
+pools:
+  main:
+    groups:
+    - arch:
+        draft_config: model/config/minimax_m4_dspark.json
+        draft_tokens: 7
+        fp8: true
+        max_model_len: 1048576
+        model_config: model/config/minimax_m4.json
+        request_block_popularity_file: model/expert_popularity/minimax_m4_official_dcp8.request_blocks.json
+        routing: request_blocks
+        type: minimax_m4_official_dcp8
+      gpu: B300-SXM-288GB
+      replicas: 1
+      worker:
+        type: speculative
+        attn_gpu_memory_gb: 16.3
+        max_batch_tokens: 1024
+        max_num_seqs: 1
+        draft_tokens: 7
+        acceptance_seed: 73
+        batch_policy: mix
+        gpu_time_multiplier: 1.0
+    placement: least-queued
+sweep:
+  concurrency:
+  - 1
+  - 2
+  - 4
+  - 8

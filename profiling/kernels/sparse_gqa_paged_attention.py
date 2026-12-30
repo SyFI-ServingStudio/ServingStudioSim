@@ -1,13 +1,13 @@
 """Sparse grouped-query attention over a paged K/V cache, with a sigmoid output gate.
 
 An indexer has already chosen, for every query row, which logical tokens it
-attends: ``token_topk / compress_ratio`` complete compressed groups, each
-expanded to ``compress_ratio`` consecutive tokens, plus the causal tail of the
-group the query sits in. The kernel gathers those tokens' keys and values from
+attends: ``token_topk / compress_ratio`` complete groups of ``compress_ratio``
+consecutive tokens, plus the causal tail of the group the query sits in. The
+call looks those tokens up in the block table, gathers those tokens' keys and values from
 the paged cache, runs an online softmax per query head (``num_q_heads /
 num_kv_heads`` heads share one K/V head), and multiplies the result by
-``sigmoid(gate)``. Split-K partials and their merge belong to the same public
-call.
+``sigmoid(gate)``. The lookup, the split-K partials and their merge belong to the
+same public call.
 """
 
 from __future__ import annotations
@@ -39,14 +39,8 @@ class SparseGqaPagedAttentionArgs(KernelArgs):
     head_dim: int = arg(unit="elements", doc="Width of each query, key and value head.")
     token_topk: int = arg(unit="tokens", doc="Tokens selected from complete groups per row.")
     compress_ratio: int = arg(unit="tokens", doc="Tokens per compressed group.")
-    q_dtype: DType = arg(doc="Element type of the queries, gate and output.")
+    q_dtype: DType = arg(doc="Element type of the queries; the gate and output are BF16.")
     kv_dtype: DType = arg(doc="Element type of the paged K/V cache.")
-    prefill_config: bool = arg(
-        doc=(
-            "Whether the step holds a prefill row (max query length above the "
-            "decode/verify length); it picks the launch configuration for large calls."
-        )
-    )
 
 
 DOC = KernelDoc(
@@ -61,10 +55,8 @@ DOC = KernelDoc(
         "plus the causal tail of its own open group. The call reads only those "
         "tokens' keys and values through the block table. It splits the selection "
         "into split-K partials when there are few rows, then merges them; the "
-        "configuration is the production table for this GPU. Under the uniform "
-        "(decode) table every row is its own request with pages drawn at random "
-        "from a pool larger than L2; under the prefill table the rows are one "
-        "prefill chunk, sharing one request's consecutive pages."
+        "configuration is the production table for this GPU. Every row is its own "
+        "request, with pages drawn at random from a pool larger than L2."
     ),
     category="Attention",
     subcategory="Sparse GQA",
@@ -76,17 +68,15 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        f"{CUPTI_METHOD} Every launch of the call counts: the partial kernel and, "
-        "when it splits, the merge. The selection is built with the production "
-        "expansion kernel and checked against a PyTorch reference before timing."
+        f"{CUPTI_METHOD} Every launch of the call counts: the page lookup of all rows "
+        "(part of the attention for the fewest rows), the attention and, when it "
+        "splits, the merge. The output is checked against a PyTorch reference first."
     ),
     caveats=(
-        "The output zero-fill the framework issues before the call is not included.",
         "Selected groups are uniform random over the visible context, not a real "
         "indexer's choice; contiguous selections (context ≤ token_topk) read faster.",
-        "Every row sits at position context_len − 1. Prefill-table rows share one "
-        "request's consecutive pages, but a real chunk's rows see a causally growing "
-        "prefix; uniform-table rows are separate requests on random pages.",
+        "Every row sits at position context_len − 1. The rows of one real request "
+        "share its pages; here every row has its own.",
         "FP8 caches use per-tensor scales of 1.",
         "GB/s counts selected K/V bytes once; queries, gates, indices and the "
         "split-K workspace are excluded.",
@@ -95,14 +85,14 @@ DOC = KernelDoc(
 )
 
 
-# Triton bf16/fp8 tl.dot (fork models/qwen4_exp/nvidia/ops/qsa.py:31-289);
-# Triton lowers fp8 e4m3 dots on SM89+, and the kernel is portable Triton.
+# On Blackwell an FP8 cache takes the kernel of qsa_fp8.py, anything else that of
+# qsa.py; the public call picks.
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
         backend="vllm_triton",
         supports=BackendSupport(
-            compute=frozenset({DType.BF16}),
+            compute=frozenset({DType.BF16, DType.FP8_E4M3}),
             kv=frozenset({DType.BF16, DType.FP8_E4M3}),
             min_compute_capability=(8, 9),
         ),
@@ -117,10 +107,9 @@ register(
         subprocess_env="vllm_env",
         doc=BackendDoc(
             summary=(
-                "The alignment vLLM fork's qsa_sparse_paged_attention: split-K "
-                "Triton partials plus merge, gate fused."
+                "vLLM's qsa_sparse_paged_attention: split-K Triton partials plus merge, gate fused."
             ),
-            url="https://github.com/serendipity-zk/vllm/blob/892da0822f7e866cec8e519727f014c45a5ad792/vllm/models/qwen4_exp/nvidia/ops/qsa.py",
+            url="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/models/qwen4_exp/nvidia/ops/qsa.py",
         ),
     )
 )

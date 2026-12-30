@@ -364,11 +364,12 @@
   },
   {
    "name": "mxfp8_quantizeMXFP8QuantizeSwizzledKernel_object_at__tensorptrbf16gmemalign16o7687681",
-   "operation": "kda.o_proj",
-   "type": "model",
-   "role": "KDA linear attention (kda.py KimiDeltaAttention): o_proj, MXFP8 quant + GEMM",
+   "operation": "attn_all_reduce",
+   "type": "collective",
+   "role": "attention o_proj TP all-reduce (KDA and MLA) with the KDA o_proj, which prefill launches as one GemmRsAr kernel",
    "slot_suffixes": [
-    "kda.o_proj"
+    "kda.o_proj",
+    "attn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -380,11 +381,12 @@
   },
   {
    "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_",
-   "operation": "kda.o_proj",
-   "type": "model",
-   "role": "KDA linear attention (kda.py KimiDeltaAttention): o_proj, MXFP8 quant + GEMM",
+   "operation": "attn_all_reduce",
+   "type": "collective",
+   "role": "attention o_proj TP all-reduce (KDA and MLA) with the KDA o_proj, which prefill launches as one GemmRsAr kernel",
    "slot_suffixes": [
-    "kda.o_proj"
+    "kda.o_proj",
+    "attn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -392,7 +394,8 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "after": "kda.o_proj"
+   "after": "attn_all_reduce",
+   "after_name": "gmemalign16o7687681"
   },
   {
    "name": "nvjet_sm100_tst_",
@@ -1704,12 +1707,12 @@
   },
   {
    "name": "flashinfer::trtllm_mnnvl_allreduce::twoshotAllreduceKernel",
-   "operation": "kda.attn_all_reduce",
+   "operation": "attn_all_reduce",
    "type": "collective",
-   "role": "KDA o_proj TP all-reduce",
+   "role": "attention o_proj TP all-reduce (KDA and MLA) with the KDA o_proj, which prefill launches as one GemmRsAr kernel",
    "slot_suffixes": [
-    "kda_dense.attn_all_reduce",
-    "kda_moe.attn_all_reduce"
+    "kda.o_proj",
+    "attn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -1717,15 +1720,17 @@
    "excluded_slot_prefixes": [
     "unified.draft."
    ],
-   "after": "kda.o_proj"
+   "after": "attn_all_reduce",
+   "after_name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_"
   },
   {
    "name": "flashinfer::trtllm_mnnvl_allreduce::twoshotAllreduceKernel",
-   "operation": "mla.attn_all_reduce",
+   "operation": "attn_all_reduce",
    "type": "collective",
-   "role": "MLA o_proj TP all-reduce",
+   "role": "attention o_proj TP all-reduce (KDA and MLA) with the KDA o_proj, which prefill launches as one GemmRsAr kernel",
    "slot_suffixes": [
-    "mla_moe.attn_all_reduce"
+    "kda.o_proj",
+    "attn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -1741,7 +1746,7 @@
    "type": "collective",
    "role": "dense FFN down TP all-reduce",
    "slot_suffixes": [
-    "kda_dense.ffn_all_reduce"
+    "ffn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -1787,13 +1792,12 @@
   },
   {
    "name": "mxfp8_quantizeMXFP8QuantizeSwizzledKernel_object_at__tensorptrbf16gmemalign16o7687681",
-   "operation": "kda.o_proj_gemm_rs_ar",
+   "operation": "attn_all_reduce",
    "type": "collective",
-   "role": "KDA prefill o_proj as one GemmRsAr kernel (GEMM + reduce-scatter + all-reduce over multimem) with its MXFP8 input quant; the simulator prices it as GEMM then all-reduce, so the operation owns both slots",
+   "role": "attention o_proj TP all-reduce (KDA and MLA) with the KDA o_proj, which prefill launches as one GemmRsAr kernel",
    "slot_suffixes": [
     "kda.o_proj",
-    "kda_dense.attn_all_reduce",
-    "kda_moe.attn_all_reduce"
+    "attn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -1805,13 +1809,12 @@
   },
   {
    "name": "gemm_rs_arSm100GemmRsAr",
-   "operation": "kda.o_proj_gemm_rs_ar",
+   "operation": "attn_all_reduce",
    "type": "collective",
-   "role": "KDA prefill o_proj as one GemmRsAr kernel (GEMM + reduce-scatter + all-reduce over multimem) with its MXFP8 input quant; the simulator prices it as GEMM then all-reduce, so the operation owns both slots",
+   "role": "attention o_proj TP all-reduce (KDA and MLA) with the KDA o_proj, which prefill launches as one GemmRsAr kernel",
    "slot_suffixes": [
     "kda.o_proj",
-    "kda_dense.attn_all_reduce",
-    "kda_moe.attn_all_reduce"
+    "attn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",
@@ -1828,7 +1831,7 @@
    "role": "dense FFN down as one GemmRsAr kernel (bf16 GEMM + all-reduce); priced as GEMM then all-reduce",
    "slot_suffixes": [
     "dense_ffn.down",
-    "kda_dense.ffn_all_reduce"
+    "ffn_all_reduce"
    ],
    "phase": "forward",
    "cross_rank": "synchronizing",

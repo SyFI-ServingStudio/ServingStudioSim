@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.distinct_rows import distinct_rows
 from profiling.runners.attention.dsa_sparse_mla_attention import (
     _INDEX_DISTRIBUTIONS,
     _LATENT_DIM,
     _ROPE_DIM,
     _SCORE_DIM,
     _TRTLLM_FP8_CACHE_LAYOUT,
-    _TRTLLM_KERNEL_NAME,
     _TRTLLM_PAGE_SIZE,
     _TRTLLM_WORKSPACE_BYTES,
     _VALUE_DIM,
@@ -30,6 +31,8 @@ from profiling.runners.metrics import ComputeMetrics
 
 _BACKEND = "dsa_sparse_mla_prefill:flashinfer_trtllm_fp8"
 _NUM_KV_HEADS = 1
+# Queries whose indices are built at once.
+_QUERY_STEP = 4096
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,8 @@ def _validate_args(
     output_dtype: DType | str,
     index_distribution: str,
     cache_layout: str,
+    *,
+    backend: str = _BACKEND,
 ) -> _Shape:
     if not isinstance(query_context_pairs, tuple) or not query_context_pairs:
         raise ValueError("query_context_pairs must be a nonempty tuple")
@@ -115,7 +120,7 @@ def _validate_args(
     )
     if model_identity != expected_model_identity:
         raise ProfilerNotImplemented(
-            f"{_BACKEND} requires model identity {expected_model_identity}, got {model_identity}"
+            f"{backend} requires model identity {expected_model_identity}, got {model_identity}"
         )
     if type(softmax_scale) not in {int, float} or isinstance(softmax_scale, bool):
         raise TypeError("softmax_scale must be a real number")
@@ -138,7 +143,7 @@ def _validate_args(
     )
     if storage_identity != expected_storage_identity:
         raise ProfilerNotImplemented(
-            f"{_BACKEND} requires storage identity {expected_storage_identity}, "
+            f"{backend} requires storage identity {expected_storage_identity}, "
             f"got {storage_identity}"
         )
     if index_distribution not in _INDEX_DISTRIBUTIONS:
@@ -155,6 +160,50 @@ def _validate_args(
         num_pages=num_pages,
         index_distribution=index_distribution,
     )
+
+
+def _query_indices(torch: Any, shape: _Shape, request_starts: Sequence[int], *, device: Any) -> Any:
+    """int32 ``[queries, selected_k]`` cache rows each query selects, -1 past its count.
+
+    Request ``r``'s token 0 is cache row ``request_starts[r]``.
+    """
+    indices = torch.full(
+        (shape.num_queries, shape.selected_k), -1, dtype=torch.int32, device=device
+    )
+    query_row = 0
+    for (num_queries, context), start in zip(shape.pairs, request_starts, strict=True):
+        if shape.index_distribution == "recent_contiguous":
+            # The query at position p selects the min(p + 1, K) most recent tokens.
+            columns = torch.arange(shape.selected_k, dtype=torch.int64, device=device)
+            for first in range(context - num_queries, context, _QUERY_STEP):
+                positions = torch.arange(
+                    first, min(first + _QUERY_STEP, context), dtype=torch.int64, device=device
+                )
+                counts = torch.clamp(positions + 1, max=shape.selected_k)
+                values = positions[:, None] - counts[:, None] + 1 + columns[None, :]
+                indices[query_row : query_row + len(positions)] = torch.where(
+                    columns[None, :] < counts[:, None], values + start, -1
+                ).to(torch.int32)
+                query_row += len(positions)
+            continue
+        for position in range(context - num_queries, context):
+            count = shape.valid_counts[query_row]
+            selected = _row_indices(
+                torch,
+                row=query_row,
+                count=count,
+                num_cache_tokens=position + 1,
+                distribution=shape.index_distribution,
+                device=device,
+            )
+            indices[query_row, :count] = (selected + start).to(torch.int32)
+            query_row += 1
+    return indices
+
+
+def _trtllm_indices(torch: Any, shape: _Shape, *, device: Any) -> Any:
+    starts = [page * _TRTLLM_PAGE_SIZE for page in shape.request_page_offsets]
+    return _query_indices(torch, shape, starts, device=device)
 
 
 def _build_operands(torch: Any, shape: _Shape, *, device: Any) -> _TrtllmFp8Operands:
@@ -175,37 +224,35 @@ def _build_operands(torch: Any, shape: _Shape, *, device: Any) -> _TrtllmFp8Oper
         device=device,
     )
     cache.copy_(torch.linspace(-0.5, 0.5, _SCORE_DIM, device=device).view(1, 1, 1, _SCORE_DIM))
-    block_tables = torch.zeros(
-        (shape.num_queries, 1, shape.selected_k),
-        dtype=torch.int32,
-        device=device,
-    )
-
-    query_row = 0
-    for (num_queries, context_len), page_offset in zip(
-        shape.pairs, shape.request_page_offsets, strict=True
-    ):
-        first_query_position = context_len - num_queries
-        slot_offset = page_offset * _TRTLLM_PAGE_SIZE
-        for position in range(first_query_position, context_len):
-            count = shape.valid_counts[query_row]
-            indices = _row_indices(
-                torch,
-                row=query_row,
-                count=count,
-                num_cache_tokens=position + 1,
-                distribution=shape.index_distribution,
-                device=device,
-            )
-            block_tables[query_row, 0, :count].copy_(indices.to(torch.int32) + slot_offset)
-            query_row += 1
-
+    indices = _trtllm_indices(torch, shape, device=device)
+    cache_rows = distinct_rows(torch, indices)
     return _TrtllmFp8Operands(
         query=query,
         cache=cache,
-        block_tables=block_tables,
+        # Unused slots point at slot 0.
+        block_tables=indices.clamp_(min=0).view(shape.num_queries, 1, shape.selected_k),
         seq_lens=torch.tensor(shape.valid_counts, dtype=torch.int32, device=device),
         workspace=torch.zeros(_TRTLLM_WORKSPACE_BYTES, dtype=torch.uint8, device=device),
+        cache_rows=cache_rows,
+    )
+
+
+def moved_bytes(*, backend: str, **args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    from profiling.runners.attention import dsa_sparse_mla_prefill_flashmla as flashmla
+
+    if backend == "vllm_flashmla_upconvert_bf16":
+        return flashmla.moved_bytes(**args)
+    import torch
+
+    shape = _validate_args(**args)
+    return _logical_bytes(
+        valid_counts=shape.valid_counts,
+        num_heads=shape.num_heads,
+        selected_k=shape.selected_k,
+        cache_rows=distinct_rows(torch, _trtllm_indices(torch, shape, device="cpu")),
+        q_bytes=1,
+        cache_bytes=1,
     )
 
 
@@ -270,7 +317,8 @@ def profile_dsa_sparse_mla_prefill_flashinfer_trtllm_fp8(
         if not torch.isfinite(output).all():
             raise KernelLaunchFailed(f"{_BACKEND} output must be finite")
 
-        time_ms = Timer.cupti(kernel, kernel_name=_TRTLLM_KERNEL_NAME)
+        # Every call first resets FlashInfer's tile counter, a fill kernel of about 1.6 us.
+        time_ms = Timer.cupti(kernel)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     except (KernelLaunchFailed, ProfilerNotImplemented):
         raise
@@ -281,10 +329,10 @@ def profile_dsa_sparse_mla_prefill_flashinfer_trtllm_fp8(
 
     flops = _logical_flops(num_heads=shape.num_heads, valid_counts=shape.valid_counts)
     logical_bytes = _logical_bytes(
-        num_queries=shape.num_queries,
+        valid_counts=shape.valid_counts,
         num_heads=shape.num_heads,
         selected_k=shape.selected_k,
-        valid_counts=shape.valid_counts,
+        cache_rows=operands.cache_rows,
         q_bytes=1,
         cache_bytes=1,
     )

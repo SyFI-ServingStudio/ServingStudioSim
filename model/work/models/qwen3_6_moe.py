@@ -88,8 +88,21 @@ def build(raw_config: dict) -> Model:
             "tie_word_embeddings", raw_config.get("tie_word_embeddings", False)
         ),
         layers=[
-            LayerStack(attn=gdn, ffn=moe, count=30, tag="gdn"),
-            LayerStack(attn=gated_gqa, ffn=moe, count=10, tag="gated_gqa"),
+            # `_validate_schedule`: three linear layers, then one full.
+            LayerStack(
+                attn=gdn,
+                ffn=moe,
+                count=30,
+                tag="gdn",
+                layers=tuple(layer for layer in range(_NUM_LAYERS) if layer % 4 != 3),
+            ),
+            LayerStack(
+                attn=gated_gqa,
+                ffn=moe,
+                count=10,
+                tag="gated_gqa",
+                layers=tuple(range(3, _NUM_LAYERS, 4)),
+            ),
         ],
         norm_weights=norm_weights,
         master_dtype=master_dtype,

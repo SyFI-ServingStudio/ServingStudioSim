@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import pytest
+
 from profiling.db.args import DType
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.kernels.all_reduce_fusion import KIND, AllReduceFusionArgs
@@ -59,10 +61,20 @@ def test_mnnvl_registry_row_runs_in_production_flashinfer_env():
     assert spec.gpu_count_fn({"num_gpus": 4}) == 4
     assert spec.supports.allows(DType.BF16, gpu="NVIDIA B200")
     assert not spec.supports.allows(DType.FP16, gpu="NVIDIA B200")
-    # The runner carries only vLLM's SM100 budget, which vLLM keys by the exact
-    # capability: measuring B300 or H200 under it would size the wrong workspace.
-    assert not spec.supports.allows(DType.BF16, gpu="NVIDIA B300")
+    # The runner carries vLLM's SM100 and SM103 budgets, which vLLM keys by the
+    # exact capability: measuring H200 under either would size the wrong workspace.
+    assert spec.supports.allows(DType.BF16, gpu="NVIDIA B300")
     assert not spec.supports.allows(DType.BF16, gpu="NVIDIA H200")
+
+
+def test_mnnvl_budget_follows_the_device_capability():
+    from profiling.runners.comm.flashinfer_mnnvl import max_workspace_bytes
+
+    # vLLM FI_ALLREDUCE_FUSION_MAX_SIZE_MB: TP8 is 1 MiB on SM100, 4 MiB on SM103.
+    assert max_workspace_bytes(8, (10, 0)) == 1 << 20
+    assert max_workspace_bytes(8, (10, 3)) == 4 << 20
+    with pytest.raises(Exception, match="capability"):
+        max_workspace_bytes(8, (9, 0))
 
 
 def test_mnnvl_oneshot_rule_matches_flashinfer_threshold():

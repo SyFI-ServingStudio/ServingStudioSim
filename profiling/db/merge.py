@@ -14,6 +14,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -21,8 +22,9 @@ from typing import Any
 
 from profiling.db import layout
 from profiling.db.migrate import RETIRED_TABLES, SCHEMA_HASH, SCHEMA_VERSION
+from profiling.db.peak import refuse_new_rows_over_peak
 from profiling.db.split import split_profile_db
-from profiling.db.storage import LOOKUP_KEYS, RUN_COLUMNS, RUN_TABLE
+from profiling.db.storage import LOOKUP_KEYS, NON_ARG_COLUMNS, RUN_COLUMNS, RUN_TABLE
 
 _METADATA_TABLE = "_db_metadata"
 _IGNORED_EQUALITY_COLUMNS = frozenset({"created_at"})
@@ -36,6 +38,51 @@ class TableMergeStats:
     inserted_rows: int
     duplicate_rows: int
     conflict_rows: int
+    # Left rows a replaced group gave up; its right rows count as inserted.
+    replaced_rows: int = 0
+
+
+@dataclass(frozen=True)
+class VersionStamp:
+    """What a group's rows were measured with: the runner's version and CUDA's.
+
+    A row that records no version has ``backend_version`` None, a stamp of its own.
+    """
+
+    backend_version: str | None
+    cuda_version: str | None
+    rows: int
+
+
+@dataclass(frozen=True)
+class GroupReplacement:
+    """One (kind, backend, GPU) group ``replace`` takes whole from the right input."""
+
+    kind: str
+    backend: str
+    gpu_name: str
+    left_rows: int
+    right_rows: int
+    right_versions: tuple[VersionStamp, ...]
+    # Specs only the left group has, as `{kind, backend, gpu_name, args}`.
+    missing_specs: tuple[dict[str, Any], ...]
+    dropped_specs: tuple[dict[str, Any], ...]
+
+    @property
+    def refused(self) -> bool:
+        return bool(self.missing_specs) or len(self.right_versions) != 1
+
+
+@dataclass(frozen=True)
+class MixedGroup:
+    """A (kind, backend, GPU) group of the merged rows with more than one version."""
+
+    kind: str
+    backend: str
+    gpu_name: str
+    versions: tuple[VersionStamp, ...]
+    # The merge added a version to the group: the left input had fewer.
+    mixed_by_merge: bool
 
 
 @dataclass(frozen=True)
@@ -54,8 +101,11 @@ class ProfileDbMergeReport:
     output: dict[str, Any]
     tables: tuple[TableMergeStats, ...]
     conflicts: tuple[MergeConflict, ...]
+    replacements: tuple[GroupReplacement, ...]
+    mixed_versions: tuple[MixedGroup, ...]
     # 2: inputs and output are per-kind directories (`files`: kind -> sha256).
-    report_schema_version: int = 2
+    # 3: `replacements`, `mixed_versions` and `replaced_rows`.
+    report_schema_version: int = 3
 
     @property
     def published(self) -> bool:
@@ -76,9 +126,14 @@ class ProfileDbMergeReport:
                 "inserted_rows": sum(table["inserted_rows"] for table in table_rows),
                 "duplicate_rows": sum(table["duplicate_rows"] for table in table_rows),
                 "conflict_rows": len(conflict_rows),
+                "replaced_rows": sum(table["replaced_rows"] for table in table_rows),
             },
             "tables": table_rows,
             "conflicts": conflict_rows,
+            "replacements": [
+                {**asdict(group), "refused": group.refused} for group in self.replacements
+            ],
+            "mixed_versions": [asdict(group) for group in self.mixed_versions],
         }
 
 
@@ -107,6 +162,8 @@ def merge_profile_databases(
     output_path: Path | str,
     *,
     report_path: Path | str | None = None,
+    replace_groups: Sequence[tuple[str, str]] = (),
+    drop_specs: Sequence[Mapping[str, Any]] = (),
 ) -> ProfileDbMergeReport:
     """Merge two profile DB directories into a new one without modifying either input.
 
@@ -117,6 +174,16 @@ def merge_profile_databases(
     agree and no semantic key maps to differing measurement or provenance data.
     Conflicts are returned and written to the report sidecar for explicit
     resolution.
+
+    ``replace_groups`` names ``(kind, backend)`` pairs measured again: on each GPU
+    the right input has rows of the pair for, its rows take the place of all of
+    the left's. Such a group is refused, and nothing is published, when its
+    right rows carry more than one version or lack a spec the left has. A spec
+    to give up is named in ``drop_specs``, as the report's ``missing_specs``
+    writes it.
+
+    A right row the left lacks is refused when its rate is past what the GPU can
+    reach (``profiling.db.peak``).
     """
 
     left_input = _existing_db(left_path, "left input")
@@ -141,6 +208,9 @@ def merge_profile_databases(
         left_files = {layout.kind_of(path): path for path in layout.kind_files(left)}
         right_files = {layout.kind_of(path): path for path in layout.kind_files(right)}
 
+        replacements = _plan_replacements(left_files, right_files, replace_groups, drop_specs)
+        replaced = {(group.kind, group.backend, group.gpu_name) for group in replacements}
+
         table_stats: list[TableMergeStats] = []
         conflicts: list[MergeConflict] = []
         for kind in sorted(left_files.keys() | right_files.keys()):
@@ -148,13 +218,21 @@ def merge_profile_databases(
             left_file = left_files.get(kind)
             right_file = right_files.get(kind)
             if left_file is not None and right_file is not None:
-                stats, kind_conflicts = _merge_files(left_file, right_file, target)
+                stats, kind_conflicts = _merge_files(
+                    left_file,
+                    right_file,
+                    target,
+                    [(backend, gpu) for name, backend, gpu in replaced if name == kind],
+                )
                 table_stats.extend(stat for stat in stats if stat.table == kind)
                 conflicts.extend(kind_conflicts)
                 continue
             only = left_file if left_file is not None else right_file
             assert only is not None
             rows = _validated_row_count(only, kind)
+            if right_file is not None and rows:
+                with closing(_connect_read_only(right_file)) as conn:
+                    refuse_new_rows_over_peak(None, conn, kind)
             shutil.copy2(only, target)
             table_stats.append(
                 TableMergeStats(
@@ -167,7 +245,8 @@ def merge_profile_databases(
                 )
             )
 
-        published = not conflicts
+        mixed = _mixed_groups(left_files, staging)
+        published = not conflicts and not any(group.refused for group in replacements)
         if published:
             staging.rename(output)
 
@@ -181,6 +260,8 @@ def merge_profile_databases(
             },
             tables=tuple(table_stats),
             conflicts=tuple(conflicts),
+            replacements=replacements,
+            mixed_versions=mixed,
         )
         _write_json_atomically(report, merge_report.to_dict())
         return merge_report
@@ -188,14 +269,161 @@ def merge_profile_databases(
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def parse_replace_group(text: str) -> tuple[str, str]:
+    """``KIND/BACKEND`` as a ``replace_groups`` entry."""
+    kind, slash, backend = text.partition("/")
+    if not (kind and slash and backend):
+        raise ValueError(f"expected KIND/BACKEND, got {text!r}")
+    return kind, backend
+
+
+def _plan_replacements(
+    left_files: Mapping[str, Path],
+    right_files: Mapping[str, Path],
+    replace_groups: Sequence[tuple[str, str]],
+    drop_specs: Sequence[Mapping[str, Any]],
+) -> tuple[GroupReplacement, ...]:
+    """The groups ``replace_groups`` names, compared between the two inputs."""
+    unused = [dict(spec) for spec in drop_specs]
+    plan: list[GroupReplacement] = []
+    for kind, backend in sorted(set(replace_groups)):
+        right = _group_specs(right_files.get(kind), kind, backend)
+        if not right:
+            raise ValueError(f"the right input has no {kind}/{backend} rows to replace with")
+        left = _group_specs(left_files.get(kind), kind, backend)
+        versions = _group_versions(right_files[kind])
+        for gpu_name, right_specs in sorted(right.items()):
+            left_specs = left.get(gpu_name, {})
+            missing: list[dict[str, Any]] = []
+            dropped: list[dict[str, Any]] = []
+            for key, spec in left_specs.items():
+                if key in right_specs:
+                    continue
+                if spec in unused:
+                    unused.remove(spec)
+                    dropped.append(spec)
+                else:
+                    missing.append(spec)
+            plan.append(
+                GroupReplacement(
+                    kind=kind,
+                    backend=backend,
+                    gpu_name=gpu_name,
+                    left_rows=len(left_specs),
+                    right_rows=len(right_specs),
+                    right_versions=versions[backend, gpu_name],
+                    missing_specs=tuple(missing),
+                    dropped_specs=tuple(dropped),
+                )
+            )
+    if unused:
+        raise ValueError(
+            "these specs to drop are not missing from a replaced group: "
+            + json.dumps(unused, sort_keys=True)
+        )
+    return tuple(plan)
+
+
+def _group_specs(
+    path: Path | None, kind: str, backend: str
+) -> dict[str, dict[bytes, dict[str, Any]]]:
+    """``backend``'s specs in the kind file ``path``: GPU -> args hash -> spec."""
+    groups: dict[str, dict[bytes, dict[str, Any]]] = {}
+    if path is None:
+        return groups
+    with closing(_connect_read_only(path)) as conn:
+        _validate_database(conn, path)
+        _validate_schema_metadata(str(path), _read_metadata(conn, path))
+        if kind not in _profile_tables(conn):
+            return groups
+        for row in conn.execute(
+            f"SELECT * FROM {_quote_identifier(kind)} WHERE backend = ? ORDER BY id", (backend,)
+        ):
+            groups.setdefault(row["gpu_name"], {})[row["args_hash"]] = {
+                "kind": kind,
+                "backend": backend,
+                "gpu_name": row["gpu_name"],
+                # An unset optional arg is stored as NULL.
+                "args": {
+                    column: row[column]
+                    for column in row.keys()
+                    if column not in NON_ARG_COLUMNS and row[column] is not None
+                },
+            }
+    return groups
+
+
+def _group_versions(path: Path) -> dict[tuple[str, str], tuple[VersionStamp, ...]]:
+    """The versions in the kind file ``path``: (backend, GPU) -> its stamps."""
+    kind = layout.kind_of(path)
+    counts: dict[tuple[str, str], dict[tuple[str | None, str | None], int]] = {}
+    with closing(_connect_read_only(path)) as conn:
+        if kind not in _profile_tables(conn):
+            return {}
+        for row in conn.execute(
+            f"""
+            SELECT t.backend, t.gpu_name, r.backend_version, r.cuda_version, COUNT(*) AS rows
+            FROM {_quote_identifier(kind)} t LEFT JOIN {RUN_TABLE} r ON r.run_key = t.run_key
+            GROUP BY t.backend, t.gpu_name, r.backend_version, r.cuda_version
+            """
+        ):
+            stamps = counts.setdefault((row["backend"], row["gpu_name"]), {})
+            stamp = (_software_version(row["backend_version"]), row["cuda_version"])
+            stamps[stamp] = stamps.get(stamp, 0) + row["rows"]
+    return {
+        group: tuple(
+            VersionStamp(version, cuda, rows)
+            for (version, cuda), rows in sorted(stamps.items(), key=lambda item: -item[1])
+        )
+        for group, stamps in counts.items()
+    }
+
+
+def _software_version(backend_version: str | None) -> str | None:
+    """``backend_version`` without the autotune anchor a runner appends, which
+    names a row's tuning shape and differs within one run."""
+    if backend_version is None:
+        return None
+    parts = backend_version.split("; ")
+    return "; ".join(part for part in parts if not part.startswith("anchor=")) or None
+
+
+def _mixed_groups(left_files: Mapping[str, Path], merged: Path) -> tuple[MixedGroup, ...]:
+    """The groups of the merged directory whose rows carry more than one version."""
+    mixed: list[MixedGroup] = []
+    for path in layout.kind_files(merged):
+        kind = layout.kind_of(path)
+        groups = {
+            group: versions
+            for group, versions in _group_versions(path).items()
+            if len(versions) > 1
+        }
+        if not groups:
+            continue
+        before = _group_versions(left_files[kind]) if kind in left_files else {}
+        mixed.extend(
+            MixedGroup(
+                kind=kind,
+                backend=backend,
+                gpu_name=gpu_name,
+                versions=versions,
+                mixed_by_merge=len(versions) > len(before.get((backend, gpu_name), ())),
+            )
+            for (backend, gpu_name), versions in sorted(groups.items())
+        )
+    return tuple(mixed)
+
+
 def _merge_files(
-    left: Path, right: Path, output: Path
+    left: Path, right: Path, output: Path, replaced: Iterable[tuple[str, str]]
 ) -> tuple[list[TableMergeStats], list[MergeConflict]]:
     """Merge two SQLite profile files into the new file ``output``.
 
-    Every table of either side is merged by its semantic key; the caller
+    Every table of either side is merged by its semantic key, after the left
+    rows of the ``replaced`` (backend, GPU) groups are taken out; the caller
     publishes ``output`` only when no conflict is returned.
     """
+    kind = layout.kind_of(output)
     with (
         closing(_connect_read_only(left)) as left_conn,
         closing(_connect_read_only(right)) as right_conn,
@@ -205,11 +433,27 @@ def _merge_files(
         _validate_compatible_metadata(
             _read_metadata(left_conn, left), _read_metadata(right_conn, right)
         )
+        if kind in _profile_tables(right_conn):
+            has_left = kind in _profile_tables(left_conn)
+            refuse_new_rows_over_peak(left_conn if has_left else None, right_conn, kind)
 
         with closing(sqlite3.connect(output)) as output_conn:
             output_conn.row_factory = sqlite3.Row
             left_conn.backup(output_conn)
+            removed = 0
+            if kind in _profile_tables(output_conn):
+                for group in replaced:
+                    removed += output_conn.execute(
+                        f"DELETE FROM {_quote_identifier(kind)} WHERE backend = ? AND gpu_name = ?",
+                        group,
+                    ).rowcount
             table_stats, conflicts = _merge_tables(left_conn, right_conn, output_conn)
+            table_stats = [
+                replace(stat, left_rows=stat.left_rows + removed, replaced_rows=removed)
+                if stat.table == kind and removed
+                else stat
+                for stat in table_stats
+            ]
             output_conn.commit()
             _validate_quick_check(output_conn, output)
     return table_stats, conflicts

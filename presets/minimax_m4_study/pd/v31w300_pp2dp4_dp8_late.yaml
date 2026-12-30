@@ -1,0 +1,84 @@
+# MiniMax-M4 PD, TraceLab v3.1: one PP2 x DP4 prefill (8 GPUs, DRAM + SSD tiers) and one decode with DSpark k=7:
+# DP8 attention, EP8. Prefill ranks: late binding, no write-back.
+#
+# Not priced: the DSpark draft window (2,048 tokens, about 10.5 MB a request). The decode builds it itself: neither its
+# transfer, nor the draft context commit on up to 2,048 rows, nor the target layers' features it needs are charged.
+# Proxy: `inter_profile_gpu: NVIDIA H200` prices the cross-node KV links; B300 has no measured p2p_inter rows.
+deployment: pd
+workload:
+  trace_files: [trace/m4/v31w300r10_k7.csv]
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [speculative]
+  arrival_mode: saturated
+  max_concurrency: 16
+  run_to_end: true
+io:
+  log_dir: logs/minimax_m4_study/pd/v31w300_pp2dp4_dp8_late
+  cost_log_mode: full
+  log_stage_transitions: true
+network:
+  inter_fabric: infiniband
+  inter_profile_gpu: NVIDIA H200
+pools:
+  prefill:
+    groups:
+      - gpu: NVIDIA B300
+        replicas: 1
+        arch:
+          type: minimax_m4_pp
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          pp_size: 2
+          dp_size: 4
+          routing: popularity
+          expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        worker:
+          type: pipeline_chunked_prefill
+          pd_release: retain
+          attn_gpu_memory_gb: 33.8
+          dp_placement: late-binding
+          dp_even_rank_split: true
+          dram_tier_gb: 600
+          dram_tier_gb_per_s: 50.0
+          dram_tier_writes: hbm-evictions-exclusive
+          force_schedule_after_ms: 10000.0
+          kv_block_tokens: 16
+          load_budget_backlog_hi_tokens: 131072
+          load_budget_backlog_lo_tokens: 16384
+          load_budget_low_tokens: 2048
+          max_batch_tokens: 8192
+          microbatch_split: even
+          min_microbatch_tokens: 2048
+          pending_order: shortest-prefill-first
+          prefix_tier_balanced_load: true
+          prefix_tier_max_read_wait_ms: 1000.0
+          prefix_tier_read_wait_policy: pass-over
+          srpt: true
+          ssd_tier_gb: 2000.0
+          ssd_tier_gb_per_s: 10.0
+          ssd_tier_writes: dram-evictions
+  decode:
+    groups:
+      - gpu: NVIDIA B300
+        replicas: 1
+        arch:
+          type: minimax_m4_dp_attn_ep_moe_dspark
+          # No engine runs MiniMax-M4, so nothing says which CUDA graphs it would have. [] prices it eager, an
+          # assumption: an engine with graphs pads small decode batches, so they look cheaper here.
+          cudagraph_capture_sizes: []
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          dp_size: 8
+          draft_tokens: 7
+          routing: popularity
+          expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        worker:
+          type: speculative
+          draft_tokens: 7
+          acceptance_seed: 73
+          max_batch_tokens: 2048
+          batch_policy: mix
+          attn_gpu_memory_gb: 16.3
+          dp_placement: vllm-least-loaded
+          kv_admission_policy: full-footprint
+          pd_decode_rank_cap: 4

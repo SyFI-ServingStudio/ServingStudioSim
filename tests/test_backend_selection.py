@@ -332,6 +332,18 @@ def test_validate_missing_coverage():
     assert any("strict coverage" in e and "moe_expert_compute.gate_up" in e for e in errs)
 
 
+def test_validate_coverage_is_per_named_pool():
+    # A map that names only the ffn pool must cover ffn fully; the attn pool,
+    # absent from the map, keeps its arch defaults and is not reported.
+    roles = _afd_roles()
+    ffn_only = {"ffn": _full_map(roles)["ffn"]}
+    assert validate_backend_map(ffn_only, roles) == []
+    del ffn_only["ffn"]["afd.moe_expert_compute.gate_up"]
+    errs = validate_backend_map(ffn_only, roles)
+    assert any("strict coverage" in e and "moe_expert_compute.gate_up" in e for e in errs)
+    assert not any("attn/" in e for e in errs)
+
+
 def test_validate_deployment_level_exempt_from_coverage():
     # the pool="" transfer kernel must NOT be required for strict coverage.
     roles = _afd_roles()
@@ -446,7 +458,7 @@ def test_validation_enumerates_each_structure_once(monkeypatch):
     }
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_sim_bin")
 def test_emit_backends_reads_the_real_binary(tmp_path):
     """The binary logs its cost tree to stderr while stdout carries the JSON; the
     launcher must parse stdout alone."""
@@ -455,5 +467,6 @@ def test_emit_backends_reads_the_real_binary(tmp_path):
 
     skeleton = tmp_path / "backends.yaml"
     preset = REPO_ROOT / "presets" / "unified_smoke.yaml"
-    assert launcher_main(["--emit-backends", str(skeleton), str(preset)]) == 0
-    assert "main/unified.pre_attn.qkv_proj" in skeleton.read_text()
+    build = ["--build-type", "debug", "--no-analyze"]
+    assert launcher_main([*build, "--emit-backends", str(skeleton), str(preset)]) == 0
+    assert "main/unified.attn_block.qkv_proj" in skeleton.read_text()

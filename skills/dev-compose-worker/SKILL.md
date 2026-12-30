@@ -1,13 +1,15 @@
 ---
 name: dev-compose-worker
-description: "Use when planning or estimating a new ServingStudio Sim worker combination, or when implementing, composing, reviewing, renaming, moving, or tidying production L5 worker code under `simulator/src/worker/`: KV stores and capability traits, admission lifecycle/selection policies, execution adapters, cadence shells, family directories, `build_*_worker` recipes, and L6 wiring. Enforces the canonical four-axis ownership, share-vs-new and difficulty analysis, pending-membership rule, shell discriminator, construction/file boundaries, complete changed-file coverage, and behavior-preserving validation. Not for L4 kernel/cost-model implementation or an unrelated general file review."
+description: >-
+  Plan, implement, or review an L5 worker under `simulator/worker/`: KV stores, admission,
+  execution adapters, shells, and `build_*_worker` recipes. Not for model programs or kernel costs.
 ---
 
 # Compose Worker
 
 Apply these rules to production L5 worker changes. Treat
 `doc/detailed_design/L5.md` as the canonical design and
-`simulator/src/worker/README.md` as the production tree guide. Git history may
+`simulator/worker/README.md` as the production tree guide. Git history may
 explain behavior only when the canonical design and production code leave a
 detail unclear; it never overrides them.
 
@@ -19,8 +21,8 @@ when the two overlap.
 Before editing:
 
 1. Read `doc/detailed_design/L5.md` completely.
-2. Read `simulator/src/worker/README.md`.
-3. Read `simulator/src/worker/iter_worker.rs`.
+2. Read `simulator/worker/README.md`.
+3. Read `simulator/worker/iter_worker.rs`.
 4. Read the target component and concrete family shell completely.
 5. Read every `build_*_worker.rs` recipe and L6 caller affected by the change.
 
@@ -48,8 +50,10 @@ Write down which owner changes:
 
 Identify the cadence family separately:
 
-- whole iteration → `workers/iter/IterBatchWorker`;
-- pull plus decode → `workers/pd_decode/PullDecodeWorker`;
+- whole iteration → a flow of its own in `workers/iter/` that shares functions
+  only (`whole_prompt_worker.rs`, `chunked_prefill_worker.rs`, `speculative_worker.rs`);
+- PD decode → the whole-iteration worker with `Handoffs` (`admission/handoffs.rs`)
+  beside it;
 - layer-slot attention → `workers/afd_attention/SlotAttentionWorker` plus its
   private `AttentionSlotPipeline`;
 - buffered FFN → `workers/afd_ffn/BufferedFfnWorker`.
@@ -80,7 +84,7 @@ Produce this share-vs-new table:
 | Part | Reuse by default | Write only when |
 |---|---|---|
 | Shell | nearest cadence family | the shell discriminator above fires |
-| KV | `KvCacheStore` plus existing capabilities; a new kind of cached state is a `KvCachePart` in the arch's layout, not a new store | resource lifecycle or required observation is absent |
+| KV | `KvCacheStore` plus existing capabilities; a new kind of cached state is a `KvCachePart` in the model's `kv_cache_layout`, not a new store | resource lifecycle or required observation is absent |
 | Lifecycle | nearest family lifecycle | required state transitions cannot be expressed by one existing lifecycle |
 | Policy | existing `PendingOrderPolicy` | ordering needs new frozen facts or a new algorithm |
 | Execution | matching production adapter | input lowering or cost evaluation needs new facts/shape |
@@ -120,16 +124,14 @@ explicit.
 
 ### KV
 
-Keep `KvStore` as the common resource lifecycle:
+Every worker uses `KvCacheStore` directly:
 
 ```text
 footprint → fits → reserve → commit_resident → advance → release
 ```
 
-Expose family observations through the narrow capability traits
-`IterWorkerKv`, `SlotPipelineKv`, and `HandoffKv`. Add a capability bound to the
-concrete composition instead of adding a role enum or optional method to
-`KvStore`.
+Do not put a trait in front of it while it is the only store, and do not add a
+role enum to it.
 
 Keep these invariants:
 
@@ -140,9 +142,9 @@ Keep these invariants:
   reads layout parts, and `current_kv` stays context tokens for the L4 input;
 - live checkpoints and retained prefixes are the soft tier: evictable, never in
   `fits` or `kv_usage`;
-- input builders consume borrowed visitors/slices instead of cloning live
+- input builders consume borrowed iterators/slices instead of cloning live
   membership;
-- `KvStore` never constructs an L4 input.
+- `KvCacheStore` never constructs an L4 input.
 
 When adding or changing a ledger, trace one request through every lifecycle hop.
 At each hop name exactly one owner for the quantity. No owner means
@@ -166,12 +168,9 @@ together for `push`, `pop`, `remove`, and cancellation.
 Do not confuse a selection queue with active cadence state:
 
 - fresh requests waiting to start → selection policy;
-- PD landed/in-transit work → `PullDecodeWorker`;
+- PD landed/in-transit work → `Handoffs`;
 - AFD slotted work → slot pipeline;
 - FFN tasks → `BufferedFfnWorker`.
-
-Use the family-specific admission surface. `SlotPipelineAdmission` is not an
-`IterAdmission` with missing callbacks.
 
 For future chunked prefill, keep fresh requests in the policy and at most one
 partially processed `active_chunk` per partition in lifecycle state. Never pop
@@ -187,9 +186,9 @@ predictive worker.
 
 ### Execution
 
-Keep model/input ownership in the matching sibling trait:
+Keep model/input ownership in the matching execution type:
 
-- `IterModelExecution<K>`;
+- `UnifiedIterExecution` or `SpeculativeIterExecution`;
 - `AttentionLayerExecution`;
 - `FfnTaskExecution`.
 
@@ -197,19 +196,8 @@ Build `UnifiedArchInput`, `AttnArchInput`, or `FfnArchInput` only here. Reuse
 input and cost buffers. Keep transfer submission in the shell because overlap is
 a cadence fact.
 
-When another axis needs a KV fact, carry it through the narrowest production
-seam:
-
-- an iteration lifecycle places the capability bound on its
-  `IterAdmission<K>` implementation;
-- an iteration execution adapter places it on its
-  `IterModelExecution<K>` implementation;
-- a family trait that cannot express the needed fact requires a Class B seam
-  extension, not a shell-side downcast or duplicated calculation.
-
-Check method-generic family traits such as `AttentionLayerExecution` explicitly:
-if the required capability cannot be named at the implementation boundary,
-report that as real seam work rather than claiming the tuple already composes.
+When input construction needs another KV fact, read it there from
+`KvCacheStore`; do not compute it again in the worker.
 
 ### Shell
 
@@ -265,7 +253,7 @@ An essentials helper must not select:
 - an admission lifecycle;
 - a selection policy;
 - an execution adapter;
-- a shell or ingress behavior.
+- a shell, or where its requests come from.
 
 If a helper makes one of those choices, move that choice back into the concrete
 recipe.
@@ -295,8 +283,7 @@ Order helpers by the call path, not by categories such as “all getters”.
 
 For a shell-specific message enum, keep `enqueue` as pure dispatch and map each
 variant 1:1 to `on_msg_<variant>`. Reserve `on_msg_*` for external message entry
-points. A generic shell such as `IterBatchWorker` may delegate its opaque
-`A::Msg` directly to admission; it must not inspect lifecycle-specific variants.
+points.
 
 An inner protocol object may use `on_msg_*` only when the outer handler delegates
 the same external message to it. Do not use `on_*` for an internal lifecycle
@@ -363,9 +350,10 @@ Expand the review radius according to the owner:
 For considerable worker work, explicitly cover all production kinds in the
 inventory:
 
-- barebone;
-- HP unified;
-- PD prefill;
+- whole prompt;
+- chunked prefill;
+- speculative;
+- pipeline head and stage;
 - PD decode;
 - AFD attention;
 - AFD FFN.

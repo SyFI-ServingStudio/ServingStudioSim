@@ -4,7 +4,7 @@
 Wire string: ``"fused_norm_rope_cast"``.
 
 One ``_fused_norm_rope_hadamard_cast_store_kvcache_kernel`` launch per call.
-DeepSeek-V4.1 prefill calls it four ways, all keyed here by geometry:
+Prefill calls it four ways, all keyed here by geometry:
 
 - SWA KV (``attn.py`` ``_prepare_swa_kv``): [T, 512], norm, RoPE 64,
   MXFP8 round trip back to bf16 (``output=cast_back``).

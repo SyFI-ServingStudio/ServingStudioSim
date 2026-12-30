@@ -2,7 +2,7 @@
 
 Wire string: ``"sparse_mla_norm_rope_cast_prefill"`` -- matches Rust
 ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/sparse_mla_norm_rope_cast_prefill.rs``.
+``simulator/kernel/kernels/sparse_mla_norm_rope_cast_prefill.rs``.
 
 One ``sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::fwd_kernel``
 launch per layer and GPU: FlashMLA's ``fused_norm_rope_attn_rope_cast.prefill``
@@ -47,6 +47,9 @@ from profiling.db.registry import (
 )
 
 KIND = "sparse_mla_norm_rope_cast_prefill"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.sparse_mla_norm_rope_cast_prefill", "moved_bytes"
+)
 
 
 @dataclass(frozen=True)
@@ -92,7 +95,8 @@ DOC = KernelDoc(
         "O = RoPE⁻¹(softmax(RoPE(norm(q)) · K_idxᵀ / √head_dim, sink) · V_idx), cast to FP8",
         "TFLOPS = 4 · num_heads · head_dim · (valid index entries) / time",
         "GB/s = [T · num_heads · (2 · head_dim + head_dim + head_dim/32) "
-        "+ 4 · T · (window_size + index_topk) + 2 · head_dim · valid entries] / time",
+        "+ 4 · T · (window_size + index_topk) + 2 · head_dim · R] / time",
+        "R = distinct cache tokens the valid index entries name",
     ),
     default_metric="tflops",
     method=(
@@ -102,6 +106,9 @@ DOC = KernelDoc(
         "rows, one per equal stratum, so no indexer runs."
     ),
     caveats=(
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "The runner takes head_dim 512, rope_dim 64, num_heads 64 or 128 and contexts "
         "up to 1048576.",
         "The kernel's time follows the index width, not the count of valid entries: "

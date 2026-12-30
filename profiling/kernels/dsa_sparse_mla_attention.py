@@ -16,6 +16,7 @@ from profiling.db.registry import (
 )
 
 KIND: str = "dsa_sparse_mla_attention"
+MOVED_BYTES = RunnerRef("profiling.runners.attention.dsa_sparse_mla_attention", "moved_bytes")
 
 
 @dataclass(frozen=True)
@@ -59,25 +60,31 @@ DOC = KernelDoc(
         "O = softmax(softmax_scale · q · K_selectedᵀ) · V_selected",
         "D = latent_dim + rope_dim; Q = num_queries; H = num_heads; K = selected_k",
         "TFLOPS = 2·H·Σvalid_counts·(D + value_dim) / time",
-        "logical bytes = bq·Q·H·D + 4·Q·K + bc·Σvalid_counts·D + 2·Q·H·value_dim + 8·Q·H",
+        "logical bytes = bq·Q·H·D + 4·Q·K + bc·R·D + 2·Q·H·value_dim + 8·Q·H",
+        "R = distinct cache tokens the selected indices name",
         "GB/s = logical bytes / time; bq = bc = 2 for BF16, 1 for FP8",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "torch counts every launch of its composite; flashinfer_trtllm_fp8 "
-        "counts only fmhaSm100, and vllm_flashmla_bf16 only "
-        "sparse_attn_fwd_kernel. Setup and output checks run before timing."
+        "Every launch of the call counts, for flashinfer_trtllm_fp8 with the fill "
+        "that resets FlashInfer's tile counter. Setup and output checks run before "
+        "timing."
     ),
     caveats=(
         "Selected positions and tensor values are constructed, not taken from "
         "an indexer or a serving KV cache.",
-        "TFLOPS counts only valid slots; masked selected_k slots take time but do no attention work.",
-        "torch and vllm_flashmla_bf16 accept only rope_dim = 64; "
-        "flashinfer_trtllm_fp8 also accepts rope_dim = 0, with its own cache "
-        "layout. vllm_flashmla_bf16 needs selected_k to be a multiple of "
+        "TFLOPS counts only valid slots; masked selected_k slots take time but do "
+        "no attention work.",
+        "rope_dim is 64 (the cache holds latent and rope keys) or 0 (a rope-free "
+        "latent), each with its own cache_layout: torch and vllm_flashmla_bf16 "
+        "use token_major_mqa_bf16_latent_rope / token_major_mqa_bf16_latent, "
+        "flashinfer_trtllm_fp8 hnd_paged_mqa_fp8_latent_rope / "
+        "hnd_paged_mqa_fp8_latent. vllm_flashmla_bf16 needs selected_k to be a multiple of "
         "FlashMLA's top-k tile: 128 on SM90, and 64 at 64 heads or 128 otherwise "
         "on SM10x.",
+        "A cache token that several queries select is counted once in GB/s: after "
+        "its first read it stays in L2.",
         "GB/s includes 8 bytes per query head for the max-logit and log-sum-exp"
         " outputs, even for backends that return only the attention output.",
     ),

@@ -71,7 +71,9 @@ fold used for runtime is:
 - `Leaf`: the leaf value;
 - `Sum`: sum of children;
 - `Max`: `max(children) / overlap` — the same section on different ranks;
-- `Parallel`: `max(children) / overlap` — concurrent streams on one GPU;
+- `Parallel`: the last stream to end, each side slowed while they overlap —
+  concurrent streams on one GPU (`simulator/kernel/COST_TREE.md`; older logs:
+  `max(children) / overlap`);
 - `Scale(n)`: `n × child`.
 
 Each rung substitutes its own leaf values and re-evaluates this tree. The fold
@@ -83,13 +85,13 @@ Max(children) / overlap  →  mean(children) / overlap
 
 The mean is the perfectly balanced load across ranks. A `Parallel` holds
 different work sharing one GPU, so there is no load to balance: it keeps
-`max(children) / overlap` at every rung and selects its slowest child again with
-that rung's values.
+its rule at every rung and is evaluated again with that rung's values.
 
 The fold attributes each row value to its leaves. `Sum` forwards its weight to
 every child, `Scale(n)` multiplies it by `n`, `Max` divides it by
-`number_of_children × overlap`, and `Parallel` forwards `weight / overlap` only to
-that rung's slowest child (an exact tie splits evenly). Leaf `l`'s contribution
+`number_of_children × overlap`, and `Parallel` forwards it to the child that ends
+last in that rung (an exact tie splits evenly) and, times the share of its time that
+it adds by contention, to the other side. Leaf `l`'s contribution
 is `c_l(v) = weight_l × v_l` for the chosen leaf values `v`, and
 
 ```text
@@ -98,7 +100,7 @@ row value = Σ_l c_l(v)
 
 In a tree without `Parallel`, `weight_l` is the constant
 `∏ 1 / (number_of_children × overlap)` over `Max` ancestors `× ∏ n` over `Scale`
-ancestors. Under a `Parallel` it also depends on which child is slowest in that
+ancestors. Under a `Parallel` it also depends on the children's times in that
 row and rung. The same contributions give the worker total and the leaf/location
 attribution, so per-location R2–R5 values add back to the scope rung.
 
@@ -258,6 +260,72 @@ critical-path load imbalance. It is not assigned to individual kernels because
 there is no unique additive leaf attribution for a `max - mean` critical-path
 gap.
 
+#### Routed-expert imbalance inside a fused EP MoE leaf
+
+A fused expert-parallel MoE call (`mega_moe`) is **one** leaf, not a `Max` over
+ranks: one kernel synchronizes the EP group, its profiled time is the slowest
+rank's (`max` over ranks per launch, median over launches), and the slot
+histogram that sets that rank's load is a key of the row. Replacing `Max` by the
+mean therefore never sees expert or rank routing imbalance; it sits inside the
+leaf's observed time. Before this section the leaf's FLOPs and HBM bytes were
+those the profiler counted on its rank 0, which `fold_layerwise_expert_counts`
+orders first: the rank with the most non-empty slots, ties broken by rows. That
+rank's routed rows lie between the mean and the busiest rank's (a DeepSeek-V4.1
+EP4 corpus layer at 1024 tokens per rank: 6300 against a mean of 6144 and a max
+of 6464), so part of the imbalance was counted as hardware-necessary work (R5)
+and the rest read as kernel gap.
+
+The leaf also reports the same call at a balanced histogram:
+
+- **Simulator.** `op::mega_moe` with `report_routing_imbalance` set (MiniMax-M4 sets
+  it, DeepSeek-V4.1 and GLM-5.2 do not) builds a `MegaMoeBalancedReference`
+  (`simulator/op/compound/mega_moe_balanced.rs`), which also prices the call under forced-balance
+  routing (`MegaMoeKernelConfig::with_balanced_routing`: every token's `top_k`
+  distinct slots drawn uniformly over the same physical slots, DeepInfer's
+  `force_load_balance`), which has the same total routed rows and equal expected
+  rows on every slot and rank, from the same kernel cache. When the routed call
+  is slower, the leaf reports `LeafMetrics::routing_imbalance_ms = t_routed −
+  t_balanced` and logs the balanced call's FLOPs and bytes; its time and energy
+  stay the routed call's. A skewed router that touches fewer experts can make
+  the call faster than balanced; that leaf reports nothing. A forced-balance run
+  builds no reference. The value rides in the
+  `cost_log` column `slot_routing_imbalance_ms` (slot-aligned, null for a row in
+  which every slot is 0).
+- **What it covers.** The reference is uniform over every physical slot, not
+  only balanced over ranks, so `imbalance_routing` is cross-rank imbalance
+  (the busiest rank's rows above the mean) **plus** within-rank expert skew
+  (a rank's hot experts' extra M blocks against an even spread over its own
+  slots). At EP1 there is no cross-rank part: the whole value is within-rank
+  expert skew.
+- **Analyzer.** Every rung from R2 down takes the leaf at its balanced time,
+  `slot_time_ms − slot_routing_imbalance_ms`, with the balanced work, so
+  batching, kernel, power and hardware gaps are those of the balanced call. The
+  rows that carry a value are folded once more at observed times; the difference
+  is the routing share of `R1 − R2`:
+
+  ```text
+  imbalance_routing_w = A_w × (Σ_rows fold(observed) − Σ_rows fold(balanced R2)) / 1000
+  imbalance           = R1 − R2 = rank-Max imbalance + imbalance_routing
+  imbalance_routing   = cross-rank imbalance + within-rank expert skew (fused EP MoE leaves)
+  ```
+
+  The waterfall keeps one `imbalance` bucket (its buckets still sum to R0);
+  each level carries `imbalance_routing` beside it when non-zero, and each
+  `kernels[]` entry its additive share as `routing_imbalance` (observed minus
+  balanced contribution, so the shares add to the scope value). Such an entry's
+  `real` is the balanced reference; `observed_gpu_s = real + routing_imbalance`
+  is the time the leaf was priced at. Scoped and
+  `kernel-limits` reports take the same balanced leaf time.
+
+The reference is a seeded draw, so at small token counts its own histogram is
+not perfectly flat; that residual stays inside the balanced time and
+understates the routing share. Even a `routing: uniform` run with EPLB slots
+reports a small share: its replicas sit on whichever experts the uniform history
+favoured. Applying this to another fused EP MoE kind
+(`mega_moe_relu2_postnorm`) means building a `MegaMoeBalancedReference` in its op;
+for another model, setting `report_routing_imbalance`. Both need profiling of the forced-balance
+rows of its configs.
+
 ### R3 — Per-config best
 
 R3 asks what the same fixed structural kernel configuration could cost at its
@@ -307,21 +375,31 @@ flushes L2 and pays host dispatch between launches, so a short kernel runs on a
 partly idle board and keeps clocks that back-to-back work cannot hold under the
 board power limit. On a 1000 W B200 the best NVFP4 GEMM row reads 6.66 PF/s at
 1965 MHz; the same GEMM replayed back to back from a CUDA graph settles at
-5.40 PF/s at about 1420 MHz, with the software power cap as the throttle reason.
+5.19 PF/s at about 1425 MHz, with the software power cap as the throttle reason.
 
 The rates are the entry's `sustained` block in `gpu/spec.json`:
 
 ```json
-"sustained": {"tflops": {"bf16": 1403, "fp8_e4m3": 2526, "nvfp4_e2m1": 5395},
-              "copy_gbps": 6943}
+"sustained": {"tflops": {"bf16": 1440, "fp8_e4m3": 2778, "mxfp8_e4m3": 2495,
+                         "nvfp4_e2m1": 5186},
+              "copy_gbps": 6986}
 ```
 
-`gpu/measure_sustained.py` measures them on an idle GPU of that model: for each
-dtype it takes the shape and backend of the fastest `single_gemm` row, and for
-the copy the fastest ≥ 1 GiB `elementwise` copy row, and runs each through
-`python -m profiling measure --cuda-graph --no-clear-l2` for 10 s. The rate over
-the window's last second is the sustained one. A class takes its best dtype
-string. Each rate is capped at the R4b rate of the same class, so R4a ≥ R4b.
+`gpu/measure_sustained.py` measures them on an idle GPU of that model. The
+fastest row is the wrong kernel to replay: a short GEMM reads fast because it
+ran at boost clocks between flushes, not because it uses its cycles well. On
+the B200 the fastest FP8 row (2048×16384×5120, 3.52 PF/s) holds 2.68 PF/s back
+to back, while a larger 8192×16384×5120 GEMM of the same backend holds
+2.78 PF/s. So for each dtype the script measures a few candidate rows — per
+backend the fastest row, the fastest row lasting at least 1 ms (the power
+limiter acts within about a millisecond, so such a row already reads near its
+sustained rate), and the row with the most FLOPs — and keeps the highest
+sustained rate. The copy applies the same rule to `elementwise` copy rows of at
+least 1 GiB. Each candidate runs through
+`python -m profiling measure --cuda-graph --no-clear-l2` for 10 s, and its rate
+over the window's last second is its sustained rate; the script records every
+candidate and the winning backend and shape in its `sustained.json` artifact. A class
+takes its best dtype string. Each rate is capped at the R4b rate of the same class, so R4a ≥ R4b.
 Communication leaves use their R4b link rate.
 
 ```text
@@ -507,7 +585,7 @@ All values below are GPU·seconds.
 - **R1 — Busy:** `sum of all logged iteration durations × physical GPU count`.
 - **R2 — Balanced:** R1 after replacing each parallel group's slowest branch with its average branch time.
 - **R3 — Per-config best:** R2 with every fixed kernel configuration run at its best measured grid rate.
-- **R4a — Sustained limit:** R3 with compute work run at the rate the fastest GEMM of the same precision holds back to back, and memory work at the rate a large copy holds.
+- **R4a — Sustained limit:** R3 with compute work run at the best rate a GEMM of the same precision holds back to back, and memory work at the best rate a large copy holds back to back.
 - **R4b — Achievable peak:** R4a with compute work run at the fastest measured GEMM of the same precision, memory work at the fastest measured large copy, and each collective at the best bus bandwidth its kind reached.
 - **R5 — Hardware limit:** R4b with compute, memory and network work run at the GPU's theoretical hardware limits (the one-way interconnect for the network).
 - **R6 — Segmented necessary:** the minimum semantic compute and memory work, with each semantic segment paying its own roofline cost.

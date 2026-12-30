@@ -5,7 +5,7 @@ Wire string: ``"paged_kv_cache_load"``.
 One ``_load_paged_kv_cache_kernel`` launch reads compact page ranges
 (``load_segments`` rows ``[block, begin, end, dst]``) into a dense tensor,
 dequantizing the main/SWA formats to bf16 and copying the index format's
-values and scales as they are. DeepSeek-V4.1 prefill loads (``attn.py``
+values and scales as they are. Prefill loads (``attn.py``
 ``forward``; ``index_attn.py`` ``_load_prefill_kv``):
 
 - the SWA history, ``window`` tokens of each sequence's 134-token ring

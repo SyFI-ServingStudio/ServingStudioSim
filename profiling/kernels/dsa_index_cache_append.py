@@ -50,20 +50,15 @@ DOC = KernelDoc(
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
-        "torch is timed with CUDA events: five warm-up calls, then a loop of "
-        "back-to-back calls, taking the median of three runs, so the gaps "
-        "between its launches are included. vllm_cuda and "
-        "sglang_fused_norm_rope_store use CUPTI kernel time with the L2 cache "
-        "flushed before each launch: vllm_cuda counts only "
-        "indexer_k_quant_and_cache_kernel, and SGLang counts every launch of "
-        "its call after one setup call."
+        "CUPTI kernel time with the L2 cache flushed before each call. torch "
+        "counts every launch of its call after five warm-up calls, vllm_cuda "
+        "only indexer_k_quant_and_cache_kernel, and SGLang every launch of its "
+        "call after one setup call."
     ),
     caveats=(
         "torch and vllm_cuda round scales to powers of two (UE8M0); SGLang "
         "keeps FP32 scales and also runs LayerNorm and RoPE, so its rows cover "
         "more work.",
-        "torch rows are warm-cache elapsed time and the others are cold-cache "
-        "kernel time, so the backends are not directly comparable.",
         "GB/s counts logical key, slot, scale and cache bytes, not torch "
         "intermediates or physical transactions.",
     ),

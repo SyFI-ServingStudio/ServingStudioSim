@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -48,6 +49,7 @@ from profiling.exec import (
 )
 from profiling.exec.local import LocalGpuChunk, find_idle_gpus
 from profiling.kernels.single_gemm import SingleGemmArgs
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.runners.comm._launcher import (
     MultiGpuLauncher,
     NvshmemLauncher,
@@ -304,7 +306,7 @@ def test_energy_perf_uses_total_energy_counter(monkeypatch: pytest.MonkeyPatch):
             super().__init__(value)
             self.value = value
 
-    class FakePynvml:
+    class FakeNvml:
         NVML_ERROR_NOT_SUPPORTED = 999
         NVMLError = FakeNVMLError
 
@@ -326,14 +328,14 @@ def test_energy_perf_uses_total_energy_counter(monkeypatch: pytest.MonkeyPatch):
             assert handle == "handle"
             return self.total_energy_reads.pop(0)
 
-    fake_pynvml = FakePynvml()
+    fake_nvml = FakeNvml()
     fn_calls = 0
 
     def fn() -> None:
         nonlocal fn_calls
         fn_calls += 1
 
-    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(energy_mod, "nvml", fake_nvml)
     monkeypatch.setitem(sys.modules, "torch", FakeTorch)
     monkeypatch.setattr(Energy, "_estimate_iters", staticmethod(lambda *_, **__: 3))
     monkeypatch.setattr(energy_mod.time, "perf_counter", iter([0.0, 1.0]).__next__)
@@ -381,7 +383,7 @@ def test_energy_perf_resolves_remapped_cuda_device_by_uuid(
     class FakeNVMLError(Exception):
         pass
 
-    class FakePynvml:
+    class FakeNvml:
         NVMLError = FakeNVMLError
 
         def __init__(self) -> None:
@@ -407,20 +409,20 @@ def test_energy_perf_resolves_remapped_cuda_device_by_uuid(
             assert handle == "physical-handle-3"
             return self.total_energy_reads.pop(0)
 
-    fake_pynvml = FakePynvml()
+    fake_nvml = FakeNvml()
     fn_calls = 0
 
     def fn() -> None:
         nonlocal fn_calls
         fn_calls += 1
 
-    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(energy_mod, "nvml", fake_nvml)
     monkeypatch.setitem(sys.modules, "torch", FakeTorch)
     monkeypatch.setattr(Energy, "_estimate_iters", staticmethod(lambda *_, **__: 3))
     monkeypatch.setattr(energy_mod.time, "perf_counter", iter([0.0, 1.0]).__next__)
 
     assert Energy.perf(fn, warmup=0, min_duration_ms=1000) == pytest.approx(0.1)
-    assert fake_pynvml.requested_uuids == ["GPU-physical-gpu-3"]
+    assert fake_nvml.requested_uuids == ["GPU-physical-gpu-3"]
     assert fn_calls == 3
     assert FakeCuda.sync_calls == 2
 
@@ -451,7 +453,7 @@ def test_energy_perf_does_not_guess_nvml_index_when_uuid_is_unavailable(
     class FakeNVMLError(Exception):
         pass
 
-    class FakePynvml:
+    class FakeNvml:
         NVMLError = FakeNVMLError
 
         def nvmlInit(self) -> None:
@@ -460,7 +462,7 @@ def test_energy_perf_does_not_guess_nvml_index_when_uuid_is_unavailable(
         def nvmlDeviceGetHandleByIndex(self, device_idx: int) -> str:
             raise AssertionError(f"must not guess physical index from logical {device_idx}")
 
-    monkeypatch.setitem(sys.modules, "pynvml", FakePynvml())
+    monkeypatch.setattr(energy_mod, "nvml", FakeNvml())
     monkeypatch.setitem(sys.modules, "torch", FakeTorch)
 
     assert Energy.perf(lambda: None, warmup=0, min_duration_ms=1000) == 0.0
@@ -501,7 +503,7 @@ def test_energy_perf_uses_passed_timing_for_iteration_count(
             super().__init__(value)
             self.value = value
 
-    class FakePynvml:
+    class FakeNvml:
         NVML_ERROR_NOT_SUPPORTED = 999
         NVMLError = FakeNVMLError
 
@@ -527,14 +529,14 @@ def test_energy_perf_uses_passed_timing_for_iteration_count(
         del args, kwargs
         raise AssertionError("passed timing must bypass Energy._estimate_iters")
 
-    fake_pynvml = FakePynvml()
+    fake_nvml = FakeNvml()
     fn_calls = 0
 
     def fn() -> None:
         nonlocal fn_calls
         fn_calls += 1
 
-    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(energy_mod, "nvml", fake_nvml)
     monkeypatch.setitem(sys.modules, "torch", FakeTorch)
     monkeypatch.setattr(Energy, "_estimate_iters", staticmethod(unexpected_estimate))
     monkeypatch.setattr(energy_mod.time, "perf_counter", iter([0.0, 1.0]).__next__)
@@ -587,7 +589,7 @@ def test_energy_window_restarts_cleanly_when_planned_iters_are_short(
             super().__init__(value)
             self.value = value
 
-    class FakePynvml:
+    class FakeNvml:
         NVML_ERROR_NOT_SUPPORTED = 999
         NVMLError = FakeNVMLError
 
@@ -613,14 +615,14 @@ def test_energy_window_restarts_cleanly_when_planned_iters_are_short(
         del args, kwargs
         raise AssertionError("passed timing must bypass Energy._estimate_iters")
 
-    fake_pynvml = FakePynvml()
+    fake_nvml = FakeNvml()
     fn_calls = 0
 
     def fn() -> None:
         nonlocal fn_calls
         fn_calls += 1
 
-    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(energy_mod, "nvml", fake_nvml)
     monkeypatch.setitem(sys.modules, "torch", FakeTorch)
     monkeypatch.setattr(Energy, "_estimate_iters", staticmethod(unexpected_estimate))
 
@@ -633,7 +635,7 @@ def test_energy_window_restarts_cleanly_when_planned_iters_are_short(
 
     assert fn_calls == 14
     assert FakeCuda.sync_calls == 4
-    assert fake_pynvml.total_energy_reads == []
+    assert fake_nvml.total_energy_reads == []
 
 
 def test_energy_perf_falls_back_to_power_polling(monkeypatch: pytest.MonkeyPatch):
@@ -667,7 +669,7 @@ def test_energy_perf_falls_back_to_power_polling(monkeypatch: pytest.MonkeyPatch
             super().__init__(value)
             self.value = value
 
-    class FakePynvml:
+    class FakeNvml:
         NVML_ERROR_NOT_SUPPORTED = 999
         NVMLError = FakeNVMLError
 
@@ -691,8 +693,7 @@ def test_energy_perf_falls_back_to_power_polling(monkeypatch: pytest.MonkeyPatch
             raise FakeNVMLError(self.NVML_ERROR_NOT_SUPPORTED)
 
     class FakePoller:
-        def __init__(self, pynvml: object, handle: object, *, poll_hz: int) -> None:
-            assert pynvml is fake_pynvml
+        def __init__(self, handle: object, *, poll_hz: int) -> None:
             assert handle == "handle"
             assert poll_hz == 100
             self.avg_watts = 50.0
@@ -705,21 +706,21 @@ def test_energy_perf_falls_back_to_power_polling(monkeypatch: pytest.MonkeyPatch
         def __exit__(self, *args: object) -> None:
             pass
 
-    fake_pynvml = FakePynvml()
+    fake_nvml = FakeNvml()
     fn_calls = 0
 
     def fn() -> None:
         nonlocal fn_calls
         fn_calls += 1
 
-    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setattr(energy_mod, "nvml", fake_nvml)
     monkeypatch.setitem(sys.modules, "torch", FakeTorch)
     monkeypatch.setattr(Energy, "_estimate_iters", staticmethod(lambda *_, **__: 4))
     monkeypatch.setattr(energy_mod, "_NvmlPoller", FakePoller)
 
     assert Energy.perf(fn, warmup=0, min_duration_ms=1000) == pytest.approx(25.0)
     assert fn_calls == 4
-    assert fake_pynvml.total_energy_calls == 1
+    assert fake_nvml.total_energy_calls == 1
 
 
 def test_torch_single_gemm_passes_timer_result_to_energy(
@@ -846,7 +847,7 @@ def test_torch_linear_single_gemm_uses_model_weight_layout(
     assert captured_shapes == [((2, 4), (3, 4)), ((2, 4), (3, 4))]
     assert metrics.time_ms == 2.0
     assert metrics.energy_j == 0.2
-    assert captured_timer_kwargs == {"interval_union": True}
+    assert captured_timer_kwargs == {"interval_union": True, "copies": COUNT_COPIES}
 
 
 def test_single_gemm_perf_api_query_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1614,7 +1615,9 @@ def test_documented_profile_env_registry_complete():
         "default_env",
         "flashinfer_pip_env",
         "flashinfer_kda_env",
+        "msa2_env",
         "sglang_env",
+        "vllm_deepgemm_e1f418c2_env",
         "vllm_env",
     }
     assert set(ENV_REGISTRY) == expected_envs
@@ -1683,6 +1686,26 @@ def _first_visible_gpu_index() -> int:
     return int(first_visible_device)
 
 
+def test_flashinfer_cutedsl_bf16_stops_at_the_same_row_count_in_the_simulator() -> None:
+    from profiling.runners.gemm import flashinfer_bf16
+
+    rust = Path(__file__).resolve().parents[1] / "simulator/kernel/kernels/single_gemm.rs"
+    (value,) = re.findall(r"const CUTEDSL_BF16_M_MAX: u32 = (\d+);", rust.read_text())
+    assert int(value) == flashinfer_bf16.MAX_M
+
+
+def test_mxfp8_activation_bound_matches_the_simulator():
+    # Defect: a shape past the bound kills the worker, and with it the whole batch.
+    from profiling.runners.gemm import flashinfer_mxfp8
+
+    rust = Path(__file__).resolve().parents[1] / "simulator/kernel/kernels/single_gemm.rs"
+    pattern = r"const CUTEDSL_MXFP8_ACTIVATION_ELEMENTS: u64 = ([\d_]+);"
+    (value,) = re.findall(pattern, rust.read_text())
+    assert int(value) == flashinfer_mxfp8.MAX_ACTIVATION_ELEMENTS
+    with pytest.raises(ValueError, match="m \\* k"):
+        flashinfer_mxfp8._validate(524288, 1152, 5120, "mxfp8_e4m3")
+
+
 def test_flashinfer_cutedsl_bf16_is_a_pinned_tactic_bf16_sm10x_row():
     # Defect: a tuned BF16 row with no tactic file to pin it (re-tuned per
     # process), or one that accepts a k vLLM would route to F.linear.
@@ -1693,7 +1716,12 @@ def test_flashinfer_cutedsl_bf16_is_a_pinned_tactic_bf16_sm10x_row():
     assert spec.supports.compute == frozenset({DType.BF16})
     assert spec.supports.sm_targets == frozenset({"sm_100f"})
     assert spec.tactic_label() == "single_gemm.flashinfer_cutedsl_bf16"
-    assert flashinfer_bf16.validate(128, 24896, 4096, "bf16") == (128, 24896, 4096)
-    for bad in [(128, 24896, 4000, "bf16"), (128, 24896, 4096, "fp16"), (0, 8, 128, "bf16")]:
+    assert flashinfer_bf16.validate(32, 24896, 4096, "bf16") == (32, 24896, 4096)
+    for bad in [
+        (32, 24896, 4000, "bf16"),
+        (32, 24896, 4096, "fp16"),
+        (33, 24896, 4096, "bf16"),
+        (0, 8, 128, "bf16"),
+    ]:
         with pytest.raises(ValueError):
             flashinfer_bf16.validate(*bad)

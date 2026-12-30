@@ -8,7 +8,7 @@ One call, two launches (``compress_and_update_state_prefill_kernel`` and its
 ``compress_ratio`` new rows' fp32 latent by their score, plus the update of
 the sequence's fp32 compression state ring (``compress_ratio +
 DEEPINFER_MAX_BACKTRACKING_TOKENS - 1`` tokens, ``cache_engine.py``
-``get_inference_compress_block_size``). DeepSeek-V4.1 runs it on the ratio-2
+``get_inference_compress_block_size``). The engine runs it on the ratio-2
 KV source layers (``compress.py`` ``forward_pre_norm``). The runner prices one
 fresh request of ``num_tokens`` rows.
 

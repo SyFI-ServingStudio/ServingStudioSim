@@ -57,8 +57,8 @@ and every other step runs here: follow `operate-run-remote-profile`.
 From `ServingStudioSim/`, run each pipeline step through the launcher (`uv run python -m launcher
 alignment {profile,timing-predict,analyze,sim}`; see README for the configs).
 Each step is an explicit checkpoint with a disjoint artifact root; no step
-launches the next. The duty-cycle `gpu_time_multiplier` is no longer hand-derived
-before the simulation — the analyzer's **kernel-align** pass emits
+launches the next. Do not derive the duty-cycle `gpu_time_multiplier` by hand: the analyzer's
+**kernel-align** pass emits
 `recommended_gpu_time_multiplier`
 (`Σ measured_gpu_cycle_ms / Σ measured_ms`),
 and the simulation step injects it automatically. So `analyze` splits into two
@@ -300,7 +300,9 @@ single-config path below when there is one workload and no matrix.
    *preset* (`simulation.yaml` via `simulation_preset`) for gpu/arch/backends, so
    it runs before any completed simulation. `measured_phase: forward` only
    reconstructs input shapes, it does not limit later analysis. Inspect the
-   emitted CostTree leaf slots before mapping. A cold profile DB may JIT-fill and
+   emitted CostTree leaf slots before mapping; `uv run python -m launcher export PRESET
+   --batch CASE` lists them for one case with the call and backends behind each
+   (`launcher/README.md`). A cold profile DB may JIT-fill and
    need the matching GPU.
 
    Preview with `alignment timing-predict <timing_predict.yaml> --dry-run`. It
@@ -524,6 +526,15 @@ applies to every expansion — exactly one nested `label`: `{"status":
   `simulated_slots`. A slot may be shared by several operations (e.g. a fused vs.
   unfused all-reduce boundary owning the same `tp_allreduce` slot); the analyzer
   resolves the per-iteration owner from the operations actually present.
+
+Check the simulated side without labels first: `alignment.kernel_order` compares one captured
+step with `launcher export` of the same batch, by kernel count and, for a step on one
+stream, by order. It exits 1 on a count difference or on a kernel
+`alignment/kernel_names.yaml` does not name (`alignment/README.md`).
+
+```bash
+uv run python -m alignment.kernel_order PRESET --parsed <profile>/parsed.json --iterations 641,695
+```
 
 When reusing labels from an earlier capture, strip only `label` and provenance
 from both inventories and require exact equality of the remaining

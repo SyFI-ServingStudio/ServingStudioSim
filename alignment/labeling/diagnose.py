@@ -157,7 +157,6 @@ def _label_body(label: dict) -> tuple:
         label.get("type"),
         label.get("role"),
         tuple(label.get("simulated_slots") or ()),
-        label.get("cross_rank"),
     )
 
 
@@ -322,14 +321,14 @@ def check(document: dict) -> list[Finding]:
             continue
         detail = "\n".join(
             f"  {positions[0].coordinate} (x{len(positions)}): "
-            f"type={body[0]!r} role={body[1]!r} cross_rank={body[3]!r} slots={len(body[2])}"
+            f"type={body[0]!r} role={body[1]!r} slots={len(body[2])}"
             for body, positions in sorted(bodies.items(), key=lambda item: str(item[0]))
         )
         findings.append(
             Finding(
                 severity="error",
                 summary=f"operation {operation!r} has {len(bodies)} different labels",
-                detail="The labeled inventory requires one identical label per operation.\n"
+                detail="The labeled inventory requires one type, role and slot list per operation.\n"
                 + detail,
             )
         )

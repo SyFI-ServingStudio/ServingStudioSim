@@ -1,0 +1,90 @@
+# MiniMax-M4 study (B300, report deployment): colo/iso_agentx_owner_g8_m1024. Source runs: /home/kanzhu/m4_runs/20261226_colo2/runs/iso_agentx_owner_g8_m1024_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 10800000.0
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags:
+  - dependency
+  - speculative
+  request_rate: 1.0
+  run_to_end: false
+  system_idle_cap_s: 10.0
+  tick_dt_us: 100
+  trace_files:
+  - trace/m4/agentx_long_k7.csv
+  trace_repeat: 1
+  tree_idle_cap_s: 300.0
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/colo/iso_agentx_owner_g8_m1024/c{concurrency}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 17
+  kv_log_stride: 1024
+  log_level: warn
+  log_output_token_times: true
+  log_stage_transitions: false
+pools:
+  main:
+    groups:
+    - arch:
+        attention_placement: owner
+        attention_prologue: fused
+        dp_size: 1
+        draft_nccl_all_reduce: false
+        draft_tokens: 7
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        force_load_balance: false
+        fp8: true
+        max_model_len: 1048576
+        model_config: model/config/minimax_m4.json
+        num_redundant_experts: 0
+        routing: popularity
+        tp_size: 8
+        type: minimax_m4_owner_attn_ep_moe_dspark
+        # No engine runs MiniMax-M4, so nothing says which CUDA graphs it would have. [] prices it eager, an
+        # assumption: an engine with graphs pads small decode batches, so they look cheaper here.
+        cudagraph_capture_sizes: []
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        acceptance_seed: 73
+        attn_gpu_memory_gb: 52.4
+        batch_policy: mix
+        dp_placement: vllm-least-loaded
+        draft_tokens: 7
+        dram_tier_gb: 100000.0
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: every-context
+        gpu_time_multiplier: 1.0
+        kv_admission_policy: full-footprint
+        kv_overhead: vllm
+        max_batch_tokens: 1024
+        prefix_tier_balanced_load: false
+        prefix_tier_loading_area: 0.0
+        prefix_tier_max_read_wait_ms: 1000.0
+        prefix_tier_read_wait_policy: pass-over
+        prefix_tier_unique_bytes: false
+        prefix_tier_warm_start: false
+        srpt: true
+        ssd_tier_gb: 0.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: every-context
+        tier_state_compression_ratio: 1.0
+        type: speculative
+        pending_order: shortest-prefill-first
+    placement: least-queued
+sweep:
+  concurrency:
+  - 8
+  - 16
+  - 32
+  - 48
+  - 64
+  - 96
+  - 128
+  - 192
+  - 256
+  - 384
+  - 512
+  - 768

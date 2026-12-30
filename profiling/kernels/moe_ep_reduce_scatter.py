@@ -14,6 +14,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND = "moe_ep_reduce_scatter"
@@ -49,16 +50,17 @@ DOC = KernelDoc(
         "busbw = (num_gpus − 1) · largest shard bytes / time",
     ),
     default_metric="time_ms",
-    method=(
-        "CUDA-event time around 100 repeated PyNCCL reduce-scatter calls after "
-        "50 warm-up calls and a barrier. Each GPU times its own stream; the "
-        "largest mean per-call time across ranks is kept. Input tensors are "
-        "built before timing."
-    ),
+    method=("Input tensors are built before timing. " + COLLECTIVE_METHOD),
     caveats=(
+        "vllm_pynccl follows the NCCL build: 2.32.3 (vLLM v0.36.0) picks its LL128 protocol at "
+        "4 to 12.6 MB on 8 B200, where 2.29.7 picked SIMPLE.",
         "Measured with NCCL_NVLS_ENABLE=0: NVLS multicast is unavailable on the profiling host.",
         "The reported bandwidth uses the largest output shard, rather than "
         "the total input tensor size.",
+        "FlashInfer does not list B300 for MixedComm (flashinfer_mixed_comm_*). Its kernels "
+        "compile for sm_103a, and the derived image vllm_mixed_comm_env adds that GPU to the "
+        "Python check. On B300 the runner's comparison with Torch is the evidence that the output "
+        "is right.",
     ),
     # The runner checks against a Torch sum but has no separate reference module.
     reference=None,
@@ -158,6 +160,69 @@ register(
                 "order. The producer's write into the mapped buffer is not part of this time."
             ),
             url="https://github.com/flashinfer-ai/flashinfer/blob/main/include/flashinfer/comm/moe_alltoall_lamport.cuh",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mixed_comm_multicast",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a", "sm_103a"})
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.flashinfer_direct_exchange",
+            function_name="profile_reduce_scatter_multicast_batch",
+        ),
+        table_name=KIND,
+        args_schema=MoeEpReduceScatterArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_mixed_comm_env",
+        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer MixedComm reduce-scatter, mode FUSED_OPT_WAITS_MC: every GPU keeps its "
+                "partials in its own buffer and the owner reads their fp32 sum with NVLink "
+                "multicast reduction loads. Sums that are bf16 numbers are exact; others can be "
+                "one bf16 step off the rounded fp32 sum. "
+                "Equal shards on 2, 4 or 8 GPUs of one node only. FlashInfer 0.7.6.post1."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/comm/mixed_comm.cuh",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mixed_comm_unicast",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a", "sm_103a"})
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.flashinfer_direct_exchange",
+            function_name="profile_reduce_scatter_unicast_batch",
+        ),
+        table_name=KIND,
+        args_schema=MoeEpReduceScatterArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_mixed_comm_env",
+        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer MixedComm reduce-scatter, mode FUSED_OPT_WAITS_UC: every GPU stores "
+                "each owner's partials into the owner's buffer; the owner sums them in fp32, its "
+                "own first and then its peers in ring order. "
+                "Equal shards on 2, 4 or 8 GPUs of one node only. FlashInfer 0.7.6.post1."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/comm/mixed_comm.cuh",
         ),
     )
 )

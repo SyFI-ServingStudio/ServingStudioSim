@@ -16,6 +16,14 @@ kind.
 
 Check: the scores and valid-block counts against DeepInfer's own
 ``candidate_block_max_ref`` on four rows.
+
+``block_size`` 4 (four compressed keys per 16-token selection block, a
+4:1-compressed index scored per 16 tokens) is the same TileLang kernel,
+``ops.candidate_block_max_tl(max_model_len, block_size)``, which is generic in
+the block size (one task covers ``2 * 8192`` keys whatever the block, so the
+per-CTA tile is unchanged); only the Python wrapper asserts 8 or 16. For 4 the
+runner calls the kernel with the wrapper's own allocation (:func:`_call_any_block`)
+and checks it against the same, block-generic reference.
 """
 
 from __future__ import annotations
@@ -30,6 +38,25 @@ from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerN
 from profiling.runners.metrics import ComputeMetrics
 
 BACKEND = "tilelang"
+# 8 and 16: DeepInfer's wrapper; 4: the same kernel called directly.
+BLOCK_SIZES = (4, 8, 16)
+_ROW_ALIGNMENT_BYTES = 1024
+
+
+def _call_any_block(torch: Any, logits: Any, valid_lens: Any, block_size: int) -> tuple[Any, Any]:
+    """``candidate_block_max`` without its ``block_size in (8, 16)`` assert (same allocation)."""
+    from deepinfer.model_executor.layers.tilelang_ops import ops
+
+    num_rows, max_model_len = logits.shape
+    num_blocks = -(-max_model_len // block_size)
+    row_items = _ROW_ALIGNMENT_BYTES // logits.element_size()
+    stride = -(-num_blocks // row_items) * row_items
+    storage = torch.empty((num_rows, stride), dtype=torch.bfloat16, device=logits.device)
+    valid = torch.empty(((num_rows + 3) // 4 * 4,), dtype=valid_lens.dtype, device=valid_lens.device)
+    ops.candidate_block_max_tl(max_model_len, block_size)(
+        logits, valid_lens, storage[:, :num_blocks], valid
+    )
+    return storage, valid[:num_rows]
 
 
 def validate(
@@ -40,8 +67,8 @@ def validate(
     values = int(num_queries), int(context_len), int(compress_ratio), int(block_size)
     if min(values) < 1 or values[0] > values[1]:
         raise ValueError(f"need positive sizes and num_queries <= context_len, got {values}")
-    if values[3] not in (8, 16):
-        raise ValueError(f"block_size must be 8 or 16, got {values[3]}")
+    if values[3] not in BLOCK_SIZES:
+        raise ValueError(f"block_size must be one of {BLOCK_SIZES}, got {values[3]}")
     return values
 
 
@@ -69,8 +96,15 @@ def profile_candidate_block_max_tilelang(
         logits = torch.randn(num_queries, stride, device="cuda", dtype=torch.bfloat16)[:, :num_keys]
         _, k_len = common.build_tail_spans(torch, num_queries, context_len, ratio)
 
-        def run_once() -> Any:
-            return candidate_block_max(logits, k_len, block_size)
+        if block_size in (8, 16):
+
+            def run_once() -> Any:
+                return candidate_block_max(logits, k_len, block_size)
+
+        else:
+
+            def run_once() -> Any:
+                return _call_any_block(torch, logits, k_len, block_size)
 
         scores, valid_blocks = run_once()  # TileLang JIT, outside timing.
         torch.cuda.synchronize()

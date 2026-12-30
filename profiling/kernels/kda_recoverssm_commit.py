@@ -144,11 +144,11 @@ register(
         args_schema=KdaRecoverSSMCommitArgs,
         metric_family=MetricFamily.COMPUTE,
         batch_outlier_policy=BatchOutlierPolicy(),
-        # Kimi-K3 RecoverSSM ships in the vllm_env image's upstream base (5629b26).
+        # RecoverSSM ships in the vllm_env image's upstream base (5629b26).
         subprocess_env="vllm_env",
         doc=BackendDoc(
             summary=(
-                "vLLM fork's KDARecoverSSMCommitContext.commit (Kimi-K3): plan, conv "
+                "vLLM fork's KDARecoverSSMCommitContext.commit: plan, conv "
                 "compaction and the fused all-layer state fold."
             ),
             url="https://github.com/vllm-project/vllm",

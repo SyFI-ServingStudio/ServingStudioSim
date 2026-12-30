@@ -23,6 +23,9 @@ SIM_PRESETS = sim_preset.sim_preset_paths()
 
 # The checks run one simulator process per member; use the host's cores.
 JOBS = min(64, os.cpu_count() or 8)
+
+# These tests share a fixture that builds every member; each xdist worker would build its own.
+ONE_WORKER = pytest.mark.xdist_group("index")
 CAPTURE = re.compile(
     r"^hf://datasets/UW-SyFI/servingstudio-workload@[0-9a-f]{40}/"
     r"[a-z0-9_]+/[a-z0-9_]+/[a-z0-9_]+/capture/\d{8}/(popularity|manifest)\.json$"
@@ -34,10 +37,12 @@ def _ids(paths):
     return [f"{path.parent.name}/{path.stem}" for path in paths]
 
 
-def _routing_tags(sim_bin) -> set[str]:
+def _routing_tags(debug_sim_bin) -> set[str]:
     """Arch types that take a `routing` param: the MoE ones."""
     params = json.loads(
-        subprocess.run([sim_bin, "list-params"], capture_output=True, text=True, check=True).stdout
+        subprocess.run(
+            [debug_sim_bin, "list-params"], capture_output=True, text=True, check=True
+        ).stdout
     )
     return {
         tag
@@ -109,9 +114,8 @@ def test_a_workload_names_its_routing_and_a_pinned_capture(path):
         assert CAPTURE.match(captures[expected]), captures[expected]
 
 
-@pytest.mark.needs_binary
-def test_every_moe_member_states_its_routing(sim_bin):
-    moe = _routing_tags(sim_bin)
+def test_every_moe_member_states_its_routing(debug_sim_bin):
+    moe = _routing_tags(debug_sim_bin)
     for path in PRESETS:
         for member in public_preset.members(public_preset.load(path)):
             arch = member["arch"]
@@ -123,12 +127,13 @@ def test_every_moe_member_states_its_routing(sim_bin):
                 assert not any(arch.get(field) for field in ROUTING_FILES.values()), path
 
 
-@pytest.mark.needs_binary
-def test_every_named_arch_is_one_the_simulator_has(sim_bin):
+def test_every_named_arch_is_one_the_simulator_has(debug_sim_bin):
     """model/arch_catalog.yaml names real arch types, each with a name; the
     index refuses a preset whose arch has none."""
     params = json.loads(
-        subprocess.run([sim_bin, "list-params"], capture_output=True, text=True, check=True).stdout
+        subprocess.run(
+            [debug_sim_bin, "list-params"], capture_output=True, text=True, check=True
+        ).stdout
     )
     tags = {tag for tags in params["providers"]["arch"].values() for tag in tags}
     catalog = yaml.safe_load(public_preset.ARCH_CATALOG.read_text())
@@ -149,6 +154,7 @@ def index(sim_bin) -> DeploymentIndex:
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_leaf_names_a_published_config(index):
@@ -162,6 +168,7 @@ def test_every_leaf_names_a_published_config(index):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_member_is_measured(index):
@@ -178,6 +185,7 @@ def test_every_member_is_measured(index):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_attention_member_declares_its_kv_cache(index):

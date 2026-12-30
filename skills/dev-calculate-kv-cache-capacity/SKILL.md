@@ -1,12 +1,15 @@
 ---
 name: dev-calculate-kv-cache-capacity
-description: "Use when the user asks for KV cache size, attention-state size, bytes per token, max cached tokens, max concurrent requests, or KV capacity of a model or deployment. For a model ServingStudio Sim already has an arch for, read the numbers from the simulator (`launcher <preset> --kv-report`, a run's `raw/kv_cache.json`, `simulator cost-trees`' `kv_cache`) instead of calculating by hand. For a model without an arch, derive its cache part by part (per-token, sliding-window, per-request) from config/public sources and vLLM's allocator, in the `KvCacheLayout` form its arch will declare, and show every step."
+description: >-
+  Answer KV cache size, bytes per token, max cached tokens or max concurrent requests of a
+  model or deployment. Reads the numbers from the simulator when it has the model, and
+  derives the `KvCacheLayout` step by step when it does not.
 ---
 
 # Dev Calculate KV Cache Capacity
 
 First check whether the model has a ServingStudio Sim arch (an arch `type` in
-`uv run python -m launcher list-params`, a file in `simulator/src/arch/`). That
+`uv run python -m launcher list-params`). That
 decides the route.
 
 ## Existing arch: read the simulator, do not calculate
@@ -26,7 +29,7 @@ The answer has two halves, and each comes from a different block of the config:
 | Max concurrency / KV tokens of a deployment | `uv run python -m launcher <preset> --kv-report` (`--kv-report-json` for the machine form). No profile.db, GPU or run. |
 | Intrinsic size, per-GPU size and amplification (replication across TP ranks, engine overhead) | the same `--kv-report`: the per-request table's `one copy` / `amplified` columns and the replication line; in JSON `result.one_copy_bytes_at_max_model_len` / `bytes_at_max_model_len` / `per_gpu_bytes_at_max_model_len`, `replication_at_max_model_len`, `amplification_at_max_model_len`, per part `request_parts[].one_copy_bytes` / `bytes` / `per_gpu_bytes`, and per entry `layout.parts[].one_copy_bytes_per_entry` / `bytes_per_entry` / `per_gpu_bytes_per_entry` with `placement`, and how each part is stored in `layout.parts[].precision.label`. Read these three sizes as given rather than dividing by `attention_shards`. `layout.parts` lists everything the model holds; a part whose `overhead.stored_in` is `own_pool` (a draft's own pool) or `preallocated_slots` (DeepInfer's state slots, in `engine.fixed_device_bytes`) is outside the per-request charge and the capacity. |
 | A what-if (budget, context, overhead mode, chunk size) | the same, with `--override`, e.g. `pools.main.groups.0.worker.attn_gpu_memory_gb=100`, `pools.main.groups.0.arch.max_model_len=131072`, `pools.main.groups.0.worker.kv_overhead=none` |
-| What a finished run used | `<log_dir>/raw/kv_cache.json` (fields: `simulator/src/log/README.md`) |
+| What a finished run used | `<log_dir>/raw/kv_cache.json` (fields: `simulator/log/README.md`) |
 | The arch's layout alone | `simulator cost-trees <blocks.json>` (a JSON list of `{gpu, arch}`): each build's `kv_cache {attention_shards, layout}`. Each part gives one entry's `one_copy_bytes_per_entry`, `per_gpu_bytes_per_entry` and `bytes_per_entry` (over the partition); read them as given. |
 
 Quote the printed numbers and the per-part split ("One request at max_model_len
@@ -34,20 +37,24 @@ N in vLLM's estimate, per GPU"); do not re-derive them. The report prints the co
 `kv_overhead` modes, so the engine's tax is the gap between the two.
 
 When a printed number disagrees with a vLLM log ("Maximum concurrency for N
-tokens per request", "GPU KV cache size"), the arch's `kv_cache_layout` is wrong
-or missing a part: fix it with `impl-compose-arch` instead of correcting the
+tokens per request", "GPU KV cache size"), the model's `kv_cache_layout` is wrong
+or missing a part: fix it in the model with `impl-compose-arch` instead of correcting the
 answer by hand.
 
 ## New model: derive the layout
 
-The derivation is the arch's future `kv_cache_layout`, so write it in that
-form. Show every step with substituted values. Mind the cache dtype, which is
-often not the weight dtype.
+The derivation becomes the model's `kv_cache_layout`
+(`simulator/contract/kv_layout.rs`), so write it in that form.
+Show every step with substituted values. Mind the cache dtype, which is often not
+the weight dtype.
 
 1. **Budget.** Prefer vLLM's logged "Available KV cache memory" from a capture.
    Without one, use the per-GPU HBM (`operate-gpu-spec`) times
    `gpu_memory_utilization`, minus the weights (mind their dtype), activations
-   and CUDA graphs. Say which reserves you assumed.
+   and CUDA graphs. Say which reserves you assumed. An engine that shards sparse
+   MLA queries by token (vLLM `sparse_mla_shard_q`, TP > 1) also holds its
+   exchange buffers: the IR's `query_sharding.exchange_buffers` gives their
+   shapes, and a logged budget already excludes them.
 2. **Parts.** Classify each tensor that persists between decode steps into one
    part, listing its layers and its bytes per entry **stored once** (the whole
    model, every head once):
@@ -56,8 +63,8 @@ often not the weight dtype.
    - sliding window: SWA layers, a short-convolution window;
    - per request: GDN/KDA/Mamba recurrent and conv state, ring buffers.
 
-   Then give each part its placement on the TP group, as the arch's
-   `RankPlacement { shards, replicas }` would: split across ranks (KV heads,
+   Then give each part its placement on the TP group, as
+   `RankPlacement { shards, replicas }` does: split across ranks (KV heads,
    recurrent-state heads), or held whole on each rank (MLA latent, DSA indexer,
    a single-head cache). GQA splits its heads over `min(num_kv_heads, tp)`
    ranks and repeats each on `tp / num_kv_heads` ranks past that, so TP above

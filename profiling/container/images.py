@@ -204,8 +204,40 @@ IMAGES = {
             ("flashinfer_kda_env",),
             inputs=("profiling/container/requirements/flashinfer_kda.txt",),
         ),
+        Image(
+            "msa2",
+            "profiling/container/msa2.Dockerfile",
+            ("msa2_env",),
+            inputs=("profiling/container/requirements/msa2.txt",),
+        ),
+        Image(
+            "vllm-deepgemm",
+            "profiling/container/vllm_deepgemm.Dockerfile",
+            ("vllm_deepgemm_e1f418c2_env",),
+            python="/usr/bin/python3",
+        ),
     )
 }
+
+
+# A derived image is a built image with a few installed files patched
+# (`build` is the directory with its Dockerfile, build.sh and patches). It serves an
+# env of its own, inherits the base image's manifest (envs, inputs) and is
+# identified by the digests of the files it replaces, which an in-image worker
+# checks before it runs (`exec/env.py`).
+DERIVED_IMAGES: dict[str, dict] = json.loads(
+    Path(__file__).with_name("derived_images.json").read_text(encoding="utf-8")
+)
+
+
+def manifest_identity(env_name: str, tag: str) -> tuple[str, str]:
+    """The (env, inputs) the manifest of image ``tag`` records for ``env_name``:
+    the base image's for a derived image, else the env itself and the tag's hash."""
+
+    variant = DERIVED_IMAGES.get(env_name)
+    if variant and tag == variant["image"]:
+        return variant["base_env"], variant["base_inputs"]
+    return env_name, tag.rpartition(":")[2]
 
 
 def _overrides() -> dict[str, str]:
@@ -226,6 +258,7 @@ def _overrides() -> dict[str, str]:
 def python_for_env(env_name: str) -> str | None:
     """The interpreter a worker for ``env_name`` runs on in its image, or None."""
 
+    env_name = DERIVED_IMAGES.get(env_name, {}).get("base_env", env_name)
     for image in IMAGES.values():
         if env_name in image.envs:
             return image.python
@@ -238,6 +271,8 @@ def image_for_env(env_name: str, root: Path = REPO_ROOT) -> str | None:
     override = _overrides().get(env_name)
     if override:
         return override
+    if env_name in DERIVED_IMAGES:
+        return DERIVED_IMAGES[env_name]["image"]
     for image in IMAGES.values():
         if env_name in image.envs:
             return image.tag(root)
@@ -273,12 +308,12 @@ def _require_pinned_checkouts(image: Image, root: Path) -> None:
 
 
 def _image_exists(tag: str) -> bool:
-    return (
-        subprocess.run(
-            ["docker", "image", "inspect", tag], capture_output=True, check=False
-        ).returncode
-        == 0
+    found = subprocess.run(
+        ["docker", "image", "inspect", tag], capture_output=True, text=True, check=False
     )
+    if found.returncode and "no such image" not in found.stderr.lower():
+        raise RuntimeError(f"docker image inspect {tag} failed: {found.stderr.strip()}")
+    return found.returncode == 0
 
 
 def build_plan(name: str, root: Path = REPO_ROOT) -> tuple[str, dict[str, str]]:

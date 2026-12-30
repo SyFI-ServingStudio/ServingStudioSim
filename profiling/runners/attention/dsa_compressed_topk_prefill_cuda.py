@@ -56,11 +56,9 @@ def _validate_args(
 def _build_operands(torch: Any, chunk: IndexerPrefillChunk, device: Any, top_k: int) -> _Operands:
     row_stride = _required_logits_row_stride(chunk.num_keys)
     backing = torch.empty((chunk.num_queries, row_stride), dtype=torch.float32, device=device)
-    columns = torch.arange(row_stride, dtype=torch.float32, device=device)
-    for query_start in range(0, chunk.num_queries, 512):
-        query_stop = min(query_start + 512, chunk.num_queries)
-        rows = torch.arange(query_start, query_stop, dtype=torch.float32, device=device)
-        backing[query_start:query_stop] = columns[None, :] + rows[:, None] / 16384.0
+    # Seeded normal scores, as every other top-k kind: an increasing sequence costs
+    # up to 4x more in the radix passes (B200, 64 x 65,536 x 4 pairs: 72 against 16 us).
+    backing.normal_(generator=torch.Generator(device=device).manual_seed(0))
     return _Operands(
         backing[:, : chunk.num_keys],
         torch.tensor(chunk.row_starts, dtype=torch.int32, device=device),
@@ -107,7 +105,7 @@ def _check_output(torch: Any, public_op: Any, operands: _Operands) -> None:
         if indices.unique().numel() != top_k:
             raise KernelLaunchFailed(f"{_BACKEND} returned duplicate indices")
         selected = operands.logits[row_index, start:stop].index_select(0, indices).sort().values
-        expected = operands.logits[row_index, stop - top_k : stop].sort().values
+        expected = operands.logits[row_index, start:stop].topk(top_k).values.sort().values
         if not torch.equal(selected, expected):
             raise KernelLaunchFailed(f"{_BACKEND} selected the wrong value set")
 

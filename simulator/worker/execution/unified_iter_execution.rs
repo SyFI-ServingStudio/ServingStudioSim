@@ -1,0 +1,97 @@
+//! Whole-iteration input construction and model-cost evaluation.
+//!
+//! `UnifiedIterExecution` owns the model and `CostBuffers`. It renders directly
+//! from borrowed KV membership views, preserving the former worker's allocation
+//! shape instead of materializing intermediate request snapshots.
+
+use crate::worker::kv::KvCacheStore;
+use std::sync::Arc;
+
+use common::Time;
+use contract::{ArchGroupInput, IterwiseUnifiedModel, PrefixRedistribution, UnifiedArchInput};
+use crate::worker::cost_buffers::CostBuffers;
+use crate::worker::types::IterBatchPlan;
+
+pub struct UnifiedIterExecution<M: IterwiseUnifiedModel> {
+    model: Arc<M>,
+    cost: CostBuffers,
+}
+
+impl<M: IterwiseUnifiedModel> UnifiedIterExecution<M> {
+    pub(crate) fn new(model: Arc<M>, cost: CostBuffers) -> Self {
+        Self { model, cost }
+    }
+
+    pub(crate) fn build_input(
+        &self,
+        kv_store: &KvCacheStore,
+        batch_plan: &IterBatchPlan,
+        out: &mut UnifiedArchInput,
+    ) {
+        let num_partitions = kv_store.num_partitions();
+        let redistribution = self.model.prefix_redistribution();
+        out.redistributed_prefix_tokens.clear();
+        out.groups
+            .resize_with(num_partitions, ArchGroupInput::default);
+        out.groups.truncate(num_partitions);
+
+        for partition in 0..num_partitions as u16 {
+            let group = &mut out.groups[partition as usize];
+            group.clear();
+            for request in kv_store.prefill_admits(partition) {
+                let resolved_prefill = kv_store.resolved_prefill_context(request);
+                let (prefix_tokens, chunk_tokens) = resolved_prefill.active_chunk();
+                // The first chunk starts where the resident prefix ends.
+                if prefix_tokens == resolved_prefill.resident_prefix_tokens() {
+                    let moved = match redistribution {
+                        PrefixRedistribution::None => 0,
+                        PrefixRedistribution::WholePrefix => prefix_tokens,
+                        PrefixRedistribution::TierReads => resolved_prefill.tier_read_tokens(),
+                    };
+                    if moved > 0 {
+                        out.redistributed_prefix_tokens.push(moved);
+                    }
+                }
+                group
+                    .prefill_chunk_pairs
+                    .push((prefix_tokens, chunk_tokens));
+                group.prefill_tokens += chunk_tokens;
+            }
+            if batch_plan.partition_runs_decode(partition) {
+                for (request, current_kv) in kv_store.decode_members(partition) {
+                    if batch_plan.decode_member_runs(partition, request) {
+                        group.decode_kv_lens.push(current_kv as u32);
+                        group.total_kv_len += current_kv as u32;
+                    }
+                }
+            }
+            group.decode_tokens = group.decode_kv_lens.len() as u32;
+            group.batch_tokens = group.prefill_tokens + group.decode_tokens;
+        }
+        out.back_pass.clone_from(&batch_plan.back_pass);
+        if num_partitions > 1 {
+            out.tokens_per_source_rank.clear();
+            out.tokens_per_source_rank
+                .extend(out.groups.iter().map(|group| group.batch_tokens));
+        } else {
+            out.tokens_per_source_rank.clear();
+        }
+    }
+
+    pub(crate) fn evaluate_iteration(
+        &mut self,
+        input: &UnifiedArchInput,
+        iteration: u64,
+        now: Time,
+    ) -> Time {
+        self.cost
+            .run_iter(self.model.as_ref(), input, iteration, now)
+    }
+
+    /// Bytes this pipeline stage sends to the next for `input`, when the model
+    /// gives them ([`IterwiseUnifiedModel::pipeline_send_bytes`]); `None` keeps
+    /// the size the microbatch carries.
+    pub(crate) fn stage_send_bytes(&self, input: &UnifiedArchInput) -> Option<u64> {
+        self.model.pipeline_send_bytes(input)
+    }
+}

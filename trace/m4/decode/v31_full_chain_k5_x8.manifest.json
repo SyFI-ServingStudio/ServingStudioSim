@@ -1,0 +1,8 @@
+{
+  "generator": "trace/m4/decode/tile.py",
+  "source": "v31_full_chain_k5.csv",
+  "source_sha256": "8771b3dfaf4c73c7e765678ccdfea56e3d4a6168a702de4f484dc04ce5a16c56",
+  "copies": 8,
+  "rows": 7952880,
+  "sha256": "1f5170d49f9f53eaff67ad0ffc94137ccfc2a3a2c7360cc0185b81b062c2d91d"
+}

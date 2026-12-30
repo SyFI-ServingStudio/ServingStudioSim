@@ -237,9 +237,9 @@ attribution below forwards only its critical child, and the `optimality` ladder'
 R2 rung folds `Max → mean` and calls the residue *imbalance*. Two different
 computations sharing one GPU are neither interchangeable nor balanceable, so the
 cost model writes them as `CostNode::Parallel`. It aggregates like `Max`
-(`max(children) / overlap`, work summed; `overlap < 1` when same-device
-contention puts wall time above the slower stream), but `optimality` keeps it at
-`max / overlap` on every rung, so stream overlap never reads as imbalance.
+(the last stream to end, work summed; same-device contention slows both while they
+overlap, see `simulator/kernel/COST_TREE.md`), but `optimality` keeps that rule
+on every rung, so stream overlap never reads as imbalance.
 
 `deepseek_v4_vllm_serial_streams` keeps the same leaves and cross-rank DP4/EP4
 `Max` nodes as `deepseek_v4_vllm`, but lowers every same-device source fan-out
@@ -250,8 +250,8 @@ below): it reads an alignment manifest instead of a plain run directory.
 
 The simulated side of `alignment-iteration` uses the same CostTree semantics as
 the headline prediction. `Sum` forwards attribution to every child, `Scale`
-multiplies its child, and `Max` or `Parallel` forwards only the critical child; an exact tie
-deterministically selects the first child. Per-kernel and per-operation
+multiplies its child, and `Max` or `Parallel` forwards the critical child (`Parallel` also the
+time the other stream adds by contention); an exact tie deterministically selects the first child. Per-kernel and per-operation
 simulated contributions therefore sum to `total_time_ms`, not to the raw sum of
 every parallel leaf. The latter remains only as a mapping-coverage audit value.
 

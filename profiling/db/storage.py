@@ -49,6 +49,7 @@ NON_ARG_COLUMNS = frozenset(
         "profiler_run_at",
         "verified",
         "time_ms",
+        "exposed_time_ms",
         "tflops",
         "memory_bandwidth_gbps",
         "algbw_gbps",

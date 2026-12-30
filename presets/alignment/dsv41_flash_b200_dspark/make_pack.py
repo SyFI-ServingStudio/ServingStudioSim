@@ -105,15 +105,10 @@ FROM_CAPTURE = {"status": "from_capture"}
 # alignment Phase 1 server: the one the diverse_100 captures ran (logs/20261110_0_dsv41_phase1 TP4, job 20586;
 # logs/20261111_1_dsv41_dp4_img0021 DP4, jobs 20807/20826). It is the chunk-2048 variant except that vLLM
 # chose the CUDA-graph sizes from max_cudagraph_capture_size 2052 (no explicit list, no JIT monitor, no
-# warmup pass). PHASE1_GRAPH_SIZES is the list both servers logged ("cudagraph_capture_sizes" in the
-# resolved compilation config); it is the arch's list too.
-PHASE1_GRAPH_SIZES = (
-    [1, 2, 4, 6, 8, 12, 16, 18, 24, 32, 36, 40, 42, 48, 56, 60, 64, 66, 72, 80, 84, 88, 90, 96, 104, 108, 112,
-     114, 120, 128, 132, 136, 138, 144, 152, 156, 160, 162, 168, 176, 180, 184, 186, 192, 200, 204, 208, 210,
-     216, 224, 228, 232, 234, 240, 248, 252, 256, 258, 272, 276, 288, 304, 306, 320, 324, 336, 352, 354, 368,
-     372, 384]
-    + list(range(400, 2049, 16))
-)
+# warmup pass). PHASE1_PREFILL_GRAPH_SIZES is the list both servers logged as "prefill_cudagraph_capture_token_sizes" in the
+# resolved compilation config. The engine and the arch derive the decode graphs' request counts from it; the logged
+# "cudagraph_capture_sizes" is the union of both and is not the arch's param.
+PHASE1_PREFILL_GRAPH_SIZES = [1, 2, 4] + list(range(8, 256, 8)) + list(range(256, 2049, 16))
 
 
 def variant_name(topo: str, chunk: int) -> str:
@@ -164,6 +159,7 @@ def variant(topo: str, chunk: int) -> dict:
     worker = {
         "type": "speculative",
         "max_batch_tokens": chunk,
+        "max_num_seqs": seqs,
         "batch_policy": "mix",
         "draft_tokens": DRAFT,
         "acceptance_seed": 73,
@@ -221,7 +217,7 @@ def phase1_variant(topo: str) -> dict:
     i = args.index("--cudagraph-capture-sizes")
     del args[i:i + 1 + len(capture_sizes(2048))]
     args.remove("--jit-monitor-verbose")
-    out["arch"]["cudagraph_capture_sizes"] = PHASE1_GRAPH_SIZES
+    out["arch"]["cudagraph_capture_sizes"] = PHASE1_PREFILL_GRAPH_SIZES
     for p in out["profile_passes"]:
         p.pop("warmup", None)
     return out

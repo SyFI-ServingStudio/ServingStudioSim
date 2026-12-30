@@ -12,10 +12,11 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners import tactic_labels, vllm_tactic_policy
 from profiling.runners.autotune_cache import autotune_cached, vllm_served_tactic
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
-from profiling.runners.moe.exact_topk import exact_topk_ids
 from profiling.runners.moe import gated_activation as gated_activation_mod
+from profiling.runners.moe.exact_topk import exact_topk_ids
 from profiling.runners.moe.routing_methods import (
     UNBIASED_ROUTING_METHODS,
     forced_routing_logits,
@@ -263,11 +264,11 @@ def _call_trtllm_fp4_moe(
     stack: str,
     per_token_scale: Any,
     kwargs: dict[str, Any],
-) -> None:
+) -> Any:
     call_kwargs = dict(kwargs)
     if stack == "sglang":
         call_kwargs["per_token_scale"] = per_token_scale
-    fn(**call_kwargs)
+    return fn(**call_kwargs)
 
 
 def vllm_tune_max_num_tokens(num_tokens: int) -> int:
@@ -580,8 +581,8 @@ def _profile_nvfp4_fused_moe_sm100(
             torch, gated_activation_mod.parse(args["gated_activation"]), args["num_local_experts"]
         )
 
-        def run_once() -> None:
-            _call_trtllm_fp4_moe(
+        def run_once() -> Any:
+            return _call_trtllm_fp4_moe(
                 fused_moe_fn,
                 stack=stack,
                 per_token_scale=per_token_scale,
@@ -634,8 +635,13 @@ def _profile_nvfp4_fused_moe_sm100(
         with scope:
             run_once()
             torch.cuda.synchronize()
-            time_ms = Timer.cupti(run_once, warmup=3, interval_union=True)
-            energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
+            # A deferred call returns the experts' rows, the weights, and the row of each
+            # (token, top-k slot): the routing kernel orders an expert's rows as it likes.
+            graph, _ = capture_graph(torch, run_once, rows_from=None if do_finalize else 2)
+            time_ms = Timer.cupti(
+                graph.replay, captured_call=run_once, warmup=3, interval_union=True
+            )
+            energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise
     except Exception as exc:

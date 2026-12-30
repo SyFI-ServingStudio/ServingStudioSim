@@ -123,12 +123,8 @@ def _metrics(
     input_dtype: DType,
     kv_dtype: DType,
 ) -> ComputeMetrics:
-    if kernel_name is None:
-        # The Torch reference is two indexed writes; CUDA events intentionally
-        # measure their combined semantic operation rather than one launch.
-        time_ms = Timer.cuda_event(kernel, warmup=5)
-    else:
-        time_ms = Timer.cupti(kernel, warmup=5, kernel_name=kernel_name)
+    # The Torch reference is two indexed writes, so it names no kernel and both count.
+    time_ms = Timer.cupti(kernel, warmup=5, kernel_name=kernel_name)
     energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     elements = num_tokens * num_kv_heads * (head_dim + head_dim_v)  # K + V
     bytes_accessed = (

@@ -115,8 +115,7 @@ def test_timer_cupti_duration_path_runs_on_real_gpu():
 
     _, run_matmul = _make_matmul_callable(torch)
 
-    # Keep the GPU-tier test short while exercising estimate -> formal capture.
-    time_ms = Timer.cupti(run_matmul, min_duration_ms=10, max_rep=100_000)
+    time_ms = Timer.cupti(run_matmul)
     assert 0 < time_ms < 100
 
 

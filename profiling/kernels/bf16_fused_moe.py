@@ -5,7 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, EP_RANKS_BY_LOAD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import (
+    CUPTI_METHOD,
+    EP_RANKS_BY_LOAD,
+    MOE_GRAPH_METHOD,
+    BackendDoc,
+    KernelDoc,
+    arg,
+)
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -75,8 +82,8 @@ DOC = KernelDoc(
     default_metric="time_ms",
     method=(
         f"{CUPTI_METHOD} "
-        "Overlapping launches count once, by the time the GPU is busy. Weight "
-        "preparation and one validated call run before timing."
+        f"{MOE_GRAPH_METHOD} "
+        "Weight preparation and one validated call run before timing."
     ),
     caveats=(
         "GB/s counts logical traffic: routing inputs, the local expert rows, "

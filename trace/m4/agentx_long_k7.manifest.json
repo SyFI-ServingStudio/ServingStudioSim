@@ -1,0 +1,10 @@
+{
+  "generator": "trace/m4/accept_column.py",
+  "source": "agentx_long.csv",
+  "source_sha256": "4ed6f56185616935396c14995b98f171533b5c9d862ea92ef68978f26921a5e8",
+  "edit": "add",
+  "accept_rate": "0.825871",
+  "crlf": false,
+  "rows": 1581232,
+  "sha256": "375a4d4d89d1c83d7752e7c61adf29dfa6600e48047bab0e7feafb1d8e6b14db"
+}

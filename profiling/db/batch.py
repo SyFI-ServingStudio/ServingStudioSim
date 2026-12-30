@@ -159,15 +159,19 @@ def execute_profile_batch(
     else:
         selected_pool = pool
 
-    # Same backend shares one profiler spec/env; same GPU count shares one
-    # acquired chunk shape.
-    classified_by_backend_gpu_count: dict[tuple[str, int], list[_PreparedProfileSpec]] = (
-        defaultdict(list)
-    )
+    # Same backend shares one profiler spec; same GPU count shares one acquired
+    # chunk shape; same env one image (a backend's batch_env may send some of
+    # its specs to another image).
+    classified_by_backend_gpu_count: dict[
+        tuple[str, int, str | None], list[_PreparedProfileSpec]
+    ] = defaultdict(list)
     for prepared_spec in prepared_specs:
-        classified_by_backend_gpu_count[(prepared_spec.backend, prepared_spec.gpu_count)].append(
-            prepared_spec
+        env = find_kernel_profiler_spec(kernel_kind, prepared_spec.backend).env_for_specs(
+            [prepared_spec.chunk_spec]
         )
+        classified_by_backend_gpu_count[
+            (prepared_spec.backend, prepared_spec.gpu_count, env)
+        ].append(prepared_spec)
 
     results: list[Metrics | None] = [None] * len(specs)
     observed_names: list[str] = []
@@ -180,7 +184,7 @@ def execute_profile_batch(
 
     # Run every group first, collecting rows plus every successful worker observation.
     # Identity validation happens once after all chunks finish, before any insert.
-    for (backend, gpu_count), classified_specs in classified_by_backend_gpu_count.items():
+    for (backend, gpu_count, _env), classified_specs in classified_by_backend_gpu_count.items():
         profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
         with span("pool.acquire", kind=kernel_kind, backend=backend):
             reserved_chunks = list(

@@ -14,6 +14,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND = "row_all_gather"
 
@@ -47,13 +48,16 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "N calls captured in one CUDA graph and replayed back to back; CUDA-event time per "
-        "call on each GPU, the slowest GPU kept. Every shape is first checked bit for bit "
-        "against a Torch concatenation of the GPUs' rows."
+        "Every shape is first checked bit for bit against a Torch concatenation of the GPUs' "
+        "rows. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Each group is measured alone on num_gpus GPUs; in serving, the other groups of the "
         "node run their gathers at the same time.",
+        "FlashInfer does not list B300 for MixedComm (flashinfer_mixed_comm_*). Its kernels compile "
+        "for sm_103a, and the derived image vllm_mixed_comm_env adds that GPU to the Python check. "
+        "On B300 the runner's comparison with Torch is the evidence that the output is right.",
     ),
     reference=None,
 )
@@ -141,6 +145,68 @@ register(
                 "gather before attention."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/distributed/device_communicators/pynccl.py",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mixed_comm_multicast",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a", "sm_103a"})
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.flashinfer_direct_exchange",
+            function_name="profile_row_all_gather_multicast_batch",
+        ),
+        table_name=KIND,
+        args_schema=RowAllGatherArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_mixed_comm_env",
+        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer MixedComm all-gather, mode FUSED_OPT_WAITS_MC: every GPU stores its "
+                "rows once through an NVLink multicast mapping of all peers' buffers. A pair of "
+                "bf16 -0.0 arrives as +0.0, so rows that are not bf16 numbers can be altered. "
+                "Equal shards on 2, 4 or 8 GPUs of one node only. FlashInfer 0.7.6.post1."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/comm/mixed_comm.cuh",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mixed_comm_unicast",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}), sm_targets=frozenset({"sm_90a", "sm_100a", "sm_103a"})
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.flashinfer_direct_exchange",
+            function_name="profile_row_all_gather_unicast_batch",
+        ),
+        table_name=KIND,
+        args_schema=RowAllGatherArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_mixed_comm_env",
+        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer MixedComm all-gather, mode FUSED_OPT_WAITS_UC: every GPU stores its "
+                "rows to each peer's buffer in turn. A pair of bf16 -0.0 arrives as +0.0, so rows "
+                "that are not bf16 numbers can be altered. "
+                "Equal shards on 2, 4 or 8 GPUs of one node only. FlashInfer 0.7.6.post1."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/comm/mixed_comm.cuh",
         ),
     )
 )

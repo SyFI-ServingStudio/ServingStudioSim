@@ -1,0 +1,103 @@
+# The engine kernels that one launch of an L1 kernel stands for, in order: kind → backend → regexes
+# over the CUDA kernel name. "? " marks one that the engine may leave out (a shape decides it).
+# `shared`: names that many ops launch, used below by their key.
+shared:
+  gemm: 'nvjet_sm\d+_t|nvjet_\w*gemm|cutlass::Kernel2|cublasLt::(?!splitKreduce)'
+  any elementwise: 'elementwise_kernel|triton_poi_fused|act_and_mul_kernel|gather_kernel|CatArray|index_kernel|reduce_kernel|embedding_kernel|states_kernel|^_\w+_kernel$|^mhc_pre_big_fuse|MXFP8QuantizeLinear'
+
+all_reduce:
+  nccl: ['ncclDevKernel']
+all_reduce_fusion:
+  flashinfer_mnnvl: ['trtllm_mnnvl_allreduce::(one|two)shot']
+single_gemm:
+  torch_linear_vllm: [gemm, '? splitKreduce']
+  torch_linear: [gemm, '? splitKreduce']
+  flashinfer_mxfp8: ['quantizeMXFP8QuantizeSwizzled', 'dense_(mxfp8|blockscaled)_gemm']
+  flashinfer_mxfp8_prequantized: ['dense_(mxfp8|blockscaled)_gemm']
+  deepgemm: ['sm100_fp8_fp4_gemm_1d1d']
+gemm_fp32_output:
+  torch_cublas: [gemm, '? splitKreduce']
+batched_gemm:
+  deepgemm_mxfp8_einsum_grouped_o_proj: ['sm100_fp8_fp4_gemm_1d1d']
+  torch_mla_q_absorb_no_rope: [gemm]
+  torch_mla_v_up_unpadded: [gemm]
+fp8_per_token_group_quant:
+  vllm_cuda: ['per_token_group_quant_8bit']
+static_fp8_quant:
+  vllm_cuda: ['scaled_fp8_quant_kernel']
+elementwise:
+  triton: [any elementwise]
+  torch_vllm: [any elementwise]
+  torch_strided_copy: [any elementwise]
+rms_norm:
+  vllm_cuda: ['rms_norm_kernel']
+mhc_pre_rms_norm:
+  vllm_tilelang: ['hc_prenorm_gemm', 'mhc_pre_big_fuse_with_norm']
+mhc_fused_post_pre_rms_norm:
+  deepgemm_mega: ['sm100_mega_mhc']
+  vllm_tilelang: ['mhc_post_tilelang', 'hc_prenorm_gemm', 'mhc_pre_big_fuse_with_norm']
+gdn_causal_conv_prefill:
+  vllm_triton: ['_causal_conv1d_fwd_kernel']
+gdn_causal_conv_decode:
+  vllm_triton: ['_causal_conv1d_update_kernel']
+sigmoid_gated_rms_norm:
+  vllm_fla_triton: ['layer_norm_gated_fwd_kernel']
+kda_recurrent_decode:
+  vllm_triton: [any elementwise, any elementwise, any elementwise, any elementwise, 'fused_recurrent_gated_delta_rule_fwd']
+kda_chunk_prefill:
+  vllm_triton:
+    - '? any elementwise'
+    - 'l2norm_fwd_kernel'
+    - '? any elementwise'
+    - 'l2norm_fwd_kernel'
+    - '? any elementwise'
+    - 'kda_gate_cumsum_fwd'
+    - '? any elementwise'
+    - '? any elementwise'
+    - 'chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter'
+    - 'chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra'
+    - '? any elementwise'
+    - 'merge_16x16_to_64x64_inverse'
+    - 'recompute_w_u_fwd'
+    - 'chunk_gated_delta_rule_fwd'
+    - 'chunk_gla_fwd'
+q_kv_rms_norm:
+  vllm_triton: ['fused_q_kv_rmsnorm']
+hadamard_fp8_quant:
+  vllm_triton: ['_fwht_quant']
+dsa_pooled_index_cache_update:
+  vllm_fork_triton: ['_kpool_decode_update']
+dsa_mqa_logits_prefill:
+  deepgemm_fp8: ['cp_gather_indexer_k_quant_cache', 'sm100_mqa_logits']
+dsa_topk_prefill:
+  vllm_cuda: ['topKPerRowPrefill']
+dsa_paged_mqa_logits_decode:
+  deepgemm_fp8: ['sm100_paged_mqa_logits']
+dsa_persistent_topk_decode:
+  vllm_cuda: ['persistent_topk_kernel']
+mla_cache_append:
+  vllm_cuda: ['concat_and_cache_mla']
+dsa_sparse_index_remap:
+  vllm_triton: ['^kernel$']
+dsa_sparse_mla_attention:
+  flashinfer_trtllm_fp8: ['^fmha.*SparseP1']
+nvfp4_fused_moe:
+  flashinfer_trtllm_fp8_block_sm100:
+    - 'routingIndices(HistogramScores|BlockScores)'
+    - 'routingIndices(Coop|Cluster)'
+    - '^bmm_'
+    - 'activationDeepSeek'
+    - '^bmm_'
+    - 'finalizeKernel'
+  flashinfer_trtllm_sm100_mxfp4:
+    - 'routingIndices(DynBlock|Cluster)'
+    - '^bmm_'
+    - '^bmm_'
+    - 'finalizeKernel'
+q_pad_kv_rope_mxfp8_insert:
+  vllm_cuda: ['QNormRopeKVRopeQuantInsert']
+compressed_sparse_mla_rope_cast:
+  flashmla_mega: ['fused_norm_rope_attn_rope_cast_fwd']
+  swapab_cutedsl: ['^kernel_cutlass_device_kernel_tensorptrbf16gmemalign16o5125121']
+engram_lookup:
+  vllm_triton: ['_engram_lookup']

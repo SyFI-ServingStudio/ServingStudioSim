@@ -123,9 +123,16 @@ R("unrolled_elementwise_kernel<at::native::direct_copy", "kda.prefill_glue", ["k
 R(INDEX_ELEM, "kda.prefill_glue", ["kda.prefill_glue"], "model",
   KDA + ": prefill output scatter back to token order", after="kda.prefill_glue")
 R("layer_norm_gated_fwd_kernel", "kda.gated_norm", ["kda.gated_norm"], "model", KDA + ": sigmoid-gated RMSNorm")
-R(QUANT + "_object_at__tensorptrbf16" + Q_KDA_O, "kda.o_proj", ["kda.o_proj"], "model",
-  KDA + ": o_proj, MXFP8 quant + GEMM", before_name=FI_GEMM)
-R(FI_GEMM, "kda.o_proj", ["kda.o_proj"], "model", KDA + ": o_proj, MXFP8 quant + GEMM", after="kda.o_proj")
+if TP:
+    # Prefill launches the KDA o_proj and its all-reduce as one GemmRsAr kernel, and the KDA and MLA all-reduces
+    # share one slot, so one operation owns the KDA o_proj and both all-reduces.
+    KDA_O = ("attn_all_reduce", ["kda.o_proj", "attn_all_reduce"], "collective",
+             "attention o_proj TP all-reduce (KDA and MLA) with the KDA o_proj, which prefill launches as one "
+             "GemmRsAr kernel")
+else:
+    KDA_O = ("kda.o_proj", ["kda.o_proj"], "model", KDA + ": o_proj, MXFP8 quant + GEMM")
+R(QUANT + "_object_at__tensorptrbf16" + Q_KDA_O, *KDA_O, before_name=FI_GEMM)
+R(FI_GEMM, *KDA_O, after=KDA_O[0], **({"after_name": Q_KDA_O} if TP else {}))
 
 # ---------------- dense FFN (layer 0) ----------------
 DENSE = "layer-0 dense SiTU MLP (bf16)"
@@ -245,11 +252,9 @@ if TP:
     AR = "flashinfer::trtllm_mnnvl_allreduce::twoshotAllreduceKernel"
     R(AR, "embedding_all_reduce", ["embedding_all_reduce"], "collective", "embedding TP all-reduce",
       sync=True, after="embedding")
-    R(AR, "kda.attn_all_reduce", ["kda_dense.attn_all_reduce", "kda_moe.attn_all_reduce"], "collective",
-      "KDA o_proj TP all-reduce", sync=True, after="kda.o_proj")
-    R(AR, "mla.attn_all_reduce", ["mla_moe.attn_all_reduce"], "collective", "MLA o_proj TP all-reduce",
-      sync=True, after="mla.o_proj")
-    R(AR, "dense_ffn.ffn_all_reduce", ["kda_dense.ffn_all_reduce"], "collective", "dense FFN down TP all-reduce",
+    R(AR, *KDA_O, sync=True, after=KDA_O[0], after_name=FI_GEMM)
+    R(AR, *KDA_O, sync=True, after="mla.o_proj")
+    R(AR, "dense_ffn.ffn_all_reduce", ["ffn_all_reduce"], "collective", "dense FFN down TP all-reduce",
       sync=True, after="dense_ffn.down")
     MOE_AR = ("MoE TP all-reduces: the latent all-reduce ahead of the latent norm and the shared-expert "
               "all-reduce. They run back to back and which is which is not visible in the capture, so one "
@@ -258,21 +263,15 @@ if TP:
       sync=True, before_name="twoshotAllreduceKernel")
     R(AR, "moe.all_reduces", ["moe.latent_all_reduce", "moe.shared_all_reduce"], "collective", MOE_AR,
       sync=True, after_name="twoshotAllreduceKernel")
-    FUSED = ("prefill o_proj as one GemmRsAr kernel (GEMM + reduce-scatter + all-reduce over multimem) with "
-             "its MXFP8 input quant; the simulator prices it as GEMM then all-reduce, so the operation owns "
-             "both slots")
     GRA = "gemm_rs_arSm100GemmRsAr"
-    R(QUANT + "_object_at__tensorptrbf16" + Q_KDA_O, "kda.o_proj_gemm_rs_ar",
-      ["kda.o_proj", "kda_dense.attn_all_reduce", "kda_moe.attn_all_reduce"], "collective", "KDA " + FUSED,
-      sync=True, before_name=GRA)
-    R(GRA, "kda.o_proj_gemm_rs_ar", ["kda.o_proj", "kda_dense.attn_all_reduce", "kda_moe.attn_all_reduce"],
-      "collective", "KDA " + FUSED, sync=True, after_name=Q_KDA_O)
-    R(GRA, "dense_ffn.down_gemm_rs_ar", ["dense_ffn.down", "kda_dense.ffn_all_reduce"], "collective",
+    R(QUANT + "_object_at__tensorptrbf16" + Q_KDA_O, *KDA_O, sync=True, before_name=GRA)
+    R(GRA, *KDA_O, sync=True, after_name=Q_KDA_O)
+    R(GRA, "dense_ffn.down_gemm_rs_ar", ["dense_ffn.down", "ffn_all_reduce"], "collective",
       "dense FFN down as one GemmRsAr kernel (bf16 GEMM + all-reduce); priced as GEMM then all-reduce",
       sync=True, after="dense_ffn.situ_and_mul")
 else:
     SP_AG = "sequence-parallel row all-gather ahead of attention (TP8 attention over the DP group's rows)"
-    SP_RS_SLOTS = ["kda_dense.sp_reduce_scatter", "kda_moe.sp_reduce_scatter", "mla_moe.sp_reduce_scatter"]
+    SP_RS_SLOTS = ["attention.sp_reduce_scatter"]
     SP_RS = "sequence-parallel reduce-scatter after the attention o_proj / embedding"
     for frag in ("mnnvl_lamport_all_gather",):
         R(frag, "sp_all_gather", ["sp_all_gather"], "collective", SP_AG, sync=GROUP_SYNC)

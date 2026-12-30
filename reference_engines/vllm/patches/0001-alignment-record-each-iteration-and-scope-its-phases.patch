@@ -1,0 +1,874 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kan Zhu <kanzhu@cs.washington.edu>
+Date: Tue, 29 Dec 2026 00:06:35 -0800
+Subject: [PATCH] alignment: record each iteration and scope its phases
+
+EngineCore writes one VibeSimAlignmentIteration JSON line per model forward
+(schema 5): the scheduled prefill and decode shapes, each decode request's
+progress, the forward ordinal, and DP dummy forwards. It needs
+--enable-logging-iteration-details.
+
+The model runner opens `vllm_iteration(N): <phase>` NVTX scopes (preprocess,
+forward, postprocess, sample, bookkeep, draft, eplb) with the same index when
+VLLM_NVTX_SCOPES_FOR_PROFILING=1. Under the CUDA profiler they exist only
+while it runs: registering a new NVTX string after an nsys range has ended can
+block with the GIL held.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/v1/engine/test_iteration_logging.py |  93 ++++++++++++-
+ tests/v1/worker/test_alignment_trace.py   |  63 +++++++++
+ vllm/v1/core/sched/output.py              |  14 ++
+ vllm/v1/core/sched/scheduler.py           |   4 +
+ vllm/v1/engine/alignment.py               | 101 ++++++++++++++
+ vllm/v1/engine/core.py                    | 155 +++++++++++++++++++++-
+ vllm/v1/worker/alignment_trace.py         |  76 +++++++++++
+ vllm/v1/worker/gpu/eplb_utils.py          |   5 +-
+ vllm/v1/worker/gpu/model_runner.py        |  22 +++
+ vllm/v1/worker/gpu_worker.py              |   7 +
+ 10 files changed, 534 insertions(+), 6 deletions(-)
+ create mode 100644 tests/v1/worker/test_alignment_trace.py
+ create mode 100644 vllm/v1/engine/alignment.py
+ create mode 100644 vllm/v1/worker/alignment_trace.py
+
+diff --git a/tests/v1/engine/test_iteration_logging.py b/tests/v1/engine/test_iteration_logging.py
+index 9d742bc9645d2f61c490e98cccce71cb8f2b33d5..dbc005cdbf2194b7c3610e7f4191fbd2a8fc358d 100644
+--- a/tests/v1/engine/test_iteration_logging.py
++++ b/tests/v1/engine/test_iteration_logging.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import contextlib
++import json
+ import queue
+ from types import SimpleNamespace
+ 
+@@ -8,7 +10,7 @@ import pytest
+ 
+ from vllm.v1.core.sched.output import IterationDetails
+ from vllm.v1.engine import EngineCoreOutputs
+-from vllm.v1.engine.core import EngineCore, EngineCoreProc
++from vllm.v1.engine.core import DPEngineCoreProc, EngineCore, EngineCoreProc
+ from vllm.v1.metrics.iteration_workload import ScheduledWorkload
+ from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
+ 
+@@ -127,6 +129,7 @@ def test_dummy_batch_publishes_the_gpu_timings_it_returns():
+         model_executor=SimpleNamespace(execute_dummy_batch=lambda: [record]),
+         scheduler=SimpleNamespace(make_stats=SchedulerStats),
+         output_queue=queue.Queue(),
++        log_dummy_forward=contextlib.nullcontext,
+     )
+ 
+     EngineCoreProc.execute_dummy_batch(engine)
+@@ -149,6 +152,7 @@ def test_dummy_batch_publishes_nothing_without_gpu_timings_or_stats(records, sta
+         model_executor=SimpleNamespace(execute_dummy_batch=lambda: records),
+         scheduler=SimpleNamespace(make_stats=lambda: stats),
+         output_queue=queue.Queue(),
++        log_dummy_forward=contextlib.nullcontext,
+     )
+ 
+     EngineCoreProc.execute_dummy_batch(engine)
+@@ -167,3 +171,90 @@ def test_idle_state_is_reported_once_per_change():
+ 
+     sent = [outputs for _, outputs in engine.output_queue.queue]
+     assert [o.scheduler_stats.engine_idle for o in sent] == [True, False, True]
++
++
++def make_dp_dummy_engine(records=None, enabled: bool = True) -> SimpleNamespace:
++    """A DP rank as DPEngineCoreProc's busy loop sees it when it runs a dummy."""
++    engine = SimpleNamespace(
++        vllm_config=SimpleNamespace(
++            observability_config=SimpleNamespace(
++                enable_logging_iteration_details=enabled,
++            ),
++            parallel_config=SimpleNamespace(data_parallel_rank=1),
++        ),
++        batch_queue_size=2,
++        executed=[],
++        scheduler=SimpleNamespace(make_stats=SchedulerStats),
++        output_queue=queue.Queue(),
++    )
++
++    def execute_dummy_batch():
++        engine.executed.append("dummy")
++        return records
++
++    engine.model_executor = SimpleNamespace(execute_dummy_batch=execute_dummy_batch)
++    engine.log_dummy_forward = lambda: EngineCore.log_dummy_forward(engine)
++    return engine
++
++
++def alignment_records(calls) -> list[dict]:
++    return [
++        json.loads(args[1])
++        for args in calls
++        if args and args[0].startswith("VibeSimAlignmentIteration")
++    ]
++
++
++def test_dp_busy_loop_dummy_batch_records_each_forward_once(monkeypatch):
++    """DPEngineCoreProc's busy loop calls self.execute_dummy_batch(), which
++    resolves to EngineCoreProc's override, not EngineCore's. Each dummy forward
++    on that path takes one forward ordinal and writes one schema-5 record."""
++    calls = []
++    monkeypatch.setattr(
++        "vllm.v1.engine.core.logger.info", lambda *args: calls.append(args)
++    )
++    engine = make_dp_dummy_engine()
++    assert DPEngineCoreProc.execute_dummy_batch is EngineCoreProc.execute_dummy_batch
++
++    DPEngineCoreProc.execute_dummy_batch(engine)
++    DPEngineCoreProc.execute_dummy_batch(engine)
++
++    assert engine.executed == ["dummy", "dummy"]
++    records = alignment_records(calls)
++    assert [record["forward_ordinal"] for record in records] == [0, 1]
++    assert all(record["is_dummy"] for record in records)
++    assert all(record["iteration_index"] is None for record in records)
++    assert {record["dp_rank"] for record in records} == {1}
++    assert {record["max_forwards_in_flight"] for record in records} == {2}
++
++
++def test_dp_busy_loop_dummy_batch_records_and_publishes_gpu_timings(monkeypatch):
++    """The alignment record does not displace the GPU timings the override
++    publishes."""
++    calls = []
++    monkeypatch.setattr(
++        "vllm.v1.engine.core.logger.info", lambda *args: calls.append(args)
++    )
++    timing = make_iteration_details()
++    engine = make_dp_dummy_engine(records=[timing])
++
++    DPEngineCoreProc.execute_dummy_batch(engine)
++
++    assert len(alignment_records(calls)) == 1
++    client_index, outputs = engine.output_queue.get_nowait()
++    assert client_index == 0
++    assert outputs.scheduler_stats.iteration_records == [timing]
++
++
++def test_dp_busy_loop_dummy_batch_is_not_recorded_when_logging_is_off(monkeypatch):
++    calls = []
++    monkeypatch.setattr(
++        "vllm.v1.engine.core.logger.info", lambda *args: calls.append(args)
++    )
++    engine = make_dp_dummy_engine(enabled=False)
++
++    DPEngineCoreProc.execute_dummy_batch(engine)
++
++    assert engine.executed == ["dummy"]
++    assert alignment_records(calls) == []
++    assert not hasattr(engine, "_next_alignment_forward_ordinal")
+diff --git a/tests/v1/worker/test_alignment_trace.py b/tests/v1/worker/test_alignment_trace.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ac0a740b2f1706832c3323d991eea348ba39873
+--- /dev/null
++++ b/tests/v1/worker/test_alignment_trace.py
+@@ -0,0 +1,63 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""`vllm_iteration(N): <phase>` scopes of a model runner step."""
++
++from contextlib import contextmanager
++from types import SimpleNamespace
++
++import pytest
++
++from vllm.v1.worker import alignment_trace
++from vllm.v1.worker.alignment_trace import (
++    AlignmentPhases,
++    alignment_phase,
++    ends_alignment_phase,
++    set_alignment_scope_gate,
++)
++
++
++@pytest.fixture
++def events(monkeypatch):
++    log = []
++
++    @contextmanager
++    def scope(name):
++        log.append(("push", name))
++        yield
++        log.append(("pop", name))
++
++    monkeypatch.setattr(alignment_trace, "record_function_or_nullcontext", scope)
++    yield log
++    set_alignment_scope_gate(None)
++
++
++def test_warmup_and_a_closed_gate_open_no_scope(events):
++    with alignment_phase(None, "forward"):
++        pass
++    set_alignment_scope_gate(lambda: False)
++    with alignment_phase(3, "forward"):
++        pass
++    assert events == []
++
++
++def test_phases_follow_each_other_and_end_with_the_method(events):
++    runner = SimpleNamespace(alignment_phases=AlignmentPhases())
++
++    @ends_alignment_phase
++    def step(self, fail):
++        self.alignment_phases.enter(7, "preprocess")
++        self.alignment_phases.enter(7, "forward")
++        if fail:
++            raise RuntimeError("forward failed")
++
++    expected = [
++        ("push", "vllm_iteration(7): preprocess"),
++        ("pop", "vllm_iteration(7): preprocess"),
++        ("push", "vllm_iteration(7): forward"),
++        ("pop", "vllm_iteration(7): forward"),
++    ]
++    step(runner, False)
++    assert events == expected
++    with pytest.raises(RuntimeError, match="forward failed"):
++        step(runner, True)
++    assert events == expected * 2
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index f51e008da56c9d2a2c35d5184e15ef2faf716a06..a683e55bd9bb0f56fb86ca7e1fa18cd19ef09d75 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -220,6 +220,10 @@ class IterationDetails:
+     num_encoder_output_tokens: int = 0
+     # Only with --enable-logging-iteration-details.
+     scheduled_workload: ScheduledWorkload | None = None
++    # Alignment: the cached requests this step runs as a decode (the last
++    # sampled token plus its drafts), in scheduling order. A resumed request's
++    # recompute and a continued prompt chunk are prefills.
++    alignment_decode_req_ids: list[str] = field(default_factory=list)
+ 
+     # Temporary aliases for existing EngineCore and worker profiler consumers.
+     @property
+@@ -318,6 +322,16 @@ class SchedulerOutput:
+     # need to perform grammar bitmask computation.
+     pending_structured_output_tokens: bool = False
+ 
++    # EngineCore assigns this before dispatch. Workers use the same stable
++    # index in their per-phase NVTX ranges, while the EngineCore emits the
++    # matching structured model-input record after the iteration completes.
++    alignment_iteration_index: int | None = None
++    # EngineCore's count of model forwards it has launched, dummy DP forwards
++    # included; set only for a step that runs a forward (scheduled tokens > 0).
++    # Under data parallelism every rank runs exactly one forward per busy-loop
++    # pass while the wave runs, so equal ordinals name the same global step.
++    alignment_forward_ordinal: int | None = None
++
+     # KV Cache Connector metadata.
+     kv_connector_metadata: KVConnectorMetadata | None = None
+ 
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index f75bbecc510fb0d6c1b65535473c61ee807078ba..9f450732d39acb4bd0fc60042489b00c27283518 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2247,6 +2247,10 @@ class Scheduler(SchedulerInterface):
+                 # Count decode requests here; all other scheduled reqs are prefills
+                 iteration_details.num_decode_requests += 1
+                 iteration_details.num_decode_tokens += num_scheduled_tokens[req_id]
++                if num_scheduled_tokens[req_id] == 1 + len(
++                    spec_decode_tokens.get(req_id, ())
++                ):
++                    iteration_details.alignment_decode_req_ids.append(req_id)
+ 
+         return CachedRequestData(
+             req_ids=req_ids,
+diff --git a/vllm/v1/engine/alignment.py b/vllm/v1/engine/alignment.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..59df013913e4d372f2330494a77eedcd83d9b725
+--- /dev/null
++++ b/vllm/v1/engine/alignment.py
+@@ -0,0 +1,101 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Request-level alignment observations before scheduler output is committed."""
++
++import re
++from collections.abc import Mapping
++from typing import TYPE_CHECKING, Any
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.outputs import ModelRunnerOutput
++    from vllm.v1.request import Request
++
++
++def iteration_request_details(
++    scheduled: "SchedulerOutput",
++    output: "ModelRunnerOutput | None",
++    *,
++    requests: "Mapping[str, Request]",
++    request_ids_randomized: bool = False,
++) -> dict[str, Any]:
++    """Describe scheduled shapes and sampled output without changing requests.
++
++    Output counts precede scheduler stop/length truncation. They describe the
++    verification result, not the final client-visible completion count.
++    Read committed progress at output consumption: cached scheduler counts can
++    include placeholders for earlier async batches. An already removed request
++    has no remaining progress observation, but its executed work is retained.
++    """
++    prefills = [
++        [request.num_computed_tokens, scheduled.num_scheduled_tokens[request.req_id]]
++        for request in scheduled.scheduled_new_reqs
++        if scheduled.num_scheduled_tokens.get(request.req_id, 0) > 0
++    ]
++    cached = scheduled.scheduled_cached_reqs
++    progress = []
++    # The scheduler's own decode set: `is_context_phase` (no output tokens yet)
++    # calls a preempted request's recompute a decode.
++    details = scheduled.iteration_details
++    decode_ids = set(details.alignment_decode_req_ids) if details is not None else None
++    # ModelRunnerOutput carries the batch's request order, not an index map.
++    output_index_by_id = (
++        {request_id: i for i, request_id in enumerate(output.req_ids)}
++        if output is not None
++        else {}
++    )
++    for index, request_id in enumerate(cached.req_ids):
++        query_len = scheduled.num_scheduled_tokens.get(request_id, 0)
++        if query_len <= 0:
++            continue
++        kv_len = cached.num_computed_tokens[index]
++        is_prefill = (
++            request_id not in decode_ids
++            if decode_ids is not None
++            else cached.is_context_phase(request_id)
++        )
++        if is_prefill:
++            prefills.append([kv_len, query_len])
++            continue
++        if output is None:
++            raise ValueError("alignment decode observation requires model output")
++        output_index = output_index_by_id[request_id]
++        external_id = request_id
++        if request_ids_randomized:
++            external_id, separator, suffix = request_id.rpartition("-")
++            if (
++                not separator
++                or not external_id
++                or re.fullmatch(r"[0-9a-f]{8}", suffix) is None
++            ):
++                raise ValueError(f"invalid randomized request id: {request_id!r}")
++        emitted = len(output.sampled_token_ids[output_index])
++        drafted = len(scheduled.scheduled_spec_decode_tokens.get(request_id, ()))
++        accepted = max(emitted - 1, 0) if drafted else 0
++        request = requests.get(request_id)
++        if accepted > drafted or (not drafted and emitted > 1):
++            raise ValueError(
++                f"invalid alignment decode output for {request_id!r}: "
++                f"drafted={drafted}, emitted={emitted}"
++            )
++        progress.append(
++            {
++                "engine_request_id": request_id,
++                "external_request_id": external_id,
++                "kv_len": kv_len,
++                "query_len": query_len,
++                "output_tokens_before": (
++                    request.num_output_tokens if request is not None else None
++                ),
++                "request_finished_before": request is None or request.is_finished(),
++                "drafted_tokens": drafted,
++                "accepted_draft_tokens": accepted,
++                "emitted_tokens": emitted,
++            }
++        )
++    return {
++        "prefill_chunk_pairs": prefills,
++        "decode_kv_lens": [request["kv_len"] for request in progress],
++        "decode_query_lens": [request["query_len"] for request in progress],
++        "decode_request_progress": progress,
++    }
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index c87e1521914b1c9e1e9f347b149a135b804e2d0b..87a40219e23cab6283dfcfbc1801ed4c4bf07526 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import gc
++import json
+ import os
+ import queue
+ import signal
+@@ -101,6 +102,7 @@ from vllm.v1.engine import (
+     UtilityResult,
+     checkpoint_resources,
+ )
++from vllm.v1.engine.alignment import iteration_request_details
+ from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
+ from vllm.v1.engine.utils import (
+     EngineHandshakeMetadata,
+@@ -134,6 +136,13 @@ HANDSHAKE_TIMEOUT_MINS = 5
+ _R = TypeVar("_R")  # Return type for collective_rpc
+ 
+ 
++def _take_forward_ordinal(engine: Any) -> int:
++    """Next per-rank model-forward ordinal (real and DP dummy forwards alike)."""
++    ordinal = getattr(engine, "_next_alignment_forward_ordinal", 0)
++    engine._next_alignment_forward_ordinal = ordinal + 1
++    return ordinal
++
++
+ class EngineCore:
+     """Inner loop of vLLM's Engine."""
+ 
+@@ -616,6 +625,126 @@ class EngineCore:
+             )
+             raise err
+ 
++    @contextmanager
++    def log_iteration_details(
++        self, scheduler_output: SchedulerOutput
++    ) -> Generator[dict[str, ModelRunnerOutput]]:
++        """Record a step's scheduled shapes and output as one JSON log line."""
++        observation: dict[str, ModelRunnerOutput] = {}
++        if not self.vllm_config.observability_config.enable_logging_iteration_details:
++            yield observation
++            return
++        # A 0-token step runs no forward; under DP the dummy batch records itself.
++        if scheduler_output.total_num_scheduled_tokens == 0:
++            yield observation
++            return
++        assert scheduler_output.iteration_details is not None, (
++            "alignment iteration records need the scheduler's iteration details"
++        )
++        # This timestamp is deliberately outside the CUDA/NSYS contract.  It
++        # gives alignment a low-overhead, full-run EngineCore cadence even when
++        # CUPTI is enabled only for a bounded window.  Adjacent starts include
++        # the bookkeeping/scheduling gap between model observations; the
++        # start-to-end duration retains the historical "iteration elapsed"
++        # observation around result wait + sampling.
++        observed_start_monotonic_ns = time.monotonic_ns()
++        yield observation
++        observed_end_monotonic_ns = time.monotonic_ns()
++        observed_elapsed_ms = (
++            observed_end_monotonic_ns - observed_start_monotonic_ns
++        ) / 1e6
++        request_details = iteration_request_details(
++            scheduler_output,
++            observation.get("model_output"),
++            requests=self.scheduler.requests,
++            request_ids_randomized=(not envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION),
++        )
++        decode_query_lens = request_details["decode_query_lens"]
++        alignment_record = {
++            "schema_version": 5,
++            "input_adapter": "vllm_text",
++            "iteration_index": scheduler_output.alignment_iteration_index,
++            "forward_ordinal": scheduler_output.alignment_forward_ordinal,
++            "is_dummy": False,
++            "dp_rank": self.vllm_config.parallel_config.data_parallel_rank,
++            "max_forwards_in_flight": getattr(self, "batch_queue_size", 1),
++            "observed_start_monotonic_ns": observed_start_monotonic_ns,
++            "observed_end_monotonic_ns": observed_end_monotonic_ns,
++            "observed_elapsed_ms": observed_elapsed_ms,
++            # Counted from the same per-request split as the lists below.
++            "prefill_tokens": (
++                scheduler_output.total_num_scheduled_tokens - sum(decode_query_lens)
++            ),
++            "decode_requests": len(decode_query_lens),
++            "decode_tokens_scheduled": sum(decode_query_lens),
++            **request_details,
++        }
++        logger.info(
++            "VibeSimAlignmentIteration %s",
++            json.dumps(alignment_record, separators=(",", ":")),
++        )
++
++    def assign_alignment_iteration_index(
++        self, scheduler_output: SchedulerOutput
++    ) -> None:
++        """Attach one dispatch-order index shared by EngineCore logs and worker NVTX.
++
++        A step that will run a forward also takes the next forward ordinal; a
++        0-token step runs none (the DP loop then runs a dummy forward, which
++        takes the ordinal instead).
++        """
++        next_index = getattr(self, "_next_alignment_iteration_index", 0)
++        scheduler_output.alignment_iteration_index = next_index
++        self._next_alignment_iteration_index = next_index + 1
++        if scheduler_output.total_num_scheduled_tokens > 0:
++            scheduler_output.alignment_forward_ordinal = _take_forward_ordinal(self)
++
++    @contextmanager
++    def log_dummy_forward(self) -> Generator[None, None, None]:
++        """Record one DP dummy forward as a schema-5 alignment iteration record.
++
++        An idle DP rank runs a dummy forward on every busy-loop pass in which it
++        ran no real one, so that its EP/DP collectives pair with its peers'.
++        Recording it (no scheduled work, `is_dummy`) gives each rank one record
++        per forward, so the k-th forward of every rank can be joined by
++        `forward_ordinal` instead of by wall clock. `execute_dummy_batch` (in
++        `EngineCore` and in `EngineCoreProc`'s override) is its only caller, so
++        every dummy path records exactly once.
++        """
++        if not self.vllm_config.observability_config.enable_logging_iteration_details:
++            yield
++            return
++        forward_ordinal = _take_forward_ordinal(self)
++        observed_start_monotonic_ns = time.monotonic_ns()
++        yield
++        observed_end_monotonic_ns = time.monotonic_ns()
++        alignment_record = {
++            "schema_version": 5,
++            "input_adapter": "vllm_text",
++            "iteration_index": None,
++            "forward_ordinal": forward_ordinal,
++            "is_dummy": True,
++            "dp_rank": self.vllm_config.parallel_config.data_parallel_rank,
++            "max_forwards_in_flight": getattr(self, "batch_queue_size", 1),
++            "observed_start_monotonic_ns": observed_start_monotonic_ns,
++            "observed_end_monotonic_ns": observed_end_monotonic_ns,
++            "observed_elapsed_ms": (
++                observed_end_monotonic_ns - observed_start_monotonic_ns
++            )
++            / 1e6,
++            "prefill_tokens": 0,
++            "decode_requests": 0,
++            "decode_tokens_scheduled": 0,
++            "prefill_chunk_pairs": [],
++            "decode_kv_lens": [],
++            "decode_query_lens": [],
++            "decode_request_progress": [],
++        }
++        logger.info(
++            "VibeSimAlignmentIteration %s",
++            json.dumps(alignment_record, separators=(",", ":")),
++        )
++
+     def _untimed_iteration_details(
+         self, scheduler_output: SchedulerOutput | None
+     ) -> SchedulerIterationDetails | None:
+@@ -707,14 +836,19 @@ class EngineCore:
+         if not self.scheduler.has_requests():
+             return {}, False
+         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
++        self.assign_alignment_iteration_index(scheduler_output)
+         if scheduler_output.total_num_scheduled_tokens > 0:
+             self.num_executed_steps += 1
+         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+-        with self.log_error_detail(scheduler_output):
++        with (
++            self.log_error_detail(scheduler_output),
++            self.log_iteration_details(scheduler_output) as alignment_observation,
++        ):
+             model_output = self._wait_for_output(future)
+             if model_output is None:
+                 model_output = self.model_executor.sample_tokens(grammar_output)
++            alignment_observation["model_output"] = model_output
+         iteration_details = self._untimed_iteration_details(scheduler_output)
+ 
+         # Before processing the model output, process any aborts that happened
+@@ -786,6 +920,7 @@ class EngineCore:
+         # Workers need a deferred step's sample_tokens() before the next step.
+         if self.deferred_step is None and self.scheduler.should_schedule():
+             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
++            self.assign_alignment_iteration_index(scheduler_output)
+             with self.log_error_detail(scheduler_output):
+                 exec_future = self.model_executor.execute_model(
+                     scheduler_output, non_block=True
+@@ -841,13 +976,17 @@ class EngineCore:
+ 
+         # Block until the next result is available.
+         future, scheduler_output, exec_model_fut = batch_queue.pop()
+-        with self.log_error_detail(scheduler_output):
++        with (
++            self.log_error_detail(scheduler_output),
++            self.log_iteration_details(scheduler_output) as alignment_observation,
++        ):
+             model_output = self._wait_for_output(future)
+             if model_output is None:
+                 # None from sample_tokens() implies that the original execute_model()
+                 # call failed - raise that exception.
+                 exec_model_fut.result()
+                 raise RuntimeError("unexpected error")
++            alignment_observation["model_output"] = model_output
+         iteration_details = self._untimed_iteration_details(scheduler_output)
+ 
+         # Before processing the model output, process any aborts that happened
+@@ -1240,7 +1379,11 @@ class EngineCore:
+         )
+ 
+     def execute_dummy_batch(self):
+-        self.model_executor.execute_dummy_batch()
++        # Every DP dummy forward enters here: DPEngineCoreProc's busy loop, the
++        # offline LLMEngine.step() (through the in-process or utility client)
++        # and any other caller, so each takes one forward ordinal and records.
++        with self.log_dummy_forward():
++            self.model_executor.execute_dummy_batch()
+ 
+     def compute_weight_checksums(self) -> list[dict[str, str]]:
+         return self.collective_rpc("compute_weight_checksums")
+@@ -1939,7 +2082,11 @@ class EngineCoreProc(EngineCore):
+             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
+ 
+     def execute_dummy_batch(self) -> None:
+-        records = self.model_executor.execute_dummy_batch()
++        # This override does not call EngineCore.execute_dummy_batch, and it is
++        # the one DPEngineCoreProc's busy loop reaches, so it takes the dummy
++        # forward's ordinal and writes its record itself.
++        with self.log_dummy_forward():
++            records = self.model_executor.execute_dummy_batch()
+         # No request output carries the iteration records a dummy batch returns.
+         if records and (stats := self.scheduler.make_stats()) is not None:
+             stats.iteration_records = records
+diff --git a/vllm/v1/worker/alignment_trace.py b/vllm/v1/worker/alignment_trace.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b31ddc827a4b25d85718597fee6d914c5497abe
+--- /dev/null
++++ b/vllm/v1/worker/alignment_trace.py
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""`vllm_iteration(N): <phase>` scopes around the phases of a model runner step.
++
++N is `SchedulerOutput.alignment_iteration_index`, the dispatch-order index the
++EngineCore writes in the step's `VibeSimAlignmentIteration` record, so a range
++joins its record without timestamp matching. `VLLM_NVTX_SCOPES_FOR_PROFILING=1`
++turns the scopes on.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Callable
++from contextlib import AbstractContextManager, nullcontext
++from functools import wraps
++from typing import Any
++
++from vllm.v1.utils import record_function_or_nullcontext
++
++#: Whether this process may open alignment scopes now. A worker whose CUDA
++#: profiler bounds the nsys capture installs one that is true only while that
++#: profiler runs; None means no bound, so scopes are always open.
++_scope_gate: Callable[[], bool] | None = None
++
++
++def set_alignment_scope_gate(gate: Callable[[], bool] | None) -> None:
++    """Install the process's alignment-scope gate (see `_scope_gate`)."""
++    global _scope_gate
++    _scope_gate = gate
++
++
++def alignment_phase(iteration_index: int | None, phase: str) -> AbstractContextManager:
++    """Use indexed scopes for real dispatches only; warmup has no iteration.
++
++    Every scope name is new (it carries the iteration), so each one registers a
++    string with the NVTX injection. Once an nsys capture range has ended, that
++    registration can block for good while holding the GIL, as seen in DP4: two
++    workers sat in it while the other ranks waited in the next DP all-reduce.
++    Outside a profiler-bounded capture nothing would be recorded anyway, so
++    the gate closes the scopes there.
++    """
++    if iteration_index is None or (_scope_gate is not None and not _scope_gate()):
++        return nullcontext()
++    return record_function_or_nullcontext(f"vllm_iteration({iteration_index}): {phase}")
++
++
++class AlignmentPhases:
++    """The phases of one runner method, one after the other: entering a phase
++    ends the one before it, and `ends_alignment_phase` ends the last."""
++
++    def __init__(self) -> None:
++        self._scope: AbstractContextManager | None = None
++
++    def enter(self, iteration_index: int | None, phase: str) -> None:
++        self.end()
++        scope = alignment_phase(iteration_index, phase)
++        scope.__enter__()
++        self._scope = scope
++
++    def end(self) -> None:
++        scope, self._scope = self._scope, None
++        if scope is not None:
++            scope.__exit__(None, None, None)
++
++
++def ends_alignment_phase(fn: Callable) -> Callable:
++    """End the runner's open phase when `fn` returns or raises."""
++
++    @wraps(fn)
++    def wrapper(self: Any, *args, **kwargs) -> Any:
++        try:
++            return fn(self, *args, **kwargs)
++        finally:
++            self.alignment_phases.end()
++
++    return wrapper
+diff --git a/vllm/v1/worker/gpu/eplb_utils.py b/vllm/v1/worker/gpu/eplb_utils.py
+index 4d2664d0ad869371df536b547d21eb52d4eb491d..c30ba20f4a12792877fa5406efe9466d682eb55e 100644
+--- a/vllm/v1/worker/gpu/eplb_utils.py
++++ b/vllm/v1/worker/gpu/eplb_utils.py
+@@ -16,6 +16,7 @@ from vllm.model_executor.models.interfaces import (
+     MixtureOfExperts,
+     get_mixture_of_experts_model,
+ )
++from vllm.v1.worker.alignment_trace import alignment_phase
+ 
+ logger = init_logger(__name__)
+ 
+@@ -54,7 +55,9 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
+ 
+             result = fn(self, *args, **kwargs)
+             is_profile = kwargs.get("is_profile", False) if is_dummy else False
+-            self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
++            iteration_index = None if is_dummy else self.alignment_iteration_index
++            with alignment_phase(iteration_index, "eplb"):
++                self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
+             return result
+ 
+         return wrapper
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 8dc1aaacc0dff0947d40a3107abcf857a79964d7..f7a22b0413d36ba6dfc84b6bda2e6dc5d97d1903 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -104,6 +104,7 @@ from vllm.v1.watermarking.spec_decode import (
+     create_speculative_target_watermarker,
+     speculative_target_watermark_key,
+ )
++from vllm.v1.worker.alignment_trace import AlignmentPhases, ends_alignment_phase
+ from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+ from vllm.v1.worker.extensible_kv_cache import (
+     ExtensibleKVCache,
+@@ -392,6 +393,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self.eplb = EPLBController(self.parallel_config, self.device)
+         # The AuxOutput Connector owns R3 capture, copying, and storage.
+         self.aux_output_connector: AuxOutputWorkerConnector | None = None
++        self.alignment_phases = AlignmentPhases()
++        # Iteration of the last forward, for `step_eplb_after`; None for warmup.
++        self.alignment_iteration_index: int | None = None
+ 
+         set_offloader(create_offloader(self.vllm_config.offload_config))
+ 
+@@ -1915,6 +1919,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         )
+ 
+     @torch.inference_mode()
++    @ends_alignment_phase
+     def execute_model(
+         self,
+         scheduler_output: SchedulerOutput,
+@@ -1926,6 +1931,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         valid_dummy_state_slots: bool = False,
+         randomize_inputs: bool = False,
+     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
++        iteration_index = (
++            None
++            if dummy_run or scheduler_output.total_num_scheduled_tokens == 0
++            else scheduler_output.alignment_iteration_index
++        )
++        self.alignment_iteration_index = iteration_index
++        self.alignment_phases.enter(iteration_index, "preprocess")
+         # Drain transfers that still read pages this step may reuse.
+         self.kv_connector.handle_preemptions(scheduler_output)
+         if not dummy_run:
+@@ -2237,6 +2249,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         )
+         self.step_timing.forward_start()
+ 
++        self.alignment_phases.enter(iteration_index, "forward")
+         # Run model.
+         if batch_desc.cg_mode == CUDAGraphMode.FULL:
+             # Use explicit cudagraph replay for FULL mode.
+@@ -2289,6 +2302,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+         self.kv_connector.finish_forward()
+ 
++        self.alignment_phases.enter(iteration_index, "postprocess")
+         if self.is_last_pp_rank:
+             if self.use_aux_hidden_state_outputs:
+                 if self.pp_handler is not None:
+@@ -2328,6 +2342,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             num_spec_tokens_to_schedule=(
+                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
+             ),
++            alignment_iteration_index=iteration_index,
+         )
+ 
+         if not self.is_last_pp_rank:
+@@ -2347,6 +2362,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+     @torch.inference_mode()
+     @step_eplb_after()
++    @ends_alignment_phase
+     def sample_tokens(
+         self, grammar_output: GrammarOutput | None
+     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
+@@ -2364,6 +2380,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         ec_connector_output = self.execute_model_state.ec_connector_output
+         cudagraph_stats = self.execute_model_state.cudagraph_stats
+         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
++        iteration_index = self.execute_model_state.alignment_iteration_index
+         self.execute_model_state = None
+ 
+         if not self.is_last_pp_rank:
+@@ -2391,6 +2408,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+             return self.kv_connector.add_kv_checksums(output)
+ 
++        self.alignment_phases.enter(iteration_index, "sample")
+         # Last rank: sample tokens
+         assert hidden_states is not None
+         draft_hidden_states = hidden_states
+@@ -2430,6 +2448,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             )
+         )
+ 
++        self.alignment_phases.enter(iteration_index, "bookkeep")
+         # Prepare the model runner output.
+         model_runner_output = ModelRunnerOutput(
+             req_ids=input_batch.req_ids,
+@@ -2497,6 +2516,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         )
+ 
+         if self.speculator is not None:
++            self.alignment_phases.enter(iteration_index, "draft")
+             assert self.sampler is not None
+             if isinstance(self.speculator, DraftModelSpeculator):
+                 self.speculator.prepare_propose(
+@@ -2534,6 +2554,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     self.speculator.draft_token_confidence_probs, input_batch
+                 )
+ 
++        self.alignment_phases.enter(iteration_index, "bookkeep")
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
+             # not have a speculator (i.e. self.speculator is None)
+@@ -2723,6 +2744,7 @@ class ExecuteModelState(NamedTuple):
+     ec_connector_output: ECConnectorOutput | None
+     cudagraph_stats: CUDAGraphStat | None
+     num_spec_tokens_to_schedule: int
++    alignment_iteration_index: int | None = None
+ 
+ 
+ class BatchReqState(NamedTuple):
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 7879d2271af581d0e82856ab66409037607960e2..37343c1b413d10f4fa7914857f8b8fca2fab7eca 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -125,6 +125,7 @@ from vllm.v1.outputs import (
+     ModelRunnerOutput,
+ )
+ from vllm.v1.utils import report_usage_stats
++from vllm.v1.worker.alignment_trace import set_alignment_scope_gate
+ from vllm.v1.worker.extensible_kv_cache import (
+     extend_kv_cache,
+     kv_cache_export_handle_types,
+@@ -262,6 +263,12 @@ class Worker(WorkerBase):
+         self.profiler: Any | None = None
+         self.profiler_config = vllm_config.profiler_config
+         self._validate_profiler_config()
++        if self.profiler_config is not None and self.profiler_config.profiler == "cuda":
++            # The CUDA profiler bounds the nsys capture: alignment scopes only
++            # inside it (see `alignment_phase`).
++            set_alignment_scope_gate(
++                lambda: self.profiler is not None and self.profiler.is_running
++            )
+ 
+         # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP.
+         self._pp_transport: PPTransport | None = None

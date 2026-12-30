@@ -20,7 +20,13 @@
    "type": "model",
    "role": "compute_log_scaling_tau: add, cast, mul, clamp, log, mul, add over [T]",
    "slot_suffixes": [
-    "log_scaling_tau"
+    "log_scaling_tau.0",
+    "log_scaling_tau.1",
+    "log_scaling_tau.2",
+    "log_scaling_tau.3",
+    "log_scaling_tau.4",
+    "log_scaling_tau.5",
+    "log_scaling_tau.6"
    ],
    "phase": "forward",
    "after_name": "_embed_rmsnorm_kernel",
@@ -33,7 +39,13 @@
    "type": "model",
    "role": "compute_log_scaling_tau: add, cast, mul, clamp, log, mul, add over [T]",
    "slot_suffixes": [
-    "log_scaling_tau"
+    "log_scaling_tau.0",
+    "log_scaling_tau.1",
+    "log_scaling_tau.2",
+    "log_scaling_tau.3",
+    "log_scaling_tau.4",
+    "log_scaling_tau.5",
+    "log_scaling_tau.6"
    ],
    "phase": "forward",
    "after": "prologue.log_scaling_tau",
@@ -46,7 +58,13 @@
    "type": "model",
    "role": "compute_log_scaling_tau: add, cast, mul, clamp, log, mul, add over [T]",
    "slot_suffixes": [
-    "log_scaling_tau"
+    "log_scaling_tau.0",
+    "log_scaling_tau.1",
+    "log_scaling_tau.2",
+    "log_scaling_tau.3",
+    "log_scaling_tau.4",
+    "log_scaling_tau.5",
+    "log_scaling_tau.6"
    ],
    "phase": "forward",
    "after": "prologue.log_scaling_tau",
@@ -59,7 +77,13 @@
    "type": "model",
    "role": "compute_log_scaling_tau: add, cast, mul, clamp, log, mul, add over [T]",
    "slot_suffixes": [
-    "log_scaling_tau"
+    "log_scaling_tau.0",
+    "log_scaling_tau.1",
+    "log_scaling_tau.2",
+    "log_scaling_tau.3",
+    "log_scaling_tau.4",
+    "log_scaling_tau.5",
+    "log_scaling_tau.6"
    ],
    "phase": "forward",
    "after": "prologue.log_scaling_tau",
@@ -72,7 +96,13 @@
    "type": "model",
    "role": "compute_log_scaling_tau: add, cast, mul, clamp, log, mul, add over [T]",
    "slot_suffixes": [
-    "log_scaling_tau"
+    "log_scaling_tau.0",
+    "log_scaling_tau.1",
+    "log_scaling_tau.2",
+    "log_scaling_tau.3",
+    "log_scaling_tau.4",
+    "log_scaling_tau.5",
+    "log_scaling_tau.6"
    ],
    "phase": "forward",
    "after": "prologue.log_scaling_tau",
@@ -85,7 +115,13 @@
    "type": "model",
    "role": "compute_log_scaling_tau: add, cast, mul, clamp, log, mul, add over [T]",
    "slot_suffixes": [
-    "log_scaling_tau"
+    "log_scaling_tau.0",
+    "log_scaling_tau.1",
+    "log_scaling_tau.2",
+    "log_scaling_tau.3",
+    "log_scaling_tau.4",
+    "log_scaling_tau.5",
+    "log_scaling_tau.6"
    ],
    "phase": "forward",
    "after": "prologue.log_scaling_tau",
@@ -98,7 +134,13 @@
    "type": "model",
    "role": "compute_log_scaling_tau: add, cast, mul, clamp, log, mul, add over [T]",
    "slot_suffixes": [
-    "log_scaling_tau"
+    "log_scaling_tau.0",
+    "log_scaling_tau.1",
+    "log_scaling_tau.2",
+    "log_scaling_tau.3",
+    "log_scaling_tau.4",
+    "log_scaling_tau.5",
+    "log_scaling_tau.6"
    ],
    "phase": "forward",
    "after": "prologue.log_scaling_tau",
@@ -362,7 +404,7 @@
    "operation": "ffn.rs_sconv_ag_norm",
    "name": "_publish_input_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
     "ffn.rs_sconv_ag_norm"
    ],
@@ -376,7 +418,7 @@
    "operation": "ffn.rs_sconv_ag_norm",
    "name": "_reduce_insert_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
     "ffn.rs_sconv_ag_norm"
    ],
@@ -390,7 +432,7 @@
    "operation": "ffn.rs_sconv_ag_norm",
    "name": "_sconv_publish_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
     "ffn.rs_sconv_ag_norm"
    ],
@@ -404,7 +446,7 @@
    "operation": "ffn.rs_sconv_ag_norm",
    "name": "_gather_norm_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
     "ffn.rs_sconv_ag_norm"
    ],
@@ -415,40 +457,26 @@
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.rs_sconv_ag_norm",
+   "operation": "ffn.rs_sconv_ag_norm",
    "name": "_publish_input_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
+    "ffn.rs_sconv_ag_norm"
    ],
    "phase": "forward",
-   "after": "moe.routed_nvfp4",
+   "after": "moe.routed",
    "cross_rank": "synchronizing",
    "note": "First Lamport launch after moe.routed_nvfp4.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.rs_sconv_ag_norm",
+   "operation": "ffn.rs_sconv_ag_norm",
    "name": "_publish_input_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
-   ],
-   "phase": "forward",
-   "after": "moe.routed_bf16",
-   "cross_rank": "synchronizing",
-   "note": "First Lamport launch after moe.routed_bf16.",
-   "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
-  },
-  {
-   "operation": "moe.rs_sconv_ag_norm",
-   "name": "_publish_input_kernel",
-   "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
-   "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
+    "ffn.rs_sconv_ag_norm"
    ],
    "phase": "forward",
    "after": "moe.sink.down",
@@ -457,54 +485,12 @@
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.rs_sconv_ag_norm",
-   "name": "_reduce_insert_kernel",
-   "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
-   "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
-   ],
-   "phase": "forward",
-   "after": "moe.rs_sconv_ag_norm",
-   "cross_rank": "synchronizing",
-   "note": "Lamport chain: follows the previous launch of the same call.",
-   "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
-  },
-  {
-   "operation": "moe.rs_sconv_ag_norm",
-   "name": "_sconv_publish_kernel",
-   "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
-   "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
-   ],
-   "phase": "forward",
-   "after": "moe.rs_sconv_ag_norm",
-   "cross_rank": "synchronizing",
-   "note": "Lamport chain: follows the previous launch of the same call.",
-   "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
-  },
-  {
-   "operation": "moe.rs_sconv_ag_norm",
-   "name": "_gather_norm_kernel",
-   "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
-   "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
-   ],
-   "phase": "forward",
-   "after": "moe.rs_sconv_ag_norm",
-   "cross_rank": "synchronizing",
-   "note": "Lamport chain: follows the previous launch of the same call.",
-   "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
-  },
-  {
-   "operation": "moe.rs_sconv_ag_norm",
+   "operation": "ffn.rs_sconv_ag_norm",
    "name": "_publish_input_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
+    "ffn.rs_sconv_ag_norm"
    ],
    "phase": "forward",
    "after": "<none>",
@@ -513,12 +499,12 @@
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.rs_sconv_ag_norm",
+   "operation": "ffn.rs_sconv_ag_norm",
    "name": "_sconv_publish_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
+    "ffn.rs_sconv_ag_norm"
    ],
    "phase": "forward",
    "after": "<none>",
@@ -527,12 +513,12 @@
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.rs_sconv_ag_norm",
+   "operation": "ffn.rs_sconv_ag_norm",
    "name": "_gather_norm_kernel",
    "type": "collective",
-   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
+   "role": "Lamport RS + short conv + AG + residual + RMSNorm closing the ffn or moe sublayer (publish_input, reduce_insert, sconv_publish, gather_norm)",
    "slot_suffixes": [
-    "moe.rs_sconv_ag_norm"
+    "ffn.rs_sconv_ag_norm"
    ],
    "phase": "forward",
    "after": "<none>",
@@ -647,7 +633,8 @@
    "type": "moe",
    "role": "two eager top-k id/weight copies",
    "slot_suffixes": [
-    "moe.topk_copy"
+    "moe.topk_ids_copy",
+    "moe.topk_weights_copy"
    ],
    "phase": "forward",
    "after": "moe.gate_select",
@@ -660,7 +647,8 @@
    "type": "moe",
    "role": "two eager top-k id/weight copies",
    "slot_suffixes": [
-    "moe.topk_copy"
+    "moe.topk_ids_copy",
+    "moe.topk_weights_copy"
    ],
    "phase": "forward",
    "after": "moe.topk_copy",
@@ -680,140 +668,110 @@
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_nvfp4",
+   "operation": "moe.routed",
    "name": "routingCustom::routingIndicesClusterKernel",
    "type": "moe",
-   "role": "FlashInfer trtllm-gen NVFP4 routed MoE: routing indices, FC1, FC2, finalize",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_bf16_moe."
-   ],
    "note": "trtllm-gen launch of the NVFP4 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_nvfp4",
+   "operation": "moe.routed",
    "name": "routingCustom::routingIndicesBlockKernel",
    "type": "moe",
-   "role": "FlashInfer trtllm-gen NVFP4 routed MoE: routing indices, FC1, FC2, finalize",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_bf16_moe."
-   ],
    "note": "trtllm-gen launch of the NVFP4 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_nvfp4",
+   "operation": "moe.routed",
    "name": "routingCustom::routingIndicesDynBlockKernel",
    "type": "moe",
-   "role": "FlashInfer trtllm-gen NVFP4 routed MoE: routing indices, FC1, FC2, finalize",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_bf16_moe."
-   ],
    "note": "trtllm-gen launch of the NVFP4 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_nvfp4",
+   "operation": "moe.routed",
    "name": "bmm_E2m1_E2m1E2m1",
    "type": "moe",
-   "role": "FlashInfer trtllm-gen NVFP4 routed MoE: routing indices, FC1, FC2, finalize",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_bf16_moe."
-   ],
    "note": "trtllm-gen launch of the NVFP4 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_nvfp4",
+   "operation": "moe.routed",
    "name": "bmm_Bfloat16_E2m1E2m1",
    "type": "moe",
-   "role": "FlashInfer trtllm-gen NVFP4 routed MoE: routing indices, FC1, FC2, finalize",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_bf16_moe."
-   ],
    "note": "trtllm-gen launch of the NVFP4 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_nvfp4",
+   "operation": "moe.routed",
    "name": "moe::dev::finalize::finalizeKernel",
    "type": "moe",
-   "role": "FlashInfer trtllm-gen NVFP4 routed MoE: routing indices, FC1, FC2, finalize",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_bf16_moe."
-   ],
    "note": "trtllm-gen launch of the NVFP4 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_bf16",
+   "operation": "moe.routed",
    "name": "tensorrt_llm::kernels::cutlass_kernels::",
    "type": "moe",
-   "role": "TRT-LLM CUTLASS BF16 routed MoE (expert maps / prefix sums, expand rows, grouped GEMMs, activation, finalize)",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_nvfp4_moe.",
-    "unified.global_nvfp4_moe."
-   ],
    "note": "CUTLASS MoE launch of the layer-2 BF16 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_bf16",
+   "operation": "moe.routed",
    "name": "GemmUniversal<cutlass::gemm::GroupProblemShape",
    "type": "moe",
-   "role": "TRT-LLM CUTLASS BF16 routed MoE (expert maps / prefix sums, expand rows, grouped GEMMs, activation, finalize)",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_nvfp4_moe.",
-    "unified.global_nvfp4_moe."
-   ],
    "note": "CUTLASS MoE launch of the layer-2 BF16 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
   {
-   "operation": "moe.routed_bf16",
+   "operation": "moe.routed",
    "name": "fused_moe::run_global<fused_moe::Fused_Moe_Kernel_sm80",
    "type": "moe",
-   "role": "TRT-LLM CUTLASS BF16 routed MoE (expert maps / prefix sums, expand rows, grouped GEMMs, activation, finalize)",
+   "role": "routed MoE: TRT-LLM CUTLASS on the BF16 layers, FlashInfer trtllm-gen on the NVFP4 layers",
    "slot_suffixes": [
     "fused_moe"
    ],
    "phase": "forward",
-   "excluded_slot_prefixes": [
-    "unified.local_nvfp4_moe.",
-    "unified.global_nvfp4_moe."
-   ],
    "note": "CUTLASS MoE launch of the layer-2 BF16 routed call.",
    "source_experiment": "20261007_0_inkling_small_nvfp4_tp4ep4/profile_nsys (Slurm job 4575)"
   },
@@ -823,7 +781,7 @@
    "type": "moe",
    "role": "sink experts gate_up GEMM (cuBLAS)",
    "slot_suffixes": [
-    "moe.sink.gate_up"
+    "moe.sinks.gate_up"
    ],
    "phase": "forward",
    "before_name": "_sink_epilogue_kernel",
@@ -836,7 +794,7 @@
    "type": "moe",
    "role": "sink experts gate_up GEMM (cuBLAS)",
    "slot_suffixes": [
-    "moe.sink.gate_up"
+    "moe.sinks.gate_up"
    ],
    "phase": "forward",
    "before_name": "_sink_epilogue_kernel",
@@ -849,7 +807,7 @@
    "type": "moe",
    "role": "sink experts gate_up GEMM (cuBLAS)",
    "slot_suffixes": [
-    "moe.sink.gate_up"
+    "moe.sinks.gate_up"
    ],
    "phase": "forward",
    "before": "moe.sink.gate_up",
@@ -862,7 +820,7 @@
    "type": "moe",
    "role": "sink SiLU-mul epilogue (Triton)",
    "slot_suffixes": [
-    "moe.sink.act_and_mul"
+    "moe.sinks.act_and_mul"
    ],
    "phase": "forward",
    "note": "",
@@ -874,7 +832,7 @@
    "type": "moe",
    "role": "sink experts down GEMM (cuBLAS)",
    "slot_suffixes": [
-    "moe.sink.down"
+    "moe.sinks.down"
    ],
    "phase": "forward",
    "after_name": "_sink_epilogue_kernel",

@@ -147,6 +147,12 @@ def _timing_predict(argv: list[str]) -> int:
     return timing_predict.main(argv)
 
 
+def _export(argv: list[str]) -> int:
+    from . import kernel_listing
+
+    return kernel_listing.main(argv)
+
+
 def _kernel_profile(argv: list[str]) -> int:
     from profiling.cli import main
 
@@ -165,6 +171,24 @@ def _migrate_artifact_kinds(argv: list[str]) -> int:
     return main(argv)
 
 
+def _analyzer(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(
+            "usage: python -m launcher analyzer view PATH [PATH ...] [--port N] [--host H]\n"
+            "         [--ui-dir DIR] [--background] [--open]\n"
+            "       python -m launcher analyzer view --stop [--port N] | --list\n\n"
+            "Serve the Analyzer + the built ServingStudio UI for result directories and\n"
+            "print deep links. `analyzer view --help` lists every option."
+        )
+        return 0 if argv else 2
+    if argv[0] != "view":
+        print(f"unknown analyzer verb {argv[0]!r}; expected: view", file=sys.stderr)
+        return 2
+    from .analyzer_view import main
+
+    return main(argv[1:])
+
+
 def _list_params(argv: list[str]) -> int:
     from .__main__ import list_params
 
@@ -177,6 +201,8 @@ SUBCOMMANDS: dict[str, Subcommand] = {
     "timing-predict": Subcommand(
         "timing-predict CONFIG.yaml|json [...]", _timing_predict, remote=True
     ),
+    # What a preset's Unison program launches in one iteration. Structure only.
+    "export": Subcommand("export PRESET --batch CASE [--rank R] [--call NAME]", _export),
     # L1 profiling stays owned by profiling.cli; this is the same command.
     "kernel-profile": Subcommand(
         "kernel-profile {list,query,count-missing,run,measure,merge-db,audit-provenance} ...",
@@ -195,6 +221,10 @@ SUBCOMMANDS: dict[str, Subcommand] = {
     ),
     "migrate-artifact-kinds": Subcommand(
         "migrate-artifact-kinds (--check|--apply) [--registry PATH]", _migrate_artifact_kinds
+    ),
+    # A local Analyzer + UI bundle for finished results; no Agent backend.
+    "analyzer": Subcommand(
+        "analyzer view PATH [...] [--port N] [--background] | view --stop", _analyzer
     ),
     "list-params": Subcommand("list-params [--human] [--build-type PROFILE]", _list_params),
 }

@@ -89,6 +89,10 @@ def _fake_docker(tmp_path: Path, body: str) -> dict[str, str]:
         + body
     )
     docker.chmod(0o755)
+    # The script's waits count their own polls; no test needs the seconds between two.
+    sleep = bin_dir / "sleep"
+    sleep.write_text("#!/bin/sh\n")
+    sleep.chmod(0o755)
     _fake_nvidia_smi(tmp_path)
     return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 

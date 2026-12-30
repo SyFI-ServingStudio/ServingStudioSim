@@ -1,6 +1,6 @@
 """PLE n-gram hash ids (one Triton launch per step).
 
-Source: alignment fork, ``vllm/models/qwen4_exp/nvidia/ops/ple.py``
+Source: alignment fork, ``vllm/models/qwen4_exp/common/ops/ple.py``
 ``ple_ngram_ids`` -> ``_ple_ngram_ids_kernel`` (grid ``ceil(tokens / 8)``),
 called by ``Qwen4ExpNGramEmbedding.compute_ngram_ids`` before the pinned
 lookup is started. For every token and n-gram head ``h`` of order ``n``

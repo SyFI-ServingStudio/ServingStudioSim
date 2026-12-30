@@ -1,7 +1,7 @@
 """DeepGEMM's fused expert-parallel MoE layer (``deep_gemm.fp8_fp4_mega_moe``).
 
 Wire string: ``"mega_moe"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/mega_moe.rs``.
+``simulator/kernel/kernels/mega_moe.rs``.
 
 One launch of ``sm100_fp8_fp4_mega_moe_impl`` does the whole routed MoE of one
 expert-parallel rank: it pulls the rows routed to its local expert slots from
@@ -40,7 +40,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -50,6 +50,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork, ep_exchange_bytes, mxfp8_row_bytes
+from profiling.kernels._collective import WEIGHTS_METHOD
 
 KIND = "mega_moe"
 
@@ -64,7 +65,10 @@ class MegaMoeArgs(KernelArgs):
     )
     num_tokens: int = arg(
         unit="tokens",
-        doc="Tokens entering the MoE layer on each GPU (every GPU has the same count).",
+        doc=(
+            "Tokens entering the MoE layer on GPU 0, the busiest GPU; every GPU has "
+            "this count unless per_rank_tokens says otherwise."
+        ),
     )
     hidden_size: int = arg(unit="elements", doc="Width of each token's hidden state.")
     intermediate_size: int = arg(
@@ -82,19 +86,42 @@ class MegaMoeArgs(KernelArgs):
     )
     top_k: int = arg(unit="experts", doc="Distinct expert slots selected for each token.")
     activation_dtype: DType = arg(
-        doc="Tensor-core precision of the activations: mxfp8_e4m3 (one UE8M0 scale per 32)."
+        doc=(
+            "Dispatched activation format: mxfp8_e4m3 (one UE8M0 scale per 32) or "
+            "nvfp4_e2m1 (one E4M3 scale per 16 and one FP32 scale per token)."
+        )
     )
     weight_dtype: DType = arg(
         doc=(
-            "Routed expert weight format: mxfp4_e2m1 (one UE8M0 scale per 32). The "
-            "shared expert's weights are mxfp8_e4m3."
+            "Routed expert weight format: mxfp4_e2m1 (one UE8M0 scale per 32) or "
+            "nvfp4_e2m1 (one E4M3 scale per 16 and one FP32 scale per expert)."
         )
     )
     per_slot_rows: tuple[int, ...] = arg(
         unit="rows",
         doc=(
             "Rows each physical slot receives over the whole group, rank-major "
-            "(num_experts entries summing to ep_size * num_tokens * top_k)."
+            "(num_experts entries summing to the group's tokens times top_k)."
+        ),
+    )
+    shared_dtype: DType | None = optional_arg(
+        absent=DType.MXFP8_E4M3,
+        doc="Shared expert weight format, mxfp8_e4m3 or bf16. Absent means mxfp8_e4m3.",
+    )
+    per_rank_tokens: tuple[int, ...] | None = optional_arg(
+        absent=(),
+        unit="tokens",
+        doc=(
+            "Tokens entering the layer on each GPU, GPU 0 first with num_tokens, the "
+            "most of any GPU. Absent means every GPU has num_tokens."
+        ),
+    )
+    token_layout: str | None = optional_arg(
+        absent="ragged",
+        doc=(
+            "How GPUs with fewer than num_tokens tokens enter the kernel: ragged (their "
+            "own count) or padded (num_tokens rows, the extra ones routed nowhere). "
+            "Absent means ragged."
         ),
     )
 
@@ -112,7 +139,10 @@ DOC = KernelDoc(
         "from every GPU over NVLink, runs the gate/up GEMM, a clamped SwiGLU and the "
         "down GEMM, sends each result row back to its source GPU and sums the top-k "
         "rows there. The shared expert runs on the GPU's own tokens inside the same "
-        "launch. Activations are MXFP8, routed weights MXFP4, the output bf16. "
+        "launch. Activations are MXFP8 with MXFP4 routed weights and an MXFP8 shared "
+        "expert, or NVFP4 with NVFP4 routed weights and a bf16 shared expert; the "
+        "output is bf16. GPUs may enter with different token counts, as a "
+        "data-parallel step with one prefilling GPU does; the kernel waits for all. "
         "The rows each slot receives are an input, drawn from the deployment's "
         "routing and expert placement, so a skewed router or an unbalanced "
         "placement loads the busiest GPU as it does in serving."
@@ -122,21 +152,20 @@ DOC = KernelDoc(
     formula=(
         "routed rows of GPU r = sum(per_slot_rows[r·L:(r+1)·L]), L = num_experts / ep_size",
         "FLOPs per GPU = 6 · hidden_size · intermediate_size · "
-        "(routed rows + num_tokens · num_shared_experts)",
+        "(routed rows + own tokens · num_shared_experts)",
         "bytes per GPU = touched local expert weights + shared weights + routed "
         "activations (fp8 in, fp8 intermediate, bf16 out) + bf16 output",
     ),
     default_metric="time_ms",
-    method=(
-        CUPTI_METHOD + " All GPUs launch together: each launch follows a GPU sleep "
-        "and a one-element NCCL all-reduce, so no GPU waits on another's late "
-        "launch. The time is the median over launches of the slowest GPU's kernel "
-        "time in that launch."
-    ),
+    method=WEIGHTS_METHOD,
     caveats=(
         "Which source GPU a routed row comes from is not an input: the runner "
         "spreads each slot's rows over the source GPUs round-robin.",
-        "Every GPU runs the same token count; unequal per-GPU counts are not measured.",
+        "With unequal per-GPU counts each source GPU's share of a slot's rows "
+        "follows its token count.",
+        "DeepGEMM sizes a GPU's expert blocks by that GPU's own token count, not by the rows "
+        "routed to it. A GPU that enters nearly empty takes 16-row blocks, and the call can take "
+        "several times as long. Zero own tokens is slower still than a few; why is open.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_reference",
@@ -193,4 +222,122 @@ register(
             url="https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/mega/__init__.py",
         ),
     )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_nvfp4_sm100",
+        # deep_gemm/csrc/apis/mega_moe.hpp `nvfp4_mega_moe` dispatches only
+        # `arch_major == 10` (sm100_nvfp4_mega_moe.cuh), else DG_HOST_UNREACHABLE.
+        supports=BackendSupport(
+            compute=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.mega_moe_nvfp4_deepgemm",
+            function_name="profile_mega_moe_nvfp4_batch",
+        ),
+        table_name=KIND,
+        args_schema=MegaMoeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        gpu_count_fn=lambda spec: int(spec["ep_size"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "vLLM's DeepGEMM nvfp4_mega_moe (vllm.third_party.deep_gemm, vLLM 5629b26) "
+                "as vLLM's MEGA_MOE_NVFP4 experts call it: NVFP4 routed weights with "
+                "per-expert global scales, per-token NVFP4 dispatch, bf16 shared expert "
+                "fused, SwiGLU clamp 10."
+            ),
+            url="https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/mega/__init__.py",
+        ),
+    )
+)
+
+
+# The NVFP4 Mega MoE backends. Each runs in the SGLang image or in an
+# image derived from the deepinfer image: the base env registers, every chunk
+# selects the derived env (batch_env), which resolves through
+# profiling/container/derived_images.json.
+_NVFP4_SUPPORT = BackendSupport(
+    compute=frozenset({DType.NVFP4_E2M1}),
+    sm_targets=frozenset({"sm_100f"}),
+)
+
+
+def _nvfp4_backend(
+    backend: str,
+    function_name: str,
+    module: str,
+    env: str,
+    doc: BackendDoc,
+    derived_env: str | None = None,
+) -> None:
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=backend,
+            supports=_NVFP4_SUPPORT,
+            runner_ref=RunnerRef(module_name=module, function_name=function_name),
+            table_name=KIND,
+            args_schema=MegaMoeArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            subprocess_env=env,
+            batch_env=None if derived_env is None else (lambda _specs: derived_env),
+            gpu_count_fn=lambda spec: int(spec["ep_size"]),
+            list_native=True,
+            doc=doc,
+        )
+    )
+
+
+# sgl-deep-gemm 0.2.6 (SGLang profiler image): nvfp4_mega_moe is fp8_fp4_mega_moe with mma_type
+# nvfp4xnvfp4 (sm100_fp8_fp4_mega_moe.cuh, arch_major == 10). Wider intermediates fall back to a
+# completion counter (scheduler/mega_moe.cuh), so a hidden size of 5120 runs unpatched.
+_nvfp4_backend(
+    "sgl_deepgemm_nvfp4",
+    "profile_mega_moe_batch_sgl_nvfp4",
+    "profiling.runners.moe.mega_moe_nvfp4",
+    "sglang_env",
+    BackendDoc(
+        summary=(
+            "SGLang's NVFP4 W4A4 MegaMoE (sgl-deep-gemm 0.2.6 nvfp4_mega_moe) as SGLang calls "
+            "it: mega_moe_pre_dispatch quantizes tokens to NVFP4 with a per-token scale, "
+            "per-expert weight alphas and static SwiGLU-output scale, fast math; no fused "
+            "shared expert (its fused shared expert takes only the routed format)."
+        ),
+        url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/muse_spark/muse_spark_megamoe.py",
+    ),
+)
+
+# Upstream DeepGEMM 09e7d8e + M4 port + nvfp4_port.py + version m_gate_sft's headers
+# (profiling/container/dg_upstream_nvfp4_moe): sm100_nvfp4_mega_moe_inference, tcgen05
+# kind::mxf4nvf4 block16, arch_major == 10 only; a shared expert is fused in MXFP8 (upstream's
+# FP8 path in the same launch), as the released checkpoint holds it.
+_nvfp4_backend(
+    "deepgemm_sm100_upstream_nvfp4_gs",
+    "profile_mega_moe_batch_upstream_nvfp4_gs",
+    "profiling.runners.moe.mega_moe_nvfp4_upstream",
+    "deepinfer_env",
+    BackendDoc(
+        summary=(
+            "Upstream DeepGEMM 09e7d8e Mega MoE inference ported to NVFP4 W4A4: "
+            "upstream dispatch/ring/scheduler/combine with sgl-deep-gemm 0.2.6's "
+            "mxf4nvf4 MMA, E4M3-per-16 scales, per-token input factor, static per-expert "
+            "SwiGLU-output factor after the top-k weight; SwiGLU clamp 10, fast math; shared "
+            "expert fused in MXFP8 (upstream's FP8 path). At EP8 with one pull token, dispatch "
+            "pulls each token's E4M3 scales by TMA with its data; early shared L2 tasks are "
+            "claimed from the routed loop once their M block's shared L1 output is complete. "
+            "Own BLOCK_M rule: the smallest tile holding min(4 x mean rows per local expert, "
+            "tokens x ranks) in one M block, else 240 (gs/block_m_rule.py). Reference check on "
+            "every point."
+        ),
+        url="https://github.com/deepseek-ai/DeepGEMM/tree/09e7d8e7edfb12b84042526bff814844b2c1dbbf/deep_gemm/mega_moe",
+    ),
+    derived_env="deepinfer_dg_upstream_nvfp4_gs_moe_env",
 )

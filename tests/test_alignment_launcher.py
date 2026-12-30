@@ -94,7 +94,7 @@ def _phase_configs(tmp_path: Path, suffix: str = ".yaml") -> dict[str, Path]:
                                 "type": "llama3_dense",
                                 "model_config": "model/config/llama3_8b.json",
                             },
-                            "worker": {"type": "barebone"},
+                            "worker": {"type": "whole_prompt"},
                         }
                     ]
                 }
@@ -1572,7 +1572,7 @@ def test_an_authored_eplb_config_keeps_its_settings_and_gains_the_log(tmp_path, 
 
     [config] = [arg for arg in argv if arg.startswith("--eplb-config")]
     merged = json.loads(config.split("=", 1)[1])
-    assert merged == {"window_size": 1000, "log_balancedness": True, "rearrange": False}
+    assert merged == {"window_size": 1000, "log_balancedness": True, "rebalance": False}
 
 
 def test_a_routing_pass_asks_for_the_expert_load_stream_only_where_it_exists(tmp_path):
@@ -1590,7 +1590,7 @@ def test_a_routing_pass_asks_for_the_expert_load_stream_only_where_it_exists(tmp
     )
     assert json.loads(argv[argv.index("--eplb-config") + 1]) == {
         "log_balancedness": True,
-        "rearrange": False,
+        "rebalance": False,
     }
     assert "--enable-return-routed-experts" in argv
 
@@ -1642,7 +1642,7 @@ _SIMULATION_SCHEMA = {
     "deployments": {"unified": {"pools": {"main": "iter_wise"}}},
     "providers": {
         "arch": {"iter_wise": {"llama3_dense": {"params": []}}},
-        "worker": {"iter_wise": {"barebone": {"params": []}}},
+        "worker": {"iter_wise": {"whole_prompt": {"params": []}}},
     },
     "arch_common": [
         {"name": "model_config", "type": "string", "required": True, "description": ""},
@@ -1756,13 +1756,13 @@ def test_timing_predict_preserves_simulation_backend_policy(
     # re-nests them into {pool: {role: [...]}} for the offline predictor so the
     # predicted CostTree matches the simulation's backend identity.
     preset = yaml.safe_load(paths["simulation"].read_text())
-    preset["backends"] = {"main/unified.pre_attn.qkv_proj": ["torch_linear"]}
+    preset["backends"] = {"main/unified.attn_block.qkv_proj": ["torch_linear"]}
     paths["simulation"].write_text(yaml.safe_dump(preset))
     monkeypatch.setattr(alignment_launcher, "_launch_timing_predict", lambda *args, **kwargs: 0)
 
     assert alignment_launcher.main(["timing-predict", str(paths["timing"])]) == 0
     assert _predict_config(tmp_path)["backends"] == {
-        "main": {"unified.pre_attn.qkv_proj": ["torch_linear"]}
+        "main": {"unified.attn_block.qkv_proj": ["torch_linear"]}
     }
 
 
@@ -1773,13 +1773,13 @@ def test_timing_predict_reads_the_backends_file(tmp_path, monkeypatch, simulatio
     # too; the inline block loses to the file on a shared key, as it does there.
     _write_config(
         tmp_path / "backends.yaml",
-        {"backends": {"main/unified.pre_attn.qkv_proj": ["torch_linear"]}},
+        {"backends": {"main/unified.attn_block.qkv_proj": ["torch_linear"]}},
     )
     preset = yaml.safe_load(paths["simulation"].read_text())
     preset["backends_file"] = "./backends.yaml"
     preset["backends"] = {
-        "main/unified.pre_attn.qkv_proj": ["cublas"],
-        "main/unified.post_attn.o_proj": ["cublas"],
+        "main/unified.attn_block.qkv_proj": ["cublas"],
+        "main/unified.attn_block.o_proj": ["cublas"],
     }
     paths["simulation"].write_text(yaml.safe_dump(preset))
     monkeypatch.setattr(alignment_launcher, "_launch_timing_predict", lambda *args, **kwargs: 0)
@@ -1787,8 +1787,8 @@ def test_timing_predict_reads_the_backends_file(tmp_path, monkeypatch, simulatio
     assert alignment_launcher.main(["timing-predict", str(paths["timing"])]) == 0
     assert _predict_config(tmp_path)["backends"] == {
         "main": {
-            "unified.pre_attn.qkv_proj": ["torch_linear"],
-            "unified.post_attn.o_proj": ["cublas"],
+            "unified.attn_block.qkv_proj": ["torch_linear"],
+            "unified.attn_block.o_proj": ["cublas"],
         }
     }
 
@@ -1985,6 +1985,7 @@ def test_timing_predict_snapshots_private_labeler_params(tmp_path):
         "arch": {
             "iter": {
                 "type": "glm52_vllm_dsa_moe",
+                "routing": "uniform",
                 "model_config": "model/config/glm52.json",
                 "fp8": False,
                 "ep_size": 8,

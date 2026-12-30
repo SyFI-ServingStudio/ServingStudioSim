@@ -20,7 +20,7 @@ SLOTNAMES = [sl["name"] for sec in MANIFEST["sections"] for sl in sec["slots"]]
 # TP4 attention (per-layer TP all-reduces) vs DP4 attention + EP4 MoE (dispatch all-gather / combine reduce-scatter)
 TP = any(n.endswith("tp_all_reduce") for n in SLOTNAMES)
 SRC = "20261106_0_dsv41_dspark_capture/profile_%s_{,diverse_}nsys" % ("tp4ep4" if TP else "dp4ep4")
-TARGET_EXCL = ["unified.dspark."]
+TARGET_EXCL = ["unified.draft."]
 rules = []
 
 
@@ -39,13 +39,8 @@ def R(name, op, slots, typ, role, *, excl=TARGET_EXCL, phase="forward", sync=Fal
         rules.append(r)
 
 
-def both(*suffixes):
-    """attn.* slot suffixes plus the bounded-replay cut layer's write_kv copies."""
-    out = []
-    for s in suffixes:
-        out.append("attn." + s)
-        out.append("write_kv." + s)
-    return out
+def attn(*suffixes):
+    return ["attn." + s for s in suffixes]
 
 
 GEMM = "flashinfergemmkernelsdense_blockscaled_gemm_sm100"
@@ -78,7 +73,7 @@ R("bitwise_not_kernel_cuda", "prologue.engram_hash", ["prologue.engram_hash"], "
   "Engram n-gram hash of the input ids, with its pad-token masks")
 
 # ---------------- Engram ----------------
-R("_engram_lookup_kernel", "engram.lookup", ["engram_lookup"], "model", "Engram table lookup (prefetched)")
+R("_engram_lookup_kernel", "engram.lookup", ["engram.lookup.layer1", "engram.lookup.layer14"], "model", "Engram table lookup (prefetched)")
 if TP:
     R("ncclDevKernel_AllGather", "engram.all_gather", ["engram.all_gather"], "collective",
       "Engram TP all-gather of the looked-up rows", sync=True,
@@ -92,10 +87,11 @@ R(GEMM, "engram.wkv", ["engram.wkv"], "model", "Engram wkv projection (MXFP8 qua
 R("_fused_engram_post_wkv_kernel", "engram.post_wkv", ["engram.post_wkv"], "model", "Engram post-wkv gate")
 
 # ---------------- mHC boundaries ----------------
-MHC_SLOTS = ["attn.entry.hc_expand", "attn.entry.mhc_hc_prenorm", "attn.entry.mhc_pre_big_fuse",
-             "entry.mega_mhc_post_pre", "entry.mhc_overlap.post", "entry.mhc_overlap.pre_input",
-             "entry.mhc_overlap.coefficients", "entry.mhc_overlap.coefficients.serial",
-             "engram.mhc_post", "engram.mhc_hc_prenorm", "engram.mhc_pre_big_fuse"]
+MHC_SLOTS = ["attn.entry.hc_expand", "attn.entry.hc_prenorm", "attn.entry.pre_big_fuse",
+             "attn.entry.mhc_fused", "ffn.entry.mhc_fused",
+             "attn.mhc_overlap.post", "attn.mhc_overlap.pre_input", "attn.mhc_overlap.coefficients",
+             "ffn.mhc_overlap.post", "ffn.mhc_overlap.pre_input", "ffn.mhc_overlap.coefficients",
+             "engram.mhc_post", "engram.hc_prenorm", "engram.pre_big_fuse"]
 MHC_ROLE = ("every mHC sublayer boundary: Mega-mHC post+pre, the FULL-graph overlap "
             "(side-stream coefficients, caller post + input), the unfused layer-0 / Engram entries")
 for frag in ("sm100_mega_mhc_impl", "sm100_tf32_hc_prenorm_gemm_impl",
@@ -105,12 +101,12 @@ for nxt in ("mhc_pre_big_fuse", "ncclDevKernel_AllGather", "sm100_tf32_hc_prenor
             "gmemalign16o614461441", "<none>"):
     R("mhc_post_tilelang_kernel", "mhc.boundary", MHC_SLOTS, "model", MHC_ROLE, before_name=nxt,
       note="post half of a sublayer boundary; the head's post (before _hc_head_reduce_store) is head.mhc_post")
-R("reduce_kernel", "dspark.aux_hc_mean", ["dspark.context_kv.aux_hc_mean"], "model",
+R("reduce_kernel", "dspark.aux_hc_mean", ["context_kv.aux_hc_mean"], "model",
   "mean over hc copies of the post-mapped stream at a DSpark aux layer", excl=None,
   after_name="mhc_post_tilelang_kernel")
 
 # ---------------- attention input / main ----------------
-FWQ = both("input.fused_wqa_wkv")
+FWQ = attn("fused_wqa_wkv")
 R(QS5120, "attn.fused_wqa_wkv", FWQ, "attention", "fused wq_a + wkv projection (MXFP8 quant + GEMM)",
   before="attn.fused_wqa_wkv")
 R(W + "1792256025601", "attn.fused_wqa_wkv", FWQ, "attention", "fused wq_a + wkv projection (MXFP8 quant + GEMM)")
@@ -126,29 +122,29 @@ R("splitKreduce_kernel", "attn.fused_wqa_wkv", FWQ, "attention", "fused wq_a + w
   before_name="_q_kv_norm_quant_kernel")
 R("nvjet_sm100_", "attn.fused_wqa_wkv", FWQ, "attention", "fused wq_a + wkv projection (MXFP8 quant + GEMM)",
   before="attn.fused_wqa_wkv", before_name="splitKreduce_kernel")
-R("_q_kv_norm_quant_kernel", "attn.qk_rmsnorm", both("main.qk_rmsnorm"), "attention",
+R("_q_kv_norm_quant_kernel", "attn.qk_rmsnorm", attn("qk_rmsnorm"), "attention",
   "q / kv RMSNorm with the wq_b input quant")
-R(W + ("81926406401" if TP else "327686406401"), "attn.wq_b", both("main.wq_b"), "attention", "wq_b projection")
-R(GEMM, "attn.wq_b", both("main.wq_b"), "attention", "wq_b projection", after_name="_q_kv_norm_quant_kernel")
-R("fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel", "attn.kv_insert", both("main.kv_insert"), "attention",
+R(W + ("81926406401" if TP else "327686406401"), "attn.wq_b", attn("wq_b"), "attention", "wq_b projection")
+R(GEMM, "attn.wq_b", attn("wq_b"), "attention", "wq_b projection", after_name="_q_kv_norm_quant_kernel")
+R("fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel", "attn.kv_insert", attn("kv_insert"), "attention",
   "q norm + rope, kv rope + quant + cache insert")
 
 # ---------------- compressor / indexer ----------------
 R("_fused_save_compress_norm_kernel", "attn.compressor.save_compress_norm",
-  both("compressor.save_compress_norm", "compressor.save_compress_norm.serial"), "attention",
+  attn("compressor.norm", "compressor.norm.serial"), "attention",
   "compressor state save + compress + norm")
 R("_rope_quant_insert_nvfp4_kernel", "attn.compressor.nvfp4_insert",
-  both("compressor.nvfp4_insert", "compressor.nvfp4_insert.serial"), "attention",
+  attn("compressor.insert", "compressor.insert.serial"), "attention",
   "compressed KV rope + NVFP4 quant + insert")
-R("_indexer_k_norm_rope_quant_store_kernel", "attn.indexer.k_store", both("indexer.k_store"), "attention",
+R("_indexer_k_norm_rope_quant_store_kernel", "attn.indexer.k_store", attn("indexer.k_store"), "attention",
   "indexer k norm + rope + quant + store")
-R(W + "40966406401", "attn.indexer.wq_b", both("indexer.wq_b"), "attention", "indexer wq_b projection")
-R(GEMM, "attn.indexer.wq_b", both("indexer.wq_b"), "attention", "indexer wq_b projection",
+R(W + "40966406401", "attn.indexer.wq_b", attn("indexer.wq_b"), "attention", "indexer wq_b projection")
+R(GEMM, "attn.indexer.wq_b", attn("indexer.wq_b"), "attention", "indexer wq_b projection",
   before_name="kernel_cutlass_device_kernel_tensorptri64gmemo1")
-R("kernel_cutlass_device_kernel_tensorptri64gmemo1", "attn.indexer.q_rope_quant", both("indexer.q_rope_quant"),
+R("kernel_cutlass_device_kernel_tensorptri64gmemo1", "attn.indexer.q_rope_quant", attn("indexer.q_rope"),
   "attention", "indexer q rope + quant")
-SCORE = both("indexer.score.prefill_k_gather", "indexer.score.prefill_logits", "indexer.score.prefill_topk",
-             "indexer.score.decode_logits", "indexer.score.decode_topk", "indexer.score.candidates")
+SCORE = attn("indexer.prefill_k_gather", "indexer.prefill_logits", "indexer.prefill_topk",
+             "indexer.decode_logits", "indexer.decode_topk", "indexer.candidates")
 for frag in ("cp_gather_indexer_k_quant_cache_kernel", "deep_gemm::sm100_mqa_logits", "sm100_paged_mqa_logits<",
              "sm100_paged_sparse_mqa_logits", "deep_gemm::sm100_sparse_mqa_logits<", "_upcast_logits_kernel",
              "topKPerRowPrefill", "topk_select_bf16_normal", "topk_select_fp32", "_sparse_topk_remap_kernel",
@@ -159,10 +155,7 @@ for frag in ("cp_gather_indexer_k_quant_cache_kernel", "deep_gemm::sm100_mqa_log
       "indexer scoring: logits, top-k and sparse candidate selection, prefill and decode")
 # small projections on the attention / FFN input, all cuBLAS(nvjet)/CUTLASS/cute-DSL GEMMs
 SMALL = ["attn.compressor.kv_score_proj", "attn.compressor.kv_score_proj.serial", "attn.indexer.weights_proj",
-         "attn.indexer.weights_proj.serial", "attn.indexer.wk",
-         "write_kv.compressor.kv_score_proj", "write_kv.compressor.kv_score_proj.serial",
-         "write_kv.indexer.weights_proj", "write_kv.indexer.weights_proj.serial", "write_kv.indexer.wk",
-         "ffn.routed.router_gate"]
+         "attn.indexer.weights_proj.serial", "attn.indexer.wk", "ffn.routed.gate"]
 SMALL_ROLE = "small input projections: compressor kv_score, indexer weights / wk, MoE router gate"
 for nxt in ("_indexer_k_norm_rope_quant_store_kernel", "_fused_save_compress_norm_kernel", "_dsv4_topk_kernel",
             "QuantizeSwizzled", "nvjet_sm100_tst"):
@@ -184,35 +177,35 @@ R(QS5120, "proj.small", SMALL, "model", SMALL_ROLE, before="proj.small")
 R("cutlass::Kernel2", "proj.small", SMALL, "model", SMALL_ROLE)
 
 # ---------------- attention core / output ----------------
-MEGA = both("attention.mega_attn.prefill", "attention.mega_attn.decode")
+MEGA = attn("prefill", "decode")
 MEGA_ROLE = "FlashMLA-style sparse attention (prefill and decode kernels, incl. its top-k index prep)"
 for frag in ("fused_norm_rope_attn_rope_cast_fwd::core_attn::fwd_kernel",
              "_dequantize_and_gather_k_nvfp4_kernel", "kernel_cutlass_device_kernel_tensorptrbf16gmemalign32o512i64"):
     R(frag, "attn.mega_attn", MEGA, "attention", MEGA_ROLE)
 # decode global top-k remap (compute_global_topk_indices_and_lens): its own placeholder leaf
-R("_compute_global_topk_indices_and_lens_kernel", "attn.global_topk_remap", both("attention.global_topk_remap"),
+R("_compute_global_topk_indices_and_lens_kernel", "attn.global_topk_remap", attn("global_topk_remap"),
   "attention", "decode top-k local->global slot remap before the compressed-layer decode attention")
 # swap-AB small-decode kernel (flash_mla_mega_attn.py _forward_decode_mega: compressed layers with 16/32
 # live heads, steps of <= 16 tokens); its own slot once the arch prices it separately
 SWAPAB = "kernel_cutlass_device_kernel_tensorptrbf16gmemalign16o5125121"
-if any(n.endswith("attention.mega_attn.decode_swapab") for n in SLOTNAMES):
-    R(SWAPAB, "attn.mega_attn_swapab", both("attention.mega_attn.decode_swapab"), "attention",
+if any(n.endswith("attn.decode_swapab") for n in SLOTNAMES):
+    R(SWAPAB, "attn.mega_attn_swapab", attn("decode_swapab"), "attention",
       "swap-AB decode attention (compressed layers, decode steps of <= 16 tokens)")
 else:
     R(SWAPAB, "attn.mega_attn", MEGA, "attention", MEGA_ROLE)
 R("kernel", "attn.mega_attn", MEGA, "attention", MEGA_ROLE, name_exact=True,
   before_name="fused_norm_rope_attn_rope_cast_fwd")
-R("sm100_fp8_fp4_gemm_1d1d_impl", "attn.wo_a", both("output.wo_a_einsum"), "attention", "wo_a grouped einsum")
+R("sm100_fp8_fp4_gemm_1d1d_impl", "attn.wo_a", attn("wo_a"), "attention", "wo_a grouped einsum")
 if TP:
-    R(W + "5120102410241", "attn.wo_b", both("output.wo_b"), "attention", "wo_b projection")
-R(GEMM, "attn.wo_b", both("output.wo_b"), "attention", "wo_b projection", after_name="sm100_fp8_fp4_gemm_1d1d_impl")
+    R(W + "5120102410241", "attn.wo_b", attn("wo_b"), "attention", "wo_b projection")
+R(GEMM, "attn.wo_b", attn("wo_b"), "attention", "wo_b projection", after_name="sm100_fp8_fp4_gemm_1d1d_impl")
 if TP:
     R("Allreduce", "layer.tp_all_reduce", ["attn.tp_all_reduce", "ffn.tp_all_reduce"], "collective",
       "attention-output and FFN-output TP all-reduces", sync=True)
 else:
-    R("ncclDevKernel_AllGather", "ffn.routed.dispatch_all_gather", ["ffn.routed.dispatch_all_gather"], "collective",
+    R("ncclDevKernel_AllGather", "ffn.routed.dispatch_all_gather", ["ffn.routed.all_gather"], "collective",
       "EP dispatch: all-gather of every DP rank's MoE input over the EP group", sync=True)
-    R("ncclDevKernel_ReduceScatter", "ffn.routed.combine_reduce_scatter", ["ffn.routed.combine_reduce_scatter"],
+    R("ncclDevKernel_ReduceScatter", "ffn.routed.combine_reduce_scatter", ["ffn.routed.reduce_scatter"],
       "collective", "EP combine: reduce-scatter of the routed-expert output back to its DP rank", sync=True)
 
 # ---------------- FFN ----------------
@@ -221,7 +214,7 @@ R(W + ("1152256025601" if TP else "4608256025601"), "ffn.shared.gate_up", GU, "f
 R(GEMM, "ffn.shared.gate_up", GU, "ffn", "shared expert gate_up (MXFP8 quant + GEMM)",
   after_name=QS5120, before_name="act_and_mul_kernel")
 R(QS5120, "ffn.shared.gate_up", GU, "ffn", "shared expert gate_up (MXFP8 quant + GEMM)", before="ffn.shared.gate_up")
-R("act_and_mul_kernel", "ffn.shared.act_and_mul", ["ffn.shared.act_and_mul", "ffn.shared.act_and_mul.serial"],
+R("act_and_mul_kernel", "ffn.shared.act_and_mul", ["ffn.shared.act", "ffn.shared.act.serial"],
   "ffn", "shared expert SiLU-and-mul")
 R(QS_DOWN, "ffn.shared.down", ["ffn.shared.down", "ffn.shared.down.serial"], "ffn",
   "shared expert down (MXFP8 quant + GEMM)")
@@ -233,7 +226,7 @@ if not TP:
 R("_dsv4_topk_kernel", "ffn.routed.topk", ["ffn.routed.topk"], "ffn", "router top-k")
 R(QL5120, "ffn.routed.input_quant", ["ffn.routed.input_quant"], "ffn", "routed-expert input MXFP8 quant")
 for frag in ("routingCustom::routingIndices", "bmm_MxE4m3_MxE2m1", "bmm_Bfloat16_MxE2m1", "moe::dev::finalize::finalizeKernel"):
-    R(frag, "ffn.routed.fused_moe", ["ffn.routed.fused_moe"], "ffn",
+    R(frag, "ffn.routed.fused_moe", ["ffn.routed.experts"], "ffn",
       "TRT-LLM fused MoE: routing permute, FC1, FC2, finalize")
 if TP:
     R("CUDAFunctor_add", "ffn.residual_add", ["ffn.residual_add"], "ffn", "shared + routed expert sum",
@@ -256,8 +249,8 @@ for frag in ("index_copy_kernel", "FillFunctor<c10::BFloat16>"):
 # ---------------- head ----------------
 R("mhc_post_tilelang_kernel", "head.mhc_post", ["head.mhc_post"], "model", "last layer's mHC post",
   before_name="_hc_head_reduce_store_kernel")
-R("_hc_head_reduce_store_kernel", "head.hc_head_collapse", ["head.hc_head_collapse"], "model", "hc head collapse")
-R("rms_norm_kernel", "head.final_rms_norm", ["head.final_rms_norm"], "model", "final RMSNorm",
+R("_hc_head_reduce_store_kernel", "head.hc_head_collapse", ["head.hc_collapse"], "model", "hc head collapse")
+R("rms_norm_kernel", "head.final_rms_norm", ["head.final_norm"], "model", "final RMSNorm",
   after_name="_hc_head_reduce_store_kernel")
 
 # ---------------- sample ----------------
@@ -274,7 +267,7 @@ for frag in ("_compute_local_logits_stats_kernel", "_rejection_kernel", "_resamp
 
 # ---------------- DSpark draft (one compute op + one collective op) ----------------
 DRAFT_SLOTS = sorted({sl["name"][len("unified."):] for sec in MANIFEST["sections"] for sl in sec["slots"]
-                      if sl["name"].startswith("unified.dspark.")
+                      if sl["name"].startswith(("unified.draft.", "unified.context_kv."))
                       and sl["kind"] not in ("all_reduce", "all_reduce_fusion", "moe_ep_all_gather",
                                              "moe_ep_quantized_all_gather", "moe_ep_reduce_scatter")
                       and not sl["name"].endswith("aux_hc_mean")})
@@ -289,25 +282,23 @@ for frag in ("vocab_parallel_embedding_kernel", "QuantizeSwizzled", "QuantizeLin
              "CatArrayBatchedCopy", "indexSelectSmallIndex"):
     R(frag, "dspark.draft", DRAFT_SLOTS,
       "model", DRAFT_ROLE, phase="draft", excl=None)
-if not DRAFT_SLOTS:
-    pass  # no DSpark draft: its collectives' suffixes would otherwise claim the target layers' slots
-elif TP:
+if TP:
     for frag in ("Allreduce", "ncclDevKernel_AllGather"):
-        R(frag, "dspark.collectives", ["dspark.embedding_all_reduce", "tp_all_reduce", "dspark.head.logits_all_gather"],
-          "collective", "DSpark draft all-reduces and logits all-gather", phase="draft", sync=True,
-          excl=["unified.layer"])
+        R(frag, "dspark.collectives",
+          ["draft.embedding_all_reduce", "draft.attn.tp_all_reduce", "draft.ffn.tp_all_reduce",
+           "draft.head.logits_all_gather"], "collective",
+          "DSpark draft all-reduces and logits all-gather", phase="draft", sync=True, excl=None)
 else:
     for frag in ("ncclDevKernel_AllGather", "ncclDevKernel_ReduceScatter"):
-        R(frag, "dspark.collectives", ["routed.dispatch_all_gather", "routed.combine_reduce_scatter"],
+        R(frag, "dspark.collectives", ["draft.ffn.routed.all_gather", "draft.ffn.routed.reduce_scatter"],
           "collective", "DSpark draft MoE EP dispatch all-gather and combine reduce-scatter", phase="draft",
-          sync=True, excl=["unified.layer"])
+          sync=True, excl=None)
 
 # ---------------- step plumbing (elementwise placeholders, one op per phase) ----------------
-# Call sites: simulator/src/arch/deepseek_v41_dspark_plumbing.rs. Only kernels whose call site is
-# pinned down are claimed; the forward bf16 copies, `_apply_write_kernel` and the mixed-step int
+# Only kernels whose call site is pinned down are claimed; the forward bf16 copies, `_apply_write_kernel` and the mixed-step int
 # ops stay unmapped.
 def plumbing_slots(phase):
-    out = sorted({sl["name"].split(".plumbing.", 1)[1] for sec in MANIFEST["sections"] for sl in sec["slots"]
+    out = sorted({sl["name"].rsplit(".plumbing.", 1)[1] for sec in MANIFEST["sections"] for sl in sec["slots"]
                   if f".plumbing.{phase}." in sl["name"]})
     return ["plumbing." + n for n in out]
 

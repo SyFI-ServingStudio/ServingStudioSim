@@ -9,18 +9,18 @@ the timed device work is FlashInfer's kernel.
 
 from __future__ import annotations
 
-import time
 from collections import defaultdict
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
 # The TP sizes the TRT-LLM IPC workspace runs: one node's NVLink domain. The
 # simulator's fused all-reduce archs admit exactly these (a Rust test in
-# simulator/src/timing/kernels/all_reduce_fusion.rs reads this set).
+# simulator/kernel/kernels/all_reduce_fusion.rs reads this set).
 SUPPORTED_TP_SIZES: frozenset[int] = frozenset({2, 4, 8})
 
 
@@ -49,8 +49,6 @@ def _all_reduce_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     flashinfer_comm, torch, dist, torch_dist_backend = _imports()
     indexed_by_workspace: dict[tuple[int, DType], list[tuple[int, dict]]] = defaultdict(list)
@@ -82,8 +80,6 @@ def _all_reduce_per_rank_batch(
                         world_size=world_size,
                         spec=spec,
                         torch_dtype=torch_dtype,
-                        warmup=warmup,
-                        rep=rep,
                     )
             finally:
                 workspace.destroy()
@@ -120,8 +116,6 @@ def _profile_one_all_reduce_shape(
     world_size: int,
     spec: dict,
     torch_dtype,
-    warmup: int,
-    rep: int,
 ) -> dict:
     num_tokens = int(spec["num_tokens"])
     hidden_dim = int(spec["hidden_dim"])
@@ -136,15 +130,7 @@ def _profile_one_all_reduce_shape(
             trigger_completion_at_end=num_tokens > 16,
         )
 
-    time_ms = _time_cuda_graph(
-        torch=torch,
-        dist=dist,
-        launch=launch,
-        input_tensor=input_tensor,
-        warmup=warmup,
-        rep=rep,
-        operations_per_graph=1,
-    )
+    time_ms = collective_time_ms(torch, launch)
     return _comm_payload(
         time_ms=time_ms,
         message_size_bytes=input_tensor.numel() * input_tensor.element_size(),
@@ -172,8 +158,6 @@ def _fused_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     flashinfer_comm, torch, dist, torch_dist_backend = _imports()
 
@@ -206,8 +190,6 @@ def _fused_per_rank_batch(
                         world_size=world_size,
                         spec=spec,
                         torch_dtype=torch_dtype,
-                        warmup=warmup,
-                        rep=rep,
                     )
             finally:
                 workspace.destroy()
@@ -231,8 +213,6 @@ def _profile_one_shape(
     world_size: int,
     spec: dict,
     torch_dtype,
-    warmup: int,
-    rep: int,
 ) -> dict:
     num_tokens = int(spec["num_tokens"])
     hidden_dim = int(spec["hidden_dim"])
@@ -263,61 +243,12 @@ def _profile_one_shape(
             fp32_acc=bool(spec["fp32_acc"]),
         )
 
-    time_ms = _time_cuda_graph(
-        torch=torch,
-        dist=dist,
-        launch=launch,
-        input_tensor=input_tensor,
-        warmup=warmup,
-        rep=rep,
-        operations_per_graph=10,
-    )
+    time_ms = collective_time_ms(torch, launch)
     return _comm_payload(
         time_ms=time_ms,
         message_size_bytes=input_tensor.numel() * input_tensor.element_size(),
         world_size=world_size,
     )
-
-
-def _time_cuda_graph(
-    *,
-    torch,
-    dist,
-    launch,
-    input_tensor,
-    warmup: int,
-    rep: int,
-    operations_per_graph: int,
-) -> float:
-    for _ in range(warmup):
-        launch()
-    torch.cuda.synchronize()
-
-    # Match vLLM's serving path: the PDL-enabled collective runs inside a CUDA
-    # graph. Per-launch events alter its dependency behavior, so measure graph
-    # replay throughput and reduce the slowest rank.
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(operations_per_graph):
-            launch()
-    torch.cuda.synchronize()
-
-    for _ in range(max(1, warmup // operations_per_graph)):
-        graph.replay()
-    torch.cuda.synchronize()
-    dist.barrier()
-    start_time = time.perf_counter()
-    for _ in range(rep // operations_per_graph):
-        graph.replay()
-    torch.cuda.synchronize()
-    local_time_ms = ((time.perf_counter() - start_time) / rep) * 1000.0
-    slowest_rank_time_ms = torch.tensor(
-        local_time_ms,
-        dtype=torch.float32,
-        device=input_tensor.device,
-    )
-    dist.all_reduce(slowest_rank_time_ms, op=dist.ReduceOp.MAX)
-    return float(slowest_rank_time_ms.item())
 
 
 def _comm_payload(*, time_ms: float, message_size_bytes: int, world_size: int) -> dict:
