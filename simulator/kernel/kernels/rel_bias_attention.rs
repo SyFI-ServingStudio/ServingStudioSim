@@ -14,7 +14,7 @@
 //! one lookup, never a decode lookup plus a prefill lookup: the launches are
 //! shared and the decode CTAs run on the prefill's tile shape. The batch
 //! projects to `(num_decode_requests, prefill_tokens, equivalent_context)` by
-//! the shared FA4 varlen projection (`fa4_varlen_projection`); this file holds
+//! the shared FA4 varlen projection (`varlen_projection`); this file holds
 //! the fork's rules it is parameterized by:
 //!
 //! - `prefill_tokens` up to 128 is rounded up to its power-of-two bucket (at
@@ -40,8 +40,8 @@
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel, sm_count};
-use crate::kernels::fa4_varlen_projection::{
-    canonical_pairs, counts, global_context_axis, project, Fa4VarlenCall, VarlenTiling,
+use crate::kernels::varlen_projection::{
+    canonical_pairs, counts, global_context_axis, project, VarlenCall, VarlenTiling,
     CONTEXT_TILE_OFFSET,
 };
 use crate::sweep::{Axis, Coords, SweepGrid};
@@ -189,7 +189,7 @@ fn num_splits(config: &RelBiasAttentionKernelConfig, batch: u32, bucket: u32) ->
         .max(1)
 }
 
-impl Fa4VarlenCall for RelBiasAttentionKernelConfig {
+impl VarlenCall for RelBiasAttentionKernelConfig {
     fn sms(&self) -> u32 {
         sm_count(&self.gpu_name).expect("validate_config checks the SM count")
     }
@@ -220,7 +220,7 @@ impl Fa4VarlenCall for RelBiasAttentionKernelConfig {
         }
     }
 
-    fn prefill_coordinate(&self, prefill: u32) -> u32 {
+    fn prefill_coordinate(&self, _decodes: u32, prefill: u32) -> u32 {
         prefill_coordinate(prefill)
     }
 
@@ -242,7 +242,8 @@ impl Fa4VarlenCall for RelBiasAttentionKernelConfig {
         let q_stage = if bucket * g > TILE_M { 2 } else { 1 };
         let splits = num_splits(self, launched.max(pairs.len() as u32), bucket);
         VarlenTiling {
-            tile_tokens: (TILE_M * q_stage / g).max(1),
+            tile_rows: TILE_M * q_stage,
+            rows_per_token: g,
             splits: vec![splits; pairs.len()],
         }
     }
@@ -354,7 +355,7 @@ register_kernel!(RelBiasAttentionKernel, RelBiasAttentionSpec);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::fa4_varlen_projection::{decode_coordinate, makespan};
+    use crate::kernels::varlen_projection::{decode_coordinate, makespan};
     use serde_json::Value;
 
     fn config(is_local: bool) -> RelBiasAttentionKernelConfig {

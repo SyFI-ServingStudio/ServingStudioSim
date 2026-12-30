@@ -264,7 +264,11 @@ def _runtime_versions(backend: str) -> dict[str, str | None]:
     # say which patches the image carries; the image's input hash covers both.
     if IMAGE_MANIFEST.is_file():
         manifest = json.loads(IMAGE_MANIFEST.read_text())
-        name = next(i.name for i in IMAGES.values() if manifest["envs"][0] in i.envs)
+        # A job may name another image for an env (images.py: IMAGES_ENV), so the env
+        # does not tell which image this is. Some older images do not record their name.
+        name = manifest.get("image") or next(
+            i.name for i in IMAGES.values() if manifest["envs"][0] in i.envs
+        )
         image = f"image {name}:{_image_version(manifest['inputs'])}"
         backend_version = f"{backend_version}; {image}" if backend_version else image
     return {

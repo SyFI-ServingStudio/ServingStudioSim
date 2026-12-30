@@ -126,7 +126,7 @@ pub use kda_spec_verify::{
 };
 pub use logits_sampling::{fused_sample, select_logits_topk, SamplingFilters};
 pub use marlin_moe::{clamped_swiglu, marlin_expert_fc1, marlin_expert_fc2, sqrt_softplus_topk, sum_expert_outputs, LocalExperts};
-pub use mega_moe::{mega_gate, mega_moe, mega_moe_relu2_postnorm, moe_fused_topk, ExpertGroup, FusedSharedExperts, MegaMoeRankInputs, Relu2SharedExperts};
+pub use mega_moe::{mega_gate, mega_moe, mega_moe_relu2_postnorm, mega_moe_relu2_postnorm_gathered, moe_fused_topk, ExpertGroup, FusedSharedExperts, MegaMoeRankInputs, Relu2SharedExperts};
 pub use mhc::{
     mega_mhc, mhc_fused_post_pre_rms_norm, mhc_fused_sum_post_pre_rms_norm, mhc_post, mhc_pre_rms_norm, mhc_pre_rms_norm_without_weights, mhc_shifted_pre, mhc_sum_post, mhc_terminal_head,
     residual_stream_shape, MhcBoundary, MhcHeadWeights, MhcMix, StreamUpdate,
@@ -158,12 +158,12 @@ pub use elementwise::{
 };
 pub use flash_attention_train::{flash_attention_train_backward, flash_attention_train_forward};
 pub use optimizer::{multi_tensor_adam, multi_tensor_l2norm};
-pub use gemm::{gemm, gemm_fp32_accumulate, gemm_fp32_output, gemm_quantizing_input, gemm_wgrad_new_gradient, router_gate, GemmOutput};
+pub use gemm::{gemm, gemm_fp32_accumulate, gemm_fp32_output, gemm_with_quantized_weight, gemm_wgrad_new_gradient, router_gate, GemmOutput};
 pub use language::dsl::GemmOperand;
 pub use language::math::QueryShardExchange;
 pub use multi_add_norm::{multi_add_rms_norm, MultiAddNormOutput, MultiAddNormStores};
 pub use short_conv_sublayer::{rs_sconv_ag_residual_rms_norm, sconv_qkvr_prep, PreparedQuery, RelativeFeature};
-pub use varlen_attention::{kv_cache_append, rel_bias_attention, varlen_attention, VarlenAttentionHeads, VarlenKvCache};
+pub use varlen_attention::{fa3_varlen_attention, kv_cache_append, rel_bias_attention, varlen_attention, VarlenAttentionHeads, VarlenKvCache};
 pub use rms_norm::{per_head_rms_norm, rms_norm, rms_norm_backward, rms_norm_backward_new_gradient, rms_norm_with_rstd, sigmoid_gated_rms_norm};
 pub use sparse_mla_spec::{
     causal_tail_mqa_logits, causal_tail_mqa_logits_with, causal_tail_topk, causal_tail_topk_with, dsa_index_cache_append, gather_prefill_index_keys, mla_cache_append,

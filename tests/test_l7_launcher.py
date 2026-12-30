@@ -1528,6 +1528,17 @@ def test_cache_key_distinguishes_arch_type(schema):
     assert cache_key(a, schema) != cache_key(b, schema)
 
 
+def test_cache_key_distinguishes_the_backends_override(schema):
+    # A sweep over one kernel's backends reads different rows per choice, so
+    # each needs its own prebuild; the block is no ParamDef.
+    def key(backend):
+        config = normalize_params(_base(), schema)
+        config["backends"] = {"main": {"unified.attn_decode": [backend]}}
+        return cache_key(config, schema)
+
+    assert key("sglang_trtllm_gen_kv_splits32") != key("sglang_trtllm_gen_kv_splits_auto")
+
+
 def test_worker_limits_key_model_builds(debug_sim_bin):
     registry = load_schema("debug")
     cfg = _base(

@@ -137,6 +137,7 @@
       "mem_size_gb": 80,
       "mem_type": "HBM3",
       "mem_bandwidth_gbps": 3350,
+      "l2_cache_mib": 50,
       "fp16_tflops": 990,
       "fp8_tflops": 1979,
       "bf16_tflops": 990,
@@ -187,6 +188,7 @@
       "mem_size_gb": 141,
       "mem_type": "HBM3e",
       "mem_bandwidth_gbps": 4800,
+      "l2_cache_mib": 50,
       "fp16_tflops": 990,
       "fp8_tflops": 1979,
       "bf16_tflops": 990,
@@ -254,6 +256,7 @@
       "vendor": "NVIDIA",
       "architecture": "Blackwell",
       "compute_capability": "10.3",
+      "sm_count": 148,
       "year": 2025,
       "mem_size_gb": 288,
       "mem_type": "HBM3e",
@@ -622,6 +625,34 @@
       "nvl_domain_size": null,
       "dollar_per_hour": null,
       "notes": "One LNC2 logical NeuronCore, two of the chip's eight physical NeuronCore-v3; one tensor-parallel rank of vLLM Neuron runs on it. fp16/bf16 = 2 x 79 and fp8 = 2 x 158 TFLOPS are the dense Tensor Engine peaks of the two (awsdocs-neuron: neuron-core-v3). mem_size_gb is one of the chip's four 24 GB HBM banks. mem_bandwidth_gbps is an ESTIMATE, the chip's published 2.9 TB/s divided by its four banks; AWS states no per-core rate. NeuronLink-v3 is 1.28 TB/s per chip and the price is per instance, so neither is given for a core."
+    },
+    {
+      "name": "RTX-PRO-6000-Blackwell-Server-96GB",
+      "aliases": [
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "RTX PRO 6000 Blackwell Server Edition"
+      ],
+      "vendor": "NVIDIA",
+      "architecture": "Blackwell",
+      "compute_capability": "12.0",
+      "sm_count": 188,
+      "year": 2025,
+      "mem_size_gb": 96,
+      "mem_type": "GDDR7",
+      "mem_bandwidth_gbps": 1597,
+      "l2_cache_mib": 128,
+      "fp16_tflops": null,
+      "fp8_tflops": null,
+      "bf16_tflops": null,
+      "fp32_tflops": 120,
+      "fp4_tflops": null,
+      "int8_tops": null,
+      "tdp_watts": 600,
+      "interconnect": "PCIe 5.0",
+      "interconnect_bandwidth_gbps": 128,
+      "nvl_domain_size": 1,
+      "dollar_per_hour": null,
+      "notes": "Server Edition only: the Workstation Edition has 1792 GB/s and other FP32 peaks. Tensor peaks are null because NVIDIA gives them rounded (FP4 4, FP8 2, FP16/BF16 1 PFLOPS) without saying whether they assume sparsity. TDP is the top of a configurable 400-600 W range."
     }
   ]
 }

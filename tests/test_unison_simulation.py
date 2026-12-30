@@ -154,7 +154,7 @@ def _public_pools(preset_id: str, **swept) -> dict:
 def _ergo(arch_type: str, deployment: str, role: str, worker: dict, **arch_params) -> dict:
     """The public Ergo deployment without its draft, on uniform routes: the
     capture's routes are measured only for the verify batches."""
-    (pool,) = _public_pools(ERGO_DSPARK)["pools"].values()
+    (pool,) = _public_pools(ERGO_DSPARK, gpu="NVIDIA B200")["pools"].values()
     (group,) = pool["groups"]
     kept = (
         "model_config", "max_model_len",

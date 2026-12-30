@@ -37,7 +37,7 @@ wave size of kernels that run one CTA per row. Changing either can change a run.
 | `name` | Catalog label incl. form factor + memory (`H100-SXM5-80GB`) | Distinct from a preset's `gpu:` string |
 | `vendor` / `architecture` / `year` | NVIDIA/AMD/Intel/AWS; uarch; launch year | Backend validation reads `vendor` (`BackendSupport.vendor`), so a backend runs only on that vendor's GPUs |
 | `compute_capability` | CUDA `"major.minor"` (H200 `"9.0"`, B300 `"10.3"`) | `null` off NVIDIA. Backend validation reads it (`BackendSupport` sm targets / minimum), and so does the simulator for capability-keyed rules, so a wrong value rejects or admits backends and can change a run |
-| `sm_count` | Streaming multiprocessors (H100/H200 `132`, B200 `148`) | Optional. The simulator reads it as the wave size of a kernel that runs one CTA per row, and as the split and wave rule of the FA4, FlashInfer paged-batch and FlashMLA mega attention kernels. Absent, those attention kernels refuse the GPU and the others are priced as one wave |
+| `sm_count` | Streaming multiprocessors (H100/H200 `132`, B200/B300 `148`) | Optional. The simulator reads it as the wave size of a kernel that runs one CTA per row, and as the split and wave rule of the FA4, FlashInfer paged-batch and FlashMLA mega attention kernels. Absent, those attention kernels refuse the GPU and the others are priced as one wave |
 | `mem_size_gb` | HBM/GDDR capacity, GB | Per **GPU** (except GB200, see below) |
 | `mem_type` | HBM2/HBM3/HBM3e/GDDR6 | — |
 | `mem_bandwidth_gbps` | Memory bandwidth, **GB/s** (bytes) | GB/s not Gb/s; H200 = 4.8 TB/s = `4800` |
@@ -122,7 +122,7 @@ tflops, nvlink_one_way = h200["bf16_tflops"], h200["interconnect_bandwidth_gbps"
 
 ## Not in the catalog? Search — and label the answer as searched
 
-The catalog is finite (22 GPUs) and some fields are `null`. If a user asks
+The catalog is finite (25 GPUs) and some fields are `null`. If a user asks
 about a GPU with no row, or a field that is `null`/absent:
 
 1. **Confirm it's really absent** first. A user's loose name may map to an

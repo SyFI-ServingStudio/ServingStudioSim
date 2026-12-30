@@ -64,8 +64,8 @@ pub mod engram_gate;
 pub mod engram_lookup;
 pub mod expand_swa_index;
 pub mod expert_weighted_silu_and_mul;
+pub mod fa3_varlen_attention;
 pub mod fa4_varlen_attention;
-pub mod fa4_varlen_projection;
 pub mod flashinfer_attn_decode;
 pub mod flashinfer_attn_prefill;
 pub mod flashinfer_attn_rect;
@@ -198,6 +198,7 @@ pub mod sparse_mqa_logits_metadata;
 pub mod sparse_mqa_logits_prefill;
 pub mod sparse_shared_kv_mqa_attention;
 pub mod static_fp8_quant;
+pub mod varlen_projection;
 pub mod vllm_fused_moe;
 pub mod vllm_mla_rope;
 
@@ -372,6 +373,10 @@ pub use expand_swa_index::{
 pub use expert_weighted_silu_and_mul::{
     ExpertWeightedSiluAndMulKernel, ExpertWeightedSiluAndMulKernelConfig, ExpertWeightedSiluAndMulKernelInput,
     ExpertWeightedSiluAndMulSpec,
+};
+pub use fa3_varlen_attention::{
+    Fa3VarlenAttentionKernel, Fa3VarlenAttentionKernelConfig, Fa3VarlenAttentionKernelInput,
+    Fa3VarlenAttentionSpec,
 };
 pub use fa4_varlen_attention::{
     Fa4VarlenAttentionKernel, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput,

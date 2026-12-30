@@ -446,13 +446,21 @@ def test_optional_args_preserve_existing_fp8_canonical_keys_and_db_rows():
 
 
 @pytest.mark.parametrize("q_len", [1, 9])
-@pytest.mark.parametrize("window, expected_sms", [(0, 256), (512, 148)])
+@pytest.mark.parametrize(
+    "backend, window, expected_sms",
+    [
+        ("sglang_trtllm_gen_kv_splits32", 0, 256),
+        ("sglang_trtllm_gen_kv_splits32", 512, 148),
+        ("sglang_trtllm_gen_kv_splits_auto", 0, 148),
+        ("sglang_trtllm_gen_kv_splits_auto", 512, 148),
+    ],
+)
 def test_sglang_decode_uses_persistent_counters_and_scopes_splits(
-    monkeypatch, q_len, window, expected_sms
+    monkeypatch, q_len, backend, window, expected_sms
 ):
     import sys
 
-    spec = find_kernel_profiler_spec("paged_attn_batch_decode", "sglang_trtllm_gen_kv_splits32")
+    spec = find_kernel_profiler_spec("paged_attn_batch_decode", backend)
     assert spec.subprocess_env == "sglang_env"
     assert spec.supports.compute == spec.supports.kv == {DType.FP8_E4M3}
     call = SimpleNamespace(get_device_sm_count=lambda device: 148)
@@ -480,7 +488,15 @@ def test_sglang_decode_uses_persistent_counters_and_scopes_splits(
         q_len=q_len,
         sliding_window=window,
     )
-    _, run = runner.build_sglang_decode(torch, shape, torch.device("cpu"))
+    # The build the backend's registered entry point times.
+    builds = []
+    monkeypatch.setattr(runner, "_profile_decode", lambda build, _shape: builds.append(build))
+    geometry = dict(num_qo_heads=8, num_kv_heads=1, head_dim=128)
+    dtypes = dict(q_dtype="fp8_e4m3", kv_dtype="fp8_e4m3", o_dtype="bf16")
+    getattr(runner, spec.runner_ref.function_name)(
+        **geometry, **dtypes, batch_size=8, max_kv_len=1024, total_kv_len=8192
+    )
+    _, run = builds[0](torch, shape, torch.device("cpu"))
     args = run()
     key, value = args["kv_cache"]
     assert key.shape == value.shape == (129, 1, 64, 128)

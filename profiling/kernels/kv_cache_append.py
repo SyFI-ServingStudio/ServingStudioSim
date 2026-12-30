@@ -4,6 +4,7 @@
 the paged cache slots selected by ``slot_mapping``.  The semantic operation is
 framework-independent; the ``vllm_cuda`` backend wraps vLLM's
 ``reshape_and_cache_flash_kernel`` (separate K and V caches of one head size),
+``vllm_cuda_packed_kv`` the same kernel over the two halves of one packed cache,
 ``vllm_triton_diffkv`` wraps vLLM's ``triton_reshape_and_cache_flash_diffkv``
 (K and V packed into one cache, key head size ``head_dim`` and value head size
 ``head_dim_v``), and ``torch`` is the small executable reference used to
@@ -55,14 +56,20 @@ DOC = KernelDoc(
     method=(
         "vllm_cuda: GPU kernel time from CUPTI, averaged over repeated launches"
         " of reshape_and_cache_flash_kernel after five warm-ups, with the L2 "
-        "cache flushed before each launch. vllm_triton_diffkv: the same for the "
+        "cache flushed before each launch. vllm_cuda_packed_kv: the same, after one "
+        "checked write. vllm_triton_diffkv: the same for the "
         "Triton reshape_and_cache_kernel_flash_diffkv, after one checked write. "
         "torch: the same over both of its launches."
     ),
     caveats=(
         "The torch backend only covers matching input and cache dtypes with one scale per tensor.",
-        "vllm_cuda uses K and V scales of 1.",
-        "vllm_cuda needs head_dim_v == head_dim; vllm_triton_diffkv writes one packed "
+        "vllm_cuda and vllm_cuda_packed_kv use K and V scales of 1.",
+        "vllm_cuda writes K and V into separate halves of a page, so with the NHD layout "
+        "the heads of a row are contiguous and the kernel copies the row as one run. An "
+        "engine whose cache is [num_blocks, block_size, num_kv_heads, 2 * head_dim] runs "
+        "the kernel's per-head branch: vllm_cuda_packed_kv.",
+        "vllm_cuda and vllm_cuda_packed_kv need head_dim_v == head_dim; "
+        "vllm_triton_diffkv writes one packed "
         "[num_blocks, block_size, num_kv_heads, head_dim + head_dim_v] cache.",
         "GB/s counts the K and V reads and writes and the int64 slot map, not the scales.",
         "80 H200 vllm_cuda rows that no deployment reads are of an earlier timer and may read "
@@ -122,6 +129,33 @@ register(
                 "vLLM's reshape_and_cache_flash CUDA kernel writes both K and V to mapped slots."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/csrc/libtorch_stable/cache_kernels.cu",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_cuda_packed_kv",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            kv=frozenset({DType.BF16, DType.FP8_E4M3}),
+        ),
+        runner_ref=RunnerRef(
+            module_name=_RUNNER_MODULE,
+            function_name="profile_kv_cache_append_vllm_cuda_packed_kv",
+        ),
+        table_name=KIND,
+        args_schema=KvCacheAppendArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's reshape_and_cache_flash CUDA kernel over one cache whose last "
+                "dimension holds K then V, as FlashAttentionImpl.do_kv_cache_update calls it."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/v0.36.0/csrc/cache_kernels.cu",
         ),
     )
 )

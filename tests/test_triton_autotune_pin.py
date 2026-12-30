@@ -214,6 +214,14 @@ def test_a_row_names_the_image_that_measured_it(monkeypatch, tmp_path) -> None:
     )
     assert local_worker._runtime_versions("deepgemm_mega")["backend_version"] == "image vllm:06bf"
 
+    # Defect: a job that ran an env in another image wrote rows naming the usual one.
+    manifest.write_text('{"image": "org/engine@sha256", "envs": ["vllm_env"], "inputs": "0fc5"}')
+    assert (
+        local_worker._runtime_versions("deepgemm_mega")["backend_version"]
+        == "image org/engine@sha256:0fc5"
+    )
+    manifest.write_text('{"envs": ["vllm_env"], "inputs": "06bf"}')
+
     # A derived image keeps its base's manifest; the file it patched tells it apart.
     patched = tmp_path / "mixed_comm.py"
     variant = {
