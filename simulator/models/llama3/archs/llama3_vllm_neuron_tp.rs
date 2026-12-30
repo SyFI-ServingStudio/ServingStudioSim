@@ -21,8 +21,10 @@ pub struct Llama3VllmNeuronTp {
     #[param(default = 4, cache_key)]
     pub tp_size: u16,
     /// The engine's `num_batched_tokens_buckets`: the padded lengths of a prompt, smallest first. The last one is also `--max-model-len`.
+    #[param(cache_key)]
     pub prefill_token_buckets: Vec<u32>,
     /// The engine's `num_seqs_buckets`: the padded counts of decoding requests, smallest first. The last one is also `--max-num-seqs`.
+    #[param(cache_key)]
     pub decode_request_buckets: Vec<u32>,
     /// Blocks of the KV pool (`--num-gpu-blocks-override`, or what the engine's log says it allocated). The pool is an input of the
     /// compiled programs, so another size is another program.
