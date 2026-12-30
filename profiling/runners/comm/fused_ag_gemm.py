@@ -7,12 +7,13 @@ adds one copy, so the runner calls torch and not that helper. ``_graph`` times i
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
-from profiling.runners.comm._graph import collective_time_ms
+from profiling.runners.comm._graph import GRAPH_CALLS, collective_time_ms
 from profiling.runners.comm._launcher import VllmTpGroupLauncher
 from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, spans_nodes
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -155,9 +156,13 @@ def _per_rank_batch(
             / math.sqrt(k)
         ).to(torch.bfloat16)
 
-        def launch(x=x, w=w):
+        # Every call of the timed graph has its own copy: a layer's weight is not in L2 when
+        # the layer runs.
+        turn = itertools.cycle([w.clone() for _ in range(GRAPH_CALLS)])
+
+        def launch(x=x, turn=turn):
             _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-                x, [w.t()], gather_dim=0, group_name=group_name, return_A=False
+                x, [next(turn).t()], gather_dim=0, group_name=group_name, return_A=False
             )
             return outputs[0]
 

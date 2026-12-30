@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections import defaultdict
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from typing import Any
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
-from profiling.runners.comm._graph import collective_time_ms
+from profiling.runners.comm._graph import GRAPH_CALLS, collective_time_ms
 from profiling.runners.comm._launcher import VllmTpGroupLauncher
 from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, spans_nodes
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -156,18 +157,24 @@ def _per_rank_batch(
                     torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen)
                     / math.sqrt(k)
                 ).to(torch.bfloat16)
-                linear = SimpleNamespace(
-                    weight=w,
-                    quant_method=UnquantizedLinearMethod(),
-                    weight_scale=None,
-                )
-                if not gemm_rs.can_run(linear):
+                # Every call of the timed graph has its own copy: a layer's weight is not in
+                # L2 when the layer runs.
+                linears = [
+                    SimpleNamespace(
+                        weight=w.clone(),
+                        quant_method=UnquantizedLinearMethod(),
+                        weight_scale=None,
+                    )
+                    for _ in range(GRAPH_CALLS)
+                ]
+                turn = itertools.cycle(linears)
+                if not gemm_rs.can_run(linears[0]):
                     raise KernelLaunchFailed(
                         f"GemmRsAr.can_run rejected weight shape ({n}, {k}) dtype=bf16"
                     )
 
-                def launch(x=x, linear=linear, gemm_rs=gemm_rs):
-                    return gemm_rs.apply(x, linear)
+                def launch(x=x, turn=turn, gemm_rs=gemm_rs):
+                    return gemm_rs.apply(x, next(turn))
 
                 # Correctness check against FP32 PyTorch matmul + reduce-scatter.
                 actual = launch()

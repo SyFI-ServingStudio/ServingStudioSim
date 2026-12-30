@@ -70,7 +70,8 @@ DOC = KernelDoc(
     method=(
         "vLLM's GemmRsAr.apply (all_reduce=False) over a symmetric-memory "
         "multicast workspace. Each shape is checked against an FP32 PyTorch "
-        "matmul + reduce-scatter reference. " + COLLECTIVE_METHOD
+        "matmul + reduce-scatter reference. " + COLLECTIVE_METHOD + " Every "
+        "call has its own copy of the weight, which is therefore not in L2."
     ),
     caveats=(
         "Requires SM100-family GPUs with NVLink multicast (fabric='nvlink'), "
