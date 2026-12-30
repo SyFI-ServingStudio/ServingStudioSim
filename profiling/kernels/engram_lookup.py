@@ -115,8 +115,10 @@ DOC = KernelDoc(
         "at most 24 local heads, 65,536 tokens and 400 million table rows.",
         "Ids are uniform within each head's slice of the table; real n-gram "
         "hashes may hit some rows more often and cache better.",
-        "host_shared and host_private rows need a host that gives the table huge pages; their "
-        "time depends on the host's memory and PCIe as well as the GPU.",
+        "The rows of SGLang's host tables need a host that gives the table huge pages; their "
+        "time depends on the host's memory and PCIe as well as the GPU. One GPU reads alone.",
+        "A row of an anonymous mapping approximates a shared table on a host that gives shared "
+        "memory huge pages: same call and page size, but one process places the whole table.",
         "A host_private row leaves out the all-reduce that completes its zero rows.",
         "TFLOPS is not computed.",
     ),
@@ -153,32 +155,39 @@ register(
     )
 )
 
-register(
-    KernelProfilerSpec(
-        kernel_kind=KIND,
-        backend="sglang_triton",
-        runner_ref=RunnerRef(
-            module_name="profiling.runners.embedding.engram_sglang",
-            function_name="profile_engram_lookup_sglang_triton",
-        ),
-        table_name=KIND,
-        args_schema=EngramLookupArgs,
-        metric_family=MetricFamily.COMPUTE,
-        batch_outlier_policy=BatchOutlierPolicy(),
-        # The kernel loads tl.float8e4nv rows, which Triton lowers only on SM89+.
-        supports=BackendSupport(
-            compute=frozenset({DType.FP8_E4M3}),
-            min_compute_capability=(8, 9),
-        ),
-        subprocess_env="sglang_env",
-        doc=BackendDoc(
-            summary=(
-                "SGLang's engram_gather on a host table, shared or per rank: a sort of the ids "
-                "on GPUs that do not use the host page tables, then one Triton program per row."
+for _backend, _summary in (
+    (
+        "sglang_triton",
+        "SGLang's engram_gather on a host table, shared or per rank: a sort of the ids "
+        "on GPUs that do not use the host page tables, then one Triton program per row.",
+    ),
+    (
+        "sglang_triton_anonymous_table",
+        "SGLang's engram_gather on a host_shared table, measured on an anonymous mapping of one "
+        "process in place of the shared one: for hosts that give shared memory no huge pages. "
+        "An approximation of sglang_triton on a host that does.",
+    ),
+):
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=_backend,
+            runner_ref=RunnerRef(
+                module_name="profiling.runners.embedding.engram_sglang",
+                function_name=f"profile_engram_lookup_{_backend}",
             ),
-            url="https://github.com/sgl-project/sglang",
-        ),
+            table_name=KIND,
+            args_schema=EngramLookupArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            # The kernel loads tl.float8e4nv rows, which Triton lowers only on SM89+.
+            supports=BackendSupport(
+                compute=frozenset({DType.FP8_E4M3}),
+                min_compute_capability=(8, 9),
+            ),
+            subprocess_env="sglang_env",
+            doc=BackendDoc(summary=_summary, url="https://github.com/sgl-project/sglang"),
+        )
     )
-)
 
 __all__ = ["EngramLookupArgs", "KIND"]
