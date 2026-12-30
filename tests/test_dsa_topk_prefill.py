@@ -529,7 +529,7 @@ def test_profile_translates_runtime_failure(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         runner.Timer,
-        "cuda_event",
+        "cupti",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("synthetic failure")),
     )
     with pytest.raises(KernelLaunchFailed, match="synthetic failure"):

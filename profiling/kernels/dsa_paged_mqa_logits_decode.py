@@ -75,8 +75,8 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         "torch gathers the pages and runs the math in FP32 as separate "
-        "launches, timed with CUDA events: five warm-up calls, then a loop of "
-        "back-to-back calls, taking the median of three runs. deepgemm_fp8 "
+        "launches, and CUPTI counts all of them, with the L2 cache flushed "
+        "before each call, after five warm-up calls. deepgemm_fp8 "
         "builds its scheduling metadata and runs once before the capture; for "
         "scattered pages that run's first request is checked against the torch"
         " composite. CUPTI then counts, with the L2 cache flushed before each "

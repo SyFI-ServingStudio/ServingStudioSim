@@ -87,6 +87,8 @@ class KernelProfileSummary:
     # the window in which the GPU ran something, the L2 clears included. One-window captures only.
     launch_spans_ns: list[tuple[int, int]] | None = None
     busy_share: float | None = None
+    # The time the GPU ran nothing, over the kernels in the window, the L2 clears included.
+    idle_us_per_kernel: float | None = None
     # Whether NVML named a power or thermal limit at the window's last launch, the power the
     # kernels would draw back to back, and the board's limit. One-window captures only.
     power_limited: bool | None = None
@@ -358,6 +360,7 @@ class _LaunchUnit(NamedTuple):
     kernel_counts: list[int]
     spans_ns: list[tuple[int, int]]
     busy_share: float
+    idle_us_per_kernel: float
 
 
 def _launch_unit(
@@ -370,6 +373,7 @@ def _launch_unit(
 
     first = records[0].start_ns
     window = max(record.end_ns for record in records) - first
+    busy = interval_union_duration_ns(records)
     return _LaunchUnit(
         [_duration_ms(launch, interval_union=interval_union) for launch in launches],
         {record.name for launch in launches for record in launch},
@@ -378,7 +382,8 @@ def _launch_unit(
             (launch[0].start_ns - first, max(record.end_ns for record in launch) - first)
             for launch in launches
         ],
-        interval_union_duration_ns(records) / window if window else 1.0,
+        busy / window if window else 1.0,
+        (window - busy) / 1e3 / len(records),
     )
 
 
@@ -911,6 +916,7 @@ class CuptiKernelProfiler:
             matched_kernel_count_per_run=unit.kernel_counts,
             launch_spans_ns=unit.spans_ns,
             busy_share=unit.busy_share,
+            idle_us_per_kernel=unit.idle_us_per_kernel,
             power_limited=board.power_limited,
             full_queue_w=board.full_queue_w(unit.busy_share),
             power_limit_w=board.limit_w,

@@ -216,6 +216,7 @@ def test_interval_union_capture_accepts_either_stream_starting_first():
     assert unit.per_launch_ms == [90 / 1e6, 92 / 1e6]
     assert unit.spans_ns == [(0, 90), (300, 392)]
     assert unit.busy_share == (90 + 10 + 92) / 392
+    assert unit.idle_us_per_kernel == (392 - 90 - 10 - 92) / 1e3 / 5
     with pytest.raises(RuntimeError, match="pattern changed"):
         cupti._capture_launch_unit(_Profiler(), lambda: None, **kwargs)
 

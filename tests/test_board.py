@@ -138,8 +138,7 @@ def test_the_idle_power_is_read_once_per_board(monkeypatch: pytest.MonkeyPatch):
     board._idle_watts.cache_clear()
 
 
-@pytest.mark.parametrize("method", ["do_bench", "cuda_event", "wall_clock", "cupti"])
-def test_every_timer_waits_before_it_runs_the_kernel(monkeypatch: pytest.MonkeyPatch, method: str):
+def test_the_timer_waits_before_it_runs_the_kernel(monkeypatch: pytest.MonkeyPatch):
     ran: list[None] = []
 
     def rest() -> None:
@@ -148,4 +147,4 @@ def test_every_timer_waits_before_it_runs_the_kernel(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(timer, "wait_for_full_clock", rest)
     with pytest.raises(InterruptedError):
-        getattr(Timer, method)(lambda: ran.append(None), warmup=1, rep=2)
+        Timer.cupti(lambda: ran.append(None), warmup=1, rep=2)

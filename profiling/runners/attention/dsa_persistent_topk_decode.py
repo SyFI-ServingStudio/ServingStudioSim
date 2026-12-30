@@ -600,7 +600,8 @@ def profile_dsa_persistent_topk_decode_torch(
         def kernel() -> Any:
             return _torch_composite(operands)
 
-        time_ms = Timer.cuda_event(kernel, warmup=5)
+        # Rows no longer than top_k are only copied.
+        time_ms = Timer.cupti(kernel, warmup=5, include_memcpy=True)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         # Logical traffic counts valid FP32 logits, one int32 length per row,
         # and all int32 output slots. It excludes padded columns, persistent

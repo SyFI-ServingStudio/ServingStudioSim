@@ -92,7 +92,7 @@ DOC = KernelDoc(
         "before an MoE call).",
         "algbw and busbw divide the reduce-scatter input size by the whole call's "
         "time, so they include the conv, residual and norm work.",
-        "The 30 calls in a graph reuse the same buffers with no L2 clear between "
+        "The calls in a graph reuse the same buffers with no L2 clear between "
         "them, so the inputs and the conv-cache rows are L2-warm.",
         "Rows were measured on one conv-state layout that the args do not carry: "
         "8 KV heads of head_dim 128 (per-head width 2·128 + 2·hidden_dim/8, padded "

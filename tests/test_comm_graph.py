@@ -17,6 +17,7 @@ class _Cuda:
 
     def __init__(self, replay_ms):
         self.clock, self.capture, self.replay_ms, self.replays = 0.0, None, replay_ms, 0
+        self.met = False
         cuda = self
 
         class Event:
@@ -35,6 +36,7 @@ class _Cuda:
         class CUDAGraph:
             def replay(self):
                 cuda.replays += 1
+                cuda.met = False
                 for node in self.nodes:
                     node()
 
@@ -51,8 +53,9 @@ class _Cuda:
         self.capture = None
 
     def meet(self):
-        """The other rank launched its graph this much later."""
-        self.clock += 40.0
+        """The first time the other rank arrives late; a meeting takes a while itself."""
+        self.clock += 0.125 if self.met else 40.0
+        self.met = True
 
     def call(self):
         def node():
@@ -95,9 +98,11 @@ def _time(monkeypatch, replay_ms, other_rank=None, joins=True):
     rests = []
     monkeypatch.setattr(_graph, "wait_for_full_clock", lambda: rests.append(len(barriers)))
     time_ms = _graph.collective_time_ms(torch, cuda.call if joins else None, group="g")
-    assert barriers == ["g"] * _graph._REPLAYS
-    assert meetings == [False, True]  # once to connect, once in the graph, on every rank
-    assert rests == [0]  # every rank waits for its own GPU before the ranks first meet
+    assert barriers == ["g"] * 2 * _graph._REPLAYS
+    # Once to connect, then after every call and as often alone, on every rank.
+    assert meetings == [False] + [True] * 2 * _graph.GRAPH_CALLS
+    # Every rank waits for its own GPU before the ranks meet for each of the two graphs.
+    assert rests == [0, _graph._REPLAYS]
     return time_ms
 
 

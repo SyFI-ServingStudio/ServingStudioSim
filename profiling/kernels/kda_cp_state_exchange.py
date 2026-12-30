@@ -99,8 +99,6 @@ DOC = KernelDoc(
         + COLLECTIVE_METHOD
     ),
     caveats=(
-        "Back-to-back calls in one graph let rank 0, which waits on nobody, run ahead; "
-        "the slowest rank sets the time, as in a serving step.",
         "Energy is not measured.",
     ),
     reference=None,

@@ -435,7 +435,7 @@ def profile_dsa_mqa_logits_prefill_torch(
         def kernel() -> Any:
             return _torch_composite(operands)
 
-        time_ms = Timer.cuda_event(kernel, warmup=5)
+        time_ms = Timer.cupti(kernel, warmup=5)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
