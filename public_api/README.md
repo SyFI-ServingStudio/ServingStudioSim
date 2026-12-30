@@ -256,6 +256,42 @@ requests per minute per client address (429 with `Retry-After`), counted in
 the process; a request the route refuses (4xx) is not counted. A restart keeps
 finished runs and marks unfinished ones failed.
 
+### CPU prompt processing
+
+For independent requests, `workload.frontend_workers` models a FIFO pool that
+renders and tokenizes prompts after the client acquires a concurrency permit
+and before the engine admits the request. Use 1 to 2,000 workers. Each request
+takes `frontend_fixed_ms + frontend_us_per_prompt_token * (input_len + prefix_len) / 1000`
+milliseconds, including the cached prefix. Both costs default to zero and
+must be finite and nonnegative. A positive cost requires a worker count.
+Omit all three fields to bypass this stage.
+
+Session formats and the `session` tag are unsupported, including single-round
+sessions. The current synthetic generator writes a session format. This example
+uploads two independent requests and runs an existing Llama preset. The costs
+are illustrative assumptions and have no measurement basis.
+
+```bash
+api="${SERVINGSTUDIO_API:-https://servingstudio.cs.washington.edu/api/public/v1}"
+id=$(curl -fsS "$api/workloads" -H 'Content-Type: text/csv' --data-binary @- <<'CSV' | jq -r .workload_id
+id,arrival_time,input_len,output_len
+a,0,512,64
+b,0,1024,64
+CSV
+)
+curl -fsS "$api/simulate" -H 'Content-Type: application/json' --data-binary @- <<JSON
+{
+  "preset": "Llama-3.1-8B/llama3_dense_tp_whole_prompt",
+  "params": {"tp_size": 1, "replicas": 1},
+  "workload": {
+    "source": "upload", "upload": "$id", "load": {"concurrency": 2},
+    "frontend_workers": 1, "frontend_fixed_ms": 0.25,
+    "frontend_us_per_prompt_token": 1.5
+  }
+}
+JSON
+```
+
 ## Sources
 
 `public_api/kernels.py` joins only sources that live with the code:

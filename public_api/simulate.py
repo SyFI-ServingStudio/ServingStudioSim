@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import shutil
 import signal
@@ -44,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from launcher.__main__ import InvalidPreset, expand_preset
 from launcher.corpus import resolve_reference
@@ -119,6 +120,9 @@ class Load(BaseModel):
         return self
 
 
+_FRONTEND_FIELDS = {"frontend_workers", "frontend_fixed_ms", "frontend_us_per_prompt_token"}
+
+
 class Workload(BaseModel):
     """What a simulation replays. ``source`` says where its requests come from:
     a capture the member offers, a trace ``generator`` draws, or an ``upload``
@@ -142,6 +146,33 @@ class Workload(BaseModel):
     # A speculative worker's per-request acceptance: one probability for every
     # draft position, or one per position (draft_tokens of them).
     accept_rate: float | list[float] | None = None
+    # The CPU stage allocates a slot per worker. A worker beyond the public
+    # request limit can never take a request.
+    frontend_workers: int | None = Field(
+        default=None, strict=True, ge=1, le=workloads.MAX_REQUESTS, exclude_if=lambda v: v is None
+    )
+    frontend_fixed_ms: float | None = Field(
+        default=None, strict=True, ge=0, allow_inf_nan=False, exclude_if=lambda v: v is None
+    )
+    frontend_us_per_prompt_token: float | None = Field(
+        default=None, strict=True, ge=0, allow_inf_nan=False, exclude_if=lambda v: v is None
+    )
+
+    @field_validator(*_FRONTEND_FIELDS, mode="before")
+    @classmethod
+    def _frontend_number(cls, value: Any) -> Any:
+        # FastAPI echoes invalid input in its 422 response. A JSON number
+        # such as 1e309 becomes infinity, which the response cannot encode.
+        # Keep the offending value printable and let strict typing reject it.
+        return str(value) if isinstance(value, float) and not math.isfinite(value) else value
+
+    @model_validator(mode="after")
+    def _frontend_costs(self) -> Workload:
+        if self.frontend_workers is None and (
+            self.frontend_fixed_ms or self.frontend_us_per_prompt_token
+        ):
+            raise ValueError("CPU prompt processing costs require workload.frontend_workers")
+        return self
 
 
 # -- run configs ---------------------------------------------------------------
@@ -364,6 +395,16 @@ def workload_block(workload: Workload, trace: TraceSource, facts: dict) -> dict:
     load = workload.load
     block: dict[str, Any] = read_block(trace) | {"run_to_end": workload.run_to_end}
     del block["duration_ms"]
+    if workload.frontend_workers is not None:
+        # SessionDependency::of uses the schema, even for a single round.
+        if (
+            trace.input_file_format != "text-generation-independent"
+            or "session" in trace.input_file_tags
+        ):
+            raise BadWorkload(
+                "workload.frontend_workers requires independent requests without the session tag"
+            )
+        block.update(workload.model_dump(include=_FRONTEND_FIELDS))
     if load is not None and load.concurrency is not None:
         block["arrival_mode"] = "saturated"
         block["max_concurrency"] = load.concurrency

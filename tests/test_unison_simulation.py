@@ -261,6 +261,12 @@ CASES = {
     "deepseek_v41_dp_dspark_deepinfer": lambda: _public_pools(
         DEEPSEEK_V41_DP_DSPARK, member="deepinfer"
     ),
+    "deepseek_v41_dp_dspark_mega_moe": lambda: _public_pools(
+        DEEPSEEK_V41_DP_DSPARK, member="vllm_mega_moe"
+    ),
+    "deepseek_v41_dp_dspark_prefill_every_3": lambda: _public_pools(
+        DEEPSEEK_V41_DP_DSPARK, member="vllm_prefill_every_3"
+    ),
     "deepseek_v41_pp4": _deepseek_v41_pp,
     "deepseek_v41_pp4_back_pass": lambda: _deepseek_v41_pp(back_flush="knee", back_cap="knee"),
     "deepseek_v41_pp2_folded": lambda: _deepseek_v41_pp(
@@ -389,7 +395,9 @@ UNATTRIBUTED: dict[str, tuple[str, ...]] = {
             "minimax_m4_study/decode_official/v31_dcp8_k7.yaml",
             "minimax_m4_study/decode_official/v31_tp7_batch_k7.yaml",
             # DeepInfer's kernels are other calls.
-            *(name for name in CASES if name.startswith("deepseek_v41_dp_")),
+            "deepseek_v41_dp_deepinfer",
+            "deepseek_v41_dp_deepinfer_best",
+            "deepseek_v41_dp_dspark_deepinfer",
             # A stage of two layer ranges.
             "deepseek_v41_pp2_folded",
             "glm52_dp_hisparse",

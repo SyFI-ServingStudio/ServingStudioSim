@@ -972,6 +972,74 @@ def test_an_uploaded_workload_is_kept_and_simulated(client, tmp_path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"frontend_workers": 2},
+        {"frontend_workers": 2, "frontend_fixed_ms": 0.25, "frontend_us_per_prompt_token": 1.5},
+    ],
+)
+def test_cpu_prompt_processing_is_opt_in_for_independent_traces(client, run_plans, options):
+    upload = _upload(client, _independent(TRACE_ROWS)).json()["workload_id"]
+    started = _post(client, *DENSE, source="upload", upload=upload, **options)
+    assert started.status_code == 202, started.json()
+    recorded = _wait(client, started.json()["simulation_id"])["workload"]
+    for block in (run_plans.configs[0]["workload"], recorded):
+        assert {k: v for k, v in block.items() if k.startswith("frontend_")} == options
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"frontend_workers": 0},
+        {"frontend_workers": workloads.MAX_REQUESTS + 1},
+        {"frontend_workers": True},
+        {"frontend_fixed_ms": 0.25},
+        {"frontend_us_per_prompt_token": 1.5},
+        {"frontend_workers": 2, "frontend_fixed_ms": -1},
+        {"frontend_workers": 2, "frontend_us_per_prompt_token": -1},
+    ],
+)
+def test_invalid_cpu_prompt_processing_is_rejected(client, options):
+    assert _post(client, *DENSE, **options).status_code == 422
+
+
+@pytest.mark.parametrize("field", ["frontend_fixed_ms", "frontend_us_per_prompt_token"])
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_cpu_prompt_cost_must_be_finite(client, field, value):
+    # Exercise the actual HTTP error response, including its serialization.
+    payload = {
+        "preset": DENSE[0],
+        "params": DENSE[1],
+        "workload": {"frontend_workers": 1, field: "bad"},
+    }
+    answer = client.post(
+        f"{PREFIX}/simulate",
+        content=json.dumps(payload).replace('"bad"', value),
+        headers={"Content-Type": "application/json"},
+    )
+    assert answer.status_code == 422
+    assert answer.json()["detail"][0]["loc"][-1] == field
+
+
+def test_cpu_prompt_processing_rejects_single_round_session_upload(client, run_plans, tmp_path):
+    upload = _upload(client, _sessions(TRACE_ROWS)).json()["workload_id"]
+    answer = _post(client, *DENSE, source="upload", upload=upload, frontend_workers=1)
+    assert answer.status_code == 400
+    assert "requires independent requests" in answer.json()["detail"]
+    assert not run_plans.configs
+    assert not any((tmp_path / "sims").iterdir())
+
+
+def test_cpu_prompt_processing_rejects_the_session_tag(tmp_path):
+    trace = workloads.TraceSource(
+        tmp_path / "trace.csv", "text-generation-independent", ("session",)
+    )
+    with pytest.raises(workloads.BadWorkload, match="session tag"):
+        simulate.workload_block(simulate.Workload(frontend_workers=1), trace, {})
+
+
 def test_an_upload_carries_its_own_acceptance_or_takes_the_requests(client, tmp_path) -> None:
     rows = 'id,arrival_time,input_len,output_len,accept_rate\na,0.0,10,5,"[0.9,0.8,0.7]"\n'
     record = _upload(client, rows).json()
