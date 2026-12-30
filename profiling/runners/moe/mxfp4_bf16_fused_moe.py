@@ -242,8 +242,8 @@ def profile_mxfp4_bf16_fused_moe_sm100(
 
         torch, call_kwargs, _weights = _build_case(args)
 
-        def run_once() -> None:
-            _call(call_kwargs)
+        def run_once() -> Any:
+            return _call(call_kwargs)
 
         with autotune_cached(autotune, tuning_label(args)):
             run_once()

@@ -264,11 +264,11 @@ def _call_trtllm_fp4_moe(
     stack: str,
     per_token_scale: Any,
     kwargs: dict[str, Any],
-) -> None:
+) -> Any:
     call_kwargs = dict(kwargs)
     if stack == "sglang":
         call_kwargs["per_token_scale"] = per_token_scale
-    fn(**call_kwargs)
+    return fn(**call_kwargs)
 
 
 def vllm_tune_max_num_tokens(num_tokens: int) -> int:
@@ -581,8 +581,8 @@ def _profile_nvfp4_fused_moe_sm100(
             torch, gated_activation_mod.parse(args["gated_activation"]), args["num_local_experts"]
         )
 
-        def run_once() -> None:
-            _call_trtllm_fp4_moe(
+        def run_once() -> Any:
+            return _call_trtllm_fp4_moe(
                 fused_moe_fn,
                 stack=stack,
                 per_token_scale=per_token_scale,
@@ -635,7 +635,7 @@ def _profile_nvfp4_fused_moe_sm100(
         with scope:
             run_once()
             torch.cuda.synchronize()
-            graph, _ = capture_graph(torch, run_once)
+            graph, _ = capture_graph(torch, run_once, partial_output=not do_finalize)
             time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
             energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:

@@ -457,8 +457,7 @@ def profile_sconv_qkvr_prep_vllm_triton(
         check_outputs(torch, x, conv_before, q_out, rel_out)
 
         graph, (graph_q, graph_rel) = capture_graph(torch, lambda: call_prep(fused_qkvr_prep, x))
-        graph.replay()
-        torch.cuda.synchronize(device)
+        # capture_graph replayed it once; this kernel has to repeat to the bit.
         if not (torch.equal(graph_q, q_out) and torch.equal(graph_rel, rel_out)):
             raise KernelLaunchFailed(f"{_BACKEND} CUDA-graph replay differs from the eager call")
 

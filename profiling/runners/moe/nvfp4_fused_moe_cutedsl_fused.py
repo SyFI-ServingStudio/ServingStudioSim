@@ -342,9 +342,10 @@ def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
     def route() -> None:
         rtr(ids, topk_w, x_src, xsf_src)
 
-    def chain() -> None:
+    def chain() -> Any:
         route()
         fused()
+        return out
 
     # Reference FC1 (the standalone FC1 kernel on host-gathered rows), then an fp32
     # FC2 + finalize reference.
@@ -404,7 +405,7 @@ def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
     time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
     out.fill_(1.0)
     torch.cuda.synchronize()
-    chain()
+    graph.replay()
     torch.cuda.synchronize()
     chk.update(
         chain_out_cos_after=_cos(F, out, oref),
