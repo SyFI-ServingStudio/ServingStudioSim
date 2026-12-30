@@ -197,22 +197,6 @@ fn a_private_engram_table_adds_an_all_reduce() {
     assert_eq!(lookups, [[6, 24, 96_001_542], [6, 24, 96_004_170]]);
 }
 
-/// The stand-in for a shared table differs only in the rows it is priced on.
-#[test]
-fn a_whole_anonymous_table_launches_as_a_shared_one() {
-    let lookups = |engram: EngramPlacement| {
-        let run = run(&build(SglangEngine { engram, ..engine(16) }), &[900; 2], &[]);
-        assert_eq!(count(&run, "verify.engram.all_reduce"), 0);
-        named(&run, "verify.engram.lookup").iter().map(|launch| (launch.config["local_heads"].clone(), launch.config["table_rows"].clone(), launch.config["residency"].clone())).collect::<Vec<_>>()
-    };
-    let (shared, anonymous) = (lookups(EngramPlacement::HostShared), lookups(EngramPlacement::HostWholeAnonymous));
-    assert_eq!(shared.len(), 2);
-    for (shared, anonymous) in shared.iter().zip(&anonymous) {
-        assert_eq!((&shared.0, &shared.1), (&anonymous.0, &anonymous.1));
-        assert_eq!((shared.2.as_str(), anonymous.2.as_str()), (Some("host_shared"), Some("host_whole_anonymous")));
-    }
-}
-
 #[test]
 fn steps_the_engine_never_runs_are_refused() {
     let model = build(engine(16));

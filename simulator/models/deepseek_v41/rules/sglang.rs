@@ -65,10 +65,6 @@ const INDEX_KEY_BYTES: u64 = 68;
 pub enum EngramPlacement {
     /// One table in host memory for the four ranks; each reads every column. `--engram-config '{"placement":"cpu","replication":"per_node"}'`.
     HostShared,
-    /// [`Self::HostShared`] for the engine, but priced on an approximation: rows of one GPU that reads the whole table from its own process's
-    /// anonymous huge pages. Some hosts give shared memory no huge pages, so the shared table cannot be measured there. The other three
-    /// ranks' reads of the same host memory are not in these rows.
-    HostWholeAnonymous,
     /// Each rank holds a quarter of the rows in host memory, and an all-reduce fills in the others' (`layers/engram.py:1296`). This is what
     /// `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` selects in 9d547e19 (`environ.py:1990`); in v0.5.23 the same variable shared one table.
     HostPrivate,

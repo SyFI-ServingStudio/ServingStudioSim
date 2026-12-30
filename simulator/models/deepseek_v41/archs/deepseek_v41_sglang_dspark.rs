@@ -17,7 +17,7 @@ use crate::rules::vllm::resolve_max_model_len;
 /// The `fabric` choices: the cards have no NVLink.
 const FABRICS: [&str; 2] = ["pcie", "pcie_p2p"];
 /// The `engram_placement` choices ([`EngramPlacement`]'s serde names).
-const ENGRAM_PLACEMENTS: [&str; 3] = ["host_shared", "host_whole_anonymous", "host_private"];
+const ENGRAM_PLACEMENTS: [&str; 2] = ["host_shared", "host_private"];
 
 const fn default_tail_graph_max_rows() -> u32 {
     TAIL_GRAPH_MAX_ROWS
@@ -86,14 +86,16 @@ pub struct DeepseekV41SglangDspark {
     /// Where the Engram tables are.
     ///
     /// - `host_shared`: one copy in host memory for the four ranks, `--engram-config '{"placement":"cpu","replication":"per_node"}'`.
-    /// - `host_whole_anonymous`: the same deployment, priced on an approximation. Its rows are of one GPU that reads the whole table from its
-    ///   own process's anonymous huge pages, so the four ranks' contention for host memory is not in them.
     /// - `host_private`: each rank holds a quarter, and an all-reduce adds their rows. `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` selects this
     ///   in 9d547e19; in v0.5.23 the same variable meant one shared copy.
     ///
-    /// Host requirement of a shared table (the first two): huge pages for shared memory, that is
+    /// Host requirement of `host_shared`: huge pages for shared memory, that is
     /// `/sys/kernel/mm/transparent_hugepage/shmem_enabled` set to `advise`, `within_size` or `always`. Without them the engine still starts,
     /// but the table is on 4 KiB pages and the engine itself warns of lookups about ten times slower. No price here covers that case.
+    ///
+    /// Where a shared table could not be measured, a preset can price it on an approximation: under `backends:`, the calls
+    /// `verify.engram.lookup` and `prefill.engram.lookup` on `sglang_triton_anonymous_table`. Those rows are of one GPU that reads the whole table from its own process's
+    /// anonymous huge pages, so the four ranks' contention for host memory is not in them.
     ///
     /// Tables in GPU memory are not offered: they do not fit beside the model on 96 GB cards, and no check here would say so.
     #[param(string, choices = ENGRAM_PLACEMENTS, cache_key)]

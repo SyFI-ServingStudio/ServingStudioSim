@@ -24,7 +24,7 @@ use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfAp
 use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::config_constants::ConfigConstants;
-use language::dsl::{self, program, Approximation, Extent, Tensor};
+use language::dsl::{self, program, Extent, Tensor};
 use model_shared::logits_exchange::gather_logits;
 use op::{self, CommunicationGroup, EngramTable, GemmOutput, RowGatherTable};
 
@@ -305,28 +305,19 @@ impl Program {
         let model = &deployment.model;
         let max_rows = deployment.max_rows(pass);
         let columns = model.engram_hash_heads;
-        let residency = match deployment.engine.engram {
-            EngramPlacement::HostShared => "host_shared",
-            EngramPlacement::HostWholeAnonymous => "host_whole_anonymous",
-            EngramPlacement::HostPrivate => "host_private",
-        };
-        let shared = deployment.engine.engram != EngramPlacement::HostPrivate;
+        let shared = deployment.engine.engram == EngramPlacement::HostShared;
         let table = EngramTable {
             // A rank that holds a quarter of the rows finds a quarter of the ids in them.
             local_heads: if shared { columns } else { columns / GPUS },
             head_dim: model.engram_head_dim,
             quant_block_size: ENGRAM_QUANT_BLOCK,
             table_rows: if shared { engram.table_rows } else { engram.table_rows / u64::from(GPUS) },
-            residency,
+            residency: if shared { "host_shared" } else { "host_private" },
             weight_dtype: DType::Fp8E4m3,
             hash_heads: (!shared).then_some(columns),
             max_rows: Some(max_rows),
         };
         let entries = op::engram_lookup(&pass.name("engram.lookup"), hash_ids, &table);
-        if deployment.engine.engram == EngramPlacement::HostWholeAnonymous {
-            dsl::approximate_last_call(Approximation::PriceOnly(
-                "measured on one GPU reading the table from its own process's huge pages; the four ranks share one table, and their contention for host memory is not included"));
-        }
         let mut entries = op::reshape(&pass.name("engram.entries"), entries, vec![Extent::BatchRows(ROWS), Extent::Fixed(engram.key_value.last_dim())]);
         if !shared {
             entries = op::all_reduce(&pass.name("engram.all_reduce"), entries, deployment.group());
