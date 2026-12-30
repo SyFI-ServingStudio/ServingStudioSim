@@ -115,9 +115,12 @@ from profiling.kernels import (
     mega_mhc,  # noqa: F401
     mega_moe,  # noqa: F401
     mega_moe_relu2_postnorm,  # noqa: F401
+    mhc_combine_rms_norm,  # noqa: F401
     mhc_fused_post_pre_rms_norm,  # noqa: F401
     mhc_fused_sum_post_pre_rms_norm,  # noqa: F401
+    mhc_mix_stats_sinkhorn,  # noqa: F401
     mhc_post,  # noqa: F401
+    mhc_post_combine_rms_norm,  # noqa: F401
     mhc_pre_rms_norm,  # noqa: F401
     mhc_shifted_pre,  # noqa: F401
     mhc_sum_post,  # noqa: F401
