@@ -3,8 +3,9 @@
 //! rules are in [`batch`].
 //!
 //! The default [sequence_parallel] path splits the residual across TP ranks. With DSpark, [replicated]
-//! keeps the residual on each rank (DP1). It models shared and routed reductions separately but uses
-//! one fused MegaMoE measurement per EP shard for their combined computation.
+//! keeps the residual on each rank (DP1). By default each rank runs its own experts and all-reduces follow: shared and routed
+//! reductions are modeled separately, but one fused MegaMoE measurement per EP shard stands for their combined computation. With
+//! `expert_exchange: in_moe_kernel` one kernel exchanges the rows, computes and gathers, and the shared expert runs beside it.
 //!
 //! Both TP deployments select target `attention` independently. `mixed_kv` (default) keeps the vLLM mixed cache and
 //! balanced global decode. `paged_fp8` uses SGLang's 64-token FP8 KV pools for every target layer. The fused QKV
@@ -39,7 +40,7 @@ mod tests;
 use std::ops::Range;
 
 use contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::config::{ErgoModelCfg, ErgoParallel, TargetAttention, kv_cache_layout};
+use crate::config::{ErgoModelCfg, ErgoParallel, ExpertExchange, TargetAttention, kv_cache_layout};
 use contract::kv_layout::KvCacheLayout;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
@@ -53,7 +54,6 @@ use language::batch::IterationBatch;
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, Recording};
 use model_shared::dspark_draft::{DsparkDraft, DsparkConfig, check_draft};
-use op::AllReducePath;
 
 use self::batch::BatchRules;
 use self::model::{Deployment, Ergo};
@@ -62,6 +62,10 @@ use self::model::{Deployment, Ergo};
 /// last stage).
 fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
     let backends = &parallel.backends;
+    let mega_moe = match parallel.expert_exchange.unwrap_or_default() {
+        ExpertExchange::AllReduceAfterExperts => &backends.mega_moe[..],
+        ExpertExchange::InMoeKernel => &["deepgemm_gathered_output"],
+    };
     let mut defaults = BackendDefaults::new()
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &backends.bf16_gemm)
         .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, &backends.mxfp8_gemm)
@@ -76,7 +80,7 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
         .kind::<FusedAgGemmSpec>(&backends.fused_ag_gemm)
         .kind::<CuteGemmRsSpec>(&backends.cute_gemm_rs)
         .kind::<MoeFusedTopkSpec>(&backends.topk)
-        .kind::<MegaMoeRelu2PostnormSpec>(&backends.mega_moe)
+        .kind::<MegaMoeRelu2PostnormSpec>(mega_moe)
         .kind::<FlashinferAttnRectSpec>(&backends.draft_attn)
         .kind::<AllReduceSpec>(&backends.draft_ar_large)
         // This shape is measured on the other build of the same kernel.
@@ -94,13 +98,17 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
     if !backends.draft_ar_fusion.is_empty() {
         defaults = defaults.kind::<AllReduceFusionSpec>(&backends.draft_ar_fusion);
     }
-    if parallel.layout() == config::ResidualLayout::Replicated {
+    if parallel.layout() == config::ResidualLayout::Replicated && !backends.draft_ar_fusion.is_empty() {
         defaults = defaults
             .call("oneshot", &["flashinfer_mnnvl"])
             .call("twoshot", &["flashinfer_mnnvl_unbudgeted_twoshot"]);
     }
     if samples {
         defaults = defaults.call("batch_sharded_sample", &["torch_vllm"]);
+        if parallel.tp_size > 1 {
+            // Not one of the TP all-reduces: SGLang gathers the logits with NCCL whatever its all-reduce is.
+            defaults = defaults.call("batch_sharded_all_to_all", &["nccl"]);
+        }
     }
     defaults
 }
@@ -132,9 +140,7 @@ fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &
         dsl::provide_row_counts(batch::PROVIDED_ROW_COUNTS);
         dsl::provide_row_counts(model_shared::dspark_draft::PROVIDED_ROW_COUNTS);
         let draft = draft.map(|config| {
-            // No backend for the fused all-reduce: everything goes through NCCL.
-            let path = if parallel.backends.draft_ar_fusion.is_empty() { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } };
-            (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), path), config.num_aux_layers)
+            (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), deployment.all_reduce), config.num_aux_layers)
         });
         match parallel.layout() {
             config::ResidualLayout::SequenceParallel => {
@@ -156,11 +162,15 @@ fn check_deployment(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel
     if parallel.residual == config::ResidualLayout::Replicated && dp != 1 {
         return Err("replicated residual requires dp_size = 1".into());
     }
+    if parallel.expert_exchange.is_some() && parallel.layout() != config::ResidualLayout::Replicated {
+        return Err("expert_exchange is a choice of the replicated residual over more than one TP rank; leave it out otherwise".into());
+    }
     let widths = [
         ("num_attention_heads", model.num_attention_heads),
         ("num_key_value_heads", model.num_key_value_heads),
         ("vocab_size", model.vocab_size),
         ("first_dense_intermediate_size", model.first_dense_intermediate_size),
+        ("shared_intermediate_size", model.shared_intermediate_size),
     ];
     for (what, width) in widths {
         if width % tp != 0 {

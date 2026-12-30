@@ -151,8 +151,9 @@ pub struct ErgoBackends {
     pub mega_moe: Vec<&'static str>,
     pub sandwich_norm: Vec<&'static str>,
     pub draft_attn: Vec<&'static str>,
-    /// The draft's fused all-reduce + norm launch; empty runs every draft TP
-    /// all-reduce on `draft_ar_large` (NCCL), small messages included.
+    /// The draft's fused all-reduce + norm launch; empty runs every TP
+    /// all-reduce of the draft and of a replicated residual on
+    /// `draft_ar_large`, small messages included.
     pub draft_ar_fusion: Vec<&'static str>,
     pub draft_ar_large: Vec<&'static str>,
 }
@@ -177,6 +178,26 @@ impl Default for ErgoBackends {
             draft_attn: vec!["vllm_fa4_split32"],
             draft_ar_fusion: vec!["flashinfer_mnnvl"],
             draft_ar_large: vec!["nccl"],
+        }
+    }
+}
+
+/// What the TP all-reduces run on: the draft's, and the target's when it keeps a replicated residual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllReduceKernels {
+    /// FlashInfer's kernels up to their message limits, NCCL above.
+    #[default]
+    FlashinferThenNccl,
+    /// SGLang's communicator, which picks its kernel by message size itself.
+    SglangCommunicator,
+}
+
+impl ErgoBackends {
+    pub fn with_all_reduce(kernels: AllReduceKernels) -> Self {
+        match kernels {
+            AllReduceKernels::FlashinferThenNccl => Self::default(),
+            AllReduceKernels::SglangCommunicator => Self { draft_ar_fusion: Vec::new(), draft_ar_large: vec!["sglang_communicator"], ..Self::default() },
         }
     }
 }
@@ -216,6 +237,21 @@ pub enum ResidualLayout {
     Replicated,
 }
 
+/// How the routed experts' output reaches every rank of a replicated residual.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpertExchange {
+    /// Each rank runs its own experts, and an all-reduce sums the ranks' outputs.
+    #[default]
+    AllReduceAfterExperts,
+    /// Each rank routes its share of the rows, and one kernel sends them to the experts, computes, and writes the result to every rank.
+    /// The shared expert runs outside it, split over the TP ranks.
+    InMoeKernel,
+}
+
+/// Rows per rank in one launch of [`ExpertExchange::InMoeKernel`]: SGLang's `SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK` default.
+pub(super) const EXCHANGE_ROWS_PER_LAUNCH: u32 = 1920;
+
 #[derive(Clone, Debug)]
 pub struct ErgoParallel {
     pub tp_size: u16,
@@ -228,6 +264,8 @@ pub struct ErgoParallel {
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
     pub residual: ResidualLayout,
+    /// Only a replicated residual has this choice; None is its default.
+    pub expert_exchange: Option<ExpertExchange>,
     pub attention: TargetAttention,
     pub backends: ErgoBackends,
 }

@@ -8,14 +8,14 @@ use kernel::expert_placement::SlotPlacement;
 use kernel::kernels::mega_moe::profiled_ep_size;
 use kernel::kernels::{
     MegaGateKernelConfig, MegaGateKernelInput, MegaGateSpec, MegaMoeKernel, MegaMoeKernelConfig, MegaMoeKernelInput, MegaMoeSpec,
-    MegaMoeRelu2PostnormKernelConfig, MegaMoeRelu2PostnormKernelInput, MegaMoeRelu2PostnormSpec, MoeFusedTopkKernelConfig, MoeFusedTopkKernelInput, MoeFusedTopkSpec,
+    MegaMoeRelu2PostnormKernel, MegaMoeRelu2PostnormKernelConfig, MegaMoeRelu2PostnormKernelInput, MegaMoeRelu2PostnormSpec, MoeFusedTopkKernelConfig, MoeFusedTopkKernelInput, MoeFusedTopkSpec,
 };
 use kernel::LeafMetrics;
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
 use language::math::OpMath;
-use crate::{BuiltOp, OpDescription, SingleKernelOp};
+use crate::{sum_launches, BuiltOp, OpDescription, OpLaunches, SingleKernelOp};
 
 /// A MoE layer on one EP group: how experts are placed and selected, and the requests' expert distribution.
 #[derive(Clone, Debug)]
@@ -252,29 +252,97 @@ pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activatio
     routed_rows: RowCountSource, shared: &Relu2SharedExperts, experts: &ExpertGroup) -> Tensor {
     let (activation_info, shared_info) = (dsl::tensor_info(activations), dsl::tensor_info(shared_activations));
     dsl::expect_shape(name, shared_activations, &activation_info.shape);
-    let description = MegaMoeRelu2Postnorm {
-        config: MegaMoeRelu2PostnormKernelConfig {
-            backends: Vec::new(),
-            gpu_name: dsl::gpu_name(),
-            ep_size: experts.rank_count,
-            hidden_size: activation_info.last_fixed_dimension().clone(),
-            intermediate_size: experts.intermediate.clone(),
-            shared_intermediate_size: shared.intermediate.clone(),
-            num_experts: experts.physical_slots(),
-            num_shared_experts: shared.count,
-            top_k: experts.experts_per_token,
-            activation_dtype: activation_info.dtype,
-            weight_dtype: experts_weight.dtype(),
-            shared_weight_dtype: shared.weight.dtype(),
-            max_tokens_per_rank: experts.max_rows_per_rank,
-            expert_demand: experts.demand.clone(),
-            placement: experts.placement,
-        },
-        routed_rows,
-    };
+    let description = MegaMoeRelu2Postnorm { config: relu2_postnorm_config(activations, experts_weight, Some(shared), experts), routed_rows };
     let output = NewOutput { name: format!("{name}.output"), shape: activation_info.shape.clone(), dtype: shared_info.dtype };
     let reads = vec![activations, shared_activations, selected, experts_weight, output_norm, shared.weight];
     dsl::record_op(name, Box::new(description), reads, vec![output], vec![])[0]
+}
+
+/// [`mega_moe_relu2_postnorm`] without a shared expert, and every rank gets the output of all ranks' rows: the combine writes to all of
+/// them, so no all-gather or all-reduce follows. activations are this rank's rows; the output has gathered_rows rows.
+///
+/// The engine's buffer holds experts.max_rows_per_rank rows per rank. More rows run as several launches one after another, each of that
+/// many rows and the last with the rest.
+#[allow(clippy::too_many_arguments)]
+pub fn mega_moe_relu2_postnorm_gathered(name: &str, activations: Tensor, selected: Tensor, experts_weight: Tensor, output_norm: Tensor,
+    gathered_rows: RowCountSource, experts: &ExpertGroup) -> Tensor {
+    let activation_info = dsl::tensor_info(activations);
+    let description = GatheredMegaMoeRelu2Postnorm {
+        config: relu2_postnorm_config(activations, experts_weight, None, experts),
+        own_rows: activation_info.row_count_source(),
+    };
+    let mut shape = activation_info.shape;
+    shape[0] = Extent::BatchRows(gathered_rows);
+    let output = NewOutput { name: format!("{name}.output"), shape, dtype: DType::Bf16 };
+    dsl::record_op(name, Box::new(description), vec![activations, selected, experts_weight, output_norm], vec![output], vec![])[0]
+}
+
+fn relu2_postnorm_config(activations: Tensor, experts_weight: Tensor, shared: Option<&Relu2SharedExperts>, experts: &ExpertGroup) -> MegaMoeRelu2PostnormKernelConfig {
+    let activation_info = dsl::tensor_info(activations);
+    MegaMoeRelu2PostnormKernelConfig {
+        backends: Vec::new(),
+        gpu_name: dsl::gpu_name(),
+        ep_size: experts.rank_count,
+        hidden_size: activation_info.last_fixed_dimension().clone(),
+        intermediate_size: experts.intermediate.clone(),
+        shared_intermediate_size: shared.map_or(Dim::lit(0), |shared| shared.intermediate.clone()),
+        num_experts: experts.physical_slots(),
+        num_shared_experts: shared.map_or(0, |shared| shared.count),
+        top_k: experts.experts_per_token,
+        activation_dtype: activation_info.dtype,
+        weight_dtype: experts_weight.dtype(),
+        shared_weight_dtype: shared.map_or(DType::Bf16, |shared| shared.weight.dtype()),
+        max_tokens_per_rank: experts.max_rows_per_rank,
+        expert_demand: experts.demand.clone(),
+        placement: experts.placement,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GatheredMegaMoeRelu2Postnorm {
+    config: MegaMoeRelu2PostnormKernelConfig,
+    own_rows: RowCountSource,
+}
+
+impl OpDescription for GatheredMegaMoeRelu2Postnorm {
+    fn fold_key(&self) -> String {
+        format!("{self:?}")
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<MegaMoeRelu2PostnormSpec>(call_name, config.compute_dtype())?;
+        let max_rows_per_launch = config.max_tokens_per_rank;
+        let kernel = MegaMoeRelu2PostnormKernel::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltGatheredMegaMoe { name, kernel, own_rows: self.own_rows, max_rows_per_launch }))
+    }
+}
+
+struct BuiltGatheredMegaMoe {
+    name: String,
+    kernel: MegaMoeRelu2PostnormKernel,
+    own_rows: RowCountSource,
+    max_rows_per_launch: u32,
+}
+
+impl BuiltGatheredMegaMoe {
+    fn launches(&self, batch: &IterationBatch) -> impl Iterator<Item = MegaMoeRelu2PostnormKernelInput> {
+        let (rows, limit) = (batch.resolve_row_count(self.own_rows), self.max_rows_per_launch);
+        (0..rows.div_ceil(limit)).map(move |index| MegaMoeRelu2PostnormKernelInput { num_tokens: limit.min(rows - index * limit) })
+    }
+}
+
+impl BuiltOp for BuiltGatheredMegaMoe {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    /// The Input records the rows before splitting.
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        let metrics = if active { sum_launches(&self.kernel, self.launches(batch)) } else { LeafMetrics::ZERO };
+        evaluator.push(metrics, || MegaMoeRelu2PostnormKernelInput { num_tokens: batch.resolve_row_count(self.own_rows) }.into());
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch)))
+    }
 }
 
 #[derive(Clone, Debug)]

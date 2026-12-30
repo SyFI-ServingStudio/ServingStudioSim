@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::config::{ErgoModelCfg, ErgoParallel, TargetAttention};
+use crate::config::{ErgoModelCfg, ErgoParallel, ExpertExchange, TargetAttention};
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
@@ -12,7 +12,7 @@ use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, Extent, Tensor};
 use model_shared::dspark_draft::DsparkDraft;
-use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, SandwichNormWeights};
+use op::{self, AllReducePath, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, SandwichNormWeights};
 
 use super::attention::AttentionBlock;
 use super::batch::{has_rows, LOGITS_ROWS, SAMPLED_REQUESTS, SAMPLED_ROWS};
@@ -26,6 +26,8 @@ pub struct Deployment {
     /// Rows one decode request runs at a time (k + 1).
     pub rows_per_request: u32,
     pub attention: TargetAttention,
+    pub expert_exchange: ExpertExchange,
+    pub all_reduce: AllReducePath,
     pub hidden: Dim,
     pub row_group: ExpertParallelGroup,
 }
@@ -39,6 +41,9 @@ impl Deployment {
             data_parallel_size: u32::from(parallel.dp_size),
             rows_per_request: parallel.draft_tokens + 1,
             attention: parallel.attention,
+            expert_exchange: parallel.expert_exchange.unwrap_or_default(),
+            // No backend for the fused all-reduce: one kernel family takes every message size.
+            all_reduce: if parallel.backends.draft_ar_fusion.is_empty() { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } },
             hidden: Dim::param("hidden", model.hidden_size),
             row_group: ExpertParallelGroup {
                 rank_count: tensor_parallel_size,

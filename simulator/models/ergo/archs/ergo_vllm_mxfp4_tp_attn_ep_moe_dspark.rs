@@ -13,10 +13,12 @@ use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{model_cfg, ATTENTION};
-use crate::config::ErgoParallel;
+use crate::config::{ErgoBackends, ErgoParallel};
 use crate::UnisonErgoModel;
 
 const RESIDUALS: [&str; 2] = ["sequence_parallel", "replicated"];
+const EXPERT_EXCHANGES: [&str; 2] = ["all_reduce_after_experts", "in_moe_kernel"];
+const ALL_REDUCES: [&str; 2] = ["flashinfer_then_nccl", "sglang_communicator"];
 
 const fn default_tp_size() -> u16 {
     8
@@ -86,6 +88,17 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[serde(default)]
     #[param(string, choices = RESIDUALS, default = "sequence_parallel", cache_key)]
     pub residual: crate::config::ResidualLayout,
+    /// How the routed experts' output reaches every rank of a replicated residual. `all_reduce_after_experts` (its default): each rank
+    /// runs its own experts, then an all-reduce. `in_moe_kernel`: one kernel sends rows to the experts, computes, and writes to every
+    /// rank; the shared expert runs outside it. Refused with a sequence-parallel residual, which has no such choice.
+    #[serde(default)]
+    #[param(string, choices = EXPERT_EXCHANGES, cache_key)]
+    pub expert_exchange: Option<crate::config::ExpertExchange>,
+    /// What the TP all-reduces run on (the draft's; the target's too with a replicated residual). `flashinfer_then_nccl`: FlashInfer's
+    /// kernels for small messages. `sglang_communicator`: SGLang's own kernels to 16 MiB, NCCL above, one measured curve.
+    #[serde(default)]
+    #[param(string, choices = ALL_REDUCES, default = "flashinfer_then_nccl", cache_key)]
+    pub all_reduce: crate::config::AllReduceKernels,
     /// Target attention. `mixed_kv` uses 32-token pages with BF16 sliding-window and FP8 global KV.
     /// `paged_fp8` fuses Q quantization and KV writes and uses 64-token pages with FP8 Q/K/V throughout.
     #[serde(default)]
@@ -146,8 +159,9 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             fused_ag_min_rows: self.fused_ag_min_rows,
             fused_rs_min_rows: self.fused_rs_min_rows,
             residual: self.residual,
+            expert_exchange: self.expert_exchange,
             attention: self.attention,
-            backends: Default::default(),
+            backends: ErgoBackends::with_all_reduce(self.all_reduce),
         };
         crate::build(name, &model, Some(&draft), parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }

@@ -117,6 +117,7 @@ impl ErgoVllmMxfp4TpAttnEpMoe {
             fused_ag_min_rows: self.fused_ag_min_rows,
             fused_rs_min_rows: self.fused_rs_min_rows,
             residual: Default::default(),
+            expert_exchange: None,
             attention: self.attention,
             backends: Default::default(),
         };
