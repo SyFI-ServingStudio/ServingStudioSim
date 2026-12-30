@@ -90,6 +90,10 @@ DOC = KernelDoc(
         "the weights of experts that have rows, and the output.",
         "The measured call always finalizes the output; vLLM can defer the "
         "combine to a later kernel.",
+        "2,264 B200 rows of flashinfer_trtllm_sm100 of 300 us and more that deployments read "
+        "keep the times of an earlier timer. 1,135 pairs of an old and a new time in the same "
+        "ranges of duration differ by at most 2.3% in a range's median; the largest single "
+        "difference is 6%.",
     ),
     # The PyTorch check is private to this measured runner, not a separate reference module.
     reference=None,

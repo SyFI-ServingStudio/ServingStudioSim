@@ -60,6 +60,9 @@ DOC = KernelDoc(
         "vllm_cuda works in place, so it is timed on zero inputs with a weight of "
         "ones: repeated calls then cannot overflow fp16, and the launch and memory "
         "access are unchanged.",
+        "52 B200 rows of vllm_cuda that deployments read keep the times of an earlier timer. 69 "
+        "pairs of an old and a new time in the same ranges of duration differ by at most 2.2% "
+        "in a range's median; the largest single difference is 11%.",
     ),
     method=(
         f"{CUPTI_METHOD} vllm_cuda counts only its fused_add_rms_norm_kernel launch; torch, "

@@ -137,6 +137,9 @@ DOC = KernelDoc(
         "On one B200 the calls run at the 1,000 W limit: from 1,536 tokens the SM clock settles "
         "near 1.2 GHz instead of 1.97. The rows are that sustained time, 11 to 22% longer than an "
         "earlier timer read. Over 8 GPUs a card draws about 650 W and keeps its clock.",
+        "That time depends on what runs between two calls. On one B200 with the GPU idle for 40% "
+        "of a call's time between calls, the same call took 10% less at 1,536 tokens, 16% less "
+        "at 3,328 and 13% less at 8,192, with the GPU at its power limit both ways.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_relu2_postnorm_reference",

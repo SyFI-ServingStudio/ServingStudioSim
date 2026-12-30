@@ -68,6 +68,9 @@ DOC = KernelDoc(
         "80 H200 vllm_cuda rows that no deployment reads are of an earlier timer and may read "
         "low: 12 others of that age, measured again, came out 3% lower to 43% higher, median "
         "15% higher.",
+        "319 B200 rows of vllm_cuda that deployments read keep the times of an earlier timer. "
+        "116 pairs of an old and a new time in the same ranges of duration differ by at most "
+        "2.1% in a range's median; the largest single difference is 14%.",
     ),
     # The torch backend is the PyTorch reference; it lives in the runner module.
     reference=None,
