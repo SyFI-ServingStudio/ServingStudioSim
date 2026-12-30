@@ -13,7 +13,6 @@ evidence for it. The captures were taken on 2026-11-03 for PR #111 (author IKACE
 | Output tokens per second against the captures | 1.8% to 4.8% high | 1.7% to 4.9% high |
 | Public presets | arch and sim preset, against the plan (last section) | arch and sim preset |
 
-
 ## Captures
 
 vLLM fork `e1423a4d`, one GPU, FP8 KV, FP32 GDN state, prefix caching, `--max-model-len 131072`, chunk 2048. Cases

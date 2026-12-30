@@ -48,7 +48,7 @@ multiplier 1.0, since none is calibrated.
 when set r fails. Set r failed on the H100, in two of nine groups: `c32_decode` +11.1% (worst +11.9%) and `c64_decode` +10.4% (worst
 +12.6%). The H100 is offered all the same. That is a later decision, because the effect on a whole step is at most about 1.2% in the
 captures. The plan, its limits and the verdict are unchanged: expect the attention of an H100 decode-only step to read about 10% to
-11% high. The H100 presets and the goldens are the last two commits of the branch.
+11% high. The H100 presets are commit `c57f66b30`; the goldens that follow it cover the H100 too.
 
 **Profile data.** 2,465 H100 and 2,354 H200 rows in 15 kinds, in commits of their own. No row of another GPU changes. #155 conflicts
 with this branch only in the shared `profile_db` files, which `just merge-db` resolves.
@@ -121,8 +121,11 @@ just test-arch-golden
 
 ## Test Result
 
-- **Python, CPU tier:** 7,351 passed, 32 skipped. **Preset tier:** @@PRESETS@@
-- **Rust:** kernel crate 852 passed. The common, contract, language, op, `model-qwen35` and simulator crates, 1,092 passed.
+The Python, preset, Rust and public entry point results are from the branch with main at `67ec861a7` merged. The others are from
+before that merge, on main at `d84bda449`.
+
+- **Python, CPU tier:** 7,367 passed, 32 skipped. **Preset tier:** 306 passed, 1 skipped.
+- **Rust** (`just test-cpu`): 2,274 passed.
 - **Arch goldens:** 686 tests, 4 fail, the same four that fail on main (three of `kimi_k31`, one of `fused_fp8_qkv_kv_cache`).
 - **Goldens recorded,** only this model's:
   - new: the H100 and the H200, each used by its alignment pack and both public presets;
