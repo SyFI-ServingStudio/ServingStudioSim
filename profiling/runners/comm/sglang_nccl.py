@@ -1,4 +1,5 @@
-"""The NCCL all-reduce of SGLang's process group -- ``all_reduce/sglang_nccl``.
+"""The NCCL collectives of SGLang's process group: ``all_reduce/sglang_nccl`` and
+``fixed_collective/sglang_nccl``.
 
 ``GroupCoordinator.all_reduce`` (``srt/distributed/parallel_state.py``) looks for a faster
 implementation first: its custom all-reduce, FlashInfer's, a PCIe one that is off unless
@@ -8,7 +9,12 @@ them decline and the call reduces the tensor in place with ``torch.distributed``
 
 The runner makes the engine's group with the custom all-reduce off, which on a machine with
 NVLink is ``--disable-custom-all-reduce``, and refuses to time a size that would still go
-elsewhere. The time comes from the shared multi-GPU timer, so no gap between launches is in it.
+elsewhere. ``GroupCoordinator.all_gather_into_tensor`` has no other implementation on NVIDIA
+GPUs.
+
+The times come from the shared multi-GPU timer, so no gap between launches is in them. A batch
+has rows only when NCCL's log shows the transport that the specs' ``fabric`` names
+(``_nccl_transport``).
 """
 
 from __future__ import annotations
@@ -16,9 +22,10 @@ from __future__ import annotations
 from typing import Any
 
 from profiling.db.args import DType
-from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._batch import all_error
 from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
+from profiling.runners.comm._nccl_transport import run_on_fabric
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
@@ -30,7 +37,7 @@ def profile_all_reduce_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
     num_gpus = int(kwargs_list[0]["num_gpus"])
     if num_gpus < 2:
         return all_error(len(kwargs_list), "all-reduce needs at least 2 GPUs")
-    return run_comm_batch(TorchMpLauncher(num_gpus), _per_rank_batch, kwargs_list)
+    return run_on_fabric(TorchMpLauncher(num_gpus), _all_reduce_batch, kwargs_list)
 
 
 def element_count(message_size_bytes: int, element_size: int) -> int:
@@ -42,20 +49,24 @@ def element_count(message_size_bytes: int, element_size: int) -> int:
     return count
 
 
-def _per_rank_batch(*, rank: int, world_size: int, specs: list[dict]) -> list[dict] | None:
+def _group(rank: int, world_size: int) -> tuple[Any, Any]:
+    """``(torch, the engine's tensor-parallel group with its custom all-reduce off)``."""
     try:
         import torch
         from sglang.srt.distributed.parallel_state import init_model_parallel_group
     except ImportError as exc:
         raise ProfilerNotImplemented("SGLang is required for its process group") from exc
-
-    group = init_model_parallel_group(
+    return torch, init_model_parallel_group(
         [list(range(world_size))],
         local_rank=rank,
         backend="nccl",
         use_custom_allreduce=False,
         group_name="tp",
     )
+
+
+def _all_reduce_batch(*, rank: int, world_size: int, specs: list[dict]) -> list[dict] | None:
+    torch, group = _group(rank, world_size)
     results: list[dict] = []
     for spec in specs:
         dtype = DType.from_value(spec["dtype"]).torch()
@@ -79,10 +90,46 @@ def _per_rank_batch(*, rank: int, world_size: int, specs: list[dict]) -> list[di
     return results if rank == 0 else None
 
 
-def row_provenance(**_spec: Any) -> str:
-    """Whether the GPUs can read each other's memory. NCCL goes through the host where they
-    cannot, and ``fabric`` says ``pcie`` for both."""
-    import torch
+def profile_all_gather_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
+    """``fixed_collective`` specs; SGLang gathers through its group and nothing else here."""
+    if not kwargs_list:
+        return []
+    num_gpus = int(kwargs_list[0]["num_gpus"])
+    if num_gpus < 2:
+        return all_error(len(kwargs_list), "an all-gather needs at least 2 GPUs")
+    other = {str(spec["operation"]) for spec in kwargs_list} - {"all_gather"}
+    if other:
+        return all_error(len(kwargs_list), f"only all_gather runs here, got {sorted(other)}")
+    return run_on_fabric(TorchMpLauncher(num_gpus), _all_gather_batch, kwargs_list)
 
-    peers = torch.cuda.device_count() > 1 and torch.cuda.can_device_access_peer(0, 1)
-    return f"GPU peer access {'on' if peers else 'off'}"
+
+def _all_gather_batch(*, rank: int, world_size: int, specs: list[dict]) -> list[dict] | None:
+    torch, group = _group(rank, world_size)
+    results: list[dict] = []
+    for spec in specs:
+        count = element_count(int(spec["bytes_per_peer"]), 1)
+        blocks = [source_block(torch, count, source) for source in range(world_size)]
+        output = torch.empty(count * world_size, dtype=torch.uint8, device="cuda")
+        group.all_gather_into_tensor(output, blocks[rank])
+        if not torch.equal(output, torch.cat(blocks)):
+            raise KernelLaunchFailed(f"the all-gather of {count} bytes a rank returned wrong bytes")
+        own = blocks[rank]
+        del blocks
+        time_ms = collective_time_ms(
+            torch, lambda out=output, own=own: group.all_gather_into_tensor(out, own)
+        )
+        gathered = count * world_size
+        results.append(
+            {
+                "time_ms": time_ms,
+                "algbw_gbps": gathered / time_ms / 1e6,
+                "busbw_gbps": (gathered - count) / time_ms / 1e6,
+            }
+        )
+    group.destroy()
+    return results if rank == 0 else None
+
+
+def source_block(torch: Any, count: int, source: int) -> Any:
+    generator = torch.Generator(device="cuda").manual_seed(source)
+    return torch.randint(0, 256, (count,), dtype=torch.uint8, device="cuda", generator=generator)
