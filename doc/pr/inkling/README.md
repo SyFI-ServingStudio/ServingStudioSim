@@ -25,7 +25,7 @@ config or fork source) or *derived* (arithmetic on those).
 |---|---|
 | `presets/public/<checkpoint>/inkling_vllm_nvfp4_rel_attn_moe.yaml` | Arch presets. Inkling-NVFP4 sweeps `max_model_len` 131072 and 1048576; Inkling-Small-NVFP4 offers 131072 only |
 | `presets/public_sim/<checkpoint>/inkling_vllm_nvfp4_rel_attn_moe_chunked_prefill.yaml` | Deployment presets, replicas 1 / 2. Inkling-NVFP4 adds `server` ctx128k / ctx1m |
-| `model/work/location_maps/inkling_vllm_nvfp4_tp{4_ep4,8_ep8}_unified.json` | The Analyzer's necessary-work maps for both public layouts |
+| `model/work/location_maps/inkling.json` | The Analyzer's necessary-work map for both public layouts |
 | `presets/alignment/inkling_nvfp4_b200_tp8/` | The 15-case pack: `campaign.yaml` (from `make_pack.py`), `acceptance.yaml`, `label_rules/` |
 | `alignment_matrix.md` | Generated case matrix and tolerance failures |
 | `campaign_metrics.json` | `extract` output behind the matrix. The committed copy drops the per-request identity lists and makes paths relative to the repository root. |

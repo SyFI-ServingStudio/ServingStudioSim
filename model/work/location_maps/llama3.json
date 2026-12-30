@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "mapping_id": "llama3",
+  "arch_types": [
+    "llama3_dense",
+    "llama3_dense_tp"
+  ],
+  "locations": [
+    {"calls": ["embedding"], "semantics": ["embedding"]},
+    {"calls": ["attn_block.input_norm"], "semantics": ["input_norm"]},
+    {"calls": ["attn_block.qkv_proj"], "semantics": ["qkv"]},
+    {"calls": ["attn_block.attn.kv_cache_append"], "semantics": ["kv_cache_append"]},
+    {"calls": ["attn_block.attn.prefill"], "semantics": ["attn.prefill"]},
+    {"calls": ["attn_block.attn.decode"], "semantics": ["attn.decode"]},
+    {"calls": ["attn_block.o_proj"], "semantics": ["o"]},
+    {"calls": ["mlp_block.post_norm"], "semantics": ["post_norm"]},
+    {"calls": ["mlp_block.up_gate_proj"], "semantics": ["gate_up"]},
+    {"calls": ["mlp_block.down_proj"], "semantics": ["down"]},
+    {"calls": ["final_norm"], "semantics": ["final_norm"]},
+    {"calls": ["lm_head"], "semantics": ["lm_head"]}
+  ],
+  "no_work": [
+    "mlp_block.activation"
+  ]
+}

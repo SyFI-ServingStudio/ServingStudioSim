@@ -1,11 +1,12 @@
-"""Profile the alignment vLLM fork's split-K sparse GQA paged attention.
+"""Profile vLLM's split-K sparse GQA paged attention.
 
-Calls ``qsa_sparse_paged_attention`` (``models/qwen4_exp/nvidia/ops/qsa.py``)
-the way ``Qwen4ExpQSAFlashAttentionImpl.forward_qsa`` does: K and V are the two
-halves of one ``[pages, kv_heads, page, 2·dim]`` cache viewed as
-``[pages, page, kv_heads, dim]``, FP8 caches are uint8 storage viewed as e4m3
-with host scales, and the packed indices come from the fork's own expansion
-kernel.
+Calls ``qsa_sparse_paged_attention`` (vLLM v0.36.0
+``models/qwen4_exp/nvidia/ops/qsa.py``) the way
+``Qwen4ExpQSAFlashAttentionImpl.forward_qsa`` does for decode rows: K and V are
+the two halves of one ``[pages, kv_heads, page, 2·dim]`` cache viewed as
+``[pages, page, kv_heads, dim]``, an FP8 cache is uint8 storage viewed as e4m3
+with host scales and takes FP8 queries, and the selection is the indexer's group
+ids.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention.sparse_selection import (
+    packed_token_ids,
     random_group_selection,
     selected_tokens,
 )
@@ -25,16 +27,8 @@ from profiling.runners.metrics import ComputeMetrics
 
 _BACKEND = "sparse_gqa_paged_attention:vllm_triton"
 # Page size is not part of the key: it only changes which page-table entry a
-# token's address comes from. Pages are drawn at random from a pool far larger
-# than L2 so every request reads cold, scattered pages.
-#
-# Request structure follows the launch table. A uniform-table call is a decode
-# or verify step: each row is its own request with its own scattered pages. A
-# prefill-table call carries a prefill chunk, whose rows all read one request's
-# KV through one block table of consecutive pages, so rows reuse each other's
-# pages in L2. Probe logs/20261013_8_qf_probe (B200, fp8, 24/2/256): rows as
-# separate requests ran 7-9% slower than the same rows sharing one request, and
-# the shared form matched the captured mixed steps to 0-5%.
+# token's address comes from. Every row is its own request, on pages drawn at
+# random from a pool far larger than L2, so it reads cold, scattered pages.
 _PAGE_SIZE = 1024
 _POOL_BYTES = 4 * 1024**3
 _CHECK_ROWS = 3
@@ -69,19 +63,9 @@ def _validate(
     if head_dim < 16 or head_dim & (head_dim - 1):
         raise ProfilerNotImplemented(f"{_BACKEND} needs a power-of-two head_dim >= 16")
     q_dtype, kv_dtype = DType.from_value(q_dtype), DType.from_value(kv_dtype)
-    if q_dtype is not DType.BF16 or kv_dtype not in (DType.BF16, DType.FP8_E4M3):
-        raise ProfilerNotImplemented(f"{_BACKEND} needs bf16 queries and a bf16 or fp8 cache")
+    if q_dtype is not kv_dtype or kv_dtype not in (DType.BF16, DType.FP8_E4M3):
+        raise ProfilerNotImplemented(f"{_BACKEND} needs queries of the cache's bf16 or fp8")
     return q_dtype, kv_dtype
-
-
-def _launch_table_flag(prefill_config: Any) -> bool:
-    """The flag as a bool. The table stores it as text, and a spec replayed from
-    those rows keeps "0"/"1", where ``bool("0")`` would pick the prefill table."""
-    if prefill_config is True or prefill_config == "1":
-        return True
-    if prefill_config is False or prefill_config == "0":
-        return False
-    raise ValueError(f"prefill_config must be a bool or '0'/'1', got {prefill_config!r}")
 
 
 def profile_sparse_gqa_paged_attention_vllm_triton(
@@ -94,7 +78,6 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
     compress_ratio: int,
     q_dtype: Any,
     kv_dtype: Any,
-    prefill_config: bool,
 ) -> ComputeMetrics:
     _, kv_dtype = _validate(
         num_rows,
@@ -107,13 +90,11 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
         q_dtype,
         kv_dtype,
     )
-    prefill_config = _launch_table_flag(prefill_config)
     try:
         import torch
         from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import expand_qsa_block_indices
     except ImportError as exc:
-        raise ProfilerNotImplemented(f"{_BACKEND} requires the alignment vLLM fork") from exc
+        raise ProfilerNotImplemented(f"{_BACKEND} requires vLLM") from exc
 
     from profiling.runners.attention.sparse_gqa_paged_attention_reference import (
         sparse_gqa_paged_attention_reference,
@@ -151,27 +132,16 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
             scales = {"k_scale": 1.0, "v_scale": 1.0}
         else:
             scales = {}
-        if prefill_config:
-            # One request: consecutive pages from a random base, every row on it.
-            base = int(
-                torch.randint(0, pool - pages_per_row + 1, (1,), device=device, generator=generator)
-            )
-            block_table = torch.arange(
-                base, base + pages_per_row, dtype=torch.int32, device=device
-            ).unsqueeze(0)
-            token_to_req = torch.zeros(num_rows, dtype=torch.int32, device=device)
-        else:
-            # Each row is its own request with its own scattered pages.
-            block_table = torch.randint(
-                0,
-                pool,
-                (num_rows, pages_per_row),
-                dtype=torch.int32,
-                device=device,
-                generator=generator,
-            )
-            token_to_req = torch.arange(num_rows, dtype=torch.int32, device=device)
-        blocks, positions, visible = random_group_selection(
+        block_table = torch.randint(
+            0,
+            pool,
+            (num_rows, pages_per_row),
+            dtype=torch.int32,
+            device=device,
+            generator=generator,
+        )
+        token_to_req = torch.arange(num_rows, dtype=torch.int32, device=device)
+        blocks, positions, _ = random_group_selection(
             torch,
             num_rows=num_rows,
             context_len=context_len,
@@ -179,35 +149,33 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
             compress_ratio=compress_ratio,
             device=device,
         )
-        width = token_topk + compress_ratio - 1
-        indices = torch.empty((num_rows, width + 1), dtype=torch.int32, device=device)
-        expand_qsa_block_indices(blocks, positions, visible, compress_ratio, token_topk, indices)
-        del blocks
         q = torch.randn(
             (num_rows, num_q_heads, head_dim),
             dtype=torch.bfloat16,
             device=device,
             generator=generator,
-        )
+        ).to(key_cache.dtype)
         gate = torch.randn(
             (num_rows, num_q_heads * head_dim),
             dtype=torch.bfloat16,
             device=device,
             generator=generator,
         )
-        out = torch.empty_like(q)
+        out = torch.empty_like(q, dtype=torch.bfloat16)
 
         def launch() -> Any:
             return qsa_sparse_paged_attention(
                 q,
                 key_cache,
                 value_cache,
-                indices,
+                blocks,
                 block_table,
                 token_to_req,
-                prefill_config,
+                False,
                 out,
                 output_gate=gate,
+                positions=positions,
+                compress_ratio=compress_ratio,
                 **scales,
             )
 
@@ -215,7 +183,15 @@ def profile_sparse_gqa_paged_attention_vllm_triton(
         torch.cuda.synchronize()
         check_rows = sorted({0, num_rows // 2, num_rows - 1})[:_CHECK_ROWS]
         expected = sparse_gqa_paged_attention_reference(
-            torch, q, key_cache, value_cache, indices, block_table, token_to_req, gate, check_rows
+            torch,
+            q,
+            key_cache,
+            value_cache,
+            packed_token_ids(torch, blocks, positions, compress_ratio),
+            block_table,
+            token_to_req,
+            gate,
+            check_rows,
         )
         torch.testing.assert_close(out[check_rows], expected, rtol=3e-2, atol=3e-2)
 

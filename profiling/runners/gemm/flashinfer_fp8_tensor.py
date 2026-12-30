@@ -20,6 +20,11 @@ tunes the hybrid buckets up to ``m``'s own bucket (persisted through
 ``autotune_cached``), then times the call outside the tuning context, where the
 lookup takes the serving path.
 
+The call is captured in a CUDA graph and its replays are timed. For some buckets the
+tuner picks cuDNN, whose call takes about 80 us on the host. That is longer than the
+kernel at small ``m``, so launches from the host leave the GPU idle between kernels, and
+it then draws less power and reads faster than under a full queue.
+
 The activation quantization (``QuantFP8``, static per tensor) runs before this
 call, or is fused into the preceding norm; it is not part of this row.
 Runs in ``vllm_env``: the pinned vLLM image owns FlashInfer.
@@ -34,6 +39,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners import tactic_labels
 from profiling.runners.autotune_cache import autotune_cached
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -129,8 +135,9 @@ def profile_single_gemm_flashinfer_fp8_tensor(
 
         # bmm_fp8 is one launch for the CUTLASS and cuBLASLt runners; sum every
         # launch so a runner that splits the GEMM is priced whole.
-        time_ms = Timer.cupti(run_once, warmup=3)
-        energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
+        graph, _ = capture_graph(torch, run_once)
+        time_ms = Timer.cupti(graph.replay, warmup=3, captured_call=run_once)
+        energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except (ProfilerNotImplemented, KernelLaunchFailed):
         raise
     except Exception as exc:

@@ -9,9 +9,12 @@ loop depends on. The runner contract is ``run(list[dict]) -> list[RunnerResult]`
 
 from __future__ import annotations
 
+import sys
+import types
+
 from profiling.exec.local_worker import _to_payload
 from profiling.exec.payload import chunk_result_from_payload
-from profiling.runners.batched import _empty_cuda_cache, batched
+from profiling.runners.batched import batched
 from profiling.runners.metrics import ComputeMetrics, RunnerResult
 
 
@@ -93,7 +96,16 @@ def test_to_payload_error_round_trips_through_chunk_result():
     assert chunk.error == "kernel failed"
 
 
-def test_empty_cuda_cache_is_safe_without_a_device():
-    # The adapter flushes the CUDA cache after a failed launch; on a host with no
-    # torch / no device that must be a silent no-op, not an error.
-    _empty_cuda_cache()
+def test_every_spec_starts_with_an_empty_allocator(monkeypatch):
+    seen = []
+    cuda = types.SimpleNamespace(
+        is_available=lambda: True, empty_cache=lambda: seen.append("empty")
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+
+    def single_fn(value):
+        seen.append(value)
+        return _compute(value)
+
+    batched(single_fn)([{"value": 1}, {"value": 2}])
+    assert seen == ["empty", 1, "empty", 2]

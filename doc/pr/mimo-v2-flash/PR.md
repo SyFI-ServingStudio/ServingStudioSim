@@ -32,7 +32,7 @@ Check the model against vLLM captures: `diverse_100` and 19 operating points ove
   - The routed MoE reuses `Nvfp4MoeLocalWorklet` through a new `activation_format` (weight-only experts, no
     quant leaf).
   - KV follows vLLM's hybrid allocator (sliding-window groups padded to whole groups).
-- **`TpAllReduceRmsNormOp`** (`simulator/src/op/comm/tp_all_reduce_rms_norm.rs`, shared op). Each TP boundary
+- **`TpAllReduceRmsNormOp`** (`simulator/op/comm/tp_all_reduce_rms_norm.rs`, shared op). Each TP boundary
   runs vLLM's fused MNNVL all-reduce + residual + RMSNorm up to its token cap (4096 at TP4). Above the cap it
   runs the unfused path, NCCL all-reduce then the Triton residual add + RMSNorm, instead of refusing the step.
   At TP1 only the norm runs. Only MiMo uses it.

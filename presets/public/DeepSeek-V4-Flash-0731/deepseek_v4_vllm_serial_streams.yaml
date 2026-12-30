@@ -3,6 +3,7 @@ gpu: NVIDIA H200
 arch:
   type: deepseek_v4_vllm_serial_streams
   fp8: true
+  max_num_batched_tokens: 8192
   routing: ${routing}
   expert_popularity_file: ${expert_popularity_file}
 compound:

@@ -19,6 +19,7 @@ overlapping launches once.
 from __future__ import annotations
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -69,7 +70,8 @@ def profile_gemm_fp32_output_vllm_gate_linear(
         first = launch()
         torch.cuda.synchronize()
         _check_output(torch, hidden, weight, first)
-        time_ms = Timer.cupti(launch, warmup=5, interval_union=True)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(launch, warmup=5, interval_union=True, copies=COUNT_COPIES)
         energy_j = Energy.perf(launch, warmup=5, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{_BACKEND} ran out of CUDA memory") from exc

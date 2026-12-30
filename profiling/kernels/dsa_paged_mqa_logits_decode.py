@@ -16,6 +16,7 @@ from profiling.db.registry import (
 )
 
 KIND: str = "dsa_paged_mqa_logits_decode"
+MOVED_BYTES = RunnerRef("profiling.runners.attention.dsa_paged_mqa_logits_decode", "moved_bytes")
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,10 @@ DOC = KernelDoc(
         "summed, then multiplied by the key's scale. Keys are FP8 in pages "
         "that hold their keys followed by one FP32 scale per key. Two layouts "
         "are measured. With page_mapping unique_scattered and context_mode "
-        "uniform, every request has context_len keys in scattered pages. With "
+        "uniform, every request has context_len keys in scattered pages; with "
+        "ragged_<shape>_fill<NN> the longest request has context_len keys and all "
+        "together NN% of batch_size · context_len (power rises to the last request, "
+        "exp falls from the first, one_long is the first long and the rest equal). With "
         "request_contiguous and max_ragged, request b has max(1, context_len − "
         "b) keys in consecutive pages padded to a 576-byte stride. max_model_len"
         " only sets the width of the score rows, and the work is counted in "
@@ -57,7 +61,8 @@ DOC = KernelDoc(
     subcategory="DSA",
     formula=(
         "logit[q, k] = scale[k] · Σₕ weight[q, h] · ReLU(query[q, h] · key[k])",
-        "length[b] = context_len (uniform) or max(1, context_len − b) (max_ragged)",
+        "length[b] = context_len (uniform), max(1, context_len − b) (max_ragged) or the "
+        "ragged shape's",
         "K = Σ_b block_size · ⌈length[b] / block_size⌉; C = next_n · K; "
         "P = ⌈context_len / block_size⌉",
         "passes = ⌈next_n · num_heads / 128⌉",
@@ -70,8 +75,8 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         "torch gathers the pages and runs the math in FP32 as separate "
-        "launches, timed with CUDA events: five warm-up calls, then a loop of "
-        "back-to-back calls, taking the median of three runs. deepgemm_fp8 "
+        "launches, and CUPTI counts all of them, with the L2 cache flushed "
+        "before each call, after five warm-up calls. deepgemm_fp8 "
         "builds its scheduling metadata and runs once before the capture; for "
         "scattered pages that run's first request is checked against the torch"
         " composite. CUPTI then counts, with the L2 cache flushed before each "

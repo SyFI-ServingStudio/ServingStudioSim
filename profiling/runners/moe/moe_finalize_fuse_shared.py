@@ -133,7 +133,7 @@ def profile_moe_finalize_fuse_shared_sglang(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_s = time_ms / 1000.0
     flops = num_tokens * hidden_dim * (2 * top_k + (1 if fuse_shared_output else 0))

@@ -70,12 +70,9 @@ def profile_p2p(
     message_size_bytes: int,
     dtype: DType | str,
     fabric: str,
-    *,
-    warmup: int = 50,
-    rep: int = 100,
 ) -> CommMetrics:
     """Return a modeled inter-device p2p time (no real communication)."""
-    del dtype, fabric, warmup, rep  # cache-key axes only; the model ignores them
+    del dtype, fabric  # cache-key axes only; the model ignores them
     gpu_name = _current_gpu_name()
     time_ms = _compute_inter_device_p2p_time_ms(message_size_bytes, gpu_name)
 

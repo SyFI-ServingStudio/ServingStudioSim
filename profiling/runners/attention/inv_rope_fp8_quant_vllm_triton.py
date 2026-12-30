@@ -112,7 +112,7 @@ def profile_inv_rope_fp8_quant_vllm_triton(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     return ComputeMetrics(

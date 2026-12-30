@@ -12,11 +12,13 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.distinct_rows import distinct_rows
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -30,6 +32,10 @@ _ROPE_DIM = 64
 _SCORE_DIM = _LATENT_DIM + _ROPE_DIM
 _VALUE_DIM = 512
 _CACHE_LAYOUT = "token_major_mqa_bf16_latent_rope"
+# GLM-5.3-Flash's rope-free MLA in BF16 (training forward): the same token-major
+# MQA cache holding the 512-wide latent alone. FlashMLA's sparse_fwd.h accepts
+# d_qk 512 as well as 576, with d_v 512 either way.
+_NOPE_CACHE_LAYOUT = "token_major_mqa_bf16_latent"
 _QUERY_CHUNK_SIZE = 8
 _CACHE_TEMPLATE_ROWS = 64
 _FLASHMLA_BACKEND = "dsa_sparse_mla_attention:vllm_flashmla_bf16"
@@ -47,7 +53,6 @@ _FLASHMLA_RTOL = 3.01 / 128
 _FLASHMLA_COSINE_LIMIT = 7e-6
 _TRTLLM_FP8_BACKEND = "dsa_sparse_mla_attention:flashinfer_trtllm_fp8"
 _TRTLLM_FP8_CACHE_LAYOUT = "hnd_paged_mqa_fp8_latent_rope"
-_TRTLLM_KERNEL_NAME = "fmhaSm100"
 _TRTLLM_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TRTLLM_PAGE_SIZE = 64
 _TRTLLM_FP8_SEED = 0
@@ -86,6 +91,8 @@ class _Operands:
     q: Any
     cache: Any
     selected_indices: Any
+    #: Distinct cache rows the selected indices name.
+    cache_rows: int
 
 
 @dataclass(frozen=True)
@@ -95,6 +102,8 @@ class _TrtllmFp8Operands:
     block_tables: Any
     seq_lens: Any
     workspace: Any
+    #: Distinct cache rows the block tables select.
+    cache_rows: int
     top_k_lens: Any = None
 
 
@@ -386,6 +395,29 @@ def _row_indices(
     raise AssertionError("clustered index construction did not produce enough indices")
 
 
+def _selected_rows(
+    torch: Any,
+    *,
+    valid_counts: Sequence[int],
+    num_cache_tokens: int,
+    selected_k: int,
+    distribution: str,
+    device: Any,
+) -> Any:
+    """int32 ``[queries, selected_k]`` cache rows each query selects, -1 past its count."""
+    selected = torch.full((len(valid_counts), selected_k), -1, dtype=torch.int32, device=device)
+    for row, count in enumerate(valid_counts):
+        selected[row, :count] = _row_indices(
+            torch,
+            row=row,
+            count=count,
+            num_cache_tokens=num_cache_tokens,
+            distribution=distribution,
+            device=device,
+        ).to(torch.int32)
+    return selected
+
+
 def _build_operands(
     torch: Any,
     validated: _ValidatedArgs,
@@ -393,25 +425,28 @@ def _build_operands(
     num_heads: int,
     selected_k: int,
     device: Any,
+    score_dim: int = _SCORE_DIM,
 ) -> _Operands:
     q = torch.empty(
-        (validated.num_queries, num_heads, _SCORE_DIM),
+        (validated.num_queries, num_heads, score_dim),
         dtype=torch.bfloat16,
         device=device,
     )
     cache = torch.empty(
-        (validated.num_cache_tokens, _NUM_KV_HEADS, _SCORE_DIM),
+        (validated.num_cache_tokens, _NUM_KV_HEADS, score_dim),
         dtype=torch.bfloat16,
         device=device,
     )
-    selected_indices = torch.full(
-        (validated.num_queries, _NUM_KV_HEADS, selected_k),
-        -1,
-        dtype=torch.int32,
+    selected = _selected_rows(
+        torch,
+        valid_counts=validated.valid_counts,
+        num_cache_tokens=validated.num_cache_tokens,
+        selected_k=selected_k,
+        distribution=validated.index_distribution,
         device=device,
     )
 
-    feature = torch.linspace(-0.875, 0.875, _SCORE_DIM, device=device)
+    feature = torch.linspace(-0.875, 0.875, score_dim, device=device)
     heads = (
         torch.arange(num_heads, dtype=torch.float32, device=device) - (num_heads - 1) / 2.0
     ) / 256.0
@@ -432,17 +467,12 @@ def _build_operands(
             (cache_template[: stop - start].float() + phase).to(torch.bfloat16)
         )
 
-    for row, count in enumerate(validated.valid_counts):
-        indices = _row_indices(
-            torch,
-            row=row,
-            count=count,
-            num_cache_tokens=validated.num_cache_tokens,
-            distribution=validated.index_distribution,
-            device=device,
-        )
-        selected_indices[row, 0, :count].copy_(indices.to(torch.int32))
-    return _Operands(q=q, cache=cache, selected_indices=selected_indices)
+    return _Operands(
+        q=q,
+        cache=cache,
+        selected_indices=selected.view(validated.num_queries, _NUM_KV_HEADS, selected_k),
+        cache_rows=distinct_rows(torch, selected),
+    )
 
 
 def _torch_composite(
@@ -464,7 +494,7 @@ def _torch_composite(
         valid = (indices >= 0) & (indices < num_cache_tokens)
         safe = torch.where(valid, indices, torch.zeros_like(indices))
         gathered = cache_2d.index_select(0, safe.reshape(-1)).reshape(
-            stop - start, selected_k, _SCORE_DIM
+            stop - start, selected_k, q.shape[-1]
         )
         gathered = torch.where(valid[..., None], gathered, torch.zeros_like(gathered))
 
@@ -686,21 +716,83 @@ def _logical_flops(
 
 def _logical_bytes(
     *,
-    num_queries: int,
+    valid_counts: Sequence[int],
     num_heads: int,
     selected_k: int,
-    valid_counts: Sequence[int],
+    cache_rows: int,
     q_bytes: int = 2,
     cache_bytes: int = 2,
     output_bytes: int = 2,
     score_dim: int = _SCORE_DIM,
 ) -> int:
-    q_read = q_bytes * num_queries * num_heads * score_dim
+    """HBM bytes of the call; ``cache_rows`` is the distinct cache rows it selects.
+
+    A query that selects nothing gets a zero output without a read of its q: with q
+    counted, 32,768 queries of which one in eight selects a row would move 10.3 TB/s,
+    over the 8 TB/s of a B200."""
+    num_queries = len(valid_counts)
+    q_read = q_bytes * sum(count > 0 for count in valid_counts) * num_heads * score_dim
     index_read = 4 * num_queries * selected_k
-    cache_read = cache_bytes * sum(valid_counts) * score_dim
+    cache_read = cache_bytes * cache_rows * score_dim
     output_write = output_bytes * num_queries * num_heads * _VALUE_DIM
     max_lse_write = 8 * num_queries * num_heads
     return q_read + index_read + cache_read + output_write + max_lse_write
+
+
+def moved_bytes(
+    *,
+    num_queries: int,
+    num_cache_tokens: int,
+    num_heads: int,
+    selected_k: int,
+    latent_dim: int,
+    rope_dim: int,
+    q_dtype: DType | str,
+    cache_dtype: DType | str,
+    valid_counts: str,
+    index_distribution: str,
+    **_: Any,
+) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    return _logical_bytes(
+        valid_counts=_decode_valid_counts(
+            valid_counts,
+            num_queries=num_queries,
+            selected_k=selected_k,
+            num_cache_tokens=num_cache_tokens,
+        ),
+        num_heads=num_heads,
+        selected_k=selected_k,
+        cache_rows=_cache_rows(
+            num_queries, valid_counts, num_cache_tokens, selected_k, index_distribution
+        ),
+        q_bytes=1 if DType.from_value(q_dtype) is DType.FP8_E4M3 else 2,
+        cache_bytes=1 if DType.from_value(cache_dtype) is DType.FP8_E4M3 else 2,
+        score_dim=latent_dim + rope_dim,
+    )
+
+
+@lru_cache(maxsize=64)
+def _cache_rows(
+    num_queries: int, valid_counts: str, num_cache_tokens: int, selected_k: int, distribution: str
+) -> int:
+    """Distinct rows :func:`_selected_rows` names, which the head count does not change."""
+    import torch
+
+    selected = _selected_rows(
+        torch,
+        valid_counts=_decode_valid_counts(
+            valid_counts,
+            num_queries=num_queries,
+            selected_k=selected_k,
+            num_cache_tokens=num_cache_tokens,
+        ),
+        num_cache_tokens=num_cache_tokens,
+        selected_k=selected_k,
+        distribution=distribution,
+        device="cpu",
+    )
+    return distinct_rows(torch, selected)
 
 
 def profile_dsa_sparse_mla_attention_torch(
@@ -723,6 +815,8 @@ def profile_dsa_sparse_mla_attention_torch(
     cache_layout: str,
 ) -> ComputeMetrics:
     """Profile the complete Torch semantic composite on any CUDA device."""
+    nope = rope_dim == 0
+    score_dim = _LATENT_DIM if nope else _SCORE_DIM
     validated = _validate_args(
         num_queries=num_queries,
         num_cache_tokens=num_cache_tokens,
@@ -740,6 +834,8 @@ def profile_dsa_sparse_mla_attention_torch(
         valid_counts=valid_counts,
         index_distribution=index_distribution,
         cache_layout=cache_layout,
+        expected_cache_layout=_NOPE_CACHE_LAYOUT if nope else _CACHE_LAYOUT,
+        expected_rope_dim=0 if nope else _ROPE_DIM,
     )
 
     try:
@@ -750,7 +846,12 @@ def profile_dsa_sparse_mla_attention_torch(
     try:
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _build_operands(
-            torch, validated, num_heads=num_heads, selected_k=selected_k, device=device
+            torch,
+            validated,
+            num_heads=num_heads,
+            selected_k=selected_k,
+            device=device,
+            score_dim=score_dim,
         )
         _check_correctness(torch, operands, softmax_scale=float(softmax_scale))
 
@@ -770,12 +871,15 @@ def profile_dsa_sparse_mla_attention_torch(
     except Exception as exc:
         raise KernelLaunchFailed("dsa_sparse_mla_attention:torch composite failed") from exc
 
-    flops = _logical_flops(num_heads=num_heads, valid_counts=validated.valid_counts)
+    flops = _logical_flops(
+        num_heads=num_heads, valid_counts=validated.valid_counts, score_dim=score_dim
+    )
     logical_bytes = _logical_bytes(
-        num_queries=num_queries,
+        valid_counts=validated.valid_counts,
         num_heads=num_heads,
         selected_k=selected_k,
-        valid_counts=validated.valid_counts,
+        cache_rows=operands.cache_rows,
+        score_dim=score_dim,
     )
     seconds = time_ms / 1000.0
     return ComputeMetrics(
@@ -820,33 +924,25 @@ def _build_trtllm_fp8_operands(
     # selected_k-wide tile: a 0 pad gathers slot 0 for every padded entry and
     # ran 10-11% slower on B200 (Slurm 22095: 128 queries 43.3 vs 38.9 us,
     # 256 queries 78.0 vs 71.6 us at 2048..2051 valid of 2176).
-    block_tables = torch.full(
-        (validated.num_queries, 1, selected_k),
-        -1,
-        dtype=torch.int32,
+    selected = _selected_rows(
+        torch,
+        valid_counts=validated.valid_counts,
+        num_cache_tokens=validated.num_cache_tokens,
+        selected_k=selected_k,
+        distribution=validated.index_distribution,
         device=device,
     )
-    for row, count in enumerate(validated.valid_counts):
-        indices = _row_indices(
-            torch,
-            row=row,
-            count=count,
-            num_cache_tokens=validated.num_cache_tokens,
-            distribution=validated.index_distribution,
-            device=device,
-        )
-        block_tables[row, 0, :count].copy_(indices.to(torch.int32))
-        if count == 0:
-            # The kernel rejects a zero length; the row runs at length 1 on slot 0.
-            block_tables[row, 0, 0] = 0
-
+    cache_rows = distinct_rows(torch, selected)
     seq_lens = torch.tensor(validated.valid_counts, dtype=torch.int32, device=device)
+    # The kernel rejects a zero length; an empty row runs at length 1 on slot 0.
+    selected[seq_lens == 0, 0] = 0
     return _TrtllmFp8Operands(
         query=query,
         cache=cache,
-        block_tables=block_tables,
+        block_tables=selected.view(validated.num_queries, 1, selected_k),
         seq_lens=seq_lens,
         workspace=torch.zeros(_TRTLLM_WORKSPACE_BYTES, dtype=torch.uint8, device=device),
+        cache_rows=cache_rows,
         # vLLM's rope-free call passes per-row active lengths; the kernel
         # rejects zero, so empty rows get length 1 on the zero-filled slot 0.
         top_k_lens=None if rope_dim else seq_lens.clamp(min=1),
@@ -975,7 +1071,8 @@ def profile_dsa_sparse_mla_attention_flashinfer_trtllm_fp8(
         if not torch.isfinite(output[nonempty]).all():
             raise KernelLaunchFailed(f"{_TRTLLM_FP8_BACKEND} output must be finite")
 
-        time_ms = Timer.cupti(kernel, kernel_name=_TRTLLM_KERNEL_NAME)
+        # Every call first resets FlashInfer's tile counter, a fill kernel of about 1.6 us.
+        time_ms = Timer.cupti(kernel)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     except (KernelLaunchFailed, ProfilerNotImplemented):
         raise
@@ -990,10 +1087,10 @@ def profile_dsa_sparse_mla_attention_flashinfer_trtllm_fp8(
         score_dim=_LATENT_DIM + rope_dim,
     )
     logical_bytes = _logical_bytes(
-        num_queries=num_queries,
+        valid_counts=validated.valid_counts,
         num_heads=num_heads,
         selected_k=selected_k,
-        valid_counts=validated.valid_counts,
+        cache_rows=operands.cache_rows,
         q_bytes=1,
         cache_bytes=1,
         score_dim=_LATENT_DIM + rope_dim,
@@ -1026,7 +1123,13 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
     index_distribution: str,
     cache_layout: str,
 ) -> ComputeMetrics:
-    """Profile the packaged one-launch FlashMLA BF16 sparse forward callable."""
+    """Profile the packaged one-launch FlashMLA BF16 sparse forward callable.
+
+    rope_dim 64 is GLM-5.2's latent+rope layout (d_qk 576); rope_dim 0 is
+    GLM-5.3-Flash's rope-free latent (d_qk 512), the BF16 training forward.
+    """
+    nope = rope_dim == 0
+    score_dim = _LATENT_DIM if nope else _SCORE_DIM
     validated = _validate_args(
         num_queries=num_queries,
         num_cache_tokens=num_cache_tokens,
@@ -1046,6 +1149,8 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
         cache_layout=cache_layout,
         allowed_num_heads=_FLASHMLA_NUM_HEADS,
         selected_k_multiple=_FLASHMLA_MIN_TOPK_BLOCK,
+        expected_cache_layout=_NOPE_CACHE_LAYOUT if nope else _CACHE_LAYOUT,
+        expected_rope_dim=0 if nope else _ROPE_DIM,
     )
 
     try:
@@ -1058,7 +1163,12 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
         flash_mla_sparse_fwd = _load_flashmla_sparse_fwd()
         device = torch.device("cuda", torch.cuda.current_device())
         operands = _build_operands(
-            torch, validated, num_heads=num_heads, selected_k=selected_k, device=device
+            torch,
+            validated,
+            num_heads=num_heads,
+            selected_k=selected_k,
+            device=device,
+            score_dim=score_dim,
         )
         # q is consumed through TMA and cache through 16-byte cp.async;
         # the profiler constructs aligned storage and never realigns in timing.
@@ -1096,12 +1206,15 @@ def profile_dsa_sparse_mla_attention_vllm_flashmla_bf16(
     except Exception as exc:
         raise KernelLaunchFailed(f"{_FLASHMLA_BACKEND} native callable failed") from exc
 
-    flops = _logical_flops(num_heads=num_heads, valid_counts=validated.valid_counts)
+    flops = _logical_flops(
+        num_heads=num_heads, valid_counts=validated.valid_counts, score_dim=score_dim
+    )
     logical_bytes = _logical_bytes(
-        num_queries=num_queries,
+        valid_counts=validated.valid_counts,
         num_heads=num_heads,
         selected_k=selected_k,
-        valid_counts=validated.valid_counts,
+        cache_rows=operands.cache_rows,
+        score_dim=score_dim,
     )
     seconds = time_ms / 1000.0
     return ComputeMetrics(

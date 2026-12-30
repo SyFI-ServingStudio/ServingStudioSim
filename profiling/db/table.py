@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -415,9 +416,10 @@ class Table:
             row["name"] for row in conn.execute(f"PRAGMA table_info({self.name})").fetchall()
         }
         metric_columns = set(self._metric_columns())
-        for column, column_def in METRIC_ALTER_DEFS_BY_FAMILY[
-            self.profiler_spec.metric_family
-        ].items():
+        definitions = dict(METRIC_ALTER_DEFS_BY_FAMILY[self.profiler_spec.metric_family])
+        if self.profiler_spec.reports_exposed_time:
+            definitions["exposed_time_ms"] = "REAL"
+        for column, column_def in definitions.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE {self.name} ADD COLUMN {column} {column_def}")
         for column in ALL_METRIC_COLUMNS:
@@ -564,10 +566,12 @@ class Table:
         ]
 
     def _metric_columns(self) -> list[str]:
-        return METRIC_COLUMNS_BY_FAMILY[self.profiler_spec.metric_family]
+        columns = METRIC_COLUMNS_BY_FAMILY[self.profiler_spec.metric_family]
+        return [*columns, "exposed_time_ms"] if self.profiler_spec.reports_exposed_time else columns
 
     def _metric_create_defs(self) -> dict[str, str]:
-        return METRIC_CREATE_DEFS_BY_FAMILY[self.profiler_spec.metric_family]
+        definitions = METRIC_CREATE_DEFS_BY_FAMILY[self.profiler_spec.metric_family]
+        return {**definitions, "exposed_time_ms": "REAL NOT NULL"} if self.profiler_spec.reports_exposed_time else definitions
 
     def _validate_row_metric_family(self, rows: list[ProfileRow]) -> None:
         if self.profiler_spec.metric_family is MetricFamily.COMPUTE:
@@ -580,12 +584,23 @@ class Table:
                     f"{self.name} is a {self.profiler_spec.metric_family.value} metrics table; "
                     f"got {type(row.metrics).__name__}"
                 )
+            if not (math.isfinite(row.metrics.time_ms) and row.metrics.time_ms > 0):
+                raise ValueError(
+                    f"{self.name}/{row.backend}: a time of {row.metrics.time_ms} ms is no measurement"
+                )
+            exposed = getattr(row.metrics, "exposed_time_ms", None)
+            if self.profiler_spec.reports_exposed_time:
+                if exposed is None or not math.isfinite(exposed) or not 0 <= exposed <= row.metrics.time_ms:
+                    raise ValueError(f"{self.name}: exposed time must be in the measured kernel interval")
+            elif exposed is not None:
+                raise ValueError(f"{self.name}: this table does not store exposed time")
 
 
 def _metrics_to_db(metrics: Metrics) -> dict[str, Any]:
     if isinstance(metrics, ComputeMetrics):
         return {
             "time_ms": metrics.time_ms,
+            "exposed_time_ms": metrics.exposed_time_ms,
             "tflops": metrics.tflops,
             "memory_bandwidth_gbps": metrics.memory_bandwidth_gbps,
             "energy_j": metrics.energy_j,
@@ -604,6 +619,7 @@ def _metrics_from_row(row: sqlite3.Row, metric_family: MetricFamily) -> Metrics:
     if metric_family is MetricFamily.COMPUTE:
         return ComputeMetrics(
             time_ms=float(row["time_ms"]),
+            exposed_time_ms=row["exposed_time_ms"] if "exposed_time_ms" in row.keys() else None,
             tflops=float(row["tflops"]),
             memory_bandwidth_gbps=float(row["memory_bandwidth_gbps"]),
             energy_j=float(row["energy_j"] or 0.0),

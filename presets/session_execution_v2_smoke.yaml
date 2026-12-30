@@ -26,4 +26,4 @@ pools:
           type: llama3_dense
           model_config: model/config/llama3_8b.json
         worker:
-          type: barebone
+          type: whole_prompt

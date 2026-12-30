@@ -116,6 +116,35 @@ Multi-round coding-agent traces carry a wider schema, one row per round:
 request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms
 ```
 
+### Optional `prefix_from,prefix_from_len`: a cross-stream shared prefix
+
+ServingStudio Sim also accepts these two columns together, in any position, in
+a session-execution-v2 file. `prefix_from` names the `request_id` of a row
+(anywhere in the file) of another session; `prefix_from_len` says how many
+leading tokens of this round's prompt equal the context that request left (at
+most its `prefix_len + input_len + output_len`). On a session's first round
+(`prefix_len 0`) that is the whole shared prefix; on a later round it must
+exceed the round's own `prefix_len` (a "prefix break": the round shares more
+with another session than with its own previous context) and stay within
+`prefix_len + input_len`. The row is otherwise canonical: dropping the columns
+leaves the trace a consumer without them replays. Blank cells mean no shared
+prefix; a file without the columns loads exactly as before.
+
+The Sim declares `prefix_from_len` as the request's prefix and the rest as
+fresh. The session's own context serves only its `prefix_len`; the source
+*session's* retained context serves up to `prefix_from_len` wherever it is
+(HBM peek; a DRAM/SSD read is a copy that leaves the source's tier entry in
+place and lands as the source's HBM entry, read in place), and what is
+missing is computed. The source keeps its entry. The source session's entry
+may by then hold a newer context of that session; the Sim assumes it still
+starts with the shared tokens. Under attention DP a first round goes where the
+source's context is retained (HBM), else (sticky sessions) to the source
+session's last rank; `cross_prefix_affinity_slack_tokens` (chunked_prefill)
+makes that soft. A PP replica pool sends it to the source session's replica.
+`trace/agentx/agentx_to_sessions.py` writes the columns for AgentX stream heads
+(unless `--no-cross-stream-prefix`; `trace/pd_cluster/README.md`). req-frontend
+does not declare them: keep such traces to the simulator.
+
 `trace/tracelab_preserving.csv` is the canonical one (4,281 sessions / 357,161
 rounds, materialized from the public syfi dataset under the `monotonic` context
 policy — the file name predates that policy's rename from `prefix-preserving`);
@@ -182,3 +211,15 @@ rounds at the same arrival times and differ only in the prefix/fresh split.
 Contexts reach 999,888 tokens, so runs need `max_model_len: 1048576`. The
 pinned prefix is reserved only while its request runs, so this replay measures
 prefill compute, not prefix-cache capacity.
+
+### `glm53_flash_pd_pp_smoke.csv`
+
+The short session trace of `presets/glm53_flash_b200_pd_pp4_dflash2_smoke.yaml`
+and its colocated baseline: 28 rounds of six sessions of the TraceLab v3
+`v3new_preserving.csv` (sha256 `3c00603b…a7bb68`), sessions 2, 3, 6, 9, 19
+and 23, the first five rounds of each (four of session 23), with arrivals
+rebased by 799.377199 ms so the first session starts at 0 and the rows
+otherwise unchanged.
+Every row adds the `accept_rate` column of the `speculative` tag: the
+GLM-5.3 DFlash2 per-position chain of `presets/glm53_dflash2_smoke.csv`
+(`glm53_nvfp4_b200_ep4_dflash2.yaml` gives its source).

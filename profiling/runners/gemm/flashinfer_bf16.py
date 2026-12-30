@@ -5,12 +5,11 @@ vLLM serves an unquantized BF16 linear with ``dispatch_unquantized_gemm``
 (``model_executor/layers/utils.py``). Under the default ``--linear-backend=auto``
 that is ``F.linear`` (the ``torch_linear_vllm`` row). With
 ``--linear-backend=flashinfer_cutedsl`` it is ``cuda_flashinfer_bf16_gemm``:
-when ``_can_use_flashinfer_cutedsl_bf16`` holds (SM10x, bf16, contiguous, k a
-multiple of 128, 32-byte aligned) it calls
+when ``_can_use_flashinfer_cutedsl_bf16`` holds (SM10x, bf16, contiguous, m at most
+32, k a multiple of 128, 32-byte aligned) it calls
 ``vllm.utils.flashinfer.flashinfer_bf16_mm(x, weight.t(), bias, pdl, "cute-dsl")``,
 i.e. ``flashinfer.mm_bf16(..., backend="cute-dsl")``. FlashInfer's AutoTuner
-picks the runner and tactic per hybrid token bucket (on B200 at decode m it
-lands on a tuned cuBLASLt algorithm), and vLLM tunes those buckets once at
+picks the runner and tactic per hybrid token bucket, and vLLM tunes those buckets once at
 kernel warmup and saves them in its FlashInfer autotune cache file.
 
 The runner reproduces that: the hybrid buckets up to ``m``'s own bucket are
@@ -34,9 +33,12 @@ from profiling.runners import tactic_labels
 from profiling.runners.autotune_cache import autotune_cached
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.row_slices import relative_frobenius_error
 
 # _can_use_flashinfer_cutedsl_bf16: k % 128 == 0; anything else falls back to F.linear.
 K_ALIGNMENT = 128
+# vLLM's _FLASHINFER_CUTEDSL_BF16_MAX_M, which is also FlashInfer's own limit.
+MAX_M = 32
 # bf16 output rounding plus accumulation-order differences between tactics.
 REL_FROBENIUS_TOL = 1e-2
 
@@ -47,6 +49,9 @@ def validate(m: int, n: int, k: int, dtype: DType | str) -> tuple[int, int, int]
     m, n, k = int(m), int(n), int(k)
     if m < 1 or n < 1:
         raise ValueError(f"flashinfer_cutedsl_bf16 requires m, n >= 1, got m={m}, n={n}")
+    if m > MAX_M:
+        # vLLM would run F.linear for this shape: that is the torch_linear_vllm row.
+        raise ValueError(f"flashinfer_cutedsl_bf16 takes at most {MAX_M} rows, got m={m}")
     if k < 1 or k % K_ALIGNMENT:
         # vLLM would run F.linear for this shape: that is the torch_linear_vllm row.
         raise ValueError(
@@ -104,13 +109,15 @@ def profile_single_gemm_flashinfer_cutedsl_bf16(
             run_once()
         out = run_once()
         torch.cuda.synchronize()
-        ref = torch.nn.functional.linear(x.float(), weight.float())
-        err = ((out.float() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+        weight_fp32 = weight.float()
+        err = relative_frobenius_error(
+            out, lambda rows: torch.nn.functional.linear(x[rows].float(), weight_fp32)
+        )
         if not err <= REL_FROBENIUS_TOL:
             raise KernelLaunchFailed(
                 f"flashinfer_cutedsl_bf16 output mismatch: relative Frobenius error {err:.3e}"
             )
-        del out, ref
+        del out
 
         time_ms = Timer.cupti(run_once, warmup=3)
         energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)

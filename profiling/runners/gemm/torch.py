@@ -7,7 +7,11 @@ live in L1b.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -51,7 +55,8 @@ def profile_single_gemm(
         # A logical GEMM can be an overlapping split-K producer/reduction
         # assembly on Blackwell. Price its GPU-active union, not the sum of
         # concurrent physical launches.
-        time_ms = Timer.cupti(kernel, interval_union=True)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, interval_union=True, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -72,6 +77,27 @@ def profile_single_gemm(
         raise KernelLaunchFailed(str(exc)) from exc
 
 
+@dataclass(frozen=True)
+class LinearLaunch:
+    """One ``F.linear`` launch over the canonical ``(n, k)`` weight."""
+
+    activations: Any
+    weight: Any
+
+    def run(self) -> Any:
+        import torch.nn.functional as functional
+
+        return functional.linear(self.activations, self.weight)
+
+
+def prepare_linear(torch: Any, m: int, n: int, k: int, dtype: DType) -> LinearLaunch:
+    torch_dtype = dtype.torch()
+    return LinearLaunch(
+        activations=torch.randn(m, k, dtype=torch_dtype, device="cuda"),
+        weight=torch.randn(n, k, dtype=torch_dtype, device="cuda"),
+    )
+
+
 def profile_single_gemm_linear(
     m: int,
     n: int,
@@ -89,20 +115,16 @@ def profile_single_gemm_linear(
 
     try:
         import torch
-        import torch.nn.functional as functional
     except ImportError as exc:
         raise ProfilerNotImplemented("torch is required for the torch_linear backend") from exc
 
     try:
-        torch_dtype = dtype.torch()
-        activations = torch.randn(m, k, dtype=torch_dtype, device="cuda")
-        weight = torch.randn(n, k, dtype=torch_dtype, device="cuda")
-
-        def kernel():
-            return functional.linear(activations, weight)
+        launch = prepare_linear(torch, m, n, k, dtype)
+        kernel = launch.run
 
         # Match alignment's effective-duration boundary for split-K assemblies.
-        time_ms = Timer.cupti(kernel, interval_union=True)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, interval_union=True, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -111,7 +133,7 @@ def profile_single_gemm_linear(
 
         flops = 2 * m * n * k
         tflops = (flops / (time_ms / 1000.0)) / 1e12 if time_ms > 0.0 else 0.0
-        elements = activations.numel() + weight.numel() + m * n
+        elements = launch.activations.numel() + launch.weight.numel() + m * n
         bytes_accessed = int(elements * dtype.size_bytes())
         bandwidth_gbps = (bytes_accessed / (time_ms / 1000.0)) / 1e9 if time_ms > 0.0 else 0.0
         return ComputeMetrics(
@@ -170,7 +192,8 @@ def profile_grouped_gemm(
 
         # cupti applies the shared read-displacement policy and reports only the
         # grouped callable's kernel time.
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,

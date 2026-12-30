@@ -281,7 +281,7 @@ def profile_packed_kv_cache_gather_cutedsl(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
     elapsed_seconds = time_ms / 1000.0
     flops, logical_bytes = _logical_work(shape)
     return ComputeMetrics(

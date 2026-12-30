@@ -1,11 +1,13 @@
 """Profile DeepSeek V4's public BF16 FlashMLA sparse-prefill operation."""
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.distinct_rows import distinct_rows
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -303,22 +305,36 @@ def _check_output(torch: Any, flash_mla_sparse_fwd: Any, operands: _Operands) ->
     )
 
 
-def _logical_work(operands: tuple[_Operands, ...]) -> tuple[int, int]:
-    queries = sum(chunk.q.shape[0] for chunk in operands)
-    valid_pairs = sum(int(chunk.valid_lengths.sum().item()) for chunk in operands)
-    padded_pairs = sum(chunk.indices.shape[0] * chunk.indices.shape[-1] for chunk in operands)
-    query_heads = sum(chunk.q.shape[0] * chunk.q.shape[1] for chunk in operands)
-    head_pairs = sum(int(chunk.valid_lengths.sum().item()) * chunk.q.shape[1] for chunk in operands)
-    flops = 2 * head_pairs * (_DIM + _DIM)
+def _logical_work(
+    torch: Any, shape: _Shape, selections: Iterable[tuple[Any, Any]]
+) -> tuple[int, int]:
+    """FLOPs and bytes of the launches whose ``(indices, valid lengths)`` are
+    ``selections``: scores and values of every selected (query, key) pair, and
+    the KV rows each launch selects, each read once by that launch."""
+    query_heads = shape.num_queries * shape.num_heads
+    valid_pairs = cache_rows = 0
+    for indices, lengths in selections:
+        valid_pairs += int(lengths.sum().item())
+        cache_rows += distinct_rows(torch, indices)
+    flops = 2 * valid_pairs * shape.num_heads * (_DIM + _DIM)
     logical_bytes = (
         2 * query_heads * _DIM
-        + 4 * padded_pairs
-        + 4 * queries
-        + 2 * valid_pairs * _DIM
+        + 4 * shape.num_queries * shape.padded_topk
+        + 4 * shape.num_queries
+        + 2 * cache_rows * _DIM
         + 2 * query_heads * _DIM
         + 8 * query_heads
     )
     return flops, logical_bytes
+
+
+def moved_bytes(*, backend: str, **args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    import torch
+
+    shape = _validate_args(**args)
+    selections = (_build_indices(torch, chunk, "cpu") for chunk in _chunks(shape))
+    return _logical_work(torch, shape, selections)[1]
 
 
 def profile_compressed_sparse_mla_prefill_flashmla(
@@ -379,7 +395,9 @@ def profile_compressed_sparse_mla_prefill_flashmla(
         # ordered physical FlashMLA launches, matching the public model loop.
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)
-        flops, logical_bytes = _logical_work(operands)
+        flops, logical_bytes = _logical_work(
+            torch, shape, ((chunk.indices, chunk.valid_lengths) for chunk in operands)
+        )
         elapsed_s = time_ms / 1000.0
         return ComputeMetrics(
             time_ms=float(time_ms),

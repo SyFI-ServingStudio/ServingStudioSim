@@ -95,6 +95,13 @@ What it does, and the parts that bite:
 
 - **Path.** `$VIBESIM_AUTOTUNE_CACHE_DIR`, else `~/.cache/vibesim-autotune`.
   (The `VIBESIM_` prefix predates the rename and is still the live variable.)
+- **A new image starts cold, and the first unit pays.** A routed NVFP4 MoE tunes
+  once per expert layout: about a minute each on a B200, and 6.5 minutes for all
+  256 experts at 65,536 tokens. Before a large refill, fill one shape per layout
+  and size as its own step, one process per card, and let the batch start after
+  it. A unit's limit is `VIBESIM_PROFILE_CHUNK_TIMEOUT_FLOOR_S` (900 s); do not
+  put a shorter one around `profiling fill`, because killing the client leaves
+  its container on the GPU.
 - **Keyed by kernel + device name + FlashInfer version**, one file each. Do not
   force two card types onto one file: FlashInfer rejects a mismatched stamp by
   ignoring the whole file *and declining to save*, so a shared path tunes forever

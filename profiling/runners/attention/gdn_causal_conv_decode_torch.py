@@ -14,7 +14,10 @@ from typing import Any
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
-from profiling.runners.attention._gdn_common import reject_verify_tokens
+from profiling.runners.attention._gdn_common import (
+    reject_other_weight_dtype,
+    reject_verify_tokens,
+)
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -156,6 +159,7 @@ def _logical_bytes(
     dtype: DType,
     state_dtype: DType,
     per_request: int = 1,
+    weight_dtype: DType | None = None,
 ) -> float:
     """Logical boundary traffic, excluding Torch composite intermediates.
 
@@ -164,11 +168,13 @@ def _logical_bytes(
     A verify step (``per_request`` tokens) reads ``kernel_size − 1`` history
     samples and writes its ``kernel_size − 2 + per_request`` history row.
     """
-    data_elements = 2 * batch_size * per_request * channels + channels * kernel_size
+    data_elements = 2 * batch_size * per_request * channels
+    weight_bytes = channels * kernel_size * (weight_dtype or dtype).size_bytes()
     state_elements = batch_size * channels * (2 * kernel_size - 3 + per_request)
     slot_index_bytes = batch_size * 4
     return (
         data_elements * dtype.size_bytes()
+        + weight_bytes
         + state_elements * state_dtype.size_bytes()
         + slot_index_bytes
     )
@@ -181,9 +187,11 @@ def profile_gdn_causal_conv_decode(
     dtype: DType | str,
     state_dtype: DType | str,
     num_tokens: int | None = None,
+    weight_dtype: DType | str | None = None,
 ) -> ComputeMetrics:
     """Profile the complete multi-launch Torch causal-conv decode reference."""
     reject_verify_tokens("gdn_causal_conv_decode:torch", int(batch_size), num_tokens)
+    reject_other_weight_dtype("gdn_causal_conv_decode:torch", dtype, weight_dtype)
     args = _validate_args(
         batch_size=batch_size,
         channels=channels,

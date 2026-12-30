@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from profiling.profilers import nvml
 from profiling.profilers._duration import (
     DEFAULT_MIN_DURATION_MS,
     DEFAULT_MIN_REP,
@@ -71,7 +72,7 @@ def energy_enabled() -> bool:
     ``python -m profiling run`` no longer pays for what the launcher skips.
 
     A skipped measurement reports ``0.0``, which is what this helper already
-    returns when pynvml is absent, CUDA is unavailable, the NVML handle cannot
+    returns when CUDA is unavailable, the NVML handle cannot
     be resolved, or NVML errors. The schema agrees: ``energy_j`` is
     ``REAL NOT NULL DEFAULT 0.0`` and readers coerce with ``or 0.0``. So a zero
     means "not measured" on every path, including this one, and a consumer must
@@ -153,20 +154,16 @@ class Energy:
         for _ in range(warmup):
             fn()
 
-        try:
-            import pynvml  # type: ignore[import-not-found]
-            import torch
-        except ImportError:
-            return 0.0
+        import torch
 
         if not torch.cuda.is_available():
             return 0.0
 
-        pynvml.nvmlInit()
+        nvml.nvmlInit()
         device_idx = torch.cuda.current_device()
         try:
-            handle = _nvml_handle_for_cuda_device(pynvml, torch, device_idx)
-        except pynvml.NVMLError:
+            handle = _nvml_handle_for_cuda_device(torch, device_idx)
+        except nvml.NVMLError:
             return 0.0
         if handle is None:
             return 0.0
@@ -184,9 +181,8 @@ class Energy:
             planned_iters = iters_for_duration(min_duration_ms, per_iter_time_ms)
         planned_iters = max(planned_iters, min_rep)
         try:
-            if _supports_total_energy(pynvml, handle, device_idx):
+            if _supports_total_energy(handle, device_idx):
                 return _measure_by_total_energy_counter(
-                    pynvml,
                     torch,
                     handle,
                     fn,
@@ -194,14 +190,13 @@ class Energy:
                     min_duration_ms,
                 )
             return _measure_by_power_polling(
-                pynvml,
                 torch,
                 handle,
                 fn,
                 planned_iters,
                 min_duration_ms,
             )
-        except pynvml.NVMLError:
+        except nvml.NVMLError:
             return 0.0
 
     @staticmethod
@@ -222,7 +217,6 @@ class Energy:
 
 
 def _nvml_handle_for_cuda_device(
-    pynvml: Any,
     torch: Any,
     logical_device_idx: int,
 ) -> object | None:
@@ -240,16 +234,11 @@ def _nvml_handle_for_cuda_device(
         cuda_uuid = getattr(get_device_properties(logical_device_idx), "uuid", None)
         nvml_uuid = _normalize_nvml_uuid(cuda_uuid)
         if nvml_uuid is not None:
-            try:
-                return pynvml.nvmlDeviceGetHandleByUUID(nvml_uuid)
-            except AttributeError:
-                # Old pynvml without UUID lookup may still be safe in an
-                # unmasked single-GPU process, handled by the fallback below.
-                pass
+            return nvml.nvmlDeviceGetHandleByUUID(nvml_uuid)
 
     if os.environ.get("CUDA_VISIBLE_DEVICES") is not None:
         return None
-    return pynvml.nvmlDeviceGetHandleByIndex(logical_device_idx)
+    return nvml.nvmlDeviceGetHandleByIndex(logical_device_idx)
 
 
 def _normalize_nvml_uuid(cuda_uuid: object) -> str | None:
@@ -267,16 +256,16 @@ def _normalize_nvml_uuid(cuda_uuid: object) -> str | None:
     return f"GPU-{uuid_text}"
 
 
-def _supports_total_energy(pynvml: Any, handle: object, device_idx: int) -> bool:
-    cache_key = _gpu_cache_key(pynvml, handle, device_idx)
+def _supports_total_energy(handle: object, device_idx: int) -> bool:
+    cache_key = _gpu_cache_key(handle, device_idx)
     if cache_key in _TOTAL_ENERGY_SUPPORTED_BY_GPU:
         return _TOTAL_ENERGY_SUPPORTED_BY_GPU[cache_key]
 
     try:
-        pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+        nvml.nvmlDeviceGetTotalEnergyConsumption(handle)
         supported = True
-    except pynvml.NVMLError as exc:
-        if not _is_not_supported_error(pynvml, exc):
+    except nvml.NVMLError as exc:
+        if not _is_not_supported_error(exc):
             raise
         supported = False
 
@@ -287,7 +276,6 @@ def _supports_total_energy(pynvml: Any, handle: object, device_idx: int) -> bool
 
 
 def _measure_by_total_energy_counter(
-    pynvml: Any,
     torch: Any,
     handle: object,
     fn: Callable[[], object],
@@ -296,7 +284,6 @@ def _measure_by_total_energy_counter(
 ) -> float:
     return _measure_with_clean_restarts(
         lambda attempt_iters: _measure_total_energy_counter_once(
-            pynvml,
             torch,
             handle,
             fn,
@@ -308,7 +295,6 @@ def _measure_by_total_energy_counter(
 
 
 def _measure_by_power_polling(
-    pynvml: Any,
     torch: Any,
     handle: object,
     fn: Callable[[], object],
@@ -317,7 +303,6 @@ def _measure_by_power_polling(
 ) -> float:
     return _measure_with_clean_restarts(
         lambda attempt_iters: _measure_power_polling_once(
-            pynvml,
             torch,
             handle,
             fn,
@@ -360,20 +345,19 @@ def _measure_with_clean_restarts(
 
 
 def _measure_total_energy_counter_once(
-    pynvml: Any,
     torch: Any,
     handle: object,
     fn: Callable[[], object],
     attempt_iters: int,
 ) -> _EnergyAttempt:
     torch.cuda.synchronize()
-    e0_mj = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+    e0_mj = nvml.nvmlDeviceGetTotalEnergyConsumption(handle)
     start_s = time.perf_counter()
     for _ in range(attempt_iters):
         fn()
     torch.cuda.synchronize()
     elapsed_s = time.perf_counter() - start_s
-    e1_mj = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+    e1_mj = nvml.nvmlDeviceGetTotalEnergyConsumption(handle)
     return _EnergyAttempt(
         energy_j=max(float(e1_mj - e0_mj), 0.0) / 1000.0,
         executed_iters=attempt_iters,
@@ -382,14 +366,13 @@ def _measure_total_energy_counter_once(
 
 
 def _measure_power_polling_once(
-    pynvml: Any,
     torch: Any,
     handle: object,
     fn: Callable[[], object],
     attempt_iters: int,
 ) -> _EnergyAttempt:
     torch.cuda.synchronize()
-    with _NvmlPoller(pynvml, handle, poll_hz=100) as poller:
+    with _NvmlPoller(handle, poll_hz=100) as poller:
         for _ in range(attempt_iters):
             fn()
         torch.cuda.synchronize()
@@ -408,30 +391,22 @@ def _energy_per_iter(attempt: _EnergyAttempt) -> float:
     return max(attempt.energy_j, 0.0) / max(attempt.executed_iters, 1)
 
 
-def _gpu_cache_key(pynvml: Any, handle: object, device_idx: int) -> str | int:
+def _gpu_cache_key(handle: object, device_idx: int) -> str | int:
     try:
-        uuid = pynvml.nvmlDeviceGetUUID(handle)
-    except AttributeError:
+        uuid = nvml.nvmlDeviceGetUUID(handle)
+    except nvml.NVMLError:
         return device_idx
-    except pynvml.NVMLError:
-        return device_idx
-    if isinstance(uuid, bytes):
-        return uuid.decode("utf-8", errors="replace")
-    return str(uuid)
+    return uuid
 
 
-def _is_not_supported_error(pynvml: Any, exc: BaseException) -> bool:
-    unsupported_value = getattr(pynvml, "NVML_ERROR_NOT_SUPPORTED", None)
-    return getattr(exc, "value", None) == unsupported_value or exc.__class__.__name__.endswith(
-        "NotSupported"
-    )
+def _is_not_supported_error(exc: BaseException) -> bool:
+    return getattr(exc, "value", None) == nvml.NVML_ERROR_NOT_SUPPORTED
 
 
 class _NvmlPoller:
     """100Hz NVML power sampler for GPUs without cumulative energy counters."""
 
-    def __init__(self, pynvml: Any, handle: object, *, poll_hz: int) -> None:
-        self._pynvml = pynvml
+    def __init__(self, handle: object, *, poll_hz: int) -> None:
         self._handle = handle
         self._period_s = 1.0 / poll_hz
         self._stop_event = threading.Event()
@@ -485,8 +460,8 @@ class _NvmlPoller:
         if self.error is not None:
             return
         try:
-            power_mw = self._pynvml.nvmlDeviceGetPowerUsage(self._handle)
-        except self._pynvml.NVMLError as exc:
+            power_mw = nvml.nvmlDeviceGetPowerUsage(self._handle)
+        except nvml.NVMLError as exc:
             self.error = exc
             return
         self._samples_watts.append(float(power_mw) / 1000.0)

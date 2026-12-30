@@ -166,14 +166,15 @@ def _draft_tokens(bounds: list[dict] | None) -> int | None:
 
 
 def run_tree(
+    registry: Registry,
     index: DeploymentIndex,
     member: SimMember,
     capture: Capture,
     workload: dict,
     log_dir: Path,
 ) -> dict:
-    """The run config of ``member`` on ``capture`` (its pools' arch blocks those
-    arch members' own, captures still ``hf://``), with ``workload``."""
+    """The run config of ``member`` on ``capture`` (with worker sizing from the
+    simulation preset and captures still ``hf://``), with ``workload``."""
     pools = {}
     for role, pool in member.pools.items():
         arch = member.arch_member(index, role, capture)
@@ -183,7 +184,7 @@ def run_tree(
                 {
                     "gpu": arch.gpu,
                     "replicas": pool["replicas"],
-                    "arch": arch.arch,
+                    "arch": registry.run_arch(arch.arch),
                     "worker": pool["worker"],
                 }
             ],
@@ -191,7 +192,7 @@ def run_tree(
     return {
         "deployment": member.deployment,
         "workload": workload,
-        "io": {"log_dir": str(log_dir), "quiet": True},
+        "io": {"log_dir": str(log_dir)},
         "pools": pools,
     }
 
@@ -245,7 +246,8 @@ def check_capture(
         bounds = None if build else member.bounds
         tags = write_trace(member, source, workload, path, bounds)
         trace = TraceSource(path, source.input_file_format, tuple(tags), source.name)
-        config = concrete(run_tree(index, member, capture, read_block(trace), scratch), registry)
+        tree = run_tree(registry, index, member, capture, read_block(trace), scratch)
+        config = concrete(tree, registry)
         missing = kv_cache = None
         if build:
             missing, bounds, kv_cache = _dry_run(config, scratch, build_type)
@@ -816,7 +818,7 @@ class SimulationService:
             trace = TraceSource(path, source.input_file_format, tuple(tags), source.name)
             facts = trace_facts(plan(read_block(trace), self.queue.build_type))
             block = workload_block(workload, trace, facts)
-            tree = run_tree(index, member, capture, block, directory)
+            tree = run_tree(self.registry, index, member, capture, block, directory)
             config = concrete(tree, self.registry)
             plan_run(config, self.queue.build_type)
             (directory / RUN_CONFIG).write_text(json.dumps(config, indent=1))

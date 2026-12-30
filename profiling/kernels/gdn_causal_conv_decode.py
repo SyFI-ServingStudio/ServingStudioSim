@@ -29,7 +29,7 @@ class GdnCausalConvDecodeArgs(KernelArgs):
     batch_size: int = arg(unit="requests", doc="Requests decoded together, one token each.")
     channels: int = arg(unit="channels", doc="Channels in each token and depthwise filter.")
     kernel_size: int = arg(unit="tokens", doc="Width of each causal filter.")
-    dtype: DType = arg(doc="Element type of the input, filter and output.")
+    dtype: DType = arg(doc="Element type of the input and output.")
     state_dtype: DType = arg(doc="Element type of the convolution state.")
     num_tokens: int | None = optional_arg(
         unit="tokens",
@@ -38,6 +38,13 @@ class GdnCausalConvDecodeArgs(KernelArgs):
             "Tokens across the batch, an equal number per request: a speculative "
             "(MTP verify) step's accepted token plus drafts. Absent when each request "
             "decodes one token."
+        ),
+    )
+    weight_dtype: DType | None = optional_arg(
+        same_as="dtype",
+        doc=(
+            "Element type of the filter. Some checkpoints keep it in fp32 beside bf16 "
+            "activations. Absent when equal to dtype."
         ),
     )
 
@@ -63,7 +70,7 @@ DOC = KernelDoc(
         "T = num_tokens (batch_size when absent); L = kernel_size − 2 + T / batch_size",
         "FLOPs = T · channels · (2·kernel_size + 1)",
         (
-            "bytes = (2·T·channels + channels·kernel_size)·bytes(dtype) + "
+            "bytes = 2·T·channels·bytes(dtype) + channels·kernel_size·bytes(weight_dtype) + "
             "batch_size·channels·(kernel_size − 1 + L)·bytes(state_dtype) + 4·batch_size"
         ),
         "TFLOPS = FLOPs / time",

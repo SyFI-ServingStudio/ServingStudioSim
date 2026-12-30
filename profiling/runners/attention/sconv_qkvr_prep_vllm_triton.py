@@ -44,6 +44,7 @@ from profiling.runners.attention.sconv_qkvr_prep_reference import (
     reference_conv,
     reference_prep,
 )
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -390,22 +391,6 @@ def check_outputs(torch: Any, x: PrepInputs, conv_before: Any, q_out: Any, rel_o
     return report
 
 
-def capture_graph(torch: Any, launch: Any) -> tuple[Any, Any]:
-    """Warm ``launch`` on a side stream, then capture one call into a CUDA graph."""
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        for _ in range(2):
-            launch()
-    torch.cuda.current_stream().wait_stream(side)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outputs = launch()
-    torch.cuda.synchronize()
-    return graph, outputs
-
-
 def logical_bytes(shape: PrepShape, num_tokens: int) -> int:
     """Bytes one call must move (bf16): read the qkvr row and rel_proj; write q,
     rel logits, the attention-cache K/V and the conv-cache raw K/V. Cached conv
@@ -471,13 +456,15 @@ def profile_sconv_qkvr_prep_vllm_triton(
         torch.cuda.synchronize(device)
         check_outputs(torch, x, conv_before, q_out, rel_out)
 
-        graph, (graph_q, graph_rel) = capture_graph(torch, lambda: call_prep(fused_qkvr_prep, x))
-        graph.replay()
-        torch.cuda.synchronize(device)
+        def run_once():
+            return call_prep(fused_qkvr_prep, x)
+
+        graph, (graph_q, graph_rel) = capture_graph(torch, run_once)
+        # capture_graph replayed it once; this kernel has to repeat to the bit.
         if not (torch.equal(graph_q, q_out) and torch.equal(graph_rel, rel_out)):
             raise KernelLaunchFailed(f"{_BACKEND} CUDA-graph replay differs from the eager call")
 
-        time_ms = Timer.cupti(graph.replay, interval_union=True)
+        time_ms = Timer.cupti(graph.replay, captured_call=run_once, interval_union=True)
         energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{_BACKEND} ran out of CUDA memory") from exc
@@ -498,7 +485,6 @@ __all__ = [
     "PrepInputs",
     "build_inputs",
     "call_prep",
-    "capture_graph",
     "check_outputs",
     "logical_bytes",
     "profile_sconv_qkvr_prep_vllm_triton",

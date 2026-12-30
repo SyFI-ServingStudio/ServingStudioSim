@@ -237,7 +237,7 @@ def profile_mla_cache_append_torch(
             ] = operands.k_pe
 
         # This intentionally measures the total two-launch Torch composite.
-        time_ms = Timer.cuda_event(kernel, warmup=5)
+        time_ms = Timer.cupti(kernel, warmup=5)
         energy_j = Energy.perf(
             kernel,
             warmup=5,

@@ -1,0 +1,10 @@
+{
+  "generator": "trace/m4/accept_column.py",
+  "source": "v31w300r10_spec.csv",
+  "source_sha256": "857ecea59c22e7bed4df3573c42966be03993c7107a735bbc9a63fe774b3c12a",
+  "edit": "drop",
+  "accept_rate": null,
+  "crlf": true,
+  "rows": 9941100,
+  "sha256": "e76bdec099c8149f2a50c844bb389403abe1b26be648f1d606c0f31c2d0ddbda"
+}

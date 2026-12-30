@@ -49,3 +49,24 @@ def test_vendored_sources_take_their_config_from_the_runner() -> None:
         text = (_VENDOR / f).read_text()
         assert "d3563d86" in text.splitlines()[1]  # provenance header
         assert "os.environ.get(" not in text
+
+
+def test_expert_count_sizes_the_kernels_and_keeps_the_36_expert_build() -> None:
+    """1..128 local experts in one call: the router's capacity ME is 64 or 128
+    and the fused kernel's gate banks / prefetch follow P_NE. The runner sets
+    P_NE only away from 36 and both fused sources default to 36 with the
+    64-entry table, so the EP8 (36-expert) kernels, which every 36-expert row
+    was measured with, compile as before."""
+    from profiling.runners.moe import nvfp4_fused_moe_cutedsl_fused as runner
+
+    assert (runner.E_MAX, runner.E_BUILT) == (128, 36)
+    for f in ("p_fused.py", "p_fused_dyn.py"):
+        text = (_VENDOR / f).read_text()
+        assert "_PNE=int(_CFG.get('P_NE','36'))" in text
+        assert "_PTAB=64 if _PNE <= 64 else 128" in text
+        assert "36*_PGS" not in text and "36 * 32" not in text
+    route = (_VENDOR / "p_route.py").read_text()
+    assert "self.me = 64 if E <= 64 else 128" in route
+    cuh = (_VENDOR / "p_route8.cuh").read_text()
+    assert "(ME == 64 || ME == 128) && NT >= ME" in cuh
+    assert "if E != E_BUILT:" in (_VENDOR.parent / "nvfp4_fused_moe_cutedsl_fused.py").read_text()

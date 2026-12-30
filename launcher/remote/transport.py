@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shlex
 import subprocess
 import tempfile
@@ -28,6 +29,19 @@ from .config import Remote
 
 class TransportError(RuntimeError):
     """A remote command or copy failed; the message carries its output."""
+
+
+# rsync's `--compress-choice` (zstd) came in 3.2; an older rsync on either end
+# rejects the option.
+ZSTD_RSYNC = (3, 2)
+# Whether both ends' rsync takes zstd, by ssh connection (`control_path`).
+_zstd_by_connection: dict[str, bool] = {}
+
+
+def rsync_version(text: str) -> tuple[int, int] | None:
+    """(major, minor) from `rsync --version`'s first line; None if absent."""
+    match = re.search(r"rsync\s+version\s+v?(\d+)\.(\d+)", text)
+    return (int(match[1]), int(match[2])) if match else None
 
 
 # A unix socket path holds 107 bytes, and ssh appends a 17-byte random suffix
@@ -194,6 +208,10 @@ class Transport:
 
         argv = ["rsync", "-a", "--partial", *options]
         if self.remote.ssh is not None:
+            # Compress on the wire: the shipped tree carries the workload CSVs
+            # under trace/ (tens of GB, highly compressible).
+            if self.rsync_takes_zstd():
+                argv += ["-z", "--compress-choice=zstd"]
             argv += ["-e", shlex.join(self.ssh_argv())]
         argv += [source, destination]
         result = subprocess.run(argv, input=input, capture_output=True, text=True, check=False)
@@ -202,6 +220,21 @@ class Transport:
                 f"rsync {source} -> {destination}: exit {result.returncode}\n"
                 f"{result.stderr.strip()}"
             )
+
+    def rsync_takes_zstd(self) -> bool:
+        """Whether rsync here and on the access host are both >= 3.2 (zstd);
+        asked once per connection. Otherwise copies go uncompressed."""
+        key = str(self.control_path())
+        if key not in _zstd_by_connection:
+            local = subprocess.run(
+                ["rsync", "--version"], capture_output=True, text=True, check=False
+            ).stdout
+            remote = self.run("rsync --version", check=False).stdout
+            versions = (rsync_version(local), rsync_version(remote))
+            _zstd_by_connection[key] = all(
+                version is not None and version >= ZSTD_RSYNC for version in versions
+            )
+        return _zstd_by_connection[key]
 
     def remote_spec(self, path: PurePosixPath | str, *, directory: bool = False) -> str:
         text = str(path) + ("/" if directory else "")

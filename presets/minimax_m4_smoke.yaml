@@ -1,0 +1,40 @@
+# Unit-test smoke for MiniMax-M4 (tests/test_minimax_m4_smoke.py): one B300 node colocated, attention DP8 / NVFP4
+# MegaMoE EP8, verifying 7 DSpark draft tokens per step, on the tracked 28-request speculative smoke trace. Not a
+# recommended deployment.
+deployment: unified
+
+workload:
+  trace_files:
+    - trace/glm53_flash_pd_pp_smoke.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [speculative]
+  arrival_mode: trace_timed
+  run_to_end: true
+
+io:
+  log_dir: logs/minimax_m4_smoke
+
+pools:
+  main:
+    groups:
+      - gpu: NVIDIA B300
+        replicas: 1
+        arch:
+          type: minimax_m4_dp_attn_ep_moe_dspark
+          # No engine runs MiniMax-M4, so nothing says which CUDA graphs it would have. [] prices it eager, an
+          # assumption: an engine with graphs pads small decode batches, so they look cheaper here.
+          cudagraph_capture_sizes: []
+          model_config: model/config/minimax_m4.json
+          fp8: true
+          dp_size: 8
+          max_model_len: 1048576
+          draft_tokens: 7
+          # Borrowed from DeepSeek-V4.1-Flash: no routing capture of MiniMax-M4 exists.
+          routing: popularity
+          expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        worker:
+          type: speculative
+          max_batch_tokens: 8192
+          batch_policy: mix
+          draft_tokens: 7
+          gpu_time_multiplier: 1.0

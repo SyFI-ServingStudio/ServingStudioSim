@@ -131,11 +131,11 @@ register(
         args_schema=KdaRecoverSSMVerifyArgs,
         metric_family=MetricFamily.COMPUTE,
         batch_outlier_policy=BatchOutlierPolicy(),
-        # Kimi-K3 RecoverSSM ships in the vllm_env image's upstream base (5629b26).
+        # RecoverSSM ships in the vllm_env image's upstream base (5629b26).
         subprocess_env="vllm_env",
         doc=BackendDoc(
             summary=(
-                "vLLM fork's kda_recoverssm_verify (Kimi-K3): one Triton kernel that "
+                "vLLM fork's kda_recoverssm_verify: one Triton kernel that "
                 "reads the checkpoint, verifies the window and writes the records."
             ),
             url="https://github.com/vllm-project/vllm",

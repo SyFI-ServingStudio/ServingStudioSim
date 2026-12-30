@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -32,8 +32,15 @@ class GdnCausalConvPrefillArgs(KernelArgs):
     sequence_length: int = arg(unit="tokens", doc="Tokens in each sequence.")
     channels: int = arg(unit="channels", doc="Channels in each token and depthwise filter.")
     kernel_size: int = arg(unit="tokens", doc="Width of each causal filter.")
-    dtype: DType = arg(doc="Element type of the input, filter and output.")
+    dtype: DType = arg(doc="Element type of the input and output.")
     state_dtype: DType = arg(doc="Element type of the written convolution state.")
+    weight_dtype: DType | None = optional_arg(
+        same_as="dtype",
+        doc=(
+            "Element type of the filter. Some checkpoints keep it in fp32 beside bf16 "
+            "activations. Absent when equal to dtype."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -59,8 +66,8 @@ DOC = KernelDoc(
         "y[b, t, c] = SiLU(Σᵢ padded_x[b, t + i, c] · weight[c, i])",
         "FLOPs = batch_size · sequence_length · channels · (2·kernel_size + 1)",
         (
-            "bytes = (2·batch_size·sequence_length·channels + "
-            "channels·kernel_size)·bytes(dtype) + batch_size·channels·(kernel_size − "
+            "bytes = 2·batch_size·sequence_length·channels·bytes(dtype) + "
+            "channels·kernel_size·bytes(weight_dtype) + batch_size·channels·(kernel_size − "
             "1)·bytes(state_dtype) + 4·batch_size"
         ),
         "TFLOPS = FLOPs / time",

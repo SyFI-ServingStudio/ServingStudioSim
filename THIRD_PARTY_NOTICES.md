@@ -10,34 +10,6 @@ repository*. It deliberately does not reproduce the license of every
 package-manager dependency; those are resolved at install time by `uv` and
 `cargo` and stay under their own terms, recorded in `uv.lock` and `Cargo.lock`.
 
-## Vendored source
-
-### vLLM — persistent top-k decode kernel
-
-| | |
-| --- | --- |
-| **Component** | Persistent TopK scheduler for the DSA indexer |
-| **Upstream project** | vLLM — https://github.com/vllm-project/vllm |
-| **Version** | v0.23.0, commit `0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665` |
-| **Copyright holder** | the vLLM project contributors |
-| **License** | Apache License 2.0 — [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt) |
-| **Location** | `profiling/runners/attention/dsa_persistent_topk_native/upstream/` |
-| **Required notices** | Retain the Apache-2.0 license text and any upstream attribution notices on redistribution (Apache-2.0 §4). |
-
-Three files are copied byte-for-byte: `topk.cu`, `persistent_topk.cuh`, and
-`torch_utils.h`. Their upstream paths and SHA-256 digests are recorded in
-`source_manifest.json` and verified before every build or load, so drift from
-upstream is detectable rather than silent.
-
-`binding.cpp`, `loader.py`, `__init__.py`, `correction_manifest.json`, and
-`source_manifest.json` in that directory are project-owned and are covered by
-this project's licenses. The loader applies a correction overlay to
-*cache-local build copies* and leaves `upstream/` untouched, so the vendored
-files stay byte-identical to their Apache-2.0 originals.
-
-See also the component-level note at
-`profiling/runners/attention/dsa_persistent_topk_native/NOTICE.md`.
-
 ## Submodules
 
 Submodule contents are fetched from their own repositories and are **not stored

@@ -9,6 +9,7 @@ from typing import Any
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import (
     KernelLaunchFailed,
     OOMError,
@@ -420,12 +421,9 @@ def profile_bf16_fused_moe_sm100(
         output = launch.run_once()
         torch.cuda.synchronize()
         _validate_output(torch, output, args)
-        time_ms = Timer.cupti(
-            launch.run_once,
-            kernel_name=None,
-            interval_union=True,
-        )
-        energy_j = Energy.perf(launch.run_once, per_iter_time_ms=time_ms)
+        graph, _ = capture_graph(torch, launch.run_once)
+        time_ms = Timer.cupti(graph.replay, captured_call=launch.run_once, interval_union=True)
+        energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise
     except Exception as exc:

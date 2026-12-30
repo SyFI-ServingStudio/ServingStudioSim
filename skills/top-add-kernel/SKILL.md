@@ -3,7 +3,7 @@ name: top-add-kernel
 description: >-
   Use as the entry point whenever a ServingStudio Sim L1 kernel is to be added. It
   sequences two child skills for one kernel: Python profiling, then Rust
-  timing/cache wiring. A kernel is the unit of delegation: an orchestrator hands
+  kernel/cache wiring. A kernel is the unit of delegation: an orchestrator hands
   each kernel over whole, and whoever owns it runs this skill end to end.
 ---
 
@@ -102,7 +102,7 @@ Python profiling side:
 - register Python profiling backends and verify `python -m profiling` smoke;
 - produce the Python-to-Rust handoff for the Rust orchestrator.
 
-2. Coordinate the Rust timing/cache orchestrator.
+2. Coordinate the Rust kernel/cache orchestrator.
 
 Use `orchestrator-wire-kernel-to-rust` after the Python side has a working
 handoff:

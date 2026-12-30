@@ -45,6 +45,7 @@ class FusedMetrics:
     memory_bandwidth_gbps: float
     busbw_gbps: float
     energy_j: float = 0.0
+    exposed_time_ms: float | None = None
 
 
 WorkFn = Callable[[KernelArgs], KernelWork]
@@ -89,6 +90,7 @@ def with_work(
         memory_bandwidth_gbps=gbps,
         busbw_gbps=busbw,
         energy_j=metrics.energy_j,
+        exposed_time_ms=getattr(metrics, "exposed_time_ms", None),
     )
 
 

@@ -63,7 +63,7 @@ def test_torch_backend_support_is_16_bit_only():
 def test_vllm_cuda_registration_reuses_kind_table_and_args():
     spec = find_kernel_profiler_spec(KIND, "vllm_cuda")
 
-    assert known_backends(KIND) == ["torch", "vllm_cuda"]
+    assert known_backends(KIND) == ["torch", "vllm_cuda", "vllm_inductor", "flashinfer"]
     assert spec.kernel_kind == KIND
     assert spec.table_name == KIND
     assert spec.args_schema is ResidualRmsNormArgs
@@ -71,6 +71,23 @@ def test_vllm_cuda_registration_reuses_kind_table_and_args():
     assert spec.subprocess_env == "vllm_env"
     assert spec.runner_ref.module_name == ("profiling.runners.norm.residual_rms_norm_vllm_cuda")
     assert spec.runner_ref.function_name == "profile_residual_rms_norm_vllm_cuda"
+
+
+def test_added_backends_share_the_kind_table_and_runner_modules():
+    # Catches: a new backend writing its own table (rows invisible to the Rust
+    # residual_rms_norm leaf) or pointing at a runner module that does not exist.
+    import importlib
+
+    for backend, fn in (
+        ("vllm_inductor", "profile_residual_rms_norm_vllm_inductor"),
+        ("flashinfer", "profile_residual_rms_norm_flashinfer"),
+    ):
+        spec = find_kernel_profiler_spec(KIND, backend)
+        assert spec.table_name == KIND and spec.args_schema is ResidualRmsNormArgs
+        assert spec.runner_ref.function_name == fn
+        assert importlib.util.find_spec(spec.runner_ref.module_name) is not None
+    assert not find_kernel_profiler_spec(KIND, "flashinfer").supports.allows(DType.BF16, gpu="NVIDIA H100")
+    assert find_kernel_profiler_spec(KIND, "flashinfer").supports.allows(DType.BF16, gpu="NVIDIA B300")
 
 
 def test_vllm_cuda_support_is_bf16_and_fp16_on_any_gpu():

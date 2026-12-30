@@ -32,8 +32,8 @@ _PACKED_INT32 = "ue8m0_packed_int32"
 # every arch vLLM ships (their sm90+ code is only optional PDL), so the GPU a
 # format is deployed on in production is not a launch constraint.
 _SCALE_FORMATS = {
-    _COLUMN_MAJOR: "per_token_group_quant_8bit_kernel",
-    _ROW_MAJOR: "per_token_group_quant_8bit_kernel",
+    _COLUMN_MAJOR: "per_token_group_quant_8bit_",
+    _ROW_MAJOR: "per_token_group_quant_8bit_",
     _PACKED_INT32: "per_token_group_quant_8bit_packed_register_kernel",
 }
 _FP8_E4M3_MIN = -448.0
@@ -117,6 +117,25 @@ def _allocate_operands(
         dtype=torch.bfloat16,
         device="cuda",
     )
+    output_quantized, output_scales = _allocate_outputs(
+        torch,
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        group_size=group_size,
+        scale_format=scale_format,
+    )
+    return input_tensor, output_quantized, output_scales
+
+
+def _allocate_outputs(
+    torch: Any,
+    *,
+    num_tokens: int,
+    hidden_size: int,
+    group_size: int,
+    scale_format: str = _COLUMN_MAJOR,
+) -> tuple[Any, Any]:
+    """The quantized data and scale buffers; allocates only, launches no kernel."""
     output_quantized = torch.empty(
         (num_tokens, hidden_size),
         dtype=torch.float8_e4m3fn,
@@ -143,7 +162,7 @@ def _allocate_operands(
             dtype=torch.float32,
             device="cuda",
         ).permute(-1, -2)
-    return input_tensor, output_quantized, output_scales
+    return output_quantized, output_scales
 
 
 def _launch_quant(

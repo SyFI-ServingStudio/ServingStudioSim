@@ -19,6 +19,9 @@ PRESETS = sim_preset.sim_preset_paths()
 # The checks run one simulator process per member; use the host's cores.
 JOBS = min(64, os.cpu_count() or 8)
 
+# These tests share a fixture that builds every member; each xdist worker would build its own.
+ONE_WORKER = pytest.mark.xdist_group("sims")
+
 
 def _ids(paths):
     return [f"{path.parent.name}/{path.stem}" for path in paths]
@@ -76,6 +79,7 @@ def sims(bound) -> sim_preset.SimIndex:
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_an_moe_member_replays_its_captures_never_a_synthetic_routing(sims):
     """A member's captures are its arch preset's capture rows (a dense arch,
@@ -89,6 +93,7 @@ def test_an_moe_member_replays_its_captures_never_a_synthetic_routing(sims):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_sim_member_builds_and_is_measured(sims):
@@ -108,6 +113,7 @@ def test_every_sim_member_builds_and_is_measured(sims):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_sim_pool_reports_its_kv_cache(sims):
@@ -129,6 +135,7 @@ def test_every_sim_pool_reports_its_kv_cache(sims):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_a_capture_longer_than_the_members_context_does_not_fit(bound):
     """A capture whose requests exceed a member's context is that capture's
@@ -167,16 +174,17 @@ def _plan_run(bound, tmp_path, preset: str, params: dict, rows: str, tags: list[
         "request_rate": 1.0,
         "run_to_end": True,
     }
-    tree = simulate.run_tree(sims.index, member, member.captures[0], block, tmp_path)
+    tree = simulate.run_tree(registry, sims.index, member, member.captures[0], block, tmp_path)
     return workloads.plan_run(simulate.concrete(tree, registry))
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_a_request_past_the_checkpoints_positions_is_refused(bound, tmp_path):
     """Llama 3.1 8B has no max_model_len param: its config's
     max_position_embeddings (131072) bounds every pool."""
-    llama = ("Llama-3.1-8B/llama3_dense_tp_barebone", {"tp_size": 1, "replicas": 1})
+    llama = ("Llama-3.1-8B/llama3_dense_tp_whole_prompt", {"tp_size": 1, "replicas": 1})
     header = "id,arrival_time,input_len,output_len\n"
     fits = _plan_run(bound, tmp_path, *llama, header + "a,0.0,130872,200\n", [])
     assert [row["request_id"] for row in fits] == ["a"]
@@ -190,6 +198,7 @@ def test_a_request_past_the_checkpoints_positions_is_refused(bound, tmp_path):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_a_speculative_trace_fits_as_vllm_admits_it_and_matches_its_width(bound, tmp_path):
     """GLM-5.2 NVFP4 MTP at ctx8k drafts 5 tokens; a request may end at

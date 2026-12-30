@@ -23,6 +23,9 @@ class HcCombineNormArgs(KernelArgs):
     num_tokens: int = arg(unit="tokens", doc="Token rows.")
     hidden_size: int = arg(unit="elements", doc="Features in each residual stream.")
     hc_mult: int = arg(unit="streams", doc="Parallel residual streams per token.")
+    gated_addend: bool = arg(
+        doc="Whether the block output is still a sum: first + sigmoid(gate) * second, one gate per token."
+    )
     hidden_dtype: DType = arg(doc="Element type of the streams, block output and outputs.")
 
 
@@ -39,6 +42,8 @@ DOC = KernelDoc(
         "stream) adds coeff·block to the stream, stores the bf16 result, and "
         "normalizes it with a Gemma (1 + w) per-stream weight. coeff = "
         "2·sigmoid(logit / hc_mult) from the previous module's injection logits. "
+        "With gated_addend the same launch first adds a second block output, "
+        "scaled by the sigmoid of one logit per token. "
         "Inputs are seeded random bf16 rows; the logits are a contiguous [tokens, "
         "hc_mult] tensor."
     ),
@@ -46,8 +51,9 @@ DOC = KernelDoc(
     subcategory="Hyper-connections",
     formula=(
         "s_j ← s_j + 2·σ(logit_j / hc_mult) · block; y_j = s_j / √(mean(s_j²) + ε) · (1 + w_j)",
-        "GB/s = 2 · (num_tokens · (3·hc_mult·hidden_size + hidden_size + hc_mult) "
-        "+ hc_mult·hidden_size) / time",
+        "with gated_addend: block = first + σ(gate) · second",
+        "GB/s = 2 · (num_tokens · (3·hc_mult·hidden_size + hidden_size + hc_mult "
+        "[+ hidden_size + 1 with gated_addend]) + hc_mult·hidden_size) / time",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
@@ -86,8 +92,8 @@ register(
         batch_outlier_policy=BatchOutlierPolicy(),
         subprocess_env="vllm_env",
         doc=BackendDoc(
-            summary="The fork's hc_combine_norm Triton op (learned injection logits).",
-            url="https://github.com/serendipity-zk/vllm/blob/892da0822f7e866cec8e519727f014c45a5ad792/vllm/models/qwen4_exp/nvidia/ops/hc.py",
+            summary="vLLM's hc_combine_norm Triton op (learned injection logits).",
+            url="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/models/qwen4_exp/nvidia/ops/hc.py",
         ),
     )
 )

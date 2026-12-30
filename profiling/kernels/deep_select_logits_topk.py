@@ -1,7 +1,7 @@
 """DeepSelect's top-k with values over fp32 sampler logits, as DeepInfer's sampler calls it.
 
 Wire string: ``"deep_select_logits_topk"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/deep_select_logits_topk.rs``.
+``simulator/kernel/kernels/deep_select_logits_topk.rs``.
 
 ``deep_select.interface.topk(logits, top_k, sorted, indices_type=int32)`` with
 values returned: one ``topk_select_fp32::topk_kernel`` launch, one CTA per row.

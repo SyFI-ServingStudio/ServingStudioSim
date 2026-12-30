@@ -1,0 +1,467 @@
+//! Late binding across a pipeline stage's attention DP ranks (not vLLM; an
+//! explicitly labelled idealization): no rank is chosen when a request
+//! arrives.
+//!
+//! Fresh requests wait in one shared queue (a `Deadline` over the pending
+//! order, the only owner of their pending membership). Each formation walks
+//! that queue in its order once and, for each request:
+//!
+//! - **ready** (its context is in some rank's HBM, or it has none): offers it
+//!   to a rank whose fill reaches it this step (the work ahead of it in that
+//!   rank's fill order is under the rank's budget, [`WorkAhead::before`]) and
+//!   that fits its footprint: the rank holding its context if that one
+//!   qualifies, else the one with the least work ahead. A request reached
+//!   but fitting on no reaching rank stops the walk for every request that
+//!   would take space, as a rank's own fill stops at a prompt that cannot
+//!   allocate;
+//! - **landed** (its read landed on a rank, which holds its blocks): offered
+//!   to that rank alone, when that rank's fill reaches it;
+//! - **needs a read** (a host tier holds more of its context than HBM does
+//!   anywhere): keeps its place; the prefetch pass after the fill starts it
+//!   ([`LateBinding::prefetch_reads`]).
+//!
+//! Home first keeps contexts where they are while their rank keeps up:
+//! moving one only shuffles soft-tier contents between ranks, and under KV
+//! pressure a move into a fuller rank's cache loses part of it. A request
+//! moves only when its home cannot reach it this step.
+//!
+//! The walk stops at the first request no rank's fill reaches: nothing after
+//! it in the order is reached either. A request past the force-schedule
+//! bound counts only the overdue work ahead of it. Requests the walk passes
+//! over keep their places.
+//!
+//! Offers live only within one formation: each rank's fill
+//! (`started_order::FillPrefillBudget::fill_prefill`) draws from its
+//! [`RankOffers`] as it would from its own queue, a request's session context
+//! moves to the rank right before it is admitted there, and whatever the fill
+//! did not take returns to the shared queue, in walk order, when the
+//! formation ends ([`LateBinding::return_unadmitted`]). A request reading or
+//! admitted on a rank stays there for its KV lifetime; only retained session
+//! context, a soft-tier fact, moves between rounds. The ranks' host tiers
+//! share one space (`kv/shared/stage_tier_space.rs`), so a context a rank's tiers let go of
+//! lands on a sibling's before it leaves the stage.
+//!
+//! A PD write-back lands on the rank that has the session when it arrives
+//! (`kv/retained_kv/writeback.rs`). Staged loading, a prefill rank, cost
+//! classes and the PD early hand-off and copy-keeping options do not combine
+//! with late binding (`deployment::pp::validate_late_binding`).
+
+use std::collections::{HashMap, VecDeque};
+
+use common::{RequestId, SessionInput, SharedRequests, Time};
+use crate::worker::kv::{KvCacheStore, KvFootprint, TierReadPlan};
+use crate::worker::shared::advance_scope::PartitionId;
+
+use crate::worker::admission::fresh_reads::{FreshQueue, FreshReads};
+use crate::worker::admission::policy::{QueueAccess, Queued};
+use crate::worker::admission::read_wait::ReadWaitPolicy;
+use crate::worker::admission::started_order::WorkAhead;
+use crate::worker::admission::{AdmissionCandidate, Deadline, PendingOrder, PendingOrderPolicy};
+
+/// The shared queue, this formation's offers, and the walk's bookkeeping.
+pub(super) struct LateBinding {
+    pub(super) queue: Deadline<PendingOrder>,
+    /// Per rank: the requests offered this formation and not yet admitted.
+    offers: Vec<RankOffers>,
+    /// Walk position of every request taken out of the queue this formation.
+    walk_index: HashMap<RequestId, u64>,
+    /// Requests the walk passed over this formation.
+    kept: Vec<(Queued, AdmissionCandidate)>,
+    /// Landed reads back in the queue: the rank holding their blocks and the
+    /// prefill tokens they compute.
+    pinned: HashMap<RequestId, (PartitionId, u32)>,
+}
+
+impl LateBinding {
+    pub(super) fn new(queue: Deadline<PendingOrder>, ranks: usize) -> Self {
+        Self {
+            queue,
+            offers: (0..ranks).map(|_| RankOffers::default()).collect(),
+            walk_index: HashMap::new(),
+            kept: Vec::new(),
+            pinned: HashMap::new(),
+        }
+    }
+
+    /// Requests waiting in the shared queue.
+    pub(super) fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Take `rank`'s offers out for its fill ([`Self::put_offers`] returns
+    /// them).
+    pub(super) fn take_offers(&mut self, rank: usize) -> RankOffers {
+        std::mem::take(&mut self.offers[rank])
+    }
+
+    pub(super) fn put_offers(&mut self, rank: usize, offers: RankOffers) {
+        debug_assert!(self.offers[rank].entries.is_empty());
+        self.offers[rank] = offers;
+    }
+
+    /// Walk the shared queue in its order and offer each request to a rank
+    /// (module docs). `ranks` holds each rank's work ahead in its fill
+    /// and gains what is offered; `budgets` are the ranks' prefill budgets
+    /// this step, and `starts` how many more requests each may run.
+    pub(super) fn offer(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        ranks: &mut [WorkAhead],
+        budgets: &[u32],
+        mut starts: Vec<u32>,
+        now: Time,
+    ) {
+        let num_ranks = budgets.len();
+        let after = self.queue.bound();
+        for offers in &mut self.offers {
+            offers.after = after;
+        }
+        let reaches = |ranks: &[WorkAhead], starts: &[u32], rank: usize, overdue, compute| {
+            starts[rank] > 0 && ranks[rank].before(overdue, compute) < u64::from(budgets[rank])
+        };
+        let mut blocked = false;
+        loop {
+            let Some((candidate, from)) = self.peek(kv_store) else {
+                break;
+            };
+            let overdue = matches!(from, Queued::Overdue { .. });
+            let pinned = self.pinned.get(&candidate.request_id).copied();
+            let (needs_read, compute) = match pinned {
+                Some((_, compute)) => (false, compute),
+                None => {
+                    let home = kv_store.session_home(candidate.session_input);
+                    match home.and_then(|home| plan_read(kv_store, home, &candidate, now)) {
+                        Some(plan) => (true, compute_after_read(&candidate, plan.hit_tokens)),
+                        None => (false, ready_compute_tokens(kv_store, &candidate)),
+                    }
+                }
+            };
+            if !(0..num_ranks).any(|rank| reaches(ranks, &starts, rank, overdue, compute)) {
+                break;
+            }
+            self.queue.take_head(from);
+            self.walk_index
+                .insert(candidate.request_id, self.walk_index.len() as u64);
+            let target = if let Some((rank, _)) = pinned {
+                // A landed read: its blocks are on `rank`, which takes it when
+                // its fill reaches it; it keeps its place otherwise.
+                let rank = usize::from(rank);
+                reaches(ranks, &starts, rank, overdue, compute).then_some(rank)
+            } else if blocked || needs_read {
+                // Blocked: nothing after a request that fits nowhere takes
+                // space. Needing a read: the prefetch pass starts it.
+                None
+            } else {
+                let footprint = ready_footprint(kv_store, &candidate);
+                // The rank holding the retained prefix takes the request while
+                // its fill reaches it; otherwise the reaching rank with the
+                // least work ahead does, and the context moves there at admit.
+                let holder = kv_store.retained_prefix_partition(candidate.session_input);
+                let target = (0..num_ranks)
+                    .filter(|&rank| {
+                        reaches(ranks, &starts, rank, overdue, compute)
+                            && kv_store.fits(rank as PartitionId, &footprint)
+                    })
+                    .min_by_key(|&rank| {
+                        (
+                            Some(rank as PartitionId) != holder,
+                            ranks[rank].before(overdue, compute),
+                            rank,
+                        )
+                    });
+                blocked = target.is_none();
+                target
+            };
+            let Some(rank) = target else {
+                self.kept.push((from, candidate));
+                continue;
+            };
+            starts[rank] -= 1;
+            ranks[rank].offer(overdue, compute);
+            self.offers[rank].entries.push_back((from, candidate));
+        }
+    }
+
+    /// The shared queue's head, ranked by the most any rank could reuse.
+    fn peek(&mut self, kv_store: &KvCacheStore) -> Option<(AdmissionCandidate, Queued)> {
+        self.queue.peek_head(QueueAccess::All, &mut |candidate| {
+            most_reusable_prefix_tokens(
+                kv_store,
+                candidate.fresh_prompt_tokens,
+                candidate.session_input,
+            )
+        })
+    }
+
+    /// Landed reads rejoin the shared queue at their place in the order,
+    /// pinned to the rank holding their blocks (restored into its HBM when
+    /// that rank admits them).
+    pub(super) fn absorb_landed(
+        &mut self,
+        reads: &mut FreshReads,
+        requests: &SharedRequests,
+        now: Time,
+    ) {
+        for (rank, candidate, compute) in reads.drain_landed() {
+            let arrival = requests.borrow()[candidate.request_id]
+                .request
+                .core
+                .arrival_time;
+            self.pinned.insert(candidate.request_id, (rank, compute));
+            self.queue.reinsert(candidate, arrival, now);
+        }
+    }
+
+    /// A pinned request's rank admitted it: its blocks become its context
+    /// there. Returns the rank it was pinned to.
+    pub(super) fn unpin(&mut self, request: RequestId) -> Option<PartitionId> {
+        self.pinned.remove(&request).map(|(rank, _)| rank)
+    }
+
+    /// Prefetch (after the formation's fill): walk the shared queue in its
+    /// order and start the read of every request that needs one, bounded only
+    /// by real resources. A read starts on a rank whose channel begins it
+    /// within the read-wait bound and which fits the request's footprint, the
+    /// one with the least read work bound to it (reading or landed), the
+    /// session's home on a tie; the context moves there first. A request
+    /// that fits on no rank (ready or reading) stops the pass: a later read
+    /// never takes the space an earlier one waits for. One past the read-wait
+    /// bound on every rank keeps its place (or stops the pass under
+    /// [`ReadWaitPolicy::Block`]).
+    pub(super) fn prefetch_reads(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        reads: &mut FreshReads,
+        num_ranks: usize,
+        now: Time,
+    ) {
+        let read_wait = reads.read_wait();
+        let mut load = reads.reading_compute_tokens(num_ranks);
+        for &(rank, compute) in self.pinned.values() {
+            load[usize::from(rank)] += u64::from(compute);
+        }
+        let past_wait =
+            |plan: &TierReadPlan| read_wait.is_some_and(|wait| wait.exceeded(plan.queue_wait));
+        let mut kept = Vec::new();
+        while let Some((candidate, from)) = self.peek(kv_store) {
+            self.queue.take_head(from);
+            kept.push((from, candidate));
+            if self.pinned.contains_key(&candidate.request_id) {
+                continue;
+            }
+            let home = kv_store.session_home(candidate.session_input);
+            if home
+                .and_then(|home| plan_read(kv_store, home, &candidate, now))
+                .is_none()
+            {
+                // Ready: a read past it may not take the space it waits for.
+                let footprint = ready_footprint(kv_store, &candidate);
+                if !(0..num_ranks as PartitionId).any(|rank| kv_store.fits(rank, &footprint)) {
+                    break;
+                }
+                continue;
+            }
+            let mut any_past_wait = false;
+            let target = (0..num_ranks as PartitionId)
+                .filter(|&rank| {
+                    let Some(plan) = plan_read_on(kv_store, rank, &candidate, now) else {
+                        return false;
+                    };
+                    if past_wait(&plan) {
+                        any_past_wait = true;
+                        return false;
+                    }
+                    kv_store.fits(rank, &plan.hold)
+                })
+                .min_by_key(|&rank| (load[usize::from(rank)], Some(rank) != home, rank));
+            match target {
+                Some(rank) => {
+                    if home != Some(rank) {
+                        kv_store.migrate_session(
+                            candidate.request_id,
+                            candidate.session_input,
+                            rank,
+                            now,
+                        );
+                    }
+                    // What the store plans once the context moved, if it still
+                    // passes.
+                    let Some(plan) = plan_read(kv_store, rank, &candidate, now)
+                        .filter(|plan| !past_wait(plan) && kv_store.fits(rank, &plan.hold))
+                    else {
+                        continue;
+                    };
+                    let compute = compute_after_read(&candidate, plan.hit_tokens);
+                    reads.start_shared_read(rank, candidate, compute, plan, kv_store, now);
+                    load[usize::from(rank)] += u64::from(compute);
+                    kept.pop();
+                }
+                None if any_past_wait => {
+                    if read_wait.is_some_and(|wait| wait.policy == ReadWaitPolicy::Block) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        for (from, candidate) in kept.into_iter().rev() {
+            self.queue.return_head(candidate, from);
+        }
+    }
+
+    /// End the formation: every request the walk passed over and every offer
+    /// no fill took go back to the shared queue, in walk order; requests a
+    /// fill put back without a walk position go to the front.
+    pub(super) fn return_unadmitted(&mut self) {
+        let mut unadmitted = std::mem::take(&mut self.kept);
+        for offers in &mut self.offers {
+            unadmitted.extend(offers.entries.drain(..));
+            offers.peeked = None;
+        }
+        unadmitted
+            .sort_by_key(|(_, candidate)| self.walk_index.get(&candidate.request_id).copied());
+        for (from, candidate) in unadmitted.into_iter().rev() {
+            self.queue.return_head(candidate, from);
+        }
+        self.walk_index.clear();
+    }
+}
+
+/// The requests one formation offered one rank, in walk order. A rank's fill
+/// draws from it as from its own queue.
+#[derive(Debug, Default)]
+pub(super) struct RankOffers {
+    entries: VecDeque<(Queued, AdmissionCandidate)>,
+    /// Where the last [`FreshQueue::peek_fresh`] found its candidate.
+    peeked: Option<usize>,
+    /// The shared queue's force-schedule bound.
+    after: Option<Time>,
+}
+
+impl FreshQueue for RankOffers {
+    fn has_bound(&self) -> bool {
+        self.after.is_some()
+    }
+
+    fn peek_fresh(
+        &mut self,
+        access: QueueAccess,
+        _held: &mut dyn FnMut(AdmissionCandidate) -> u32,
+    ) -> Option<(AdmissionCandidate, Queued)> {
+        let index = match access {
+            QueueAccess::All => (!self.entries.is_empty()).then_some(0),
+            QueueAccess::Overdue => self
+                .entries
+                .front()
+                .filter(|(from, _)| matches!(from, Queued::Overdue { .. }))
+                .map(|_| 0),
+            QueueAccess::Pending => self
+                .entries
+                .iter()
+                .position(|(from, _)| *from == Queued::Pending),
+            QueueAccess::OverdueHits | QueueAccess::PendingHits => {
+                unreachable!("late binding does not split by cost class")
+            }
+        };
+        self.peeked = index;
+        index.map(|index| {
+            let (from, candidate) = self.entries[index];
+            (candidate, from)
+        })
+    }
+
+    fn take_fresh(&mut self, from: Queued) -> AdmissionCandidate {
+        let index = self.peeked.take().expect("a peeked offer");
+        let (offered_from, candidate) = self.entries.remove(index).expect("a peeked offer");
+        debug_assert_eq!(offered_from, from);
+        candidate
+    }
+
+    fn return_fresh(&mut self, candidate: AdmissionCandidate, from: Queued) {
+        self.entries.push_front((from, candidate));
+    }
+
+    fn restore_set_aside(&mut self) {}
+}
+
+/// The most of `session_input`'s prefix any partition can reuse: how the
+/// shared queue ranks a request, its context moving at no cost.
+pub(super) fn most_reusable_prefix_tokens(
+    kv_store: &KvCacheStore,
+    fresh_prompt_tokens: u32,
+    session_input: SessionInput,
+) -> u32 {
+    (0..kv_store.num_partitions() as PartitionId)
+        .map(|partition| {
+            kv_store.reusable_prefix_tokens(partition, fresh_prompt_tokens, session_input)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// What a ready request resolves to wherever it is admitted: its context
+/// moves along, so what HBM holds anywhere is resident.
+fn ready_context(
+    kv_store: &KvCacheStore,
+    candidate: &AdmissionCandidate,
+) -> crate::worker::kv::ResolvedPrefillContext {
+    kv_store.preview_prefill_context(
+        kv_store
+            .retained_prefix_partition(candidate.session_input)
+            .unwrap_or(0),
+        candidate.fresh_prompt_tokens,
+        candidate.session_input,
+    )
+}
+
+fn ready_compute_tokens(kv_store: &KvCacheStore, candidate: &AdmissionCandidate) -> u32 {
+    ready_context(kv_store, candidate).remaining_prefill_tokens()
+}
+
+fn ready_footprint(kv_store: &KvCacheStore, candidate: &AdmissionCandidate) -> KvFootprint {
+    let resolved = ready_context(kv_store, candidate);
+    kv_store.footprint(
+        candidate.request_id,
+        resolved.post_prefill_context_tokens(),
+        candidate.remaining_output_tokens,
+    )
+}
+
+/// The prefill tokens a request computes once a read of `hit_tokens` landed.
+fn compute_after_read(candidate: &AdmissionCandidate, hit_tokens: u64) -> u32 {
+    let context = u64::from(candidate.fresh_prompt_tokens)
+        + u64::from(candidate.session_input.declared_prefix_tokens());
+    context.saturating_sub(hit_tokens).max(1) as u32
+}
+
+fn plan_read(
+    kv_store: &KvCacheStore,
+    partition: PartitionId,
+    candidate: &AdmissionCandidate,
+    now: Time,
+) -> Option<TierReadPlan> {
+    kv_store.plan_tier_read(
+        partition,
+        candidate.request_id,
+        candidate.fresh_prompt_tokens,
+        candidate.remaining_output_tokens,
+        candidate.session_input,
+        now,
+    )
+}
+
+fn plan_read_on(
+    kv_store: &KvCacheStore,
+    target: PartitionId,
+    candidate: &AdmissionCandidate,
+    now: Time,
+) -> Option<TierReadPlan> {
+    kv_store.plan_tier_read_on(
+        target,
+        candidate.request_id,
+        candidate.fresh_prompt_tokens,
+        candidate.remaining_output_tokens,
+        candidate.session_input,
+        now,
+    )
+}

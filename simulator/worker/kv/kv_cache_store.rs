@@ -1,0 +1,3094 @@
+//! The KV store of every composed L5 worker.
+//!
+//! [`KvCacheStore`] puts two kinds of KV behind one capacity:
+//!
+//! | KV | contents | evictable | enters [`KvCacheStore::fits`] |
+//! |---|---|---|---|
+//! | active ([`ActiveKv`]) | what requests hold or have reserved | no | yes |
+//! | retained ([`RetainedKv`]) | finished sessions' context, in HBM and the host tiers | yes | no |
+//!
+//! Active KV says how much room it leaves; retained context is kept within
+//! it, and never counts toward an admission decision.
+//!
+//! Every charge is in units of the partition's
+//! [`KvAccounting`](super::KvAccounting), resolved from the arch's
+//! `KvCacheLayout`; the store never sees layout parts. A layout of one
+//! per-token part counts plain tokens.
+
+use common::{RequestId, SessionInput, Time};
+use contract::kv_layout::KvCacheLayout;
+use crate::log::{KvSampler, KvSubmit, PrefixCacheLogger, PrefixCacheRetentionReason};
+use crate::worker::kv::active_kv::{ActiveKv, KvFootprint};
+use crate::worker::kv::retained_kv::{FinishedRound, ReleasedRound, RetainedKv};
+use crate::worker::kv::shared::host_tier::HostKvTier;
+use crate::worker::kv::shared::kv_accounting::SharedKvAccounting;
+use crate::worker::kv::shared::loading_area::LoadingQueue;
+use crate::worker::kv::shared::prefix_cache::PrefixCacheBudget;
+use crate::worker::kv::shared::tier_reads::SharedTiersReports;
+use crate::worker::kv::shared::tier_spec::{TierBytes, TierSpec, TierStateOptions};
+use crate::worker::kv::{HandBack, ResolvedPrefillContext, TierReadPlan};
+use crate::worker::shared::advance_scope::{AdvanceScope, PartitionId};
+
+pub struct KvCacheStore {
+    /// What requests hold or have reserved.
+    active: ActiveKv,
+    /// What finished sessions left for reuse.
+    retained: RetainedKv,
+    sampler: Option<KvSampler>,
+}
+
+impl KvCacheStore {
+    /// The partition holding the most retained tokens of `session_input`'s
+    /// prefix, and that count (ties go to the lower partition). Standalone and
+    /// pinned-prefix inputs create no affinity. Shared by in-worker partition
+    /// placement and the pool-level replica placement.
+    pub(crate) fn retained_prefix(
+        &self,
+        session_input: SessionInput,
+    ) -> Option<(PartitionId, u32)> {
+        self.retained.retained_prefix(session_input)
+    }
+
+    /// Where [`Self::retained_prefix`] is, before admission applies its
+    /// fallback placement policy.
+    pub(crate) fn retained_prefix_partition(
+        &self,
+        session_input: SessionInput,
+    ) -> Option<PartitionId> {
+        self.retained.retained_prefix_partition(session_input)
+    }
+}
+
+impl KvCacheStore {
+    /// Fraction of the partition's KV capacity that running requests hold or
+    /// have reserved (retained prefix KV is reclaimable, so it does not count),
+    /// the analogue of vLLM's per-engine `kv_cache_usage`.
+    pub(crate) fn kv_usage(&self, partition: PartitionId) -> f64 {
+        self.active.usage(partition)
+    }
+
+    /// Retained tokens of `session_input`'s prefix on this store's best
+    /// partition (0 when none): what pool-level session-affine placement reads.
+    pub(crate) fn retained_prefix_tokens(&self, session_input: SessionInput) -> u32 {
+        self.retained_prefix(session_input)
+            .map_or(0, |(_, tokens)| tokens)
+    }
+}
+
+/// Chunked prefill.
+///
+/// Admission reserves one policy-defined waiting-request footprint, while it
+/// exposes one hard-capped chunk at a time to execution. Historical workers use
+/// the full request footprint. A bounded-future scheduler instead reserves the
+/// source-defined waiting-request estimate and checks physical allocation again
+/// immediately before every decode step.
+impl KvCacheStore {
+    pub(crate) fn bounded_future_footprint(
+        &self,
+        _request: RequestId,
+        post_prefill_context_tokens: u32,
+        remaining_output_tokens: u32,
+        max_future_tokens: u32,
+        page_size: u32,
+    ) -> KvFootprint {
+        self.active.bounded_future_footprint(
+            u64::from(post_prefill_context_tokens),
+            remaining_output_tokens,
+            max_future_tokens,
+            page_size,
+        )
+    }
+
+    /// `decode_step_tokens` is how far each running decode advances in the
+    /// same step as this prefill, 0 when prefill steps run no decode; the
+    /// admission then also leaves room for that step.
+    pub(crate) fn fits_bounded_future(
+        &self,
+        partition: PartitionId,
+        footprint: &KvFootprint,
+        max_future_tokens: u32,
+        new_token_ratio: f64,
+        decode_step_tokens: u32,
+    ) -> bool {
+        self.active.fits_bounded_future(
+            partition,
+            footprint,
+            max_future_tokens,
+            new_token_ratio,
+            decode_step_tokens,
+        )
+    }
+
+    /// Shortfall, in KV units, for the next decode step, after shrinking the
+    /// prefix cache. `step_tokens` is how far one decode can advance per step:
+    /// 1 for autoregressive decode, the verify width for a speculating engine.
+    pub(crate) fn prepare_next_decode(
+        &mut self,
+        partition: PartitionId,
+        page_size: u32,
+        step_tokens: u32,
+        now: Time,
+    ) -> u64 {
+        let Some(next) = self.active.next_decode(partition, page_size, step_tokens) else {
+            return 0;
+        };
+        self.retained
+            .shrink(next.trigger, partition, next.retained_room, now);
+        next.shortfall(self.retained.used_units(partition))
+    }
+
+    /// Live `(request, current_kv, remaining_decode)` triples.
+    pub(crate) fn decode_states(
+        &self,
+        partition: PartitionId,
+    ) -> impl Iterator<Item = (RequestId, u64, u32)> + '_ {
+        self.active.partition(partition).decode_states()
+    }
+
+    pub(crate) fn reserve_chunked_prefill_context(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        resolved_prefill: ResolvedPrefillContext,
+        footprint: KvFootprint,
+        now: Time,
+    ) {
+        self.reserve_prefill_context(request, partition, resolved_prefill, footprint, now);
+        self.active.begin_chunked_prefill(request);
+    }
+
+    pub(crate) fn schedule_prefill_chunk(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        chunk_tokens: u32,
+    ) {
+        self.active
+            .schedule_prefill_chunk(request, partition, chunk_tokens);
+    }
+
+    pub(crate) fn complete_prefill_chunk(&mut self, request: RequestId) {
+        self.active.complete_prefill_chunk(request);
+    }
+
+    /// Take back `request`'s chunk scheduled this formation on `partition`.
+    pub(crate) fn unschedule_prefill_chunk(&mut self, request: RequestId, partition: PartitionId) {
+        self.active.unschedule_prefill_chunk(request, partition);
+    }
+
+    /// See [`ActiveKv::set_dsa_cp_copy_charge`].
+    pub(crate) fn with_dsa_cp_copy(mut self, copy_layout: &KvCacheLayout, reserve: f64) -> Self {
+        self.active.set_dsa_cp_copy_charge(copy_layout, reserve);
+        self
+    }
+
+    /// Whether every partition but `owner` takes a DSA copy of
+    /// `context_tokens` for `request`, counting the copy it already holds.
+    pub(crate) fn dsa_cp_copy_fits(
+        &self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+    ) -> bool {
+        self.active.dsa_cp_copy_fits(request, owner, context_tokens)
+    }
+
+    /// Charge every partition but `owner` a DSA copy of `context_tokens` for
+    /// `request` (replacing its earlier copy); the copy pushes out what each
+    /// retains past the room left.
+    pub(crate) fn set_dsa_cp_copy(
+        &mut self,
+        request: RequestId,
+        owner: PartitionId,
+        context_tokens: u32,
+        now: Time,
+    ) {
+        self.active.set_dsa_cp_copy(request, owner, context_tokens);
+        for partition in (0..self.num_partitions() as PartitionId).filter(|&p| p != owner) {
+            let room = self.active.retained_room(partition);
+            self.retained.shrink(request, partition, room, now);
+        }
+    }
+
+    /// `request`'s DSA copy as `(mask, units per rank)`.
+    #[cfg(test)]
+    pub(crate) fn dsa_cp_copy_of(&self, request: RequestId) -> Option<(u64, u64)> {
+        self.active.ledger().cp_copy(request)
+    }
+
+    /// Drop `request`'s DSA copies.
+    pub(crate) fn clear_dsa_cp_copy(&mut self, request: RequestId) {
+        self.active.clear_dsa_cp_copy(request);
+    }
+
+    pub(crate) fn finish_chunked_prefill(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        remaining_output_tokens: u32,
+    ) {
+        self.active
+            .finish_chunked_prefill(request, partition, remaining_output_tokens);
+    }
+}
+
+/// Host DRAM/SSD tiers behind HBM, read when admission
+/// reaches a request, as vLLM's KV connector does (`WAITING_FOR_REMOTE_KVS`).
+/// The store decides what a read moves and how long it takes; admission only
+/// decides when to start one and when to admit its request. Without tiers no
+/// request needs a read. With a loading area (staged loading, not vLLM) reads
+/// go through loading areas the store keeps free, each landing queue in
+/// order: admission starts a read only while its area has room.
+impl KvCacheStore {
+    /// The longer of HBM's resident prefix and what `partition`'s tiers would
+    /// read back: what a cache-aware order of that partition ranks a request
+    /// by.
+    pub(crate) fn reusable_prefix_tokens(
+        &self,
+        partition: PartitionId,
+        fresh_prompt_tokens: u32,
+        session_input: SessionInput,
+    ) -> u32 {
+        self.retained
+            .reusable_prefix_tokens(partition, fresh_prompt_tokens, session_input)
+    }
+
+    /// The read the request needs before admission: a tier holds more of its
+    /// declared prefix than `partition`'s HBM. `None`: admit it from HBM.
+    pub(crate) fn plan_tier_read(
+        &self,
+        partition: PartitionId,
+        request: RequestId,
+        fresh_prompt_tokens: u32,
+        remaining_output_tokens: u32,
+        session_input: SessionInput,
+        now: Time,
+    ) -> Option<TierReadPlan> {
+        let resolved = self.preview_prefill_context(partition, fresh_prompt_tokens, session_input);
+        let load_once = self.active.holds_prefill_latent();
+        let read =
+            self.retained
+                .plan_read(partition, request, resolved, session_input, load_once, now)?;
+        // Staged, the read holds only what it lands; its request's footprint
+        // waits for admission.
+        let (context, outputs) = match read.staged {
+            Some(_) => (read.hit_tokens - read.resident_tokens, 0),
+            None => (
+                u64::from(resolved.post_prefill_context_tokens()),
+                u64::from(remaining_output_tokens),
+            ),
+        };
+        Some(TierReadPlan {
+            tier: read.tier,
+            queue_wait: read.queue_wait,
+            hit_tokens: read.hit_tokens,
+            resident_tokens: read.resident_tokens,
+            hold: self
+                .active
+                .read_footprint(context, outputs, read.earlier_states),
+            staged: read.staged,
+        })
+    }
+
+    /// Sessions whose context `horizon` more tokens written into
+    /// `partition`'s tiers would evict from every tier holding it, the next
+    /// victims first (an estimate from what the tiers hold now). Empty
+    /// without tiers.
+    pub(crate) fn tier_sessions_at_risk(&self, partition: PartitionId, horizon: u64) -> Vec<u32> {
+        self.retained.tier_sessions_at_risk(partition, horizon)
+    }
+
+    /// Whether HBM's evictions go to `partition`'s fastest tier (a victim
+    /// tier), so a context HBM holds survives HBM's own evictions.
+    pub(crate) fn tiers_take_hbm_evictions(&self, partition: PartitionId) -> bool {
+        self.retained.tiers_take_hbm_evictions(partition)
+    }
+
+    /// Whether reads stage through loading areas.
+    pub(crate) fn stages_tier_reads(&self) -> bool {
+        self.retained.stages_tier_reads()
+    }
+
+    /// A cheap necessary condition for [`Self::plan_tier_read`] to plan a
+    /// staged read on DRAM's loading queue (an SSD read that hops on):
+    /// `false` means it plans none, or one on HBM's queue. Lets a loading
+    /// pass whose HBM queue has stopped skip the full plan.
+    pub(crate) fn may_plan_dram_read(
+        &self,
+        partition: PartitionId,
+        session_input: SessionInput,
+    ) -> bool {
+        self.retained.may_plan_dram_read(partition, session_input)
+    }
+
+    /// Staged loading: whether the planned read may start, in an area it
+    /// fits in or an empty one.
+    pub(crate) fn has_loading_room(&self, partition: PartitionId, plan: &TierReadPlan) -> bool {
+        self.retained.has_loading_room(partition, plan)
+    }
+
+    /// Start the planned read, holding its footprint until the context is
+    /// put back. A staged read takes its share of the loading area it lands
+    /// in first; one landing in DRAM holds nothing in HBM until it hops on,
+    /// in landing order, once HBM's area has room.
+    pub(crate) fn start_tier_read(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        session_input: SessionInput,
+        plan: TierReadPlan,
+        now: Time,
+    ) {
+        // One landing in DRAM holds HBM from its hop on.
+        let into_dram = plan
+            .staged
+            .is_some_and(|staged| staged.queue == LoadingQueue::Dram);
+        let room = (!into_dram).then(|| {
+            let units = plan.hold.reserved_units();
+            self.active.hold(request, partition, units, plan.hit_tokens)
+        });
+        self.retained
+            .start_read(partition, request, session_input, plan, room, now);
+    }
+
+    /// When the next read lands.
+    pub(crate) fn next_tier_landing(&self) -> Option<Time> {
+        self.retained.next_tier_landing()
+    }
+
+    /// The requests whose reads landed in HBM by `now`, in landing order,
+    /// each with its landing time; then the hops that now fit start.
+    pub(crate) fn take_landed_reads(&mut self, now: Time) -> Vec<(RequestId, Time)> {
+        let landed = self.retained.land_reads(now);
+        self.start_hops(now);
+        landed
+    }
+
+    /// Put a landed request's context back into HBM, ending its hold and
+    /// giving its share of HBM's loading area back, just before admission
+    /// resolves its prefix.
+    pub(crate) fn restore_landed_read(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        now: Time,
+    ) {
+        self.active.end_hold(request);
+        // Dropping the read's hold frees no room under staged loading: the
+        // loading area is a floor of what the partition holds.
+        let room = self.active.retained_room(partition);
+        self.retained.restore_landed(partition, request, room, now);
+    }
+}
+
+/// Session contexts moving between attention
+/// partitions at no cost (late binding across a pipeline stage's attention DP
+/// ranks, not vLLM).
+///
+/// A session's retained context — its HBM entry and its host-tier copies —
+/// is a soft-tier fact, not a request's KV: a request's own KV (a read's hold,
+/// an admitted reservation) never moves. Admission asks where a session's
+/// context lives ([`Self::session_home`]), what reading it back on another
+/// partition would take ([`Self::plan_tier_read_on`], pure), and moves it
+/// right before it reads or admits the request there
+/// ([`Self::migrate_session`]).
+impl KvCacheStore {
+    /// The partition whose HBM or tiers resume the most of `session_input`'s
+    /// prefix, the lower one on a tie; `None` when no partition holds any.
+    pub(crate) fn session_home(&self, session_input: SessionInput) -> Option<PartitionId> {
+        self.retained.session_home(session_input)
+    }
+
+    /// The read [`KvCacheStore::plan_tier_read`] would plan on `target`
+    /// once the session's context moved there: the home partition's plan,
+    /// waiting on `target`'s channel. `None`: no read is needed anywhere.
+    pub(crate) fn plan_tier_read_on(
+        &self,
+        target: PartitionId,
+        request: RequestId,
+        fresh_prompt_tokens: u32,
+        remaining_output_tokens: u32,
+        session_input: SessionInput,
+        now: Time,
+    ) -> Option<TierReadPlan> {
+        let home = self.session_home(session_input)?;
+        let mut plan = self.plan_tier_read(
+            home,
+            request,
+            fresh_prompt_tokens,
+            remaining_output_tokens,
+            session_input,
+            now,
+        )?;
+        // The session's context moves along with it at no cost, so only the
+        // channel the read waits on changes.
+        plan.queue_wait = self.retained.read_queue_wait(target, plan.tier, now);
+        Some(plan)
+    }
+
+    /// Move the context other partitions hold for `session_input`'s session
+    /// (the retained HBM entry and its host-tier copies) to `to`, at no cost,
+    /// for `request`, which reads or is admitted there next; a cross-stream
+    /// prefix's source is copied, its entries staying in place. What the
+    /// move pushes out of `to` goes where any of `to`'s evictions would.
+    pub(crate) fn migrate_session(
+        &mut self,
+        request: RequestId,
+        session_input: SessionInput,
+        to: PartitionId,
+        now: Time,
+    ) {
+        let room = self.active.retained_room(to);
+        self.retained
+            .migrate_session(request, session_input, to, room, now);
+    }
+}
+
+/// Prefix reuse.
+///
+/// Admission first obtains a pure plan, applies its token/KV gates, then reserves
+/// that exact plan. The simulator is single-threaded, so no cache mutation can
+/// occur between those two calls. Runtime hit/miss facts remain in this store.
+impl KvCacheStore {
+    pub(crate) fn preview_prefill_context(
+        &self,
+        partition: PartitionId,
+        fresh_prompt_tokens: u32,
+        session_input: SessionInput,
+    ) -> ResolvedPrefillContext {
+        self.retained
+            .preview_prefill_context(partition, fresh_prompt_tokens, session_input)
+    }
+
+    pub(crate) fn reserve_prefill_context(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        resolved_prefill: ResolvedPrefillContext,
+        footprint: KvFootprint,
+        now: Time,
+    ) {
+        let resolved_prefill = self
+            .retained
+            .take_prefix(request, partition, resolved_prefill, now);
+        self.active.set_prefill_context(request, resolved_prefill);
+        self.reserve(request, partition, footprint, now);
+        self.retained
+            .settle_admission(request, partition, resolved_prefill, now);
+    }
+
+    pub(crate) fn resolved_prefill_context(&self, request: RequestId) -> ResolvedPrefillContext {
+        self.active
+            .prefill_context(request)
+            .expect("resolved prefill context must exist for an admitted fresh request")
+    }
+
+    /// [`Self::release_retaining_prefix`] of a request whose decode runs
+    /// elsewhere: HBM retains its prompt's context, and what comes back is
+    /// for [`Self::hand_back_context`]; `None` for a standalone request.
+    pub(crate) fn release_handing_back(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        now: Time,
+    ) -> Option<HandBack> {
+        let released = self.release_round(request, partition)?;
+        let reason = PrefixCacheRetentionReason::RequestComplete;
+        let round = self.retain_round(request, partition, released, now, reason);
+        Some(HandBack {
+            request,
+            session_id: round.session_id,
+            prompt_end: round.prompt_end,
+            shared: round.shared,
+        })
+    }
+
+    /// The decode run elsewhere hands the context back after `output_tokens`
+    /// outputs: every output but the last, whose KV the next round computes,
+    /// extends the prompt's context in HBM, and host tiers are written the
+    /// whole round.
+    pub(crate) fn hand_back_context(
+        &mut self,
+        partition: PartitionId,
+        hand_back: HandBack,
+        output_tokens: u32,
+        now: Time,
+    ) {
+        let room = self.active.retained_room(partition);
+        self.retained
+            .hand_back(partition, hand_back, output_tokens, room, now);
+    }
+
+    /// How much of `session_input`'s declared prefix is resident *right now*,
+    /// wherever it lives. This is what a cache-aware pending order ranks by;
+    /// `declared_prefix_tokens` is only its upper bound. A session with no
+    /// retained partition has nothing to reuse and scores zero; a pinned prefix
+    /// is resident on every partition.
+    ///
+    /// Two hash lookups, no mutation — cheap enough for the admission hot path.
+    pub(crate) fn resident_prefix_tokens(
+        &self,
+        fresh_prompt_tokens: u32,
+        session_input: SessionInput,
+    ) -> u32 {
+        self.retained
+            .resident_prefix_tokens(fresh_prompt_tokens, session_input)
+    }
+
+    pub(crate) fn prefill_tokens_to_compute(&self, request: RequestId) -> u32 {
+        self.resolved_prefill_context(request)
+            .prefill_tokens_to_compute()
+    }
+
+    pub(crate) fn post_prefill_context_tokens(&self, request: RequestId) -> u64 {
+        u64::from(
+            self.resolved_prefill_context(request)
+                .post_prefill_context_tokens(),
+        )
+    }
+}
+
+/// What the layer-wise AFD attention pipeline reads.
+impl KvCacheStore {
+    pub(crate) fn current_kv(&self, partition: PartitionId, request: RequestId) -> Option<u64> {
+        self.active.partition(partition).decode_current_kv(request)
+    }
+
+    pub(crate) fn estimated_peak(&self, partition: PartitionId) -> u64 {
+        self.active.projected_units(partition) + self.retained.used_units(partition)
+    }
+
+    pub(crate) fn has_reservation(&self, request: RequestId) -> bool {
+        self.active.has_reservation(request)
+    }
+
+    pub(crate) fn request_kv_weight(&self, request: RequestId) -> u64 {
+        self.active.request_kv_weight(request)
+    }
+}
+
+impl KvCacheStore {
+    #[cfg(test)]
+    pub(crate) fn without_prefix_cache(
+        num_partitions: usize,
+        accounting: SharedKvAccounting,
+        sampler: Option<KvSampler>,
+    ) -> Self {
+        Self::new(
+            num_partitions,
+            accounting,
+            PrefixCacheBudget::DISABLED,
+            sampler,
+            None,
+        )
+    }
+
+    pub(crate) fn new(
+        num_partitions: usize,
+        accounting: SharedKvAccounting,
+        prefix_cache: PrefixCacheBudget,
+        sampler: Option<KvSampler>,
+        prefix_cache_logger: Option<PrefixCacheLogger>,
+    ) -> Self {
+        Self {
+            active: ActiveKv::new(num_partitions, accounting.clone()),
+            retained: RetainedKv::new(
+                num_partitions,
+                accounting,
+                prefix_cache,
+                prefix_cache_logger,
+            ),
+            sampler,
+        }
+    }
+
+    /// HiSparse `load_once` prefill (`op::hisparse::HisparsePrefill`): a
+    /// prefilling request holds its whole context's latent,
+    /// `bytes_per_token` a token, on the GPU from admission until its prefill
+    /// ends (its footprint and any tier read's hold carry it; the resident
+    /// request it commits to does not), and its round reads the whole prefix
+    /// from the host tiers, HBM's retained entry (indexer keys) saving no
+    /// copy.
+    pub(crate) fn with_prefill_latent(mut self, bytes_per_token: u64) -> Self {
+        self.active.set_prefill_latent(bytes_per_token);
+        self
+    }
+
+    /// Split each request's cache between GPU and host memory (SGLang
+    /// HiSparse): the GPU side is the accounting's layout (what the GPU keeps
+    /// of a token, the fixed device buffer per request), and `tier` bounds the
+    /// summed context of a partition's resident and reserved requests. Only
+    /// full-footprint admission checks it; the recipes that build one refuse
+    /// the others.
+    pub(crate) fn with_host_tier(mut self, tier: HostKvTier) -> Self {
+        self.active.set_host_tier(tier);
+        self
+    }
+
+    /// A decode run elsewhere hands each round's output back
+    /// (`external_decode`): a round then adds two round-end states, its pass's
+    /// end and the decode's, to one otherwise. Every partition's prefix cache
+    /// takes, and its host tiers (built after this) read, the states that
+    /// survive that many.
+    pub(crate) fn with_external_decode(mut self, external_decode: bool) -> Self {
+        self.retained.set_external_decode(external_decode);
+        self
+    }
+
+    /// Put `specs`'s host tiers, fastest first, behind each partition's
+    /// prefix cache, storing `bytes` per context token and state on each GPU.
+    /// A tier read moves the states that survive the round as an HBM take
+    /// keeps them ([`Self::with_external_decode`]).
+    pub(crate) fn with_prefix_tiers(
+        mut self,
+        specs: &[TierSpec],
+        bytes: TierBytes,
+        options: TierStateOptions,
+    ) -> Self {
+        self.retained.set_tiers(specs, bytes, options);
+        self
+    }
+
+    /// Stage tier reads through loading areas of `fraction` of HBM and, with
+    /// an SSD behind DRAM, of DRAM (`TierChain::set_loading_area`). HBM's
+    /// area is also kept free of admission and retained prefixes: a
+    /// partition holds at least that much.
+    pub(crate) fn with_loading_area(mut self, fraction: f64) -> Self {
+        let bytes = self.active.set_loading_areas(fraction);
+        self.retained.set_loading_areas(fraction, &bytes);
+        self
+    }
+
+    /// A plain-token store of 100,000 tokens with a 10% loading area (10,000
+    /// tokens) and tiers of 1 B per token: DRAM holds 1M tokens read at 1000
+    /// per ms, written through, or with `ssd` as HBM's victim tier in front of
+    /// a written-through SSD of 10M read at 100 per ms. Sessions 1.. each
+    /// complete a context of `contexts[i]` tokens, which only the tiers keep.
+    #[cfg(test)]
+    pub(crate) fn staged_for_test(contexts: &[u32], ssd: bool) -> Self {
+        let dram = TierSpec {
+            name: "dram",
+            capacity_gb: 1e-3,
+            read_gb_per_s: 1e-3,
+            writes: if ssd {
+                crate::worker::kv::shared::tier_spec::TierWrites::Evictions
+            } else {
+                crate::worker::kv::shared::tier_spec::TierWrites::EveryContext
+            },
+            policy: crate::worker::PrefixCachePolicy::Lru,
+        };
+        let ssd_tier = TierSpec {
+            name: "ssd",
+            capacity_gb: 1e-2,
+            read_gb_per_s: 1e-4,
+            writes: crate::worker::kv::shared::tier_spec::TierWrites::EveryContext,
+            policy: crate::worker::PrefixCachePolicy::Lru,
+        };
+        let specs = if ssd {
+            vec![dram, ssd_tier]
+        } else {
+            vec![dram]
+        };
+        let mut kv_store = Self::new(
+            1,
+            crate::worker::kv::shared::kv_accounting::KvAccounting::tokens_for_test(100_000),
+            PrefixCacheBudget {
+                max_retained_units: 100_000,
+                policy: crate::worker::kv::PrefixCachePolicy::Lru,
+                retained_scale: crate::worker::kv::shared::balanced_retention::RetainedScale::ONE,
+            },
+            None,
+            None,
+        )
+        .with_prefix_tiers(
+            &specs,
+            TierBytes {
+                per_token: 1,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        )
+        .with_loading_area(0.1);
+        for (i, &tokens) in contexts.iter().enumerate() {
+            let id = i as u32 + 1;
+            let session_input = SessionInput::Session {
+                session_id: id,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 0,
+                prefix_source: None,
+            };
+            let resolved = kv_store.preview_prefill_context(0, tokens, session_input);
+            let request = RequestId(100 + id);
+            let footprint = kv_store.footprint(request, resolved.post_prefill_context_tokens(), 1);
+            kv_store.reserve_prefill_context(request, 0, resolved, footprint, Time::ZERO);
+            KvCacheStore::release_retaining_prefix(&mut kv_store, request, 0, Time::ZERO);
+        }
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        kv_store
+    }
+
+    /// Test only: HBM's victim tier takes session `session_id`'s whole
+    /// `tokens`-token context, as an eviction would.
+    #[cfg(test)]
+    pub(crate) fn evict_to_victim_tier_for_test(&mut self, session_id: u32, tokens: u64) {
+        let positions = self.retained.accounting().resume_positions(tokens, tokens);
+        self.retained
+            .tiers_mut()
+            .unwrap()
+            .chain_mut(0)
+            .take_hbm_eviction(crate::worker::kv::shared::tier_chain::LeavingContext {
+                session_id,
+                positions,
+                end: crate::worker::kv::shared::state_retention::StateTag::default(),
+                earlier: Vec::new(),
+            });
+    }
+
+    /// See [`PrefixTiers::set_warm_start`].
+    pub(crate) fn with_tier_warm_start(mut self) -> Self {
+        if let Some(tiers) = self.retained.tiers_mut() {
+            tiers.set_warm_start();
+        }
+        self
+    }
+
+    /// Leave each partition's [`TiersReport`] in `reports` when the store is
+    /// dropped; nothing without tiers.
+    pub(crate) fn with_tiers_reports(mut self, reports: SharedTiersReports) -> Self {
+        if let Some(tiers) = self.retained.tiers_mut() {
+            tiers.set_reports(reports);
+        }
+        self
+    }
+
+    /// Hop the reads waiting in each partition's DRAM loading area on to
+    /// HBM's, in landing order, while HBM's area has room.
+    fn start_hops(&mut self, now: Time) {
+        for partition in 0..self.num_partitions() as PartitionId {
+            while let Some(hop) = self.retained.ready_hop(partition) {
+                let room = self
+                    .active
+                    .hold(hop.request, partition, hop.hold_units, hop.hit_tokens);
+                self.retained.start_hop(partition, &hop, room, now);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn num_partitions(&self) -> usize {
+        self.active.num_partitions()
+    }
+
+    #[inline]
+    pub(crate) fn footprint(
+        &self,
+        _request: RequestId,
+        post_prefill_context_tokens: u32,
+        remaining_output_tokens: u32,
+    ) -> KvFootprint {
+        self.active.footprint(
+            u64::from(post_prefill_context_tokens),
+            u64::from(remaining_output_tokens),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn fits(&self, partition: PartitionId, footprint: &KvFootprint) -> bool {
+        self.active.fits(partition, footprint)
+    }
+
+    pub(crate) fn reserve(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        footprint: KvFootprint,
+        now: Time,
+    ) {
+        let room = self.active.reserve(request, partition, footprint);
+        self.retained.shrink(request, partition, room, now);
+    }
+
+    /// Local full-attention KV is immediately ready.
+    pub(crate) fn drain_ready(&mut self) {
+        self.active.drain_ready();
+    }
+
+    pub(crate) fn commit_resident(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        post_prefill_context_tokens: u64,
+        remaining_output_tokens: u32,
+    ) {
+        self.active.commit_resident(
+            request,
+            partition,
+            post_prefill_context_tokens,
+            remaining_output_tokens,
+        );
+    }
+
+    pub(crate) fn advance(&mut self, scope: AdvanceScope<'_>, steps: u32) {
+        self.active.advance(scope, steps);
+    }
+
+    pub(crate) fn clear_prefill_admits(&mut self, partition: PartitionId) {
+        self.active.clear_prefill_admits(partition);
+    }
+
+    pub(crate) fn release(&mut self, request: RequestId, partition: PartitionId) {
+        let context = self.active.release(request, partition);
+        self.retained.drop_carried(partition, context);
+    }
+
+    pub(crate) fn release_retaining_prefix(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        now: Time,
+    ) {
+        if let Some(released) = self.release_round(request, partition) {
+            let reason = PrefixCacheRetentionReason::RequestComplete;
+            let round = self.retain_round(request, partition, released, now, reason);
+            self.retained.store_round(partition, request, round, now);
+        }
+    }
+
+    /// Retain what a released request left in HBM, in the room active KV
+    /// leaves; returns the round, for the host tiers.
+    fn retain_round(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+        released: ReleasedRound,
+        now: Time,
+        reason: PrefixCacheRetentionReason,
+    ) -> FinishedRound {
+        let room = self.active.retained_room(partition);
+        self.retained
+            .retain_round(request, partition, released, room, now, reason)
+    }
+
+    /// Release `request`; what a session request leaves is for
+    /// [`Self::retain_round`].
+    fn release_round(
+        &mut self,
+        request: RequestId,
+        partition: PartitionId,
+    ) -> Option<ReleasedRound> {
+        let decoded = self.active.partition(partition).decode_current_kv(request);
+        let context = self.active.release(request, partition);
+        self.retained.take_round(partition, context, decoded)
+    }
+
+    /// Hold `request`'s `kv_tokens` of prefilled context for a decode pull.
+    /// A chunked prefill's reservation, still open at its last chunk, becomes
+    /// the hold; a whole-prompt prefill drained its promise at admission.
+    pub(crate) fn hold(&mut self, partition: PartitionId, request: RequestId, kv_tokens: u64) {
+        self.active.hold_context(request, partition, kv_tokens);
+    }
+
+    /// The decode side has pulled `request`'s held context: release the hold
+    /// and keep the context as the session's retained prefix, written through
+    /// to the host tiers as a finished round (a store without tiers writes
+    /// nothing).
+    pub(crate) fn complete_handoff(&mut self, request: RequestId, now: Time) {
+        let Some((partition, kv_tokens)) = self.active.end_hold(request) else {
+            return;
+        };
+        let context = self.active.take_prefill_context(request);
+        if let Some(released) = self
+            .retained
+            .take_round(partition, context, Some(kv_tokens))
+        {
+            let reason = PrefixCacheRetentionReason::HandoffComplete;
+            let round = self.retain_round(request, partition, released, now, reason);
+            self.retained.store_round(partition, request, round, now);
+        }
+        // A pull acknowledgement can be the prefill worker's final activity.
+        // Submit here so `kv_snapshot` observes both the held-KV release and any
+        // retained-prefix insertion instead of ending at the pre-ack state.
+        self.sample_submit(partition, now);
+    }
+
+    /// The decode side has pulled `request`'s held context: release the hold
+    /// without retaining anything, and with it the states the request carried
+    /// from its session's entry.
+    pub(crate) fn drop_handoff(&mut self, request: RequestId, now: Time) {
+        let Some((partition, _)) = self.active.end_hold(request) else {
+            return;
+        };
+        let context = self.active.take_prefill_context(request);
+        self.retained.drop_carried(partition, context);
+        self.sample_submit(partition, now);
+    }
+
+    pub(crate) fn sample_submit(&mut self, partition: PartitionId, now: Time) {
+        if self.sampler.is_none() {
+            return;
+        }
+        let retained_prefix_kv = self.retained.used_units(partition);
+        let soft = retained_prefix_kv + self.active.live_checkpoint_units(partition);
+        let submit = KvSubmit {
+            active_kv: self.active.partition(partition).resident_units()
+                + self.active.held_units(partition)
+                + soft,
+            retained_prefix_kv,
+            projected_peak: self.active.partition(partition).projected_peak_units()
+                + self.active.held_units(partition)
+                + soft,
+            promised_kv: self.active.promised_units(partition),
+        };
+        self.sampler
+            .as_mut()
+            .unwrap()
+            .submit(partition, submit, now);
+    }
+
+    #[inline]
+    pub(crate) fn has_live_decode(&self, partition: PartitionId) -> bool {
+        self.active.partition(partition).has_live_decode()
+    }
+
+    #[inline]
+    pub(crate) fn live_decode_count(&self, partition: PartitionId) -> u32 {
+        self.active.partition(partition).live_decode_count()
+    }
+
+    #[inline]
+    pub(crate) fn has_prefill_admit(&self, partition: PartitionId) -> bool {
+        self.active.partition(partition).has_prefill_admit()
+    }
+
+    #[inline]
+    pub(crate) fn status_active(&self, partition: PartitionId) -> u32 {
+        self.active.status_active(partition)
+    }
+
+    /// This iteration's scheduled prefills.
+    pub(crate) fn prefill_admits(
+        &self,
+        partition: PartitionId,
+    ) -> impl Iterator<Item = RequestId> + '_ {
+        self.active.partition(partition).iter_prefill_admits()
+    }
+
+    /// Live `(request, current_kv)` pairs.
+    pub(crate) fn decode_members(
+        &self,
+        partition: PartitionId,
+    ) -> impl Iterator<Item = (RequestId, u64)> + '_ {
+        self.active.partition(partition).decode_members()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tiers_report(&self) -> Vec<crate::worker::kv::TiersReport> {
+        self.retained.tiers().map_or_else(
+            Vec::new,
+            crate::worker::kv::shared::prefix_tiers::PrefixTiers::report,
+        )
+    }
+
+    /// See [`PrefixTiers::share_space`].
+    pub(crate) fn share_tier_space(&mut self) {
+        if let Some(tiers) = self.retained.tiers_mut() {
+            tiers.share_space();
+        }
+    }
+}
+
+/// A PD decode's write-back of a round this store prefilled
+/// (`retained_kv/writeback.rs`).
+impl KvCacheStore {
+    /// The round a held session request's decode will write back: where its
+    /// prompt ended and what it shared with the session's previous context.
+    /// Read at the hand-off, while the store still knows its prefill; `None`
+    /// for a standalone request.
+    pub(crate) fn writeback_round(&self, request: RequestId) -> Option<HandBack> {
+        let resolved = self.active.prefill_context(request)?;
+        Some(HandBack {
+            request,
+            session_id: resolved.session_id()?,
+            prompt_end: u64::from(resolved.post_prefill_context_tokens()),
+            shared: u64::from(resolved.declared_prefix_tokens()),
+        })
+    }
+
+    /// Context tokens of `session_id`'s longest copy resident on
+    /// `partition`, or where late binding has moved the session since, at
+    /// most `limit`: what a delta write-back need not send.
+    pub(crate) fn session_resident_tokens(
+        &self,
+        partition: PartitionId,
+        session_id: u32,
+        limit: u64,
+    ) -> u64 {
+        let admitted = self.active.latest_of_session(session_id);
+        self.retained
+            .session_resident_tokens(partition, session_id, limit, admitted)
+    }
+
+    /// Start `request`'s write-back of `round`, `tokens` context tokens on
+    /// their way to the DRAM tier, holding nothing meanwhile.
+    pub(crate) fn start_writeback(
+        &mut self,
+        partition: PartitionId,
+        request: RequestId,
+        round: HandBack,
+        tokens: u64,
+    ) {
+        self.retained
+            .start_writeback(partition, request, round, tokens);
+    }
+
+    /// Put `request`'s landed write-back in place if it is the session's
+    /// `current` round; otherwise (a later round has already left) drop it.
+    pub(crate) fn restore_writeback(&mut self, request: RequestId, current: bool, now: Time) {
+        let writeback = self.retained.take_writeback(request);
+        if current {
+            let admitted = self.active.latest_of_session(writeback.round.session_id);
+            self.retained
+                .restore_writeback(request, writeback, admitted, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod writeback_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::rc::Rc;
+
+    use arrow_array::{StringArray, UInt64Array};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use tempfile::tempdir;
+
+    use common::SessionInput;
+
+    use crate::worker::kv::shared::kv_accounting::KvAccounting;
+    use crate::worker::kv::shared::state_retention::{Carried, StateTag};
+    use crate::worker::kv::shared::tier_chain::LeavingContext;
+    use crate::worker::kv::shared::tier_spec::TierWrites;
+    use crate::worker::kv::PrefixCachePolicy;
+
+    fn capped_prefix_cache(
+        max_retained_units: u64,
+        policy: PrefixCachePolicy,
+    ) -> PrefixCacheBudget {
+        PrefixCacheBudget {
+            max_retained_units,
+            policy,
+            retained_scale: crate::worker::kv::shared::balanced_retention::RetainedScale::ONE,
+        }
+    }
+
+    /// A plain-token store of `capacity` with host tiers of 1000 B per token
+    /// behind it: `gb` holds `gb * 1e6` tokens, read at `gb_per_s * 1e3`
+    /// tokens per ms.
+    fn tiered_store(capacity: u64, tiers: &[(&'static str, f64, f64, TierWrites)]) -> KvCacheStore {
+        let specs: Vec<TierSpec> = tiers
+            .iter()
+            .map(|&(name, capacity_gb, read_gb_per_s, writes)| TierSpec {
+                name,
+                capacity_gb,
+                read_gb_per_s,
+                writes,
+                policy: crate::worker::PrefixCachePolicy::Lru,
+            })
+            .collect();
+        KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(capacity),
+            capped_prefix_cache(capacity, PrefixCachePolicy::Lru),
+            None,
+            None,
+        )
+        .with_prefix_tiers(
+            &specs,
+            TierBytes {
+                per_token: 1000,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        )
+    }
+
+    fn session(session_id: u32, declared_prefix_tokens: u32) -> SessionInput {
+        SessionInput::Session {
+            session_id,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens,
+            prefix_source: None,
+        }
+    }
+
+    /// Admit request `id` of `session_input` with `fresh` new tokens and one
+    /// output, as admission would.
+    fn admit(kv_store: &mut KvCacheStore, id: u32, session_input: SessionInput, fresh: u32) {
+        let resolved = kv_store.preview_prefill_context(0, fresh, session_input);
+        let footprint =
+            kv_store.footprint(RequestId(id), resolved.post_prefill_context_tokens(), 1);
+        kv_store.reserve_prefill_context(RequestId(id), 0, resolved, footprint, Time::ZERO);
+    }
+
+    /// Catches a load-once prefill (HiSparse) leaving its latent out of the
+    /// admission footprint or a read's hold, or skipping the host read of a
+    /// prefix HBM keeps (HBM keeps only its indexer keys there).
+    #[test]
+    fn a_load_once_prefill_reserves_its_latent_and_reads_its_prefix_from_the_host() {
+        let tiers = [("dram", 1.0, 1.0, TierWrites::EveryContext)];
+        let mut plain = tiered_store(10_000, &tiers);
+        let mut kv_store = tiered_store(10_000, &tiers).with_prefill_latent(3);
+        assert_eq!(
+            kv_store.footprint(RequestId(9), 100, 1).reserved_units(),
+            plain.footprint(RequestId(9), 100, 1).reserved_units() + 300
+        );
+        complete(&mut plain, 1, session(1, 0), 6_000);
+        complete(&mut kv_store, 1, session(1, 0), 6_000);
+        assert_eq!(kv_store.retained.hbm(0).peek(1, 6_000), 6_000);
+        // HBM holds the whole prefix: a plain store reads nothing.
+        assert!(plan(&plain, 2, session(1, 6_000), 10, Time::ZERO).is_none());
+        let read = plan(&kv_store, 2, session(1, 6_000), 10, Time::ZERO)
+            .expect("the prefix is read from the host");
+        assert_eq!(
+            (read.tier, read.hit_tokens, read.resident_tokens),
+            (0, 6_000, 0)
+        );
+        // Unstaged, the read holds the request's footprint, latent included.
+        assert_eq!(read.hold.reserved_units(), 6_010 + 1 + 3 * 6_010);
+        kv_store.start_tier_read(0, RequestId(2), session(1, 6_000), read, Time::ZERO);
+        let landed = kv_store.take_landed_reads(Time::from_ms(7.0));
+        assert_eq!(landed, [(RequestId(2), Time::from_ms(6.0))]);
+        kv_store.restore_landed_read(0, RequestId(2), Time::from_ms(7.0));
+        // Put back, the round is admitted without a second read.
+        assert!(plan(&kv_store, 2, session(1, 6_000), 10, Time::from_ms(7.0)).is_none());
+    }
+
+    /// Catches the host tier counting units instead of context, missing a
+    /// promise, or gating a store that has none.
+    #[test]
+    fn a_host_tier_bounds_the_summed_context_of_promises() {
+        let mut kv_store =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(1_000_000), None)
+                .with_host_tier(HostKvTier {
+                    host_capacity_tokens: 250,
+                });
+        admit(&mut kv_store, 0, SessionInput::Standalone, 99);
+        assert_eq!(kv_store.active.ledger().partition_promised_context(0), 100);
+        assert!(!kv_store.fits(0, &kv_store.footprint(RequestId(1), 150, 1)));
+        assert!(kv_store.fits(0, &kv_store.footprint(RequestId(1), 149, 1)));
+        assert!((kv_store.kv_usage(0) - 100.0 / 250.0).abs() < 1e-12);
+        kv_store.release(RequestId(0), 0);
+        assert_eq!(kv_store.active.ledger().partition_promised_context(0), 0);
+        let plain =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(1_000_000), None);
+        assert!(plain.fits(0, &plain.footprint(RequestId(1), 150_000, 1)));
+    }
+
+    fn tier_hit(kv_store: &KvCacheStore, session_id: u32, declared: u64) -> Option<(usize, u64)> {
+        kv_store
+            .retained
+            .tiers()
+            .unwrap()
+            .chain(0)
+            .lookup(session_id, declared)
+            .map(|hit| (hit.tier, hit.tokens))
+    }
+
+    #[test]
+    fn a_session_migrates_with_its_hbm_and_tier_context() {
+        // Two partitions sharing their DRAM's space. Session 7's 300 tokens
+        // finish on partition 0: HBM retains them, DRAM is written through.
+        let specs = [TierSpec {
+            name: "dram",
+            capacity_gb: 1.0,
+            read_gb_per_s: 1.0,
+            writes: TierWrites::EveryContext,
+            policy: crate::worker::PrefixCachePolicy::Lru,
+        }];
+        let mut kv_store = KvCacheStore::new(
+            2,
+            KvAccounting::tokens_for_test(1_000),
+            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        )
+        .with_prefix_tiers(
+            &specs,
+            TierBytes {
+                per_token: 1000,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        );
+        kv_store.share_tier_space();
+        admit(&mut kv_store, 1, session(7, 0), 300);
+        kv_store.release_retaining_prefix(RequestId(1), 0, Time::ZERO);
+        let round_1 = session(7, 300);
+        assert_eq!(kv_store.session_home(round_1), Some(0));
+        assert_eq!(kv_store.session_home(session(8, 300)), None);
+        kv_store.migrate_session(RequestId(2), round_1, 1, Time::ZERO);
+        assert_eq!(kv_store.retained_prefix_partition(round_1), Some(1));
+        assert_eq!(kv_store.session_home(round_1), Some(1));
+        assert_eq!(
+            kv_store
+                .retained
+                .tiers()
+                .unwrap()
+                .chain(0)
+                .lookup(7, 300)
+                .map(|hit| hit.tokens),
+            None
+        );
+        assert_eq!(
+            kv_store
+                .retained
+                .tiers()
+                .unwrap()
+                .chain(1)
+                .lookup(7, 300)
+                .map(|hit| hit.tokens),
+            Some(300)
+        );
+        // A read planned for another partition waits on that one's channel.
+        kv_store.retained.hbm_mut(1).extract(7);
+        let plan = kv_store
+            .plan_tier_read_on(0, RequestId(2), 4, 1, round_1, Time::ZERO)
+            .expect("DRAM holds more than HBM");
+        assert_eq!(plan.hit_tokens, 300);
+    }
+
+    /// What a session's first request leaves, ending at its prompt.
+    fn released(session_id: u32, tokens: u64) -> ReleasedRound {
+        ReleasedRound {
+            round: FinishedRound {
+                session_id,
+                prompt_end: tokens,
+                tokens,
+                shared: 0,
+            },
+            carried: Carried::default(),
+            return_metadata: None,
+        }
+    }
+
+    #[test]
+    fn a_victim_tier_receives_what_hbm_evicts_or_cannot_keep() {
+        let mut kv_store = tiered_store(100, &[("dram", 1.0, 1.0, TierWrites::Evictions)]);
+        let retain = |kv_store: &mut KvCacheStore, session_id: u32, tokens: u64| {
+            kv_store.retain_round(
+                RequestId(session_id),
+                0,
+                released(session_id, tokens),
+                Time::ZERO,
+                PrefixCacheRetentionReason::RequestComplete,
+            );
+        };
+        retain(&mut kv_store, 1, 80);
+        assert_eq!(tier_hit(&kv_store, 1, 80), None);
+        // Session 2's context pushes session 1 out. Session 3's is larger
+        // than HBM: it pushes 2 out, HBM keeps only its first 100 tokens, and
+        // the whole context leaves HBM.
+        retain(&mut kv_store, 2, 60);
+        retain(&mut kv_store, 3, 120);
+        assert_eq!(tier_hit(&kv_store, 1, 80), Some((0, 80)));
+        assert_eq!(tier_hit(&kv_store, 2, 60), Some((0, 60)));
+        assert_eq!(tier_hit(&kv_store, 3, 120), Some((0, 120)));
+        assert_eq!(kv_store.retained.hbm(0).peek(3, 120), 100);
+    }
+
+    #[test]
+    fn a_finished_context_is_written_through_and_a_victim_entry_cut_at_admission() {
+        let mut kv_store = tiered_store(
+            1_000,
+            &[
+                ("dram", 1.0, 1.0, TierWrites::Evictions),
+                ("ssd", 1.0, 1.0, TierWrites::EveryContext),
+            ],
+        );
+        admit(&mut kv_store, 1, session(7, 0), 300);
+        kv_store.release_retaining_prefix(RequestId(1), 0, Time::ZERO);
+        assert_eq!(
+            tier_hit(&kv_store, 7, 300),
+            Some((1, 300)),
+            "SSD is written through"
+        );
+        let positions = kv_store.retained.accounting().resume_positions(300, 300);
+        kv_store
+            .retained
+            .tiers_mut()
+            .unwrap()
+            .chain_mut(0)
+            .take_hbm_eviction(LeavingContext {
+                session_id: 7,
+                positions,
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            });
+        assert_eq!(tier_hit(&kv_store, 7, 300), Some((0, 300)));
+        // The next request shares only 200 tokens: DRAM's entry is cut there.
+        admit(&mut kv_store, 2, session(7, 200), 50);
+        assert_eq!(tier_hit(&kv_store, 7, 300), Some((1, 300)));
+        assert_eq!(tier_hit(&kv_store, 7, 200), Some((0, 200)));
+    }
+
+    fn plan(
+        kv_store: &KvCacheStore,
+        id: u32,
+        session_input: SessionInput,
+        fresh: u32,
+        now: Time,
+    ) -> Option<TierReadPlan> {
+        kv_store.plan_tier_read(0, RequestId(id), fresh, 1, session_input, now)
+    }
+
+    /// Complete request `id` of `session_input` with `fresh` new tokens.
+    fn complete(kv_store: &mut KvCacheStore, id: u32, session_input: SessionInput, fresh: u32) {
+        admit(kv_store, id, session_input, fresh);
+        kv_store.release_retaining_prefix(RequestId(id), 0, Time::ZERO);
+    }
+
+    #[test]
+    fn a_read_holds_its_request_until_its_context_is_put_back() {
+        let mut kv_store = tiered_store(10_000, &[("dram", 1.0, 1.0, TierWrites::EveryContext)]);
+        complete(&mut kv_store, 1, session(1, 0), 6_000);
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        let read = plan(&kv_store, 2, session(1, 6_000), 10, Time::ZERO).expect("DRAM holds more");
+        assert_eq!(
+            (read.tier, read.hit_tokens, read.resident_tokens),
+            (0, 6_000, 0)
+        );
+        assert_eq!(read.hold.reserved_units(), 6_010 + 1);
+        kv_store.start_tier_read(0, RequestId(2), session(1, 6_000), read, Time::ZERO);
+        assert_eq!(kv_store.active.ledger().partition_held(0), 6_011);
+        // 6000 tokens at 1000 tokens per ms.
+        assert_eq!(kv_store.next_tier_landing(), Some(Time::from_ms(6.0)));
+        assert!(kv_store.take_landed_reads(Time::from_ms(5.0)).is_empty());
+        assert_eq!(
+            kv_store.take_landed_reads(Time::from_ms(7.0)),
+            [(RequestId(2), Time::from_ms(6.0))]
+        );
+        kv_store.restore_landed_read(0, RequestId(2), Time::from_ms(7.0));
+        assert_eq!(kv_store.active.ledger().partition_held(0), 0);
+        assert_eq!(kv_store.retained.hbm(0).peek(1, 6_000), 6_000);
+        assert!(plan(&kv_store, 2, session(1, 6_000), 10, Time::from_ms(7.0)).is_none());
+        admit(&mut kv_store, 2, session(1, 6_000), 10);
+        let stats = kv_store.retained.tiers().unwrap().reads().stats(0);
+        assert_eq!(
+            (stats.tier_hit_requests[0], stats.tier_hit_tokens[0]),
+            (1, 6_000)
+        );
+        assert_eq!(stats.rereads, 0);
+    }
+
+    /// Start request `id`'s read of session `id`'s `declared` context if its
+    /// loading area has room.
+    fn stage(kv_store: &mut KvCacheStore, id: u32, declared: u32, now: Time) -> bool {
+        let read = plan(kv_store, id, session(id, declared), 10, now).expect("a tier holds it");
+        if !kv_store.has_loading_room(0, &read) {
+            return false;
+        }
+        kv_store.start_tier_read(0, RequestId(id), session(id, declared), read, now);
+        true
+    }
+
+    #[test]
+    fn a_loading_area_is_kept_free_and_a_staged_read_holds_only_what_it_lands() {
+        let mut kv_store = KvCacheStore::staged_for_test(&[6_000], false);
+        assert!(kv_store.stages_tier_reads());
+        assert_eq!(kv_store.active.ledger().partition_held(0), 10_000);
+        let read = plan(&kv_store, 1, session(1, 6_000), 10, Time::ZERO).unwrap();
+        assert_eq!(
+            read.hold.reserved_units(),
+            6_000,
+            "not its 6,011-token footprint"
+        );
+        kv_store.start_tier_read(0, RequestId(1), session(1, 6_000), read, Time::ZERO);
+        assert_eq!(
+            kv_store.active.ledger().partition_held(0),
+            10_000,
+            "inside the area it adds nothing"
+        );
+        let reports = kv_store.tiers_report();
+        let json = serde_json::to_value(&reports[0]).unwrap();
+        assert_eq!(
+            (&json["fraction"], &json["hbm_area"], &json["dram_area"]),
+            (
+                &serde_json::json!(0.1),
+                &serde_json::json!(10_000),
+                &serde_json::json!(0)
+            ),
+            "kv_cache.json's tiers carry the fraction and both areas in tier tokens"
+        );
+    }
+
+    #[test]
+    fn a_staged_read_holds_its_area_until_its_context_is_put_back() {
+        let mut kv_store = KvCacheStore::staged_for_test(&[6_000, 4_000, 4_000], false);
+        assert!(stage(&mut kv_store, 1, 6_000, Time::ZERO));
+        assert!(stage(&mut kv_store, 2, 4_000, Time::ZERO));
+        assert!(!stage(&mut kv_store, 3, 4_000, Time::ZERO));
+        // 6000 tokens at 1000 per ms land at 6 ms; landed, they still hold
+        // the area until admission puts them back.
+        let at = Time::from_ms(6.0);
+        assert_eq!(kv_store.take_landed_reads(at), [(RequestId(1), at)]);
+        assert!(!stage(&mut kv_store, 3, 4_000, at));
+        kv_store.restore_landed_read(0, RequestId(1), at);
+        assert!(stage(&mut kv_store, 3, 4_000, at));
+    }
+
+    #[test]
+    fn a_read_larger_than_the_area_starts_when_it_is_empty() {
+        let mut kv_store = KvCacheStore::staged_for_test(&[25_000, 100], false);
+        assert!(stage(&mut kv_store, 1, 25_000, Time::ZERO));
+        assert!(!stage(&mut kv_store, 2, 100, Time::ZERO));
+        assert_eq!(
+            kv_store.active.ledger().partition_held(0),
+            25_000,
+            "past the area it holds what it lands"
+        );
+        let at = Time::from_ms(25.0);
+        kv_store.take_landed_reads(at);
+        assert!(!stage(&mut kv_store, 2, 100, at));
+        kv_store.restore_landed_read(0, RequestId(1), at);
+        assert!(stage(&mut kv_store, 2, 100, at));
+    }
+
+    #[test]
+    fn an_ssd_read_lands_in_dram_and_hops_on_to_hbm_when_its_area_has_room() {
+        // DRAM's area is 10% of its 1M tokens. Session 1's 6000 tokens are
+        // in DRAM and land in HBM's area; sessions 2 and 3 (5000 each) are
+        // only in SSD.
+        let mut kv_store = KvCacheStore::staged_for_test(&[6_000, 5_000, 5_000], true);
+        kv_store.evict_to_victim_tier_for_test(1, 6_000);
+        assert!(stage(&mut kv_store, 1, 6_000, Time::ZERO));
+        assert!(stage(&mut kv_store, 2, 5_000, Time::ZERO));
+        assert!(stage(&mut kv_store, 3, 5_000, Time::ZERO));
+        assert_eq!(
+            kv_store.tiers_report()[0].loading.unwrap().dram_area,
+            100_000
+        );
+        assert_eq!(
+            kv_store.active.ledger().partition_held(0),
+            10_000,
+            "SSD reads hold no HBM yet"
+        );
+        // SSD moves 100 tokens per ms: session 2 is in DRAM at 50 ms, 3 at
+        // 100 ms. Session 1 (landed at 6 ms) fills HBM's area, so neither hops.
+        assert_eq!(
+            kv_store.take_landed_reads(Time::from_ms(100.0)),
+            [(RequestId(1), Time::from_ms(6.0))]
+        );
+        assert_eq!(kv_store.next_tier_landing(), None);
+        kv_store.restore_landed_read(0, RequestId(1), Time::from_ms(100.0));
+        // The next landing pass hops session 2 on (5 ms on DRAM's channel),
+        // then session 3 behind it, in landing order.
+        assert!(kv_store.take_landed_reads(Time::from_ms(101.0)).is_empty());
+        assert_eq!(kv_store.next_tier_landing(), Some(Time::from_ms(106.0)));
+        assert_eq!(
+            kv_store.take_landed_reads(Time::from_ms(111.0)),
+            [
+                (RequestId(2), Time::from_ms(106.0)),
+                (RequestId(3), Time::from_ms(111.0))
+            ]
+        );
+        assert_eq!(
+            kv_store
+                .retained
+                .tiers()
+                .unwrap()
+                .chain(0)
+                .counters(0)
+                .loads,
+            1,
+            "hops are no DRAM reads"
+        );
+    }
+
+    #[test]
+    fn tier_changes_are_logged_beside_hbm_and_reported_when_the_store_drops() {
+        let log_directory = tempdir().unwrap();
+        let logger = PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0));
+        let reports = SharedTiersReports::default();
+        let mut kv_store = KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(10_000),
+            capped_prefix_cache(10_000, PrefixCachePolicy::Lru),
+            None,
+            Some(logger),
+        )
+        .with_prefix_tiers(
+            &[TierSpec {
+                name: "dram",
+                capacity_gb: 1.0,
+                read_gb_per_s: 1.0,
+                writes: TierWrites::EveryContext,
+                policy: crate::worker::PrefixCachePolicy::Lru,
+            }],
+            TierBytes {
+                per_token: 1000,
+                state: 0,
+            },
+            TierStateOptions::default(),
+        )
+        .with_tiers_reports(Rc::clone(&reports));
+        complete(&mut kv_store, 1, session(1, 0), 6_000);
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        let read = plan(&kv_store, 2, session(1, 6_000), 10, Time::ZERO).unwrap();
+        kv_store.start_tier_read(0, RequestId(2), session(1, 6_000), read, Time::ZERO);
+        kv_store.take_landed_reads(Time::from_ms(6.0));
+        kv_store.restore_landed_read(0, RequestId(2), Time::from_ms(6.0));
+        admit(&mut kv_store, 2, session(1, 6_000), 10);
+        drop(kv_store);
+
+        let path = log_directory
+            .path()
+            .join("raw/prefix_cache_event/worker_main_0.parquet");
+        let batch = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let strings = |name: &str| -> Vec<String> {
+            let column = batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|row| column.value(row).to_string())
+                .collect()
+        };
+        let rows: Vec<(String, String)> = strings("tier")
+            .into_iter()
+            .zip(strings("reason"))
+            .filter(|(tier, _)| tier == "dram")
+            .collect();
+        assert_eq!(
+            rows,
+            [("dram", "write-through"), ("dram", "read")]
+                .map(|(tier, reason)| (tier.to_string(), reason.to_string()))
+        );
+        let ready = batch
+            .column_by_name("ready_ms")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        let read_row = strings("reason")
+            .iter()
+            .position(|reason| reason == "read")
+            .unwrap();
+        assert_eq!(ready.value(read_row), 6.0);
+
+        let reports = reports.borrow();
+        assert_eq!(reports.len(), 1);
+        let dram = &reports[0].tiers[0];
+        assert_eq!(
+            (dram.used_units, dram.hit_requests, dram.hit_tokens),
+            (6_000, 1, 6_000)
+        );
+        assert_eq!((dram.counters.stored_entries, dram.counters.loads), (1, 1));
+        assert_eq!(reports[0].session_requests, 2);
+    }
+
+    #[test]
+    fn a_landed_context_evicted_before_admission_is_read_again() {
+        let mut kv_store = tiered_store(10_000, &[("dram", 1.0, 1.0, TierWrites::EveryContext)]);
+        complete(&mut kv_store, 1, session(1, 0), 6_000);
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        let read = plan(&kv_store, 2, session(1, 6_000), 10, Time::ZERO).unwrap();
+        kv_store.start_tier_read(0, RequestId(2), session(1, 6_000), read, Time::ZERO);
+        let at = Time::from_ms(6.0);
+        kv_store.take_landed_reads(at);
+        // Admission reaches it and puts the context back in HBM, but it is
+        // evicted again before the request is admitted.
+        kv_store.restore_landed_read(0, RequestId(2), at);
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        let again = plan(&kv_store, 2, session(1, 6_000), 10, at).expect("read again");
+        kv_store.start_tier_read(0, RequestId(2), session(1, 6_000), again, at);
+        assert_eq!(
+            kv_store.retained.tiers().unwrap().reads().stats(0).rereads,
+            1
+        );
+        assert_eq!(kv_store.next_tier_landing(), Some(Time::from_ms(12.0)));
+    }
+
+    #[test]
+    fn warm_start_seeds_only_a_context_the_run_never_stored() {
+        let mut kv_store = tiered_store(
+            10_000,
+            &[
+                ("dram", 1.0, 1.0, TierWrites::EveryContext),
+                ("ssd", 1.0, 0.1, TierWrites::EveryContext),
+            ],
+        )
+        .with_tier_warm_start();
+        // A pre-run context: nothing stored, so it reads from the slowest tier.
+        let read = plan(&kv_store, 1, session(7, 500), 10, Time::ZERO).unwrap();
+        assert_eq!((read.tier, read.hit_tokens), (1, 500));
+        assert_eq!(kv_store.reusable_prefix_tokens(0, 10, session(7, 500)), 500);
+        kv_store.start_tier_read(0, RequestId(1), session(7, 500), read, Time::ZERO);
+        let stats = kv_store.retained.tiers().unwrap().reads().stats(0);
+        assert_eq!((stats.warm_start_reads, stats.warm_start_tokens), (1, 500));
+        assert_eq!(
+            kv_store
+                .retained
+                .tiers()
+                .unwrap()
+                .chain(0)
+                .counters(1)
+                .stored_entries,
+            1
+        );
+        // The next request declares one token more than the stored context
+        // (the last output's KV): an ordinary hit from the fastest tier.
+        complete(&mut kv_store, 2, session(8, 0), 554);
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        let read = plan(&kv_store, 3, session(8, 555), 10, Time::ZERO).unwrap();
+        assert_eq!((read.tier, read.hit_tokens), (0, 554));
+        // A one-token context does not cover a joining request's context.
+        complete(&mut kv_store, 4, session(9, 0), 1);
+        let read = plan(&kv_store, 5, session(9, 300), 10, Time::ZERO).unwrap();
+        assert_eq!((read.tier, read.hit_tokens), (1, 300));
+    }
+
+    #[test]
+    fn strict_capacity_gate_counts_promised_tokens() {
+        let mut kv_store =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(100), None);
+        let candidate = kv_store.footprint(RequestId(0), 60, 30);
+        assert!(kv_store.fits(0, &candidate));
+
+        let reservation = kv_store.footprint(RequestId(1), 10, 10);
+        kv_store.reserve(RequestId(1), 0, reservation, Time::ZERO);
+        assert!(!kv_store.fits(0, &candidate));
+    }
+
+    #[test]
+    fn disabled_prefix_cache_recomputes_the_declared_prefix() {
+        let kv_store =
+            KvCacheStore::without_prefix_cache(1, KvAccounting::tokens_for_test(1_000), None);
+        let resolved_prefill = kv_store.preview_prefill_context(
+            0,
+            20,
+            SessionInput::Session {
+                session_id: 7,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 100,
+                prefix_source: None,
+            },
+        );
+        assert_eq!(resolved_prefill.resident_prefix_tokens(), 0);
+        assert_eq!(resolved_prefill.prefill_tokens_to_compute(), 120);
+        assert_eq!(resolved_prefill.post_prefill_context_tokens(), 120);
+    }
+
+    #[test]
+    fn retained_prefix_partition_prefers_the_largest_hit_then_lower_partition() {
+        let mut kv_store = KvCacheStore::new(
+            3,
+            KvAccounting::tokens_for_test(100),
+            capped_prefix_cache(100, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        kv_store.retained.hbm_mut(1).insert(7, 50, 50, 100, None);
+        kv_store.retained.hbm_mut(2).insert(7, 80, 80, 100, None);
+
+        assert_eq!(
+            kv_store.retained_prefix_partition(SessionInput::Session {
+                session_id: 7,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 60,
+                prefix_source: None,
+            }),
+            Some(2)
+        );
+        assert_eq!(
+            kv_store.retained_prefix_partition(SessionInput::Session {
+                session_id: 7,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 40,
+                prefix_source: None,
+            }),
+            Some(1),
+            "equal reusable lengths keep the lowest partition deterministic"
+        );
+        assert_eq!(
+            kv_store.retained_prefix_partition(SessionInput::Standalone),
+            None
+        );
+    }
+
+    #[test]
+    fn active_reservation_evicts_prefix_cache_within_one_total_capacity() {
+        let mut kv_store = KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(100),
+            capped_prefix_cache(100, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        kv_store.retained.hbm_mut(0).insert(1, 80, 80, 100, None);
+        assert_eq!(kv_store.retained.hbm(0).used_tokens(), 80);
+
+        let footprint = kv_store.footprint(RequestId(0), 60, 30);
+        assert!(kv_store.fits(0, &footprint));
+        kv_store.reserve(RequestId(0), 0, footprint, Time::ZERO);
+
+        assert_eq!(kv_store.active.ledger().partition_promised(0), 90);
+        assert_eq!(kv_store.retained.hbm(0).used_tokens(), 0);
+        assert!(kv_store.active.peak_units(0) + kv_store.retained.hbm(0).used_tokens() <= 100);
+    }
+
+    #[test]
+    fn direct_reservation_logs_active_kv_pressure_eviction() {
+        let log_directory = tempdir().unwrap();
+        let prefix_cache_logger =
+            PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0));
+        let mut kv_store = KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(100),
+            capped_prefix_cache(100, PrefixCachePolicy::Lru),
+            None,
+            Some(prefix_cache_logger),
+        );
+        let session_input = SessionInput::Session {
+            session_id: 7,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 0,
+            prefix_source: None,
+        };
+        let resolved_prefill = kv_store.preview_prefill_context(0, 80, session_input);
+        let session_footprint = kv_store.footprint(RequestId(0), 80, 0);
+        kv_store.reserve_prefill_context(
+            RequestId(0),
+            0,
+            resolved_prefill,
+            session_footprint,
+            Time::ZERO,
+        );
+        kv_store.drain_ready();
+        kv_store.clear_prefill_admits(0);
+        kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+
+        let active_footprint = kv_store.footprint(RequestId(1), 60, 30);
+        assert!(kv_store.fits(0, &active_footprint));
+        kv_store.reserve(RequestId(1), 0, active_footprint, Time::from_ms(2.0));
+        drop(kv_store);
+
+        let path = log_directory
+            .path()
+            .join("raw/prefix_cache_event/worker_main_0.parquet");
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+
+        let operations = batch
+            .column_by_name("operation")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let reasons = batch
+            .column_by_name("reason")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            (0..3).map(|row| operations.value(row)).collect::<Vec<_>>(),
+            ["activate", "retain", "evict"]
+        );
+        assert_eq!(
+            (0..3).map(|row| reasons.value(row)).collect::<Vec<_>>(),
+            ["miss", "request-complete", "active-kv-pressure"]
+        );
+
+        let cache_used_before = batch
+            .column_by_name("cache_used_before")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let cache_used_after = batch
+            .column_by_name("cache_used_after")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(cache_used_before.values(), &[0, 0, 80]);
+        assert_eq!(cache_used_after.values(), &[0, 80, 0]);
+    }
+
+    #[test]
+    fn pinned_prefix_is_resident_whatever_the_cache_holds() {
+        let pinned = SessionInput::PinnedPrefix { prefix_tokens: 300 };
+        let disabled =
+            KvCacheStore::without_prefix_cache(2, KvAccounting::tokens_for_test(1_000), None);
+        let mut warm = KvCacheStore::new(
+            2,
+            KvAccounting::tokens_for_test(1_000),
+            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        warm.retained.hbm_mut(1).insert(7, 500, 500, 1_000, None);
+
+        for kv_store in [&disabled, &warm] {
+            assert_eq!(
+                kv_store.retained_prefix_partition(pinned),
+                None,
+                "a pinned prefix is no placement affinity"
+            );
+            assert_eq!(kv_store.resident_prefix_tokens(40, pinned), 300);
+            for partition in 0..2 {
+                let resolved_prefill = kv_store.preview_prefill_context(partition, 40, pinned);
+                assert_eq!(resolved_prefill.declared_prefix_tokens(), 300);
+                assert_eq!(resolved_prefill.resident_prefix_tokens(), 300);
+                assert_eq!(resolved_prefill.prefill_tokens_to_compute(), 40);
+                assert_eq!(resolved_prefill.post_prefill_context_tokens(), 340);
+                assert_eq!(resolved_prefill.active_chunk(), (300, 40));
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_prefix_is_reserved_with_the_request_and_released_without_retention() {
+        let log_directory = tempdir().unwrap();
+        let prefix_cache_logger =
+            PrefixCacheLogger::open(log_directory.path(), "main", common::WorkerId(0));
+        let mut kv_store = KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(400),
+            capped_prefix_cache(400, PrefixCachePolicy::Lru),
+            None,
+            Some(prefix_cache_logger),
+        );
+        kv_store.retained.hbm_mut(0).insert(7, 100, 100, 400, None);
+        let pinned = SessionInput::PinnedPrefix { prefix_tokens: 300 };
+        let resolved_prefill = kv_store.preview_prefill_context(0, 40, pinned);
+
+        // The prefix counts toward capacity: 300 + 40 + 70 > 400.
+        let too_large = kv_store.footprint(RequestId(0), 340, 70);
+        assert!(!kv_store.fits(0, &too_large));
+        let footprint = kv_store.footprint(
+            RequestId(0),
+            resolved_prefill.post_prefill_context_tokens(),
+            10,
+        );
+        assert!(kv_store.fits(0, &footprint));
+        kv_store.reserve_prefill_context(RequestId(0), 0, resolved_prefill, footprint, Time::ZERO);
+        assert_eq!(kv_store.active.ledger().partition_promised(0), 350);
+        assert_eq!(
+            kv_store.retained.hbm(0).used_tokens(),
+            0,
+            "the pinned reservation evicts retained entries like any active KV"
+        );
+
+        kv_store.drain_ready();
+        kv_store.clear_prefill_admits(0);
+        kv_store.commit_resident(RequestId(0), 0, 340, 10);
+        assert_eq!(kv_store.active.partition(0).resident_units(), 340);
+        kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+        assert_eq!(kv_store.active.partition(0).resident_units(), 0);
+        assert_eq!(
+            kv_store.retained.hbm(0).used_tokens(),
+            0,
+            "a pinned prefix is never returned to the shared cache"
+        );
+        drop(kv_store);
+
+        // Only the eviction made room for the request; a pinned prefix neither
+        // activates nor retains a cache entry.
+        let path = log_directory
+            .path()
+            .join("raw/prefix_cache_event/worker_main_0.parquet");
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let operations = batch
+            .column_by_name("operation")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            (0..batch.num_rows())
+                .map(|row| operations.value(row))
+                .collect::<Vec<_>>(),
+            ["evict"]
+        );
+    }
+
+    #[test]
+    fn prefix_hit_moves_cache_ownership_to_the_request_then_returns_on_release() {
+        let mut kv_store = KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(100),
+            capped_prefix_cache(100, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        kv_store.retained.hbm_mut(0).insert(7, 60, 60, 100, None);
+        let resolved_prefill = kv_store.preview_prefill_context(
+            0,
+            10,
+            SessionInput::Session {
+                session_id: 7,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 50,
+                prefix_source: None,
+            },
+        );
+        assert_eq!(resolved_prefill.resident_prefix_tokens(), 50);
+        assert_eq!(resolved_prefill.prefill_tokens_to_compute(), 10);
+        assert_eq!(resolved_prefill.post_prefill_context_tokens(), 60);
+
+        let footprint = kv_store.footprint(RequestId(0), 60, 10);
+        assert!(kv_store.fits(0, &footprint));
+        kv_store.reserve_prefill_context(RequestId(0), 0, resolved_prefill, footprint, Time::ZERO);
+        assert_eq!(kv_store.retained.hbm(0).used_tokens(), 0);
+
+        kv_store.drain_ready();
+        kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+        assert_eq!(kv_store.retained.hbm(0).peek(7, 60), 60);
+        assert_eq!(kv_store.retained.hbm(0).used_tokens(), 60);
+    }
+
+    // ── per-request state ───────────────────────────────────────────────────
+
+    use std::sync::Arc;
+
+    use contract::kv_layout::{EngineOverhead, KvCacheLayout, KvCachePart};
+    use crate::worker::kv::shared::kv_accounting::{KvAccountingOptions, PrefixResumePoints};
+    use crate::worker::kv::StateRetention;
+    use crate::worker::shared::advance_scope::AdvanceScope;
+
+    /// Qwen3.6-35B-A3B TP1: 30 GDN layers of state over a 10-GQA-layer token
+    /// page, and the vLLM block alignment that follows from it.
+    const STATE_TOKENS: u64 = 3_168;
+    const CHECKPOINT_INTERVAL: u32 = 2_048;
+
+    /// One unit per token plus a `state`-unit recurrent state, on an engine
+    /// block of `block` tokens when given.
+    fn state_store(
+        capacity: u64,
+        state: u64,
+        block: Option<u32>,
+        resume_points: Option<PrefixResumePoints>,
+    ) -> KvCacheStore {
+        let mut layout = KvCacheLayout::new().with_part(KvCachePart::per_token(
+            "gqa",
+            1,
+            contract::kv_layout::KvPrecision::FP8_E4M3,
+        ));
+        if state > 0 {
+            layout = layout.with_part(KvCachePart::per_request(
+                "gdn",
+                state,
+                contract::kv_layout::KvPrecision::FP8_E4M3,
+            ));
+        }
+        let layout = layout.with_engine(EngineOverhead {
+            block_tokens: block,
+            fixed_device_bytes: 0,
+        });
+        let accounting = KvAccounting::resolve(
+            &layout,
+            KvAccountingOptions {
+                resume_points,
+                ..KvAccountingOptions::default()
+            },
+            capacity,
+        )
+        .unwrap();
+        KvCacheStore::new(
+            1,
+            Arc::new(accounting),
+            capped_prefix_cache(capacity, PrefixCachePolicy::Lru),
+            None,
+            None,
+        )
+    }
+
+    fn unblocked(capacity: u64, state: u64) -> KvCacheStore {
+        state_store(capacity, state, None, None)
+    }
+
+    #[test]
+    fn admission_reserves_context_future_decode_and_state_in_one_check() {
+        let kv_store = unblocked(1_000, 100);
+        // 800 context + 100 decode + 100 state == capacity, to the unit.
+        assert!(kv_store.fits(0, &kv_store.footprint(RequestId(0), 800, 100)));
+        assert!(
+            !kv_store.fits(0, &kv_store.footprint(RequestId(0), 801, 100)),
+            "one token over capacity must be refused",
+        );
+        assert!(
+            !kv_store.fits(0, &kv_store.footprint(RequestId(0), 800, 101)),
+            "future decode tokens are part of the same atomic reservation",
+        );
+        let stateless = unblocked(1_000, 0);
+        assert!(
+            stateless.fits(0, &stateless.footprint(RequestId(0), 900, 100)),
+            "the same request fits only once the recurrent state is priced out",
+        );
+    }
+
+    #[test]
+    fn a_promised_state_blocks_the_next_request_before_it_is_resident() {
+        let mut kv_store = unblocked(1_000, 100);
+        let first = kv_store.footprint(RequestId(0), 400, 0);
+        kv_store.reserve(RequestId(0), 0, first, Time::ZERO);
+        // 500 promised (400 + 100 state) leaves 500, so 400 context + 100 state fits...
+        assert!(kv_store.fits(0, &kv_store.footprint(RequestId(1), 400, 0)));
+        // ...but 401 does not, proving the state rode along in the promise.
+        assert!(!kv_store.fits(0, &kv_store.footprint(RequestId(1), 401, 0)));
+    }
+
+    #[test]
+    fn state_is_charged_once_at_commit_never_advanced_and_fully_released() {
+        let mut kv_store = unblocked(100_000, STATE_TOKENS);
+        let footprint = kv_store.footprint(RequestId(0), 1_000, 20);
+        kv_store.reserve(RequestId(0), 0, footprint, Time::ZERO);
+        kv_store.drain_ready();
+        kv_store.commit_resident(RequestId(0), 0, 1_000, 20);
+        assert_eq!(
+            kv_store.active.partition(0).resident_units(),
+            1_000 + STATE_TOKENS
+        );
+
+        kv_store.advance(AdvanceScope::WholePartition(0), 10);
+        assert_eq!(
+            kv_store.active.partition(0).resident_units(),
+            1_010 + STATE_TOKENS,
+            "decode grows context only",
+        );
+        assert_eq!(
+            kv_store
+                .active
+                .partition(0)
+                .decode_members()
+                .collect::<Vec<_>>(),
+            [(RequestId(0), 1_010)],
+            "decode_kv_lens must stay pure context",
+        );
+
+        kv_store.release(RequestId(0), 0);
+        assert_eq!(kv_store.active.partition(0).resident_units(), 0);
+        assert_eq!(kv_store.active.ledger().partition_promised(0), 0);
+    }
+
+    #[test]
+    fn a_chunked_prefill_keeps_its_state_promised_until_the_last_chunk_commits_it() {
+        let mut kv_store = unblocked(100_000, STATE_TOKENS);
+        let resolved = kv_store.preview_prefill_context(0, 5_000, SessionInput::Standalone);
+        let footprint = kv_store.footprint(RequestId(0), 5_000, 20);
+        kv_store.reserve_chunked_prefill_context(RequestId(0), 0, resolved, footprint, Time::ZERO);
+        kv_store.drain_ready();
+        let promised = 5_000 + 20 + STATE_TOKENS;
+
+        for chunk in [2_048, 2_048] {
+            kv_store.schedule_prefill_chunk(RequestId(0), 0, chunk);
+            assert_eq!(kv_store.active.ledger().partition_promised(0), promised);
+            assert_eq!(kv_store.active.partition(0).resident_units(), 0);
+            kv_store.complete_prefill_chunk(RequestId(0));
+            kv_store.clear_prefill_admits(0);
+        }
+        kv_store.schedule_prefill_chunk(RequestId(0), 0, 904);
+        kv_store.complete_prefill_chunk(RequestId(0));
+        kv_store.finish_chunked_prefill(RequestId(0), 0, 20);
+        assert_eq!(kv_store.active.ledger().partition_promised(0), 0);
+        assert_eq!(
+            kv_store.active.partition(0).resident_units(),
+            5_000 + STATE_TOKENS,
+            "state becomes resident exactly once"
+        );
+
+        kv_store.release(RequestId(0), 0);
+        assert_eq!(kv_store.active.partition(0).resident_units(), 0);
+    }
+
+    #[test]
+    fn a_request_cancelled_mid_prefill_returns_its_whole_reservation() {
+        let mut kv_store = unblocked(100_000, STATE_TOKENS);
+        let resolved = kv_store.preview_prefill_context(0, 5_000, SessionInput::Standalone);
+        let footprint = kv_store.footprint(RequestId(0), 5_000, 20);
+        kv_store.reserve_chunked_prefill_context(RequestId(0), 0, resolved, footprint, Time::ZERO);
+        kv_store.schedule_prefill_chunk(RequestId(0), 0, 2_048);
+        kv_store.complete_prefill_chunk(RequestId(0));
+
+        kv_store.release(RequestId(0), 0);
+        assert_eq!(kv_store.active.ledger().partition_promised(0), 0);
+        kv_store.clear_prefill_admits(0);
+        assert_eq!(kv_store.status_active(0), 0);
+    }
+
+    #[test]
+    fn a_bounded_future_footprint_still_carries_the_whole_state() {
+        let kv_store = unblocked(100_000, STATE_TOKENS);
+        let footprint = kv_store.bounded_future_footprint(RequestId(0), 1_000, 500, 64, 1);
+        assert_eq!(footprint.reserved_units(), 1_000 + 64 + 1 + STATE_TOKENS);
+        assert!(kv_store.fits_bounded_future(0, &footprint, 64, 0.7, 1));
+        let tight = unblocked(1_000 + 65 + STATE_TOKENS, STATE_TOKENS);
+        assert!(!tight.fits_bounded_future(0, &footprint, 64, 0.7, 1));
+    }
+
+    #[test]
+    fn a_pinned_prefix_is_resident_unaligned_and_never_retained() {
+        let mut kv_store = state_store(100_000, STATE_TOKENS, Some(CHECKPOINT_INTERVAL), None);
+        // Not a block multiple: the trace declares this prefix resident, so it
+        // is not rounded down to a resume position.
+        let pinned = SessionInput::PinnedPrefix {
+            prefix_tokens: CHECKPOINT_INTERVAL + 7,
+        };
+        assert_eq!(kv_store.retained_prefix_partition(pinned), None);
+        let resolved = kv_store.preview_prefill_context(0, 5_000, pinned);
+        assert_eq!(resolved.resident_prefix_tokens(), CHECKPOINT_INTERVAL + 7);
+        let context = resolved.post_prefill_context_tokens();
+        let footprint = kv_store.footprint(RequestId(0), context, 1);
+        kv_store.reserve_chunked_prefill_context(RequestId(0), 0, resolved, footprint, Time::ZERO);
+        kv_store.drain_ready();
+        kv_store.schedule_prefill_chunk(RequestId(0), 0, 5_000);
+        kv_store.complete_prefill_chunk(RequestId(0));
+        kv_store.finish_chunked_prefill(RequestId(0), 0, 0);
+        kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+        assert_eq!(kv_store.active.partition(0).resident_units(), 0);
+        assert_eq!(kv_store.retained.hbm(0).used_units(), 0);
+    }
+
+    // ── resume positions ────────────────────────────────────────────────────
+
+    /// Reproduces the hit rates reported for a hybrid Qwen3 model in
+    /// <https://github.com/vllm-project/vllm/issues/40696>, whose aligned block
+    /// size is 528 tokens. vLLM resumes a resent prompt at its last whole
+    /// block before the final token: a prompt shorter than one block gets
+    /// nothing, longer prompts reuse only whole blocks.
+    #[test]
+    fn prompt_end_reuse_reproduces_the_measured_vllm_hit_rates() {
+        const BLOCK: u32 = 528;
+        let expected = [
+            (479u32, 0u32, 0.0f64),
+            (552, 528, 95.4),
+            (597, 528, 88.2),
+            (979, 528, 53.7),
+        ];
+        for (prompt_tokens, expected_hit, measured_percent) in expected {
+            let mut kv_store = state_store(10_000_000, STATE_TOKENS, Some(BLOCK), None);
+            let prompt = u64::from(prompt_tokens);
+            kv_store
+                .retained
+                .hbm_mut(0)
+                .insert(7, prompt, prompt, 10_000_000, None);
+            let hit = kv_store.retained.hbm(0).peek(7, prompt_tokens);
+            assert_eq!(
+                hit, expected_hit,
+                "prompt {prompt_tokens}: block-aligned reuse"
+            );
+            let modeled_percent = 100.0 * f64::from(hit) / f64::from(prompt_tokens);
+            assert!(
+                (modeled_percent - measured_percent).abs() < 0.5,
+                "prompt {prompt_tokens}: modeled {modeled_percent:.1}% vs measured {measured_percent}%",
+            );
+        }
+    }
+
+    #[test]
+    fn a_retained_prefix_pays_for_the_states_at_its_positions() {
+        let session = SessionInput::Session {
+            session_id: 7,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 0,
+            prefix_source: None,
+        };
+        let finish = |resume_points| {
+            let mut kv_store = state_store(
+                10_000_000,
+                STATE_TOKENS,
+                Some(CHECKPOINT_INTERVAL),
+                resume_points,
+            );
+            let resolved_prefill = kv_store.preview_prefill_context(0, 5_000, session);
+            let footprint = kv_store.footprint(RequestId(0), 5_000, 0);
+            kv_store.reserve_prefill_context(
+                RequestId(0),
+                0,
+                resolved_prefill,
+                footprint,
+                Time::ZERO,
+            );
+            kv_store.drain_ready();
+            kv_store.commit_resident(RequestId(0), 0, 5_000, 0);
+            kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+            kv_store
+        };
+
+        // vLLM's default keeps one state, at the prompt's last whole block.
+        let prompt_end = finish(None);
+        assert_eq!(prompt_end.retained.hbm(0).used_tokens(), 2 * 2_048);
+        assert_eq!(
+            prompt_end.retained.hbm(0).used_units(),
+            2 * 2_048 + STATE_TOKENS
+        );
+        assert_eq!(prompt_end.retained.hbm(0).peek(7, 5_000), 2 * 2_048);
+        assert_eq!(
+            prompt_end.retained.hbm(0).peek(7, 4_095),
+            0,
+            "a later state cannot serve an earlier resume point",
+        );
+
+        // Every block keeps a state at 2048 and 4096; the 904-token tail has
+        // none and is not retained.
+        let every_block = finish(Some(PrefixResumePoints::EveryBlock));
+        assert_eq!(
+            every_block.retained.hbm(0).used_units(),
+            2 * (2_048 + STATE_TOKENS)
+        );
+        assert_eq!(every_block.retained.hbm(0).peek(7, 4_095), 2_048);
+    }
+
+    /// A state saved where the context ended resumes the whole context or
+    /// nothing. The position is not floored to the engine block; the KV it
+    /// keeps is still charged in whole blocks.
+    #[test]
+    fn end_state_reuse_hits_a_whole_context_or_nothing() {
+        let mut kv_store = state_store(
+            10_000_000,
+            STATE_TOKENS,
+            Some(CHECKPOINT_INTERVAL),
+            Some(PrefixResumePoints::ContextEnd),
+        );
+        let session = SessionInput::Session {
+            session_id: 7,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 0,
+            prefix_source: None,
+        };
+        let resolved_prefill = kv_store.preview_prefill_context(0, 5_000, session);
+        let footprint = kv_store.footprint(RequestId(0), 5_000, 0);
+        kv_store.reserve_prefill_context(RequestId(0), 0, resolved_prefill, footprint, Time::ZERO);
+        kv_store.drain_ready();
+        kv_store.commit_resident(RequestId(0), 0, 5_000, 0);
+        assert_eq!(
+            kv_store.active.partition(0).live_checkpoint_units(),
+            0,
+            "a running request keeps no state behind it"
+        );
+        kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+        assert_eq!(kv_store.retained.hbm(0).used_tokens(), 5_000);
+        assert_eq!(
+            kv_store.retained.hbm(0).used_units(),
+            3 * 2_048 + STATE_TOKENS
+        );
+        assert_eq!(kv_store.retained.hbm(0).peek(7, 5_001), 5_000);
+        assert_eq!(
+            kv_store.retained.hbm(0).peek(7, 4_999),
+            0,
+            "no state inside the context to resume from"
+        );
+    }
+
+    /// A hit on an entry with an earlier state carries it while the request
+    /// runs: back into the entry when the context is retained, dropped when
+    /// it is released without retention.
+    #[test]
+    fn carried_states_return_with_the_context_or_leave_with_the_request() {
+        let mut kv_store = KvCacheStore::new(
+            1,
+            Arc::new(
+                KvAccounting::resolve(
+                    &KvCacheLayout::new()
+                        .with_part(KvCachePart::per_token(
+                            "gqa",
+                            1,
+                            contract::kv_layout::KvPrecision::FP8_E4M3,
+                        ))
+                        .with_part(KvCachePart::per_request(
+                            "gdn",
+                            STATE_TOKENS,
+                            contract::kv_layout::KvPrecision::FP8_E4M3,
+                        )),
+                    KvAccountingOptions {
+                        resume_points: Some(PrefixResumePoints::ContextEnd),
+                        state_retention: StateRetention::Latest { k: 2 },
+                        ..KvAccountingOptions::default()
+                    },
+                    10_000_000,
+                )
+                .unwrap(),
+            ),
+            capped_prefix_cache(10_000_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        let round = |kv_store: &mut KvCacheStore, request: u32, declared: u32, retain: bool| {
+            let session = SessionInput::Session {
+                session_id: 7,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: declared,
+                prefix_source: None,
+            };
+            let resolved = kv_store.preview_prefill_context(0, 1_000, session);
+            let context = resolved.post_prefill_context_tokens();
+            let footprint = kv_store.footprint(RequestId(request), context, 0);
+            kv_store.reserve_prefill_context(
+                RequestId(request),
+                0,
+                resolved,
+                footprint,
+                Time::ZERO,
+            );
+            kv_store.drain_ready();
+            kv_store.commit_resident(RequestId(request), 0, u64::from(context), 0);
+            if retain {
+                kv_store.release_retaining_prefix(RequestId(request), 0, Time::ZERO);
+            } else {
+                kv_store.release(RequestId(request), 0);
+            }
+        };
+        round(&mut kv_store, 0, 0, true);
+        round(&mut kv_store, 1, 1_000, true);
+        // States at 1_000 and 2_000 beside 2_000 tokens.
+        assert_eq!(
+            kv_store.retained.hbm(0).used_units(),
+            2_000 + 2 * STATE_TOKENS
+        );
+        assert_eq!(kv_store.retained.hbm(0).peek(7, 1_500), 1_000);
+        // A third round resumes at 2_000 and is released without retention:
+        // the state it carried goes with it.
+        round(&mut kv_store, 2, 2_000, false);
+        assert_eq!(kv_store.retained.hbm(0).used_units(), 0);
+    }
+
+    /// A decode run elsewhere hands back every output but the last on top of
+    /// the prompt's context: with two states kept, the prompt's end stays a
+    /// resume point inside the extended context.
+    #[test]
+    fn a_handed_back_context_keeps_its_prompt_end_state_when_asked() {
+        for (k, inside_hit) in [(1, 0), (2, 5_000)] {
+            let mut kv_store = KvCacheStore::new(
+                1,
+                Arc::new(
+                    KvAccounting::resolve(
+                        &KvCacheLayout::new()
+                            .with_part(KvCachePart::per_token(
+                                "gqa",
+                                1,
+                                contract::kv_layout::KvPrecision::FP8_E4M3,
+                            ))
+                            .with_part(KvCachePart::per_request(
+                                "gdn",
+                                STATE_TOKENS,
+                                contract::kv_layout::KvPrecision::FP8_E4M3,
+                            )),
+                        KvAccountingOptions {
+                            resume_points: Some(PrefixResumePoints::ContextEnd),
+                            state_retention: StateRetention::Latest { k },
+                            ..KvAccountingOptions::default()
+                        },
+                        10_000_000,
+                    )
+                    .unwrap(),
+                ),
+                capped_prefix_cache(10_000_000, PrefixCachePolicy::Lru),
+                None,
+                None,
+            );
+            let session = SessionInput::Session {
+                session_id: 7,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: 0,
+                prefix_source: None,
+            };
+            let resolved = kv_store.preview_prefill_context(0, 5_000, session);
+            let footprint = kv_store.footprint(RequestId(0), 5_000, 0);
+            kv_store.reserve_prefill_context(RequestId(0), 0, resolved, footprint, Time::ZERO);
+            kv_store.drain_ready();
+            kv_store.commit_resident(RequestId(0), 0, 5_000, 0);
+            let hand_back = kv_store
+                .release_handing_back(RequestId(0), 0, Time::ZERO)
+                .expect("a session request hands its context back");
+            assert_eq!(
+                kv_store.retained.hbm(0).used_units(),
+                5_000 + STATE_TOKENS,
+                "the prompt's context waits for its decode"
+            );
+            kv_store.hand_back_context(0, hand_back, 401, Time::from_ms(1.0));
+            assert_eq!(
+                kv_store.retained.hbm(0).used_units(),
+                5_400 + u64::from(k) * STATE_TOKENS
+            );
+            assert_eq!(kv_store.retained.hbm(0).peek(7, 5_401), 5_400);
+            // A next prompt keeping only part of the output.
+            assert_eq!(kv_store.retained.hbm(0).peek(7, 5_200), inside_hit);
+        }
+    }
+
+    /// The reusable length is bounded by the attention KV **and** by the last
+    /// kept state. One entry carries both at its positions: they are sized,
+    /// charged and evicted together, so they cannot drift apart.
+    #[test]
+    fn attention_kv_and_states_are_retained_at_one_position() {
+        let interval = u64::from(CHECKPOINT_INTERVAL);
+        // Room for exactly two positions' worth of both halves, plus change.
+        let capacity = 2 * (interval + STATE_TOKENS) + 500;
+        let mut kv_store = state_store(
+            capacity,
+            STATE_TOKENS,
+            Some(CHECKPOINT_INTERVAL),
+            Some(PrefixResumePoints::EveryBlock),
+        );
+
+        // Ask to retain five blocks; only two fit, and the entry is cut at a
+        // position rather than at whatever the budget allowed.
+        let insert_result =
+            kv_store
+                .retained
+                .hbm_mut(0)
+                .insert(7, 5 * interval, 5 * interval, capacity, None);
+        assert_eq!(insert_result.retained_tokens, 2 * interval);
+        assert_eq!(
+            kv_store.retained.hbm(0).used_units(),
+            2 * (interval + STATE_TOKENS),
+            "both halves of every kept position are paid for",
+        );
+
+        // Eviction takes both halves at once: no orphaned KV, no orphaned state.
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        assert_eq!(kv_store.retained.hbm(0).used_tokens(), 0);
+        assert_eq!(kv_store.retained.hbm(0).used_units(), 0);
+        assert_eq!(kv_store.retained.hbm(0).peek(7, 5 * interval as u32), 0);
+    }
+
+    #[test]
+    fn a_prefix_shorter_than_one_block_is_not_retained() {
+        let mut kv_store = state_store(10_000_000, STATE_TOKENS, Some(CHECKPOINT_INTERVAL), None);
+        let insert_result = kv_store
+            .retained
+            .hbm_mut(0)
+            .insert(7, 2_047, 2_047, 10_000_000, None);
+        assert_eq!(insert_result.retained_tokens, 0);
+        assert_eq!(kv_store.retained.hbm(0).used_units(), 0);
+    }
+
+    #[test]
+    fn the_soft_tier_yields_entirely_when_the_hard_tier_fills_the_partition() {
+        let capacity = 40_000;
+        let mut kv_store = state_store(capacity, STATE_TOKENS, Some(CHECKPOINT_INTERVAL), None);
+        kv_store
+            .retained
+            .hbm_mut(0)
+            .insert(7, 4_097, 4_097, capacity, None);
+        assert!(kv_store.retained.hbm(0).used_units() > 0);
+
+        // Fill the hard tier: 8 residents × (one 2048 block + 3168 state) ≈ 41k,
+        // so admission has to reclaim the whole retained tier to make room.
+        for index in 0..8u32 {
+            let footprint = kv_store.footprint(RequestId(index), 2_000, 0);
+            kv_store.reserve(RequestId(index), 0, footprint, Time::ZERO);
+        }
+        assert_eq!(kv_store.active.retained_room(0), 0);
+        assert_eq!(kv_store.retained.hbm(0).used_units(), 0);
+    }
+
+    // ── soft tier: live checkpoints ──────────────────────────────────────────
+
+    #[test]
+    fn live_checkpoints_shrink_the_retained_tier_but_never_admission() {
+        let mut kv_store = state_store(
+            100_000,
+            STATE_TOKENS,
+            Some(CHECKPOINT_INTERVAL),
+            Some(PrefixResumePoints::EveryBlock),
+        );
+        let footprint = kv_store.footprint(RequestId(0), 2_047, 4);
+        kv_store.reserve(RequestId(0), 0, footprint, Time::ZERO);
+        kv_store.drain_ready();
+        kv_store.commit_resident(RequestId(0), 0, 2_047, 4);
+
+        assert_eq!(kv_store.active.live_checkpoint_units(0), 0);
+        let limit_before = kv_store.active.retained_room(0);
+        let fits_before = kv_store.fits(0, &kv_store.footprint(RequestId(1), 80_000, 0));
+
+        // At 2048 the state is the running one; one token later it is a
+        // checkpoint left behind.
+        kv_store.advance(AdvanceScope::WholePartition(0), 1);
+        assert_eq!(kv_store.active.live_checkpoint_units(0), 0);
+        kv_store.advance(AdvanceScope::WholePartition(0), 1);
+        assert_eq!(kv_store.active.live_checkpoint_units(0), STATE_TOKENS);
+        assert_eq!(
+            kv_store.active.retained_room(0),
+            limit_before - STATE_TOKENS,
+            "the new checkpoint comes straight out of the retained-prefix budget",
+        );
+        assert_eq!(
+            kv_store.fits(0, &kv_store.footprint(RequestId(1), 80_000, 0)),
+            fits_before,
+            "an evictable checkpoint must not change an admission decision",
+        );
+        // 2049 tokens take a second block; the checkpoint takes nothing.
+        let running = kv_store.retained.accounting().held_while_running(2_049, 1);
+        assert_eq!(
+            kv_store.kv_usage(0),
+            running as f64 / kv_store.retained.accounting().capacity_units() as f64,
+            "like vLLM's usage, cached checkpoints are free blocks"
+        );
+    }
+
+    #[test]
+    fn live_checkpoints_are_clamped_to_the_slack_they_may_use() {
+        // Capacity leaves almost nothing after the hard tier, but the resident
+        // request has passed many positions. The soft charge is clamped rather
+        // than overcommitting physical memory.
+        let mut kv_store = state_store(
+            30_000,
+            STATE_TOKENS,
+            Some(512),
+            Some(PrefixResumePoints::EveryBlock),
+        );
+        let footprint = kv_store.footprint(RequestId(0), 25_000, 5);
+        kv_store.reserve(RequestId(0), 0, footprint, Time::ZERO);
+        kv_store.drain_ready();
+        kv_store.commit_resident(RequestId(0), 0, 25_000, 5);
+
+        let slack = kv_store.active.soft_slack(0);
+        assert!(slack > 0);
+        assert!(
+            kv_store.active.partition(0).live_checkpoint_units() > slack,
+            "the unclamped checkpoints must exceed the slack for this to prove anything",
+        );
+        assert_eq!(kv_store.active.live_checkpoint_units(0), slack);
+        assert_eq!(kv_store.active.retained_room(0), 0);
+    }
+
+    // ── sliding windows ─────────────────────────────────────────────────────
+
+    /// Inkling-like: a sliding-window part beside global attention. A window
+    /// holds at most its own tokens, so long contexts cost per-token KV only,
+    /// and a retained prefix resumes at the prompt end (vLLM's default).
+    #[test]
+    fn a_sliding_window_holds_its_window_and_resumes_at_the_prompt_end() {
+        let layout = KvCacheLayout::new()
+            .with_part(KvCachePart::per_token(
+                "global",
+                1,
+                contract::kv_layout::KvPrecision::FP8_E4M3,
+            ))
+            .with_part(KvCachePart::sliding_window(
+                "swa",
+                512,
+                4,
+                contract::kv_layout::KvPrecision::FP8_E4M3,
+            ));
+        let accounting = Arc::new(
+            KvAccounting::resolve(
+                &layout,
+                KvAccountingOptions {
+                    max_in_flight_tokens: Some(1_024),
+                    ..KvAccountingOptions::default()
+                },
+                1_000_000,
+            )
+            .unwrap(),
+        );
+        let mut kv_store = KvCacheStore::new(
+            1,
+            accounting,
+            capped_prefix_cache(1_000_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        let session = SessionInput::Session {
+            session_id: 7,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 0,
+            prefix_source: None,
+        };
+        let resolved = kv_store.preview_prefill_context(0, 8_000, session);
+        let footprint = kv_store.footprint(RequestId(0), 8_000, 500);
+        // Admission: 8000 global + the window plus one step's tokens in flight.
+        assert_eq!(footprint.reserved_units(), 8_000 + 4 * (511 + 1_024));
+        kv_store.reserve_prefill_context(RequestId(0), 0, resolved, footprint, Time::ZERO);
+        kv_store.drain_ready();
+        kv_store.commit_resident(RequestId(0), 0, 8_000, 500);
+        assert_eq!(
+            kv_store.active.partition(0).resident_units(),
+            8_000 + 4 * 512
+        );
+        kv_store.advance(AdvanceScope::WholePartition(0), 500);
+        assert_eq!(
+            kv_store.active.partition(0).resident_units(),
+            8_500 + 4 * 512
+        );
+        kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+
+        // The next turn declares the whole 8500-token history; only the prompt
+        // end (7999, the resend recomputes its last token) is resumable.
+        let next_turn = SessionInput::Session {
+            session_id: 7,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 8_500,
+            prefix_source: None,
+        };
+        let resolved = kv_store.preview_prefill_context(0, 100, next_turn);
+        assert_eq!(resolved.resident_prefix_tokens(), 7_999);
+        assert_eq!(kv_store.retained.hbm(0).used_units(), 7_999 + 4 * 511);
+        let footprint = kv_store.footprint(RequestId(1), 8_600, 10);
+        kv_store.reserve_prefill_context(RequestId(1), 0, resolved, footprint, Time::ZERO);
+        assert_eq!(kv_store.retained.hbm(0).used_units(), 0);
+    }
+
+    // ── multi-token advance ─────────────────────────────────────────────────
+
+    /// What any later decision can read from partition 0: the hard and soft
+    /// tiers, the retained-prefix budget, usage, the projected peak, each live
+    /// decode's length and charge, and whether a large admission still fits —
+    /// plus the partition's whole state, so a counter the partition gains
+    /// later (and keeps per advance call rather than per token) fails here too.
+    fn observe(
+        kv_store: &KvCacheStore,
+    ) -> (
+        Vec<u64>,
+        f64,
+        Vec<(RequestId, u64, Option<u64>)>,
+        bool,
+        String,
+    ) {
+        let partition = kv_store.active.partition(0);
+        let members = kv_store
+            .decode_members(0)
+            .map(|(request, kv)| (request, kv, partition.decode_charge(request)))
+            .collect();
+        (
+            vec![
+                partition.resident_units(),
+                partition.live_checkpoint_units(),
+                partition.projected_peak_units(),
+                kv_store.active.soft_slack(0),
+                kv_store.active.live_checkpoint_units(0),
+                kv_store.active.retained_room(0),
+                kv_store.retained.hbm(0).used_units(),
+            ],
+            kv_store.kv_usage(0),
+            members,
+            kv_store.fits(0, &kv_store.footprint(RequestId(99), 1_000, 0)),
+            format!("{partition:?}"),
+        )
+    }
+
+    /// Two decodes that straddle 512-token block (checkpoint) boundaries, one
+    /// with fewer tokens left than the advance asks for, on a partition whose
+    /// capacity their admission claims to the unit.
+    fn full_checkpointing_store() -> KvCacheStore {
+        let probe = state_store(
+            1 << 30,
+            300,
+            Some(512),
+            Some(PrefixResumePoints::EveryBlock),
+        );
+        let claimed = probe.footprint(RequestId(0), 1_020, 9).reserved_units()
+            + probe.footprint(RequestId(1), 2_045, 3).reserved_units();
+        let mut kv_store = state_store(
+            claimed,
+            300,
+            Some(512),
+            Some(PrefixResumePoints::EveryBlock),
+        );
+        for (request, context, budget) in [(0, 1_020_u32, 9), (1, 2_045, 3)] {
+            let footprint = kv_store.footprint(RequestId(request), context, budget);
+            kv_store.reserve(RequestId(request), 0, footprint, Time::ZERO);
+            kv_store.drain_ready();
+            kv_store.commit_resident(RequestId(request), 0, context.into(), budget);
+        }
+        assert!(
+            !kv_store.fits(0, &kv_store.footprint(RequestId(2), 1, 0)),
+            "the admissions must claim the whole partition for this to test a full pool",
+        );
+        kv_store
+    }
+
+    #[test]
+    fn a_multi_token_advance_equals_that_many_one_token_advances() {
+        for steps in [1, 2, 5, 8, 12] {
+            let mut stepped = full_checkpointing_store();
+            let mut jumped = full_checkpointing_store();
+            for _ in 0..steps {
+                stepped.advance(AdvanceScope::WholePartition(0), 1);
+            }
+            jumped.advance(AdvanceScope::WholePartition(0), steps);
+            assert_eq!(
+                observe(&stepped),
+                observe(&jumped),
+                "whole partition, {steps} steps"
+            );
+            if steps >= 5 {
+                // Request 0 has crossed 1024: the jump passed a checkpoint.
+                assert!(jumped.active.partition(0).live_checkpoint_units() > 0);
+            }
+
+            // A named subset: only request 1, whose budget (3) caps the advance.
+            let mut stepped = full_checkpointing_store();
+            let mut jumped = full_checkpointing_store();
+            let subset = [RequestId(1)];
+            for _ in 0..steps {
+                stepped.advance(
+                    AdvanceScope::RequestSubset {
+                        partition: 0,
+                        request_ids: &subset,
+                    },
+                    1,
+                );
+            }
+            jumped.advance(
+                AdvanceScope::RequestSubset {
+                    partition: 0,
+                    request_ids: &subset,
+                },
+                steps,
+            );
+            assert_eq!(observe(&stepped), observe(&jumped), "subset, {steps} steps");
+
+            // Releasing afterwards (checkpoints fall, the peak is recomputed)
+            // also sees the same state.
+            stepped.release(RequestId(0), 0);
+            jumped.release(RequestId(0), 0);
+            assert_eq!(
+                observe(&stepped),
+                observe(&jumped),
+                "after release, {steps} steps"
+            );
+        }
+    }
+
+    /// A sliding window that fills while the decode advances, then a retained
+    /// prefix that the next admission evicts: the jump must leave the same
+    /// retained entry and evict the same units.
+    #[test]
+    fn a_multi_token_advance_retains_and_evicts_like_one_token_advances() {
+        let run = |chunks: &[u32]| {
+            let layout = KvCacheLayout::new()
+                .with_part(KvCachePart::per_token(
+                    "global",
+                    1,
+                    contract::kv_layout::KvPrecision::FP8_E4M3,
+                ))
+                .with_part(KvCachePart::sliding_window(
+                    "swa",
+                    64,
+                    4,
+                    contract::kv_layout::KvPrecision::FP8_E4M3,
+                ));
+            let accounting = Arc::new(
+                KvAccounting::resolve(
+                    &layout,
+                    KvAccountingOptions {
+                        max_in_flight_tokens: Some(16),
+                        ..KvAccountingOptions::default()
+                    },
+                    200_000,
+                )
+                .unwrap(),
+            );
+            let mut kv_store = KvCacheStore::new(
+                1,
+                accounting,
+                capped_prefix_cache(200_000, PrefixCachePolicy::Lru),
+                None,
+                None,
+            );
+            let session = |prefix| SessionInput::Session {
+                session_id: 7,
+                session_start_time: Time::ZERO,
+                declared_prefix_tokens: prefix,
+                prefix_source: None,
+            };
+            // Starts inside the window so the first tokens grow it.
+            let resolved = kv_store.preview_prefill_context(0, 40, session(0));
+            let footprint = kv_store.footprint(RequestId(0), 40, 100);
+            kv_store.reserve_prefill_context(RequestId(0), 0, resolved, footprint, Time::ZERO);
+            kv_store.drain_ready();
+            kv_store.commit_resident(RequestId(0), 0, 40, 100);
+            let mut seen = Vec::new();
+            for &steps in chunks {
+                kv_store.advance(AdvanceScope::WholePartition(0), steps);
+            }
+            seen.push(observe(&kv_store));
+            kv_store.release_retaining_prefix(RequestId(0), 0, Time::from_ms(1.0));
+            seen.push(observe(&kv_store));
+            let resolved = kv_store.preview_prefill_context(0, 10, session(140));
+            let footprint = kv_store.footprint(RequestId(1), 150, 10);
+            kv_store.reserve_prefill_context(RequestId(1), 0, resolved, footprint, Time::ZERO);
+            seen.push(observe(&kv_store));
+            seen
+        };
+        let one_token = run(&[1; 100]);
+        assert_eq!(one_token, run(&[100]));
+        assert_eq!(one_token, run(&[7, 7, 7, 7, 7, 7, 7, 51]));
+        assert_eq!(
+            one_token,
+            run(&[150]),
+            "a jump past the budget stops at the budget"
+        );
+    }
+
+    // ── cross-stream shared prefix (`SessionInput::Session::prefix_source`) ──
+
+    /// Session `session_id`'s first round sharing `declared` prompt tokens
+    /// with session `source`'s context.
+    fn cross(session_id: u32, declared: u32, source: u32) -> SessionInput {
+        SessionInput::Session {
+            session_id,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: declared,
+            prefix_source: Some(common::PrefixSource {
+                session_id: source,
+                own_prefix_tokens: 0,
+            }),
+        }
+    }
+
+    /// Catches a cross-stream head that misses its source's HBM entry, or
+    /// takes it: the source session must still resume its whole context.
+    #[test]
+    fn a_cross_stream_prefix_hits_its_source_in_hbm_without_taking_it() {
+        let mut kv_store = tiered_store(10_000, &[("dram", 1.0, 1.0, TierWrites::Evictions)]);
+        complete(&mut kv_store, 1, session(1, 0), 3_000);
+        assert_eq!(kv_store.retained.hbm(0).entry_tokens(1), 3_000);
+        // Session 2 shares 2,000 tokens with session 1's context, then 500 fresh.
+        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
+        assert_eq!(resolved.resident_prefix_tokens(), 2_000);
+        assert_eq!(resolved.prefill_tokens_to_compute(), 500);
+        assert_eq!(resolved.post_prefill_context_tokens(), 2_500);
+        // Without the source it computes the whole prompt.
+        assert_eq!(
+            kv_store
+                .preview_prefill_context(0, 500, session(2, 2_000))
+                .resident_prefix_tokens(),
+            0
+        );
+        assert!(plan(&kv_store, 2, cross(2, 2_000, 1), 500, Time::ZERO).is_none());
+        admit(&mut kv_store, 2, cross(2, 2_000, 1), 500);
+        assert_eq!(
+            kv_store
+                .resolved_prefill_context(RequestId(2))
+                .resident_prefix_tokens(),
+            2_000
+        );
+        assert_eq!(
+            kv_store.retained.hbm(0).entry_tokens(1),
+            3_000,
+            "the source keeps its entry"
+        );
+        kv_store.release_retaining_prefix(RequestId(2), 0, Time::ZERO);
+        assert_eq!(kv_store.retained.hbm(0).entry_tokens(1), 3_000);
+        assert_eq!(
+            kv_store.retained.hbm(0).entry_tokens(2),
+            2_500,
+            "the head keeps its own"
+        );
+        // The source session's next round still resumes its whole context.
+        assert_eq!(
+            kv_store
+                .preview_prefill_context(0, 10, session(1, 3_000))
+                .resident_prefix_tokens(),
+            3_000
+        );
+        // A trace without the column (prefix_source None) is today's lookup.
+        assert_eq!(
+            kv_store
+                .preview_prefill_context(0, 10, session(3, 2_000))
+                .resident_prefix_tokens(),
+            0
+        );
+    }
+
+    /// Catches a cross-stream prefix that ignores what HBM evicted: past the
+    /// source's (shorter) entry the head computes, and with no entry anywhere
+    /// it computes the whole prompt.
+    #[test]
+    fn a_cross_stream_prefix_partly_evicted_computes_the_rest() {
+        let mut kv_store = KvCacheStore::new(
+            1,
+            KvAccounting::tokens_for_test(1_000),
+            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        // HBM keeps only the first 1,000 tokens of session 1's 3,000.
+        kv_store.retain_round(
+            RequestId(1),
+            0,
+            released(1, 3_000),
+            Time::ZERO,
+            PrefixCacheRetentionReason::RequestComplete,
+        );
+        assert_eq!(kv_store.retained.hbm(0).peek(1, 3_000), 1_000);
+        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
+        assert_eq!(resolved.resident_prefix_tokens(), 1_000);
+        assert_eq!(resolved.prefill_tokens_to_compute(), 1_500);
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        let resolved = kv_store.preview_prefill_context(0, 500, cross(2, 2_000, 1));
+        assert_eq!(resolved.resident_prefix_tokens(), 0);
+        assert_eq!(resolved.prefill_tokens_to_compute(), 2_500);
+    }
+
+    /// Catches a cross-stream read that moves its source's context out of an
+    /// exclusive tier (or cuts it), or lands it anywhere but the head's own
+    /// session: the copy is read, put back under the head, hit at admission,
+    /// and the source's tier entry stays whole.
+    #[test]
+    fn a_cross_stream_prefix_copies_its_source_from_an_exclusive_tier() {
+        let mut kv_store = tiered_store(
+            10_000,
+            &[("dram", 1.0, 1.0, TierWrites::EvictionsExclusive)],
+        );
+        complete(&mut kv_store, 1, session(1, 0), 3_000);
+        kv_store.retained.hbm_mut(0).shrink_to(0);
+        let positions = kv_store
+            .retained
+            .accounting()
+            .resume_positions(3_000, 3_000);
+        kv_store
+            .retained
+            .tiers_mut()
+            .unwrap()
+            .chain_mut(0)
+            .take_hbm_eviction(LeavingContext {
+                session_id: 1,
+                positions,
+                end: StateTag::default(),
+                earlier: Vec::new(),
+            });
+        assert_eq!(tier_hit(&kv_store, 1, 3_000), Some((0, 3_000)));
+        assert_eq!(
+            kv_store.reusable_prefix_tokens(0, 500, cross(2, 2_000, 1)),
+            2_000
+        );
+        let read = plan(&kv_store, 2, cross(2, 2_000, 1), 500, Time::ZERO).expect("DRAM holds it");
+        assert_eq!(
+            (read.tier, read.hit_tokens, read.resident_tokens),
+            (0, 2_000, 0)
+        );
+        kv_store.start_tier_read(0, RequestId(2), cross(2, 2_000, 1), read, Time::ZERO);
+        assert_eq!(
+            tier_hit(&kv_store, 1, 3_000),
+            Some((0, 3_000)),
+            "the source stays in DRAM"
+        );
+        assert_eq!(kv_store.next_tier_landing(), Some(Time::from_ms(2.0)));
+        assert_eq!(kv_store.take_landed_reads(Time::from_ms(3.0)).len(), 1);
+        kv_store.restore_landed_read(0, RequestId(2), Time::from_ms(3.0));
+        assert_eq!(
+            kv_store.retained.hbm(0).entry_tokens(1),
+            2_000,
+            "the copy lands as the source's HBM entry"
+        );
+        assert_eq!(kv_store.retained.hbm(0).entry_tokens(2), 0);
+        admit(&mut kv_store, 2, cross(2, 2_000, 1), 500);
+        assert_eq!(
+            kv_store
+                .resolved_prefill_context(RequestId(2))
+                .resident_prefix_tokens(),
+            2_000
+        );
+        assert_eq!(
+            kv_store.retained.hbm(0).entry_tokens(1),
+            2_000,
+            "read in place"
+        );
+        // The source's own read still finds its whole context in DRAM.
+        let read = plan(&kv_store, 3, session(1, 3_000), 10, Time::from_ms(3.0)).expect("DRAM");
+        assert_eq!(read.hit_tokens, 3_000);
+    }
+
+    /// Catches DP placement that ignores a cross-stream source: the head goes
+    /// to the partition retaining its source's context; an entry of its own
+    /// session is no use to a first round, which shares nothing with it.
+    #[test]
+    fn a_cross_stream_head_is_placed_where_its_source_is_retained() {
+        let mut kv_store = KvCacheStore::new(
+            3,
+            KvAccounting::tokens_for_test(1_000),
+            capped_prefix_cache(1_000, PrefixCachePolicy::Lru),
+            None,
+            None,
+        );
+        kv_store
+            .retained
+            .hbm_mut(2)
+            .insert(5, 400, 400, 1_000, None);
+        assert_eq!(kv_store.retained_prefix_partition(session(9, 300)), None);
+        assert_eq!(
+            kv_store.retained_prefix_partition(cross(9, 300, 5)),
+            Some(2)
+        );
+        assert_eq!(kv_store.retained_prefix(cross(9, 300, 5)), Some((2, 300)));
+        kv_store
+            .retained
+            .hbm_mut(1)
+            .insert(9, 350, 350, 1_000, None);
+        assert_eq!(kv_store.retained_prefix(cross(9, 300, 5)), Some((2, 300)));
+    }
+
+    /// Catches a prefix break that trusts its own entry past what the round
+    /// shares with it: session 3's previous context is 3,000 tokens but the
+    /// round shares only 1,000 with it, and 2,500 with session 1's context.
+    #[test]
+    fn a_prefix_break_resumes_its_own_share_and_the_rest_from_its_source() {
+        let mut kv_store = tiered_store(20_000, &[("dram", 1.0, 1.0, TierWrites::Evictions)]);
+        complete(&mut kv_store, 1, session(1, 0), 3_000);
+        complete(&mut kv_store, 3, session(3, 0), 3_000);
+        let brk = |source| SessionInput::Session {
+            session_id: 3,
+            session_start_time: Time::ZERO,
+            declared_prefix_tokens: 2_500,
+            prefix_source: Some(common::PrefixSource {
+                session_id: source,
+                own_prefix_tokens: 1_000,
+            }),
+        };
+        let resident = |kv_store: &KvCacheStore, source| {
+            kv_store
+                .preview_prefill_context(0, 200, brk(source))
+                .resident_prefix_tokens()
+        };
+        assert_eq!(resident(&kv_store, 1), 2_500);
+        assert_eq!(
+            resident(&kv_store, 9),
+            1_000,
+            "no source: only the own share"
+        );
+        admit(&mut kv_store, 4, brk(1), 200);
+        assert_eq!(
+            kv_store
+                .resolved_prefill_context(RequestId(4))
+                .resident_prefix_tokens(),
+            2_500
+        );
+        assert_eq!(
+            kv_store.retained.hbm(0).entry_tokens(3),
+            0,
+            "the own entry is taken"
+        );
+        assert_eq!(
+            kv_store.retained.hbm(0).entry_tokens(1),
+            3_000,
+            "the source keeps its"
+        );
+        kv_store.release_retaining_prefix(RequestId(4), 0, Time::ZERO);
+        assert_eq!(kv_store.retained.hbm(0).entry_tokens(3), 2_700);
+    }
+}

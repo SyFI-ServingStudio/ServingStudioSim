@@ -7,7 +7,7 @@ session. Uses the **native nvshmem4py host API** (``nc.put`` + ``nc.quiet``), NO
 ref's external on-stream benchmark binary: PE 0 writes its symmetric ``src`` into
 PE 1's symmetric ``dst`` and ``nc.quiet`` makes the one-sided put completion-aware
 (the device on-stream path times only the issue, which is too optimistic versus
-NCCL send/recv). CUDA-event timed over ``rep`` iters on PE 0's stream. One hop
+NCCL send/recv). Timed on PE 0's stream (``_graph``). One hop
 moves the payload once over the link, so ``busbw == algbw`` (no ring factor).
 
 A trailing ``dist.barrier`` per size is required: PE 1 must wait for PE 0's puts
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import NvshmemLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -41,8 +42,6 @@ def _p2p_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each NVSHMEM PE; PE 0 puts to PE 1. Loops every size in the live
     session (allocate/free per size, with a drain barrier before each free). No
@@ -70,25 +69,13 @@ def _p2p_per_rank_batch(
             src = nc.tensor((num_elements,), dtype=torch_dtype)
             dst = nc.tensor((num_elements,), dtype=torch_dtype)
             src.fill_(1.0)
-            stream = torch.cuda.current_stream()
 
-            for _ in range(warmup):
-                if rank == 0:
-                    nc.put(dst, src, peer, stream=stream)
-                    nc.quiet(stream=stream)
-            torch.cuda.synchronize()
+            def put(dst=dst, src=src) -> None:
+                stream = torch.cuda.current_stream()
+                nc.put(dst, src, peer, stream=stream)
+                nc.quiet(stream=stream)
 
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                if rank == 0:
-                    nc.put(dst, src, peer, stream=stream)
-                    nc.quiet(stream=stream)
-            end.record()
-            torch.cuda.synchronize()
-            time_ms = start.elapsed_time(end) / rep
+            time_ms = collective_time_ms(torch, put if rank == 0 else None)
 
             # PE 1 must not free (or later finalize) until PE 0's puts have drained.
             dist.barrier()

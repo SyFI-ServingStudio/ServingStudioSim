@@ -42,6 +42,7 @@ from typing import Any
 from profiling.kernels.compressed_sparse_mla_rope_cast import RECORD_BYTES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.distinct_rows import distinct_rows
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -74,6 +75,7 @@ _MAX_DECODE_ROWS = 2048
 _MAX_REQUESTS = 256
 _CHECK_ROWS = 48
 _REL_TOL = 0.06
+_SEED = 0x5EED41
 
 
 @dataclass(frozen=True)
@@ -210,7 +212,6 @@ def _paged_table(
     generator: Any,
     ranges: list[tuple[int, int]],
     block: int,
-    device: Any,
 ) -> tuple[Any, int, list[Any]]:
     """Block table for per-request live row ranges; block 0 is a shared dummy.
 
@@ -233,7 +234,7 @@ def _paged_table(
         start, end = ranges[request]
         rows = torch.arange(start, end, dtype=torch.int64)
         slots.append(table[request, rows // block].long() * block + rows % block)
-    return table.to(device), count + 1, slots
+    return table, count + 1, slots
 
 
 def _slot_ids(torch: Any, table: Any, request: Any, local: Any, block: int) -> Any:
@@ -244,7 +245,7 @@ def _slot_ids(torch: Any, table: Any, request: Any, local: Any, block: int) -> A
     return torch.where(valid, physical, -1).to(torch.int32)
 
 
-def _stratified_topk(torch: Any, generator: Any, available: Any, device: Any) -> Any:
+def _stratified_topk(torch: Any, generator: Any, available: Any) -> Any:
     """``min(available, 512)`` distinct rows in ``[0, available)`` per token, ascending."""
     count = available.clamp(max=_INDEX_TOPK)
     columns = torch.arange(_INDEX_TOPK, dtype=torch.int64)
@@ -254,21 +255,31 @@ def _stratified_topk(torch: Any, generator: Any, available: Any, device: Any) ->
     jitter = torch.rand((available.shape[0], _INDEX_TOPK), generator=generator)
     picked = lower + (jitter * (upper - lower).clamp(min=1)).long()
     picked = torch.minimum(picked, (upper - 1).clamp(min=0))
-    return torch.where(columns[None, :] < count[:, None], picked, -1).to(torch.int32).to(device)
+    return torch.where(columns[None, :] < count[:, None], picked, -1).to(torch.int32)
 
 
-def _build_workload(torch: Any, shape: _Shape, device: Any, writer: Any) -> _Workload:
-    """Allocate and fill one batch.
+@dataclass
+class _Selection:
+    """Where each request's rows live and which rows each token selects, on the CPU."""
 
-    ``writer(cache, role, fmt, slots, rows, positions, cos_sin)`` stores bf16 rows,
-    where ``role`` is ``"swa"`` or ``"compressed"``.
-    """
-    generator = torch.Generator().manual_seed(0x5EED41)
+    request: Any  # [T] int64
+    positions: Any  # [T] int64
+    swa_blocks: int
+    swa_block_table: Any
+    swa_live: list[Any]
+    swa_slots: Any
+    swa_lens: Any
+    extra_blocks: int
+    extra_block_table: Any | None
+    extra_live: list[Any]
+    extra_slots: Any | None
+    extra_lens: Any | None
+    topk_local: Any
+
+
+def _select(torch: Any, shape: _Shape, generator: Any) -> _Selection:
+    """The first draws of ``generator``, so a seed fixes the selection."""
     pairs = shape.pairs
-    num_heads = shape.num_heads
-    max_context = max(context for _, context in pairs)
-    cos_sin = _cos_sin(torch, max_context, device)
-
     request = torch.cat(
         [torch.full((query,), index, dtype=torch.int64) for index, (query, _) in enumerate(pairs)]
     )
@@ -278,38 +289,65 @@ def _build_workload(torch: Any, shape: _Shape, device: Any, writer: Any) -> _Wor
 
     # SWA: live rows are the window below the first query token through the last.
     swa_ranges = [(max(0, context - query - (_WINDOW - 1)), context) for query, context in pairs]
-    swa_table, swa_blocks, swa_live = _paged_table(torch, generator, swa_ranges, _SWA_BLOCK, device)
-    swa_cache = torch.zeros(
-        (swa_blocks, _SWA_BLOCK, _RECORD_BYTES["mxfp8"]), dtype=torch.uint8, device=device
-    )
+    swa_table, swa_blocks, swa_live = _paged_table(torch, generator, swa_ranges, _SWA_BLOCK)
     swa_start = (positions - (_WINDOW - 1)).clamp(min=0)
     offsets = torch.arange(_WINDOW, dtype=torch.int64)
     swa_lens = positions - swa_start + 1
     swa_local = torch.where(offsets[None, :] < swa_lens[:, None], swa_start[:, None] + offsets, -1)
-    swa_table_cpu = swa_table.cpu()
-    swa_slots = _slot_ids(torch, swa_table_cpu, request, swa_local, _SWA_BLOCK).to(device)
+    swa_slots = _slot_ids(torch, swa_table, request, swa_local, _SWA_BLOCK)
 
-    extra_cache = extra_table = extra_slots = extra_lens = None
+    extra_table = extra_slots = extra_lens = None
+    extra_blocks, extra_live = 0, []
     if shape.ratio:
         block = shape.compressed_block
-        compressed = [context // shape.ratio for _, context in pairs]
         extra_table, extra_blocks, extra_live = _paged_table(
-            torch, generator, [(0, rows) for rows in compressed], block, device
-        )
-        extra_cache = torch.zeros(
-            (extra_blocks, block, _RECORD_BYTES[shape.extra_format]),
-            dtype=torch.uint8,
-            device=device,
+            torch, generator, [(0, context // shape.ratio) for _, context in pairs], block
         )
         available = (positions + 1) // shape.ratio
-        topk_local = _stratified_topk(torch, generator, available, device)
-        extra_slots = _slot_ids(torch, extra_table.cpu(), request, topk_local.cpu(), block).to(
-            device
-        )
-        extra_lens = available.clamp(max=_INDEX_TOPK).to(torch.int32).to(device)
+        topk_local = _stratified_topk(torch, generator, available)
+        extra_slots = _slot_ids(torch, extra_table, request, topk_local, block)
+        extra_lens = available.clamp(max=_INDEX_TOPK).to(torch.int32)
     else:
-        topk_local = torch.full(
-            (positions.shape[0], _INDEX_TOPK), -1, dtype=torch.int32, device=device
+        topk_local = torch.full((positions.shape[0], _INDEX_TOPK), -1, dtype=torch.int32)
+    return _Selection(
+        request=request,
+        positions=positions,
+        swa_blocks=swa_blocks,
+        swa_block_table=swa_table,
+        swa_live=swa_live,
+        swa_slots=swa_slots,
+        swa_lens=swa_lens.to(torch.int32),
+        extra_blocks=extra_blocks,
+        extra_block_table=extra_table,
+        extra_live=extra_live,
+        extra_slots=extra_slots,
+        extra_lens=extra_lens,
+        topk_local=topk_local,
+    )
+
+
+def _build_workload(torch: Any, shape: _Shape, device: Any, writer: Any) -> _Workload:
+    """Allocate and fill one batch.
+
+    ``writer(cache, role, fmt, slots, rows, positions, cos_sin)`` stores bf16 rows,
+    where ``role`` is ``"swa"`` or ``"compressed"``.
+    """
+    generator = torch.Generator().manual_seed(_SEED)
+    pairs = shape.pairs
+    num_heads = shape.num_heads
+    max_context = max(context for _, context in pairs)
+    cos_sin = _cos_sin(torch, max_context, device)
+
+    selection = _select(torch, shape, generator)
+    swa_cache = torch.zeros(
+        (selection.swa_blocks, _SWA_BLOCK, _RECORD_BYTES["mxfp8"]), dtype=torch.uint8, device=device
+    )
+    extra_cache = None
+    if shape.ratio:
+        extra_cache = torch.zeros(
+            (selection.extra_blocks, shape.compressed_block, _RECORD_BYTES[shape.extra_format]),
+            dtype=torch.uint8,
+            device=device,
         )
 
     def fill(cache: Any, role: str, fmt: str, live: list[Any]) -> None:
@@ -327,40 +365,44 @@ def _build_workload(torch: Any, shape: _Shape, device: Any, writer: Any) -> _Wor
                 cos_sin,
             )
 
-    fill(swa_cache, "swa", "mxfp8", swa_live)
+    fill(swa_cache, "swa", "mxfp8", selection.swa_live)
     if extra_cache is not None:
-        fill(extra_cache, "compressed", shape.extra_format, extra_live)
+        fill(extra_cache, "compressed", shape.extra_format, selection.extra_live)
 
-    q = torch.randn((positions.shape[0], shape.q_heads, _HEAD_DIM), generator=generator)
+    def on_device(tensor: Any | None) -> Any | None:
+        return None if tensor is None else tensor.to(device)
+
+    q = torch.randn((shape.num_tokens, shape.q_heads, _HEAD_DIM), generator=generator)
     # Heads past the live ones are the zero padding _pad_interleaved_q writes.
     q[:, num_heads:] = 0
     sink = torch.randn((shape.q_heads,), generator=generator)
     return _Workload(
         q=q.to(device=device, dtype=torch.bfloat16),
-        positions=positions.to(device),
+        positions=selection.positions.to(device),
         cos_sin=cos_sin,
         sink=sink.to(device),
         swa_cache=swa_cache,
-        swa_block_table=swa_table,
-        swa_slots=swa_slots,
-        swa_lens=swa_lens.to(torch.int32).to(device),
+        swa_block_table=selection.swa_block_table.to(device),
+        swa_slots=selection.swa_slots.to(device),
+        swa_lens=selection.swa_lens.to(device),
         extra_cache=extra_cache,
-        extra_block_table=extra_table,
-        extra_slots=extra_slots,
-        extra_lens=extra_lens,
-        topk_local=topk_local,
+        extra_block_table=on_device(selection.extra_block_table),
+        extra_slots=on_device(selection.extra_slots),
+        extra_lens=on_device(selection.extra_lens),
+        topk_local=selection.topk_local.to(device),
         seq_lens=torch.tensor([c for _, c in pairs], dtype=torch.int32, device=device),
         query_lens=torch.tensor([q for q, _ in pairs], dtype=torch.int32, device=device),
     )
 
 
-def _logical_work(shape: _Shape, work: _Workload) -> tuple[float, float]:
+def _logical_work(torch: Any, shape: _Shape, work: _Workload | _Selection) -> tuple[float, float]:
     """FLOPs and bytes of the attention math plus, for prefill, the KV gathers.
 
-    Scores and values each take ``2 * H * 512`` FLOPs per selected key. Decode
-    bytes: Q, the selected quantized records, index words and the FP8 output
-    with scales. Prefill bytes add the gathers: each gathered record is read
-    and written back as BF16, then attention re-reads a BF16 row per selected key.
+    Scores and values each take ``2 * H * 512`` FLOPs per selected (query, key)
+    pair. Decode bytes: Q, the selected quantized records, index words and the
+    FP8 output with scales. Prefill bytes add the gathers: each gathered record
+    is read and written back as BF16, then attention reads the selected BF16
+    rows. A record or row that several queries select is read once.
     """
     rows = shape.num_tokens
     heads = shape.num_heads
@@ -370,21 +412,34 @@ def _logical_work(shape: _Shape, work: _Workload) -> tuple[float, float]:
     q_bytes = rows * heads * _HEAD_DIM * 2
     out_bytes = rows * heads * (_HEAD_DIM + _HEAD_DIM // 32)
     extra_record = _RECORD_BYTES[shape.extra_format] if shape.extra_format else 0
+    swa_rows = distinct_rows(torch, work.swa_slots)
+    extra_rows = distinct_rows(torch, work.extra_slots) if work.extra_slots is not None else 0
     if shape.mode == "decode":
         index_bytes = rows * 4 * (_WINDOW + (_INDEX_TOPK if shape.ratio else 0))
-        key_bytes = swa_keys * _RECORD_BYTES["mxfp8"] + extra_keys * extra_record
+        key_bytes = swa_rows * _RECORD_BYTES["mxfp8"] + extra_rows * extra_record
         return flops, q_bytes + out_bytes + index_bytes + key_bytes
     gathered_swa = sum(q + min(c - q, _WINDOW - 1) for q, c in shape.pairs)
     gathered_extra = sum(c // shape.ratio for _, c in shape.pairs) if shape.ratio else 0
     gather_bytes = gathered_swa * (_RECORD_BYTES["mxfp8"] + 1024) + gathered_extra * (
         extra_record + 1024
     )
-    attention_bytes = (swa_keys + extra_keys) * (1024 + 4)
+    attention_bytes = (swa_rows + extra_rows) * 1024 + (swa_keys + extra_keys) * 4
     return flops, q_bytes + out_bytes + gather_bytes + attention_bytes
 
 
-def _metrics(shape: _Shape, work: _Workload, time_ms: float, energy_j: float) -> ComputeMetrics:
-    flops, logical_bytes = _logical_work(shape, work)
+def moved_bytes(*, backend: str, **args: Any) -> float:
+    """The bytes a stored row's call moves, from its args alone."""
+    import torch
+
+    shape = _validate_args(**args, swapab=backend == "swapab_cutedsl")
+    selection = _select(torch, shape, torch.Generator().manual_seed(_SEED))
+    return _logical_work(torch, shape, selection)[1]
+
+
+def _metrics(
+    torch: Any, shape: _Shape, work: _Workload, time_ms: float, energy_j: float
+) -> ComputeMetrics:
+    flops, logical_bytes = _logical_work(torch, shape, work)
     seconds = time_ms / 1000.0
     return ComputeMetrics(
         time_ms=float(time_ms),
@@ -433,7 +488,7 @@ def _profile(shape: _Shape, backend: str, build_and_check: Any) -> ComputeMetric
         torch.cuda.synchronize(device)
         time_ms = Timer.cupti(run, kernel_name=None)
         energy_j = Energy.perf(run, per_iter_time_ms=time_ms)
-        return _metrics(shape, work, time_ms, energy_j)
+        return _metrics(torch, shape, work, time_ms, energy_j)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{KIND}:{backend} ran out of CUDA memory") from exc
     except (KernelLaunchFailed, ProfilerNotImplemented, TypeError, ValueError):
@@ -584,6 +639,7 @@ def build_flashmla_mega(
         # A KV-source layer gathers its compressed columns every step; the
         # layers after it may reuse them from the retained workspace span.
         is_kv_source=True,
+        always_gathers_compressed_kv=True,
         compressed_cache_prefix=f"{KIND}.profile",
     )
     layer._prefill_index_workspace_specs = types.MethodType(

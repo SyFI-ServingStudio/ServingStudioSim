@@ -29,6 +29,15 @@ class IndexerPrefillChunk:
     def valid_key_pairs(self) -> int:
         return sum(end - start for start, end in zip(self.row_starts, self.row_ends))
 
+    @property
+    def keys_read(self) -> int:
+        """Keys at least one query scores: a request's rows share their first key,
+        so the longest row covers the others."""
+        longest: dict[int, int] = {}
+        for start, end in zip(self.row_starts, self.row_ends):
+            longest[start] = max(longest.get(start, start), end)
+        return sum(end - start for start, end in longest.items())
+
 
 def build_indexer_prefill_chunks(
     query_context_pairs: tuple[tuple[int, int], ...],

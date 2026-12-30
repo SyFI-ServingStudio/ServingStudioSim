@@ -12,14 +12,15 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use simulator::timing::bridge::KernelMetrics;
-use simulator::timing::cache::{Cache, Cache1DDirect, Cache1DLinear, Cache2DLinear};
-use simulator::timing::{Axis, SweepGrid};
+use kernel::bridge::KernelMetrics;
+use kernel::cache::{Cache, Cache1DLinear, Cache2DLinear};
+use kernel::{Axis, SweepGrid};
 
 const ITERS: u32 = 5_000_000;
 
 fn compute_sample(time_ms: f64) -> KernelMetrics {
     KernelMetrics {
+        exposed_time_ms: None,
         time_ms,
         tflops: Some(1.0),
         memory_bandwidth_gbps: Some(2.0),
@@ -79,26 +80,6 @@ fn cache_lookup_throughput() {
     bench("baseline (a + b)", &probes_1d, |a, b| a + b);
     bench("Cache1DLinear::eval", &probes_1d, |x, _| {
         cache_1d.eval(&[x]).m.time_ms as f64
-    });
-
-    // 1D direct-indexed: 512 buckets, spacing 64, range [0, 32704] — the bounded
-    // batch/kv-length LUT the cache is built for. Lookup is O(1) (floor-index, no
-    // search), so it should beat Cache1DLinear's binary search on the same probes.
-    let axis_direct = Axis::arithmetic(0, 64 * 511, 64); // 512 points, spacing 64
-    assert_eq!(axis_direct.len(), 512);
-    let grid_direct = SweepGrid::new(vec![axis_direct.clone()]);
-    let samples_direct: Vec<KernelMetrics> = (0..axis_direct.len())
-        .map(|idx| compute_sample(1.0 + idx as f64 * 0.5))
-        .collect();
-    let (cache_direct, warnings) = Cache1DDirect::from_samples(&grid_direct, &samples_direct);
-    assert!(warnings.is_empty(), "direct fixture must fit cleanly");
-    // Probes: interior buckets plus a clamped out-of-range high.
-    let probes_direct: Vec<(f64, f64)> = [100.0, 3000.0, 12345.0, 20000.0, 32000.0, 99999.0]
-        .into_iter()
-        .map(|x| (x, 0.0))
-        .collect();
-    bench("Cache1DDirect::eval", &probes_direct, |x, _| {
-        cache_direct.eval(&[x]).m.time_ms as f64
     });
 
     // 2D: the three real attention grids, smallest-to-largest. The hot question

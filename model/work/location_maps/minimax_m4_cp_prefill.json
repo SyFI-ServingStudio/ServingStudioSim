@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "mapping_id": "minimax-m4-cp-prefill",
+  "arch_types": [
+    "minimax_m4_cp_prefill_ep_moe"
+  ],
+  "locations": [
+    {"calls": ["embed_lookup"], "semantics": ["embedding"]},
+    {"calls": ["in_norm"], "semantics": ["first.input_norm", "dense.input_norm"]},
+    {"calls": ["qkv_index_proj"], "semantics": ["first.q_proj", "first.kv_proj", "first.index_qk_proj", "dense.q_proj", "dense.kv_proj", "dense.index_qk_proj"]},
+    {"calls": ["q_proj"], "semantics": ["first.q_proj", "dense.q_proj"]},
+    {"calls": ["kv_index_proj"], "semantics": ["first.kv_proj", "first.index_qk_proj", "dense.kv_proj", "dense.index_qk_proj"]},
+    {"calls": ["prologue"], "semantics": ["first.q_norm", "first.k_norm", "first.kv_cache_append", "first.index_pool.prefill", "first.index_pool.decode", "first.pool_query", "first.index_k_norm", "first.index_cache_append", "dense.q_norm", "dense.k_norm", "dense.kv_cache_append", "dense.index_pool.prefill", "dense.index_pool.decode", "dense.pool_query", "dense.index_k_norm", "dense.index_cache_append"]},
+    {"calls": ["indexer_prefill"], "semantics": ["first.index_q_norm", "first.indexer.prefill", "first.indexer.decode", "dense.index_q_norm", "dense.indexer.prefill", "dense.indexer.decode"]},
+    {"calls": ["attn_prefill"], "semantics": ["first.attn.prefill", "first.attn.decode", "dense.attn.prefill", "dense.attn.decode"]},
+    {"calls": ["o_proj"], "semantics": ["first.o_proj", "dense.o_proj"]},
+    {"calls": ["post_norm"], "semantics": ["first.post_norm", "dense.post_norm"]},
+    {"calls": ["gate_up"], "semantics": ["first.gate_up", "dense.gate_up"]},
+    {"calls": ["down"], "semantics": ["first.down", "dense.down"]},
+    {"calls": ["in_norm"], "semantics": ["moe.input_norm"]},
+    {"calls": ["qkv_index_proj"], "semantics": ["moe.q_proj", "moe.kv_proj", "moe.index_qk_proj"]},
+    {"calls": ["q_proj"], "semantics": ["moe.q_proj"]},
+    {"calls": ["kv_index_proj"], "semantics": ["moe.kv_proj", "moe.index_qk_proj"]},
+    {"calls": ["prologue"], "semantics": ["moe.q_norm", "moe.k_norm", "moe.kv_cache_append", "moe.index_pool.prefill", "moe.index_pool.decode", "moe.pool_query", "moe.index_k_norm", "moe.index_cache_append"]},
+    {"calls": ["indexer_prefill"], "semantics": ["moe.index_q_norm", "moe.indexer.prefill", "moe.indexer.decode"]},
+    {"calls": ["attn_prefill"], "semantics": ["moe.attn.prefill", "moe.attn.decode"]},
+    {"calls": ["o_proj"], "semantics": ["moe.o_proj"]},
+    {"calls": ["moe.post_norm"], "semantics": ["moe.post_norm"]},
+    {"calls": ["gate"], "semantics": ["moe.router", "moe.router_bias"]},
+    {"calls": ["moe.mega_moe"], "semantics": ["moe.expert_gate_up", "moe.expert_down", "moe.shared_gate_up", "moe.shared_down"]},
+    {"calls": ["final_norm"], "semantics": ["final_norm"]},
+    {"calls": ["lm_head"], "semantics": ["lm_head"]}
+  ],
+  "no_work": [
+    "batch_sharded_all_to_all",
+    "batch_sharded_gather",
+    "batch_sharded_sample",
+    "moe.mega_moe_fused_shared",
+    "moe.post_norm_fused_shared",
+    "moe.shared_down",
+    "moe.shared_gate_up",
+    "moe.shared_silu_and_mul",
+    "silu_and_mul"
+  ]
+}
