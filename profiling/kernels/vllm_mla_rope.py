@@ -69,8 +69,9 @@ DOC = KernelDoc(
         " writes the whole query, including the qk_nope_head_dim columns it "
         "leaves unchanged, because vLLM writes the rotated slice back and then "
         "passes the whole query to attention. The measurement compiles the same"
-        " block for one fixed shape, with sequential positions, and checks it "
-        "against an eager run before timing."
+        " block as vLLM serves it, once with a symbolic token count and tuned at "
+        "8,192 tokens or more, with sequential positions, and checks it against "
+        "an eager run before timing."
     ),
     category="Attention",
     subcategory="MLA",
@@ -90,12 +91,6 @@ DOC = KernelDoc(
         "GB/s counts one full read and one full write of the query; the "
         "rotary-table gather and the second read of the rotary columns are "
         "excluded.",
-        "At decode-scale token counts the measurement is slower than serving, "
-        "where vLLM compiles a variant per CUDA-graph size; trust the prefill "
-        "range.",
-        "Once a worker process has compiled more shapes than dynamo's cache "
-        "limit, later shapes run a slower dynamic kernel, so rows filled in "
-        "large batches can read up to 5.5x slower.",
     ),
     # The eager comparison is local to the runner, not a separate reference module.
     reference=None,
