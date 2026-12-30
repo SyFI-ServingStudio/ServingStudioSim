@@ -79,6 +79,7 @@ use crate::kernels::{EngramGateKernelInput, MegaGateKernelInput, MegaMhcKernelIn
 use crate::kernels::{
     CandidateCompactLensKernelInput,
     CandidateIndexRestoreKernelInput,
+    CompiledDecoderGraphKernelInput,
     CompressStatePrefillKernelInput,
     ExpandSwaIndexKernelInput,
     FusedFp8QkvKvCacheKernelInput,
@@ -222,6 +223,7 @@ log_inputs! {
     PagedKvCacheStore => PagedKvCacheStoreKernelInput,
     KvIndexCat => KvIndexCatKernelInput,
     ExpandSwaIndex => ExpandSwaIndexKernelInput,
+    CompiledDecoderGraph => CompiledDecoderGraphKernelInput,
     CompressStatePrefill => CompressStatePrefillKernelInput,
     CandidateCompactLens => CandidateCompactLensKernelInput,
     CandidateIndexRestore => CandidateIndexRestoreKernelInput,
