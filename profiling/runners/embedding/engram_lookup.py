@@ -73,6 +73,9 @@ def _validate_args(
     table_rows: int,
     residency: str,
     weight_dtype: object,
+    *,
+    backend: str = _BACKEND,
+    residencies: tuple[str, ...] = _RESIDENCIES,
 ) -> None:
     if type(num_tokens) is not int or not 1 <= num_tokens <= _MAX_TOKENS:
         raise ValueError(f"num_tokens must be an integer in [1, {_MAX_TOKENS}]")
@@ -82,12 +85,12 @@ def _validate_args(
         raise ValueError(f"table_rows must be an integer in [local_heads, {_MAX_TABLE_ROWS}]")
     if (head_dim, quant_block_size) != (_HEAD_DIM, _QUANT_BLOCK):
         raise ProfilerNotImplemented(
-            f"{_BACKEND} supports head_dim={_HEAD_DIM}, quant_block_size={_QUANT_BLOCK}"
+            f"{backend} supports head_dim={_HEAD_DIM}, quant_block_size={_QUANT_BLOCK}"
         )
-    if residency not in _RESIDENCIES:
-        raise ValueError(f"residency must be one of {_RESIDENCIES}")
+    if residency not in residencies:
+        raise ValueError(f"residency must be one of {residencies}")
     if str(weight_dtype) != "fp8_e4m3":
-        raise ProfilerNotImplemented(f"{_BACKEND} supports fp8_e4m3 tables")
+        raise ProfilerNotImplemented(f"{backend} supports fp8_e4m3 tables")
 
 
 def row_bytes(head_dim: int, quant_block_size: int) -> int:

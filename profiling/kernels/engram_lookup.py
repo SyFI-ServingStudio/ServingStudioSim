@@ -62,7 +62,9 @@ class EngramLookupArgs(KernelArgs):
     residency: str = arg(
         doc=(
             "Where the table lives: host_uva (pinned host memory read over UVA, "
-            "half-SM background grid) or device (HBM, full-SM grid)."
+            "half-SM background grid), host_shared_huge or host_shared_4k (one shared-memory "
+            "table for all ranks of a host, on huge or 4 KiB pages, full grid), or device "
+            "(HBM, full-SM grid)."
         )
     )
     weight_dtype: DType = arg(doc="Element type of the table rows.")
@@ -93,8 +95,8 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "Every launch of the call counts: the lookup kernel and, from 36,864 rows on, the "
-        "sort of the ids before it. Each timed launch reads "
+        "Every launch of the call counts: the lookup kernel and the sort of the ids before it "
+        "(vLLM sorts from 36,864 rows on, SGLang always on PCIe GPUs). Each timed launch reads "
         "another id set from a pool of at least about a million distinct rows, "
         "so repeats find no rows left in L2 or the TLBs by an earlier launch. "
         "Before timing, the output must equal a PyTorch gather and dequantize "
@@ -105,6 +107,8 @@ DOC = KernelDoc(
         "at most 24 local heads, 65,536 tokens and 400 million table rows.",
         "Ids are uniform within each head's slice of the table; real n-gram "
         "hashes may hit some rows more often and cache better.",
+        "The host_shared residencies need as much free host memory as the whole table, and "
+        "their time depends on the host's memory and PCIe as well as the GPU.",
         "TFLOPS is not computed.",
     ),
     # The runner's bit-exact check is its own PyTorch gather; no separate module.
@@ -136,6 +140,34 @@ register(
                 "vLLM's Triton _engram_lookup_kernel through ParallelEngramEmbedding.lookup, "
                 "with the module's own grid rule."
             ),
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.embedding.engram_sglang",
+            function_name="profile_engram_lookup_sglang_triton",
+        ),
+        table_name=KIND,
+        args_schema=EngramLookupArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        # The kernel loads tl.float8e4nv rows, which Triton lowers only on SM89+.
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            min_compute_capability=(8, 9),
+        ),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's engram_gather on a host table shared by all ranks: a sort of the ids "
+                "on GPUs that do not use the host page tables, then one Triton program per row."
+            ),
+            url="https://github.com/sgl-project/sglang",
         ),
     )
 )

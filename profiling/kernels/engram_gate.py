@@ -86,3 +86,27 @@ register(
         ),
     )
 )
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.embedding.engram_sglang",
+            function_name="profile_engram_gate_sglang_triton",
+        ),
+        table_name=KIND,
+        args_schema=EngramGateArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's fused_engram_gate (Triton): one program per token and stream, "
+                "written to a new tensor, with the token ids of the image-token mask."
+            ),
+            url="https://github.com/sgl-project/sglang",
+        ),
+    )
+)
