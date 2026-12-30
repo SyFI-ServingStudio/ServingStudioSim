@@ -338,7 +338,7 @@ impl VarlenCall for Fa4VarlenAttentionKernelConfig {
     /// A chunk within the first q_stage-2 M tile runs that one tile whatever
     /// its length; past it the count is the coordinate (no bucketing: vLLM
     /// passes the exact `max_query_len`).
-    fn prefill_coordinate(&self, prefill: u32) -> u32 {
+    fn prefill_coordinate(&self, _decodes: u32, prefill: u32) -> u32 {
         match prefill {
             0 => 0,
             prefill => prefill.max(self.first_tile_tokens()),
@@ -731,7 +731,7 @@ mod tests {
                     (d, a),
                     (
                         f64::from(decodes),
-                        f64::from(cfg.prefill_coordinate(prefill))
+                        f64::from(cfg.prefill_coordinate(0, prefill))
                     )
                 );
                 // The model is flat in the context where nothing moves (past a
@@ -792,9 +792,9 @@ mod tests {
         // Defect caught: a 3-token chunk interpolated toward the empty-prefill
         // plane though it runs a whole M tile.
         let cfg = config(false);
-        assert_eq!(cfg.prefill_coordinate(3), 16);
-        assert_eq!(cfg.prefill_coordinate(40), 40);
-        assert_eq!(config(true).prefill_coordinate(20), 32);
+        assert_eq!(cfg.prefill_coordinate(0, 3), 16);
+        assert_eq!(cfg.prefill_coordinate(0, 40), 40);
+        assert_eq!(config(true).prefill_coordinate(0, 20), 32);
     }
 
     #[test]

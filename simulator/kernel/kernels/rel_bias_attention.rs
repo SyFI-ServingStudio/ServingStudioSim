@@ -220,7 +220,7 @@ impl VarlenCall for RelBiasAttentionKernelConfig {
         }
     }
 
-    fn prefill_coordinate(&self, prefill: u32) -> u32 {
+    fn prefill_coordinate(&self, _decodes: u32, prefill: u32) -> u32 {
         prefill_coordinate(prefill)
     }
 

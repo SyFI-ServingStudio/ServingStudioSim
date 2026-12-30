@@ -37,7 +37,7 @@
 //! CTA model counted in whole waves of one CTA per SM (`decode_coordinate`), so a
 //! wave or split-count step lands where it happens instead of being averaged
 //! across the cell. A kind with a `prefill_axis` has its prefill coordinate
-//! placed the same way.
+//! placed the same way, between the grid points of the kernel its step runs.
 //!
 //! The SM count is the config's GPU's ([`VarlenCall::sms`]). FA4 reads the
 //! device's own (flash-attention `cute/prepare_scheduler.py`
@@ -103,8 +103,10 @@ pub(crate) trait VarlenCall {
     fn decode_axis(&self) -> Vec<u32>;
     /// The top of the context axis, where the longest batch lands.
     fn context_top(&self) -> u32;
-    /// The cache coordinate of `prefill` query tokens.
-    fn prefill_coordinate(&self, prefill: u32) -> u32;
+    /// The query tokens that stand for the `prefill` ones of a step with
+    /// `decodes` decodes: the cache coordinate, for a call without a
+    /// [`VarlenCall::prefill_axis`].
+    fn prefill_coordinate(&self, decodes: u32, prefill: u32) -> u32;
     /// Requests the call is launched over: `pairs.len()`, or the graph-padded
     /// size when this step runs from a FULL CUDA graph (padding slots are
     /// zero-length requests that add no CTA work).
@@ -124,10 +126,19 @@ pub(crate) trait VarlenCall {
         tiles / f64::from(splits)
     }
 
-    /// Prefill-token counts on the grid, for a call that wants a count between
-    /// two of them placed by the CTA model; `None` keeps the count itself.
-    fn prefill_axis(&self) -> Option<Vec<u32>> {
+    /// The prefill coordinates on the grid that a step of these counts lies
+    /// between, for a call that wants a count placed there by the CTA model;
+    /// `None` keeps the count itself. A call that runs one of two kernels by the
+    /// size of the step returns the points of the step's own kernel, so that no
+    /// step is interpolated between the two.
+    fn prefill_axis(&self, _decodes: u32, _prefill: u32) -> Option<Vec<u32>> {
         None
+    }
+
+    /// Prefill tokens of the canonical batch at a coordinate of the prefill axis
+    /// beside `decodes` decodes.
+    fn prefill_tokens(&self, _decodes: u32, coordinate: u32) -> u32 {
+        coordinate
     }
 
     /// Contexts after which the canonical batch's modelled makespan drops (a
@@ -282,8 +293,32 @@ pub(crate) fn decode_coordinate<C: VarlenCall>(
     context: f64,
     sms: u32,
 ) -> f64 {
-    let model = |count: u32| canonical_step(call, count, prefill, context, sms);
-    placed(&call.decode_axis(), decodes, model)
+    let model = |count: u32| {
+        let prefill = tokens_beside(call, decodes, prefill, count);
+        canonical_step(call, count, prefill, context, sms)
+    };
+    let axis: Vec<_> = call.decode_axis().iter().map(|&n| (n, n)).collect();
+    placed(&axis, decodes, model)
+}
+
+/// The prefill tokens that sit beside `other` decodes where `prefill` sits
+/// beside `decodes`: the same share of the way between two grid points.
+fn tokens_beside<C: VarlenCall>(call: &C, decodes: u32, prefill: u32, other: u32) -> u32 {
+    let Some(axis) = call.prefill_axis(decodes, prefill) else {
+        return prefill;
+    };
+    let tokens = |decodes: u32| axis.iter().map(move |&at| call.prefill_tokens(decodes, at));
+    let here: Vec<u32> = tokens(decodes).collect();
+    let there: Vec<u32> = tokens(other).collect();
+    match here.iter().position(|&grid| grid >= prefill) {
+        None => prefill,
+        Some(hi) if here[hi] == prefill || hi == 0 => there[hi],
+        Some(hi) => {
+            let share = f64::from(prefill - here[hi - 1]) / f64::from(here[hi] - here[hi - 1]);
+            let (lo, hi) = (f64::from(there[hi - 1]), f64::from(there[hi]));
+            (lo + share * (hi - lo)).round() as u32
+        }
+    }
 }
 
 /// The prefill coordinate: the count, or where the model of the canonical batch
@@ -295,9 +330,13 @@ fn prefill_position<C: VarlenCall>(
     context: f64,
     sms: u32,
 ) -> f64 {
-    let Some(axis) = call.prefill_axis() else {
+    let Some(axis) = call.prefill_axis(decodes, prefill) else {
         return f64::from(prefill);
     };
+    let axis: Vec<_> = axis
+        .into_iter()
+        .map(|at| (at, call.prefill_tokens(decodes, at)))
+        .collect();
     // Without decodes the axis' zero is the empty batch, which costs nothing.
     let model = |count: u32| match decodes + count {
         0 => 0.0,
@@ -324,17 +363,21 @@ fn canonical_step<C: VarlenCall>(
     })
 }
 
-/// `count` on `axis`: itself on a grid count and past the axis, else where
-/// `model` puts it between its two neighbours.
-fn placed(axis: &[u32], count: u32, model: impl Fn(u32) -> f64) -> f64 {
-    let Some(hi_index) = axis.iter().position(|&grid| grid >= count) else {
+/// The coordinate of `count` on `axis`, its `(coordinate, count)` grid points:
+/// a grid point's own, the count past the axis, else where `model` puts it
+/// between its two neighbours.
+fn placed(axis: &[(u32, u32)], count: u32, model: impl Fn(u32) -> f64) -> f64 {
+    let Some(hi_index) = axis.iter().position(|&(_, grid)| grid >= count) else {
         return f64::from(count);
     };
-    let hi = axis[hi_index];
-    if hi == count || hi_index == 0 {
+    let (hi_at, hi) = axis[hi_index];
+    if hi == count {
+        return f64::from(hi_at);
+    }
+    if hi_index == 0 {
         return f64::from(count);
     }
-    let lo = axis[hi_index - 1];
+    let (lo_at, lo) = axis[hi_index - 1];
     let (m_lo, m, m_hi) = (model(lo), model(count), model(hi));
     let linear = f64::from(count - lo) / f64::from(hi - lo);
     let t = if m_hi - m_lo > 1e-9 {
@@ -343,10 +386,10 @@ fn placed(axis: &[u32], count: u32, model: impl Fn(u32) -> f64) -> f64 {
         linear
     };
     // Where the model is linear across the cell, keep the count itself exact.
-    if (t - linear).abs() < 1e-6 {
+    if (t - linear).abs() < 1e-6 && (lo_at, hi_at) == (lo, hi) {
         return f64::from(count);
     }
-    f64::from(lo) + t * f64::from(hi - lo)
+    f64::from(lo_at) + t * f64::from(hi_at - lo_at)
 }
 
 /// The ragged segment `(context_top, max_model_len, short context)` when the
@@ -434,7 +477,7 @@ pub(crate) fn project<C: VarlenCall>(
     // overpriced.
     let sms = call.sms();
     let (decodes, prefill) = counts(pairs);
-    let prefill = call.prefill_coordinate(prefill);
+    let prefill = call.prefill_coordinate(decodes, prefill);
     let launched = call.launched_requests(pairs, padded_requests);
     // Padding slots are decode-shaped: the canonical batch of `decodes +
     // padding` decodes is launched over the same `launched` requests.

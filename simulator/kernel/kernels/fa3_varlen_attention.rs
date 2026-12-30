@@ -13,13 +13,18 @@
 //! this file holds the FA3 rules, read from flash-attention 9cd61de
 //! (`hopper/`; cb32b88, vLLM v0.36.0's pin, has the same files):
 //!
-//! - The split count passed to the call (`num_splits`). A step of at most
-//!   `max_cudagraph_capture_size` tokens passes a fixed cap, vLLM's
-//!   `flash_attn_max_num_splits_for_cuda_graph`; a longer one passes 0 and FA3
-//!   picks the count from the longest query and context as if the batch held one
-//!   request (heuristics.h `num_splits_heuristic`). A count above 1 selects the
-//!   kernel with a float32 partial output and the combine, whatever the requests
-//!   then split into, so the count is part of the row key.
+//! - The split count passed to the call (`num_splits`). A step whose decode and
+//!   prefill tokens together are at most `max_cudagraph_capture_size` passes a
+//!   fixed cap, vLLM's `flash_attn_max_num_splits_for_cuda_graph`
+//!   (`FlashAttentionMetadataBuilder.build` compares `num_actual_tokens`); a
+//!   longer one passes 0 and FA3 picks the count from the longest query and
+//!   context as if the batch held one request (heuristics.h
+//!   `num_splits_heuristic`). A count above 1 selects the kernel with a float32
+//!   partial output and the combine, whatever the requests then split into, so
+//!   the count is part of the row key. The two kernels do not share a grid cell:
+//!   the prefill axis has a point on each side of the longest graph step, whose
+//!   tokens follow the decodes beside them ([`VarlenCall::prefill_tokens`]), and
+//!   a step is placed between the points of its own side.
 //! - Each request's own splits: its KV tiles over 1.1x the tiles every SM gets,
 //!   at most the passed count (flash_prepare_scheduler.cu,
 //!   [`request_splits`]); one each past 992 requests.
@@ -54,12 +59,16 @@ const PREPARE_MAX_REQUESTS: usize = 31 * 32;
 const PREPARE_MARGIN: f64 = 1.1;
 /// Fitted with [`queue_makespan`](super::varlen_projection) to 1,722 decode-only
 /// H100 and H200 rows of canonical batches: 0.12 and 0.05 of the critical path's
-/// cost per tile. The fit leaves 80% of the rows within 10%.
+/// cost per tile. A starting value: those rows passed another split count and none
+/// of this kind's rows has tested it.
 const SHARED_WORK_WEIGHT: f64 = 0.1;
 /// Decode-request counts besides the edges of [`decode_axis`].
 const DECODE_KNOTS: [u32; 7] = [0, 1, 4, 16, 64, 128, 256];
-/// The longest prefill step on the grid; time is linear in the tokens there.
+/// The longest prefill step on the grid, or twice the longest graph step; time is
+/// linear in the tokens there.
 const PREFILL_TOP: u32 = 8192;
+/// The most requests the runner batches.
+const MAX_REQUESTS: u32 = 1024;
 const CONTEXT_AXIS: [u32; 6] = [
     1,
     512 + CONTEXT_TILE_OFFSET,
@@ -127,16 +136,24 @@ impl Fa3VarlenAttentionKernelConfig {
         self.num_qo_heads.get() / self.num_kv_heads.get()
     }
 
-    /// The `num_splits` the engine passes. The prefill tokens decide, on the grid
-    /// and off it: a step whose decodes alone carry it past the graph is priced
-    /// with the cap.
+    /// Whether a step of these counts is one the engine passes the fixed cap for.
+    fn within_graph(&self, decodes: u32, prefill: u32) -> bool {
+        decodes + prefill <= self.graph_tokens
+    }
+
+    /// The `num_splits` the engine passes.
     fn num_splits(&self, pairs: &[(u32, u32)]) -> u32 {
-        let (_, prefill) = counts(pairs);
-        if prefill <= self.graph_tokens {
+        let (decodes, prefill) = counts(pairs);
+        if self.within_graph(decodes, prefill) {
             GRAPH_SPLITS
         } else {
             0
         }
+    }
+
+    /// The batch of a grid cell, `None` for the empty one.
+    fn cell_pairs(&self, decodes: u32, coordinate: u32, context: u32) -> Option<Vec<(u32, u32)>> {
+        canonical_pairs(self, decodes, self.prefill_tokens(decodes, coordinate), context)
     }
 
     /// The most splits a request can take: the passed count, or FA3's own choice.
@@ -235,11 +252,16 @@ impl VarlenCall for Fa3VarlenAttentionKernelConfig {
 
     /// Besides the knots, both sides of the two steps of an equal batch: the count
     /// that splits in two and fills the SMs once (`SMs / 2 KV heads`), and the one
-    /// that fills them unsplit.
+    /// that fills them unsplit. Where decodes alone can carry a step past the graph,
+    /// both sides of that step and one beyond.
     fn decode_axis(&self) -> Vec<u32> {
         let wave = (self.sms() / self.num_kv_heads.get()).max(1);
         let mut axis = DECODE_KNOTS.to_vec();
         axis.extend([wave / 2, wave / 2 + 1, wave, wave + 1]);
+        let graph = self.graph_tokens;
+        if graph < MAX_REQUESTS {
+            axis.extend([graph, graph + 1, (2 * graph).clamp(graph + 1, MAX_REQUESTS)]);
+        }
         axis.sort_unstable();
         axis.dedup();
         axis
@@ -249,11 +271,14 @@ impl VarlenCall for Fa3VarlenAttentionKernelConfig {
         LONGEST_CONTEXT
     }
 
-    /// Every chunk within the first M tile runs that one tile.
-    fn prefill_coordinate(&self, prefill: u32) -> u32 {
+    /// Every chunk within the first M tile runs that one tile, and stays on its
+    /// side of the longest graph step.
+    fn prefill_coordinate(&self, decodes: u32, prefill: u32) -> u32 {
+        let tile = prefill.max(self.tokens_in(1));
         match prefill {
             0 => 0,
-            prefill => prefill.max(self.tokens_in(1)),
+            prefill if self.within_graph(decodes, prefill) => tile.min(self.graph_tokens - decodes),
+            _ => tile,
         }
     }
 
@@ -276,8 +301,33 @@ impl VarlenCall for Fa3VarlenAttentionKernelConfig {
         (tiles / f64::from(splits)).max(1.0)
     }
 
-    fn prefill_axis(&self) -> Option<Vec<u32>> {
-        Some(prefill_axis(self))
+    /// The points on the step's side of the longest graph step.
+    fn prefill_axis(&self, decodes: u32, prefill: u32) -> Option<Vec<u32>> {
+        let within = self.within_graph(decodes, prefill);
+        let mut axis = prefill_axis(self);
+        axis.retain(|&coordinate| (coordinate <= self.graph_tokens) == within);
+        Some(axis)
+    }
+
+    /// The coordinates up to `graph_tokens` hold steps within the graph: at most
+    /// the tokens the decodes leave of it, none once they fill it. The next one
+    /// holds the shortest step past it. One token would be a decode, so a chunk has
+    /// none or two.
+    fn prefill_tokens(&self, decodes: u32, coordinate: u32) -> u32 {
+        let left = self.graph_tokens.saturating_sub(decodes);
+        if coordinate <= self.graph_tokens {
+            match coordinate.min(left) {
+                1 => 0,
+                tokens => tokens,
+            }
+        } else if coordinate == self.graph_tokens + 1 {
+            match coordinate.saturating_sub(decodes) {
+                1 => 2,
+                tokens => tokens,
+            }
+        } else {
+            coordinate
+        }
     }
 
     fn tiling(&self, pairs: &[(u32, u32)], _launched: u32, sms: u32) -> VarlenTiling {
@@ -291,7 +341,8 @@ impl VarlenCall for Fa3VarlenAttentionKernelConfig {
 
 /// 0, one M tile, then where a lone chunk goes to at most two splits, to one, and
 /// where its M tiles fill the SMs once; both sides of the longest graph step,
-/// whose longer neighbour runs another kernel; and the top.
+/// whose longer neighbour runs another kernel; and the top. These are coordinates;
+/// [`VarlenCall::prefill_tokens`] gives the tokens beside a number of decodes.
 fn prefill_axis(config: &Fa3VarlenAttentionKernelConfig) -> Vec<u32> {
     let sms = config.sms();
     let per_tile = PREPARE_MARGIN * f64::from(config.num_kv_heads.get());
@@ -309,7 +360,7 @@ fn prefill_axis(config: &Fa3VarlenAttentionKernelConfig) -> Vec<u32> {
         config.tokens_in((sms / config.num_kv_heads.get()).max(1)),
         config.graph_tokens,
         config.graph_tokens + 1,
-        PREFILL_TOP,
+        PREFILL_TOP.max(2 * config.graph_tokens),
     ];
     axis.sort_unstable();
     axis.dedup();
@@ -366,7 +417,8 @@ impl KernelSpec for Fa3VarlenAttentionSpec {
     /// The empty batch, and batches past the KV bytes the runner builds.
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
         grid.expand_3d(|decodes, prefill, context| {
-            canonical_pairs(config, decodes as u32, prefill as u32, context as u32)
+            config
+                .cell_pairs(decodes as u32, prefill as u32, context as u32)
                 .is_none_or(|pairs| config.kv_bytes(&pairs) > MAX_KV_BYTES)
         })
     }
@@ -378,7 +430,8 @@ impl KernelSpec for Fa3VarlenAttentionSpec {
     ) -> Vec<ArgsPayload> {
         grid.expand_3d(|decodes, prefill, context| {
             // The empty-batch cell is masked; it gets a placeholder the engine drops.
-            let pairs = canonical_pairs(config, decodes as u32, prefill as u32, context as u32)
+            let pairs = config
+                .cell_pairs(decodes as u32, prefill as u32, context as u32)
                 .unwrap_or_else(|| vec![(1, 1)]);
             ArgsPayload::new()
                 .with("backend", backend)
@@ -439,6 +492,11 @@ mod tests {
         assert_eq!(cfg.num_splits(&[(1, 900); 64]), 32);
         assert_eq!(cfg.num_splits(&[(2048, 2048)]), 32);
         assert_eq!(cfg.num_splits(&[(2049, 9000)]), 0);
+        // The whole step counts, decodes included.
+        assert_eq!(cfg.num_splits(&[(1, 900), (2047, 2047)]), 32);
+        assert_eq!(cfg.num_splits(&[(1, 900), (2048, 2048)]), 0);
+        assert_eq!(cfg.num_splits(&[(1, 900); 2048]), 32);
+        assert_eq!(cfg.num_splits(&[(1, 900); 2049]), 0);
         assert_eq!(cfg.split_cap(&[(2049, 9000)], 132), 1);
         // One short decode of 4 KV heads: 29 splits reach 85% of the SMs' best occupancy.
         assert_eq!(split_heuristic(4, 64, 132), 29);
@@ -458,12 +516,76 @@ mod tests {
                 continue;
             }
             let pairs =
-                canonical_pairs(&cfg, cell[0] as u32, cell[1] as u32, cell[2] as u32).unwrap();
+                cfg.cell_pairs(cell[0] as u32, cell[1] as u32, cell[2] as u32).unwrap();
             let got = project(&cfg, &pairs, 0);
             assert_eq!(got[..2], cell[..2]);
             // Within one KV tile the model is flat.
             assert!((got[2] - cell[2]).abs() < TILE_N, "{cell:?} -> {got:?}");
         }
+    }
+
+    #[test]
+    fn a_step_is_read_from_rows_of_its_own_split_count() {
+        // Defect caught: a step just past the graph averaged with rows inside it, or
+        // the reverse. The boundary is the whole step's tokens, so it moves along the
+        // prefill axis with the decodes.
+        for graph_tokens in [64, 100, 512, 2048] {
+            let cfg = Fa3VarlenAttentionKernelConfig { graph_tokens, ..config() };
+            let decode_axis = cfg.decode_axis();
+            let prefill_axis = prefill_axis(&cfg);
+            let around = |axis: &[u32], at: f64| {
+                let hi = axis.iter().position(|&point| f64::from(point) >= at - 1e-9);
+                let hi = hi.unwrap_or(axis.len() - 1);
+                let on = (f64::from(axis[hi]) - at).abs() < 1e-9 || hi == 0;
+                if on { vec![axis[hi]] } else { vec![axis[hi - 1], axis[hi]] }
+            };
+            for decodes in [0, 1, 7, 40, 63, 64, 90, 100, 101, 110, 200, 256, 511, 512, 513, 900] {
+                let left = graph_tokens.saturating_sub(decodes);
+                for prefill in [0, 2, 10, 300, 1000, 1990, left, left + 1, left + 2, left + 700] {
+                    if prefill == 1 || decodes + prefill == 0 {
+                        continue;
+                    }
+                    let mut pairs = vec![(1, 3000); decodes as usize];
+                    if prefill > 0 {
+                        pairs.push((prefill, prefill + 1500));
+                    }
+                    let [at_decodes, at_prefill, _] = project(&cfg, &pairs, 0);
+                    for &d in &around(&decode_axis, at_decodes) {
+                        for &p in &around(&prefill_axis, at_prefill) {
+                            // The empty cell costs nothing whatever the count.
+                            let Some(cell) = cfg.cell_pairs(d, p, 3000) else { continue };
+                            assert_eq!(
+                                cfg.num_splits(&cell),
+                                cfg.num_splits(&pairs),
+                                "graph {graph_tokens}, {decodes} decodes + {prefill}: cell {d} x {p}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_graph_step_moves_with_the_decodes() {
+        // Defect caught: a row of 2048 prefill tokens beside 64 decodes measured as a
+        // graph step. The engine passes 0 for its 2112 tokens.
+        let cfg = config();
+        let tokens = |decodes, coordinate| cfg.prefill_tokens(decodes, coordinate);
+        assert_eq!([tokens(0, 2048), tokens(0, 2049)], [2048, 2049]);
+        assert_eq!([tokens(64, 2048), tokens(64, 2049)], [1984, 1985]);
+        assert_eq!([tokens(64, 704), tokens(64, 8192)], [704, 8192]);
+        // The graph full of decodes, one token short of full, and past it.
+        assert_eq!([tokens(2048, 21), tokens(2048, 2049)], [0, 2]);
+        assert_eq!([tokens(2047, 21), tokens(2047, 2049)], [0, 2]);
+        assert_eq!(tokens(2049, 2049), 0);
+        let at = |decodes: usize, prefill: u32| {
+            let mut pairs = vec![(1, 3000); decodes];
+            pairs.push((prefill, prefill + 1500));
+            project(&cfg, &pairs, 0)[1]
+        };
+        assert_eq!([at(64, 1984), at(64, 1985)], [2048.0, 2049.0]);
+        assert_eq!([at(1, 2047), at(1, 2048)], [2048.0, 2049.0]);
     }
 
     #[test]
@@ -505,15 +627,17 @@ mod tests {
     #[test]
     fn the_payload_is_the_python_schema() {
         let cfg = config();
-        let grid = SweepGrid::new(vec![vec![2.0], vec![2049.0], vec![2112.0]]);
+        let grid = SweepGrid::new(vec![vec![2.0], vec![2048.0, 2049.0], vec![2112.0]]);
         let rows = Fa3VarlenAttentionSpec::enumerate(&cfg, &grid, "vllm_fa3");
-        assert_eq!(
-            serde_json::to_value(rows[0].fields()).unwrap(),
-            serde_json::json!({
-                "backend": "vllm_fa3", "num_qo_heads": 24, "num_kv_heads": 4, "head_dim": 256, "page_size": 1568,
-                "q_dtype": "fp8_e4m3", "kv_dtype": "fp8_e4m3", "num_splits": 0,
-                "query_context_pairs": [[1, 2112], [1, 2112], [2049, 4160]],
-            })
-        );
+        for (row, prefill, num_splits) in [(&rows[0], 2046, 32), (&rows[1], 2047, 0)] {
+            assert_eq!(
+                serde_json::to_value(row.fields()).unwrap(),
+                serde_json::json!({
+                    "backend": "vllm_fa3", "num_qo_heads": 24, "num_kv_heads": 4, "head_dim": 256, "page_size": 1568,
+                    "q_dtype": "fp8_e4m3", "kv_dtype": "fp8_e4m3", "num_splits": num_splits,
+                    "query_context_pairs": [[1, 2112], [1, 2112], [prefill, 2111 + prefill]],
+                })
+            );
+        }
     }
 }
