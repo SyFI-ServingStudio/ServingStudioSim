@@ -304,6 +304,9 @@ pub fn request_state_schema() -> Arc<Schema> {
 /// sim-end-flush of a request still in prefill). `finish_decode_time_ms` is the
 /// absolute sim-time ms of the final decoded token; E2E = `finish_decode_time_ms
 /// - arrival_time_ms` (kept as a scalar so E2E survives with the array off).
+/// With the optional CPU front end, `arrival_time_ms` is the client send
+/// time. TTFT and E2E include CPU queueing and tokenization. Time spent
+/// waiting for a client permit precedes the send and is excluded.
 pub fn request_slo_schema() -> Arc<Schema> {
     let token_times_item = Arc::new(Field::new("item", DataType::Float32, false));
     Arc::new(Schema::new(vec![

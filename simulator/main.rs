@@ -31,7 +31,7 @@ use simulator::log::LoggerSession;
 use simulator::commands::list_params::list_params;
 use simulator::sim::{
     run_sim, trace_formats, ArrivalSchedule, CapacityLimit, IdleCaps, InputFileFormat,
-    InputFileSchema, LoadedTrace, TickCfg, TraceFrontend, TraceRepeat, TraceTag,
+    InputFileSchema, LoadedTrace, ServerFrontEnd, TickCfg, TraceFrontend, TraceRepeat, TraceTag,
 };
 use kernel::bridge::{
     dry_run_document, fill_missing_profiles, print_dry_run, write_dry_run_report,
@@ -269,6 +269,11 @@ fn load_frontend(workload: &WorkloadSpec) -> Result<TraceFrontend> {
             IdleCaps::from_seconds(workload.tree_idle_cap_s, workload.system_idle_cap_s)?,
         );
     let capacity = CapacityLimit::parse(workload.max_concurrency.map(|n| n as usize))?;
+    let front_end = ServerFrontEnd::parse(
+        workload.frontend_workers,
+        workload.frontend_fixed_ms,
+        workload.frontend_us_per_prompt_token,
+    )?;
     let repeat = TraceRepeat::new(workload.trace_repeat, workload.trace_shuffle_seed)?;
     LoadedTrace::load_repeated(
         &workload.trace_files,
@@ -277,7 +282,8 @@ fn load_frontend(workload: &WorkloadSpec) -> Result<TraceFrontend> {
         capacity,
         repeat,
     )?
-    .into_current_text_frontend()
+    .into_current_text_frontend()?
+    .with_server_front_end(front_end)
 }
 
 /// A workload's trace files and declared input schema.

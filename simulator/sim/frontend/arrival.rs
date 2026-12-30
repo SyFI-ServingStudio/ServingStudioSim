@@ -58,6 +58,7 @@ impl<Definition: RequestDefinition> ScheduledRequest<Definition> {
             RequestCore {
                 id: self.release.request_id,
                 arrival_time,
+                sent_time: None,
                 slo: self.slo,
                 scheduling: SchedulingContract {
                     priority: self.scheduling.priority,

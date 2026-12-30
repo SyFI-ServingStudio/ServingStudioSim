@@ -445,8 +445,9 @@ fn slo_entry(id: RequestId, now: Time, rec: &RequestRecord) -> RequestSloEntry {
         .collect();
     let first_ms = rec.telemetry.first_output_time.map(|time| time.as_ms());
     let last_ms = rec.telemetry.last_output_time.map(|time| time.as_ms());
-    let ttft_ms =
-        first_ms.map(|first_time| (first_time - rec.request.core.arrival_time.as_ms()) as f32);
+    // The client's clock: from the send time when a front end held the request.
+    let sent_ms = rec.request.core.sent_or_arrival_time().as_ms();
+    let ttft_ms = first_ms.map(|first_time| (first_time - sent_ms) as f32);
     let finish_decode_time_ms = last_ms.map(|l| l as f32);
     // Mean inter-token gap = total decode span / number of gaps (tokens − 1).
     let tpot_mean_ms = match (first_ms, last_ms) {
@@ -473,7 +474,7 @@ fn slo_entry(id: RequestId, now: Time, rec: &RequestRecord) -> RequestSloEntry {
         request_id: id.0,
         logging_time_ms: now.as_ms(),
         completed: rec.lifecycle.completed,
-        arrival_time_ms: rec.request.core.arrival_time.as_ms(),
+        arrival_time_ms: sent_ms,
         declared_ttft_slo_ms: rec
             .request
             .core
@@ -537,8 +538,8 @@ mod tests {
     use crate::orchestrator::{
         DpPlacementPolicy, SimpleDpConfig, SimpleDpFlow, SimpleDpPoolConfig, UnifiedWorkerFactory,
     };
-    use crate::sim::frontend::TraceFrontend;
     use crate::sim::frontend::{ArrivalSchedule, CapacityLimit, InputFileSchema};
+    use crate::sim::frontend::{ServerFrontEnd, TraceFrontend};
     use crate::test_helpers::{text_request, FakeModel};
     use crate::worker::{build_whole_prompt_worker, WorkerConfig};
     use std::cell::RefCell;
@@ -546,6 +547,30 @@ mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::Arc;
+
+    #[test]
+    fn ttft_and_arrival_count_from_the_send_time_behind_a_front_end() {
+        // Sent at 0, out of the front end at 600 ms, first token at 700 ms.
+        let mut request = text_request(RequestId(0), 10, 2, Time::from_ms(600.0));
+        request.core.sent_time = Some(Time::ZERO);
+        let mut record = RequestRecord::from_request(request);
+        record.record_first_token(Time::from_ms(700.0), false);
+
+        let row = slo_entry(RequestId(0), Time::from_ms(700.0), &record);
+        assert_eq!(row.ttft_ms, Some(700.0));
+        assert_eq!(row.arrival_time_ms, 0.0);
+    }
+
+    #[test]
+    fn without_a_send_time_ttft_counts_from_arrival() {
+        let mut record =
+            RequestRecord::from_request(text_request(RequestId(0), 10, 2, Time::from_ms(600.0)));
+        record.record_first_token(Time::from_ms(700.0), false);
+
+        let row = slo_entry(RequestId(0), Time::from_ms(700.0), &record);
+        assert_eq!(row.ttft_ms, Some(100.0));
+        assert_eq!(row.arrival_time_ms, 600.0);
+    }
 
     fn write_trace_with_output_len(dir: &std::path::Path, n: u32, output_len: u32) -> PathBuf {
         let path = dir.join("trace.csv");
@@ -657,7 +682,12 @@ mod tests {
 
     /// How a run of `requests` rows, all due at 0 and `cap` at a time, ends on a
     /// [`LateFlow`].
-    fn ends_as(requests: u32, cap: CapacityLimit, opens: Time) -> TerminationCause {
+    fn ends_as(
+        requests: u32,
+        cap: CapacityLimit,
+        opens: Time,
+        front_end: Option<ServerFrontEnd>,
+    ) -> TerminationCause {
         let dir = tempfile::tempdir().unwrap();
         let trace = write_trace(dir.path(), requests);
         let store: SharedRequests = Rc::new(RefCell::new(RequestStore::new()));
@@ -675,6 +705,8 @@ mod tests {
             ArrivalSchedule::trace_timed(1.0).unwrap(),
             cap,
         )
+        .unwrap()
+        .with_server_front_end(front_end)
         .unwrap();
         let mut logger = LoggerSession::open(dir.path(), false, false);
         let cfg = TickCfg::new(1000.0, true, 10_000);
@@ -688,7 +720,16 @@ mod tests {
     #[test]
     fn a_trace_exhausted_before_any_request_starts_is_not_stuck() {
         assert_eq!(
-            ends_as(1, CapacityLimit::unlimited(), Time::from_ms(5.0)),
+            ends_as(1, CapacityLimit::unlimited(), Time::from_ms(5.0), None),
+            TerminationCause::DrainComplete
+        );
+    }
+
+    #[test]
+    fn cpu_work_outlasting_the_watchdog_is_not_a_stall() {
+        let slow = ServerFrontEnd::parse(Some(1), 3.0 * WATCHDOG_SAMPLE_MS, 0.0).unwrap();
+        assert_eq!(
+            ends_as(1, CapacityLimit::unlimited(), Time::ZERO, slow),
             TerminationCause::DrainComplete
         );
     }
@@ -699,9 +740,9 @@ mod tests {
     fn a_stall_at_the_concurrency_cap_is_stuck() {
         let never = Time::from_ms(1e9);
         let cap = CapacityLimit::parse(Some(1)).unwrap();
-        assert_eq!(ends_as(2, cap, never), TerminationCause::Stuck);
+        assert_eq!(ends_as(2, cap, never, None), TerminationCause::Stuck);
         assert_eq!(
-            ends_as(2, CapacityLimit::unlimited(), never),
+            ends_as(2, CapacityLimit::unlimited(), never, None),
             TerminationCause::Stuck
         );
     }
