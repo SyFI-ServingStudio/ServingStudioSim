@@ -179,6 +179,7 @@ def _to_payload(
         "ok": True,
         "metrics": metrics_to_payload(result.metrics),
         "gpu_name": gpu_name,
+        **({"doubt": result.doubt, "retries": result.retries} if result.doubt else {}),
         **(runtime_versions or {}),
     }
 

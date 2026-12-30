@@ -117,6 +117,9 @@ class ProfileRow:
     driver_version: str | None = None
     backend_version: str | None = None
     verified: bool = False
+    # A time that missed its timer's check in every try (``DoubtfulTime``): why, and the retries.
+    doubt: str | None = None
+    retries: int = 0
 
 
 @dataclass(frozen=True)
@@ -176,19 +179,29 @@ class Table:
             "run_key",
             "profiler_run_at",
             "verified",
+            "retry_count",
+            "outlier_reason",
             *metric_columns,
         ]
         placeholders = ", ".join("?" for _ in columns)
         # Replacement policy: same (gpu_name, backend, args) overwrites the
-        # measurement/provenance columns and marks the row as freshly
-        # verified/non-outlier. Key columns are not updated.
-        replace_columns = ["run_key", "profiler_run_at", "verified", *metric_columns]
+        # measurement/provenance columns and marks the row as a non-outlier.
+        # Key columns are not updated. A row with a doubt is no outlier either:
+        # readers skip those, and the row would be measured again.
+        replace_columns = [
+            "run_key",
+            "profiler_run_at",
+            "verified",
+            "retry_count",
+            "outlier_reason",
+            *metric_columns,
+        ]
         updates = ", ".join(f"{column}=excluded.{column}" for column in replace_columns)
         sql = f"""
             INSERT INTO {self.name} ({", ".join(columns)})
             VALUES ({placeholders})
             ON CONFLICT(gpu_name, backend, args_hash)
-            DO UPDATE SET {updates}, is_outlier=0, retry_count=0, outlier_reason=NULL
+            DO UPDATE SET {updates}, is_outlier=0
         """
         default_git_hash = (
             _current_git_hash() if any(not row.profiler_git_hash for row in rows) else ""
@@ -562,6 +575,8 @@ class Table:
             storage.run_key(conn, provenance),
             storage.epoch(row.profiler_run_at or _utc_now()),
             int(row.verified),
+            row.retries,
+            row.doubt,
             *(metric_values[column] for column in metric_columns),
         ]
 

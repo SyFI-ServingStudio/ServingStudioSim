@@ -16,11 +16,18 @@ from profiling.db.args import DType
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.db.table import ProfileRow, Table
 from profiling.exec import local_worker
+from profiling.exec.payload import chunk_result_from_payload
 from profiling.kernels.all_reduce import AllReduceArgs
 from profiling.profilers import cupti_kernel_profiler
 from profiling.runners.comm import _graph, _launcher
 from profiling.runners.comm._batch import run_comm_batch
-from profiling.runners.metrics import CommMetrics, RefusedTime, RunnerResult, TracedTime
+from profiling.runners.metrics import (
+    CommMetrics,
+    DoubtfulTime,
+    RefusedTime,
+    RunnerResult,
+    TracedTime,
+)
 
 _LATE_US, _MEETING_US = 40.0, 17.0
 
@@ -169,6 +176,8 @@ def _time(
     assert rests == [2]
     if isinstance(time_ms, RefusedTime):
         return time_ms
+    if isinstance(time_ms, DoubtfulTime):
+        return DoubtfulTime(1e3 * time_ms, time_ms.doubt, time_ms.trace, time_ms.retries)
     return TracedTime(1e3 * time_ms, time_ms.trace)
 
 
@@ -270,10 +279,30 @@ def test_a_rank_without_a_call_has_no_kernels_of_one(monkeypatch):
 @pytest.mark.parametrize(
     ("call_us", "added_us", "kept"), [(25.0, 2.4, True), (25.0, 2.6, False), (500.0, 9.0, True)]
 )
-def test_a_call_cupti_slows_has_no_row(monkeypatch, call_us, added_us, kept):
+def test_a_call_cupti_always_slows_is_in_doubt(monkeypatch, call_us, added_us, kept):
     time = _time(monkeypatch, lambda replay, cupti: call_us + added_us * cupti)
-    assert isinstance(time, RefusedTime) != kept
-    assert kept or "CUPTI changes a call" in time.reason
+    assert time == pytest.approx(call_us + added_us)
+    assert isinstance(time, DoubtfulTime) != kept
+    assert kept or (time.retries == 2 and time.doubt.count(f"{call_us + added_us:.1f} us (+") == 3)
+
+
+@pytest.mark.parametrize(
+    ("added_us", "row_us", "retries"),
+    [([9.0, 0.0], 25.0, None), ([9.0, -5.0, 0.0], 25.0, None), ([9.0, -5.0, 4.0], 29.0, 2)],
+)
+def test_a_call_in_doubt_is_timed_three_times_at_most(monkeypatch, added_us, row_us, retries):
+    """The first reading that passes is the row; without one it is the middle reading."""
+    windows, tried = [], []
+
+    def call_us(replay, cupti):
+        if cupti and (not windows or not windows[-1]):
+            tried.append(added_us[len(tried)])  # An IndexError is a reading too many.
+        windows.append(cupti)
+        return 25.0 + tried[-1] * cupti if tried else 25.0
+
+    time = _time(monkeypatch, call_us)
+    assert time == pytest.approx(row_us) and len(tried) == len(added_us)
+    assert getattr(time, "retries", None) == retries
 
 
 def test_a_call_that_drifts_is_held_against_both_sides_of_the_window(monkeypatch):
@@ -302,9 +331,9 @@ def test_a_meeting_cupti_slows_is_not_the_calls(monkeypatch, added_us, kept):
         lambda replay, cupti: 25.0 + added_us * cupti,
         meeting_us=lambda cupti: _MEETING_US + 4.0 * cupti,
     )
-    assert isinstance(time, RefusedTime) != kept
+    assert isinstance(time, DoubtfulTime) != kept
     # The row is what CUPTI recorded; only the check takes the meeting's share off.
-    assert not kept or time == pytest.approx(25.0)
+    assert time == pytest.approx(25.0 + added_us)
     trace = time.trace
     assert trace["cupti_adds_to_a_turn_us"] == pytest.approx(4.0 + added_us)
     assert trace["cupti_adds_to_a_turn_without_the_call_us"] == pytest.approx(4.0)
@@ -474,3 +503,36 @@ def test_a_time_that_is_none_is_not_stored(tmp_path, time_ms):
     row = ProfileRow(args=args, metrics=metrics, gpu_name="TestGPU", backend="nccl")
     with pytest.raises(ValueError, match="no measurement"):
         Table(find_kernel_profiler_spec("all_reduce", "nccl"), tmp_path / "db").insert([row])
+
+
+def test_a_time_in_doubt_is_stored_with_its_doubt(tmp_path):
+    """Readers find the row, so it is not measured again; a reading that passes clears it."""
+    args = AllReduceArgs(message_size_bytes=8, num_gpus=2, dtype=DType.FP32, fabric="nvlink")
+    table = Table(find_kernel_profiler_spec("all_reduce", "nccl"), tmp_path / "db")
+
+    def store(time_ms):
+        metrics = CommMetrics(time_ms=time_ms, algbw_gbps=1.0, busbw_gbps=1.0)
+        payload = json.loads(
+            json.dumps(local_worker._to_payload(RunnerResult.of(metrics), "TestGPU"))
+        )
+        found = chunk_result_from_payload(payload)
+        row = ProfileRow(
+            args=args,
+            metrics=found.metrics,
+            gpu_name="TestGPU",
+            backend="nccl",
+            doubt=found.doubt,
+            retries=found.retries,
+        )
+        table.insert([row])
+        (stored,) = table.rows_for([args], backend="nccl", gpu_name="TestGPU")
+        (read,) = table.query([args], backend="nccl", gpu_name="TestGPU")
+        assert read.time_ms == pytest.approx(float(time_ms))
+        return stored["is_outlier"], stored["retry_count"], stored["outlier_reason"]
+
+    assert store(DoubtfulTime(0.5, "CUPTI changed the call", {}, 2)) == (
+        0,
+        2,
+        "CUPTI changed the call",
+    )
+    assert store(TracedTime(0.4, {})) == (0, 0, None)

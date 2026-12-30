@@ -68,6 +68,22 @@ class RefusedTime(TracedTime):
         return type(self), (self.reason, self.trace)
 
 
+class DoubtfulTime(TracedTime):
+    """A reading that missed its timer's check in every one of a bounded number of tries. It is
+    stored, with the doubt beside it, so that nobody measures the call again and again."""
+
+    doubt: str
+    retries: int
+
+    def __new__(cls, time_ms: float, doubt: str, trace: dict[str, Any], retries: int = 0):
+        self = super().__new__(cls, time_ms, trace)
+        self.doubt, self.retries = doubt, retries
+        return self
+
+    def __reduce__(self):
+        return type(self), (float(self), self.doubt, self.trace, self.retries)
+
+
 @dataclass(frozen=True)
 class RunnerResult:
     """One item of a list-runner's return value.
@@ -84,6 +100,9 @@ class RunnerResult:
     error: str | None = None
     # What the timer saw of the call beyond its time (``TracedTime``); it is not stored.
     trace: dict[str, Any] | None = None
+    # Why the time is not to be trusted much, and how often it was tried again (``DoubtfulTime``).
+    doubt: str | None = None
+    retries: int = 0
 
     @classmethod
     def of(cls, metrics: Metrics) -> RunnerResult:
@@ -91,4 +110,7 @@ class RunnerResult:
         trace = getattr(metrics.time_ms, "trace", None)
         if isinstance(metrics.time_ms, RefusedTime):
             return cls(error=metrics.time_ms.reason, trace=trace)
+        if isinstance(metrics.time_ms, DoubtfulTime):
+            time = metrics.time_ms
+            return cls(metrics=metrics, trace=trace, doubt=time.doubt, retries=time.retries)
         return cls(metrics=metrics, trace=trace)

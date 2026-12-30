@@ -67,6 +67,8 @@ def chunk_result_from_payload(result_payload: dict[str, Any]) -> ChunkResult:
         observed_gpu_name=result_payload.get("gpu_name"),
         cuda_version=result_payload.get("cuda_version"),
         backend_version=result_payload.get("backend_version"),
+        doubt=result_payload.get("doubt"),
+        retries=result_payload.get("retries", 0),
     )
 
 
