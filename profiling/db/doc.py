@@ -190,8 +190,12 @@ class BackendDoc:
 #: How ``Timer.cupti`` measures with its defaults (``profiling/profilers/timer.py``).
 CUPTI_METHOD = (
     "GPU kernel time from CUPTI activity records, averaged over repeated launches "
-    "in one capture. The L2 cache is flushed before each launch, so the numbers are "
-    "cold-cache times."
+    "in one capture. The L2 cache is cleared before each launch by reading at least "
+    "twice its size, so the kernel finds none of its data there and nothing it has to "
+    "write back. If the launch before it had left the whole L2 modified, a kernel of 5 "
+    "to 10 us would take longer: 19 to 30% on an H200 and 13 to 23% on a B200, over "
+    "three shapes of two kernels. Where kernels in a real server lie between the two "
+    "has not been checked."
 )
 
 #: Follows :data:`CUPTI_METHOD` where several launches are timed with ``capture_graph``
