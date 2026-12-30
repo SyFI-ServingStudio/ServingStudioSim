@@ -18,6 +18,7 @@ config the same way, so a tree's leaf and the Kernels page name one config.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from launcher.corpus import resolve_hf_references
 from launcher.schema.loader import schema_from_dict
 from profiling.db.storage import canonical_json
 from public_api import preset as public_preset
+from public_api.forked import forked_map
 
 REPO_ROOT = public_preset.REPO_ROOT
 # Members built by one ``cost_trees`` call.
@@ -41,11 +43,13 @@ class UnknownDeployment(LookupError):
 
 
 class BadMember(ValueError):
-    """Axis values that name no member of the preset: ``choices`` lists those that do."""
+    """Axis values that name no member of the preset. ``space`` describes the
+    members instead of listing them: the preset's ``axes``, ``derived`` names
+    and ``constraints``."""
 
-    def __init__(self, message: str, choices: list[dict]) -> None:
+    def __init__(self, message: str, space: dict) -> None:
         super().__init__(message)
-        self.choices = choices
+        self.space = space
 
 
 def config_id(kind: str, gpu: str, identity: dict) -> str:
@@ -105,18 +109,6 @@ class Member:
     missing: dict[str, int] | None = None
     missing_configs: dict[str, int] | None = None
 
-    def summary(self) -> dict:
-        slots = [slot for section in self.sections for slot in section["slots"]]
-        return {
-            "params": self.params,
-            "gpus_per_replica": self.gpus_per_replica,
-            "predict": self.predict,
-            "leaves": len(slots),
-            "configs": len({slot["config"] for slot in slots}),
-            "error": self.error,
-            "missing": self.missing,
-        }
-
 
 @dataclass
 class Config:
@@ -140,6 +132,8 @@ class Preset:
     gpu: str
     axes: list[dict]
     members: list[Member]
+    # The preset's `derived` names and `constraints` (`public_preset.space`).
+    space: dict = field(default_factory=lambda: {"derived": {}, "constraints": []})
 
 
 def _axes(preset: dict) -> list[dict]:
@@ -178,12 +172,79 @@ def _section(section: dict, configs: list[str | None]) -> dict:
     return {"section": section["section"], "slots": slots}
 
 
-def find_member(preset_id: str, axes: list[dict], members: list, params: dict[str, Any]):
+def _kept(built: list[dict]) -> dict:
+    """What the index keeps of one ``cost_trees`` call, ``built``: per member,
+    its fields, sections (:func:`_section`) and the roles it uses each config
+    for, ``{config id: sorted roles}``; and each config the call names, once,
+    by id, as the JSON text of its record. Runs in the worker that parsed
+    ``built``, so the main process neither parses a slot's whole kernel config
+    nor a config twice: a call's members share most of their configs, and the
+    configs repeat across calls (12,913 records, 1,072 distinct)."""
+    members, configs = [], {}
+    for member in built:
+        if member["error"]:
+            members.append({"contract": member["contract"] or None, "error": member["error"]})
+            continue
+        records = member["kernel_configs"]["configs"]
+        ids = [
+            config_id(record["kind"], record["gpu_name"], record["identity"]) for record in records
+        ]
+        roles: dict[str, set[str]] = {}
+        for cid, record in zip(ids, records, strict=True):
+            roles.setdefault(cid, set()).update(use["role"] for use in record["uses"])
+            if cid not in configs:
+                configs[cid] = json.dumps(
+                    {
+                        key: record[key]
+                        for key in ("kind", "profile_kind", "gpu_name", "identity", "grid")
+                    }
+                )
+        members.append(
+            {
+                "contract": member["contract"] or None,
+                "error": member["error"],
+                "gpus_per_replica": member["gpus_per_replica"],
+                "predict": member["predict"],
+                "kv_cache": member.get("kv_cache"),
+                # The simulator names the record each slot's kernel reads.
+                "sections": [
+                    _section(section, [None if i is None else ids[i] for i in slots])
+                    for section, slots in zip(
+                        member["cost_manifest"]["sections"], member["slot_configs"], strict=True
+                    )
+                ],
+                "uses": {cid: sorted(cid_roles) for cid, cid_roles in roles.items()},
+            }
+        )
+    return {"members": members, "configs": configs}
+
+
+def predictable(member: Member) -> bool:
+    """Whether a member can be timed: it builds and profile.db has every row
+    its kernels ask for."""
+    return not member.error and member.missing == {}
+
+
+def default_member(members: list, usable: Callable[[Any], bool]):
+    """The member a reader opens a preset on: the first ``usable`` one, else
+    the first that builds, else the first."""
+    return (
+        next((m for m in members if usable(m)), None)
+        or next((m for m in members if not m.error), None)
+        or members[0]
+    )
+
+
+def find_member(
+    preset_id: str, axes: list[dict], space: dict, members: list, params: dict[str, Any]
+):
     """``(position, member)`` of the one of ``members`` whose ``axes`` values are
     ``params``: each axis, no other name, compared as a query string spells
-    them. Raises :class:`BadMember` with the choices otherwise."""
+    them. Raises :class:`BadMember` otherwise, saying which axis value is not
+    one of the axis's or which of the ``space``'s constraints drop the
+    combination."""
     names = [axis["name"] for axis in axes]
-    choices = [m.params for m in members]
+    described = {"axes": axes, **space}
     given = {name: _text(value) for name, value in params.items()}
     missing = [name for name in names if name not in given]
     unknown = sorted(set(given) - set(names))
@@ -192,12 +253,24 @@ def find_member(preset_id: str, axes: list[dict], members: list, params: dict[st
             f"{preset_id} takes exactly its axes {names}"
             + (f"; missing {missing}" if missing else "")
             + (f"; unknown {unknown}" if unknown else ""),
-            choices,
+            described,
         )
     for position, member in enumerate(members):
         if all(_text(member.params[name]) == given[name] for name in names):
             return position, member
-    raise BadMember(f"{preset_id} has no member {given}", choices)
+    labels = {}
+    for axis in axes:
+        value = next((v for v in axis["values"] if _text(v) == given[axis["name"]]), None)
+        if value is None:
+            raise BadMember(
+                f"{preset_id} has no member {given}: {axis['name']} is one of "
+                f"{[_text(v) for v in axis['values']]}",
+                described,
+            )
+        labels[axis["name"]] = value
+    failed = public_preset.failed_constraints(axes, space, labels)
+    reason = f": the preset's constraints {failed} drop it" if failed else ""
+    raise BadMember(f"{preset_id} has no member {given}{reason}", described)
 
 
 class DeploymentIndex:
@@ -259,9 +332,10 @@ class DeploymentIndex:
                 id=preset_id,
                 checkpoint=preset["checkpoint"],
                 arch=preset["arch"]["type"],
-                gpu=preset["gpu"],
+                gpu=members[0].gpu,
                 axes=_axes(preset),
                 members=members,
+                space=public_preset.space(preset),
             )
         # A large preset's members split into several calls, so one preset does
         # not leave the other workers idle while it builds.
@@ -270,13 +344,17 @@ class DeploymentIndex:
             for preset in index.presets.values()
             for start in range(0, len(preset.members), _MEMBERS_PER_CALL)
         ]
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            builds = pool.map(lambda chunk: cost_trees([m.block for m in chunk[2]]), chunks)
-            for (preset, start, members), built in zip(chunks, builds, strict=True):
-                for position, (member, result) in enumerate(
-                    zip(members, built, strict=True), start=start
-                ):
-                    index._add(preset.id, position, member, result)
+        # Each chunk is built and its JSON parsed in a forked worker
+        # (public_api.forked), which sends back only what the index keeps.
+        builds = forked_map(
+            lambda chunk: _kept(cost_trees([m.block for m in chunk[2]])), chunks, jobs
+        )
+        for (preset, start, members), kept in zip(chunks, builds, strict=True):
+            index._add_configs(kept["configs"])
+            for position, (member, result) in enumerate(
+                zip(members, kept["members"], strict=True), start=start
+            ):
+                index._add(preset.id, position, member, result)
         return index
 
     def check(self, missing_specs: Callable[[Member], dict[str, int]], *, jobs: int = 8) -> None:
@@ -307,40 +385,34 @@ class DeploymentIndex:
                         member.missing_configs.get(config.id, 0) + count
                     )
 
-    def _add(self, preset_id: str, position: int, member: Member, built: dict) -> None:
-        member.contract = built["contract"] or None
-        member.error = built["error"]
-        if member.error:
-            return
-        member.gpus_per_replica = built["gpus_per_replica"]
-        member.predict = built["predict"]
-        member.kv_cache = built.get("kv_cache")
-        ids = [
-            config_id(record["kind"], record["gpu_name"], record["identity"])
-            for record in built["kernel_configs"]["configs"]
-        ]
-        # The simulator names the record each slot's kernel reads.
-        member.sections = [
-            _section(section, [None if i is None else ids[i] for i in slots])
-            for section, slots in zip(
-                built["cost_manifest"]["sections"], built["slot_configs"], strict=True
-            )
-        ]
-        roles: dict[str, set[str]] = {}
-        for cid, record in zip(ids, built["kernel_configs"]["configs"], strict=True):
-            config = self.configs.setdefault(
-                cid,
-                Config(
+    def _add_configs(self, configs: dict[str, str]) -> None:
+        """Index the configs :func:`_kept` sent that are new here; the first
+        record of an id is the one kept, as members are added in order."""
+        for cid, text in configs.items():
+            if cid not in self.configs:
+                record = json.loads(text)
+                self.configs[cid] = Config(
                     id=cid,
                     kind=record["kind"],
                     profile_kind=record["profile_kind"],
                     gpu=record["gpu_name"],
                     identity=record["identity"],
                     grid=record["grid"],
-                ),
-            )
-            roles.setdefault(cid, set()).update(use["role"] for use in record["uses"])
-            config.uses[(preset_id, position)] = sorted(roles[cid])
+                )
+
+    def _add(self, preset_id: str, position: int, member: Member, kept: dict) -> None:
+        """Fill ``member`` from its :func:`_kept` entry; its configs are
+        already indexed (:meth:`_add_configs`)."""
+        member.contract = kept["contract"]
+        member.error = kept["error"]
+        if member.error:
+            return
+        member.gpus_per_replica = kept["gpus_per_replica"]
+        member.predict = kept["predict"]
+        member.kv_cache = kept["kv_cache"]
+        member.sections = kept["sections"]
+        for cid, roles in kept["uses"].items():
+            self.configs[cid].uses[(preset_id, position)] = roles
 
     # -- lookups -------------------------------------------------------------------
 
@@ -353,12 +425,17 @@ class DeploymentIndex:
         """The member whose axis values are ``params``: each axis, no other
         name, compared as a query string spells them."""
         preset = self.preset(preset_id)
-        return find_member(preset_id, preset.axes, preset.members, params)
+        return find_member(preset_id, preset.axes, preset.space, preset.members, params)
 
     # -- documents -----------------------------------------------------------------
 
     def catalog(self) -> dict:
-        """Every checkpoint, in the model catalog's order, with its presets."""
+        """Every checkpoint, in the model catalog's order, with its presets.
+        A preset is described by its parameters, not by its members: its
+        ``axes``, ``derived`` names and ``constraints``, how many members they
+        make (``configurations``) and how many of those can be timed
+        (``predictable``; None until checked), and the member a reader opens
+        on (``default``). One member's details are its tree (:meth:`tree`)."""
         by_checkpoint: dict[str, list[Preset]] = {}
         for preset in self.presets.values():
             by_checkpoint.setdefault(preset.checkpoint, []).append(preset)
@@ -379,7 +456,14 @@ class DeploymentIndex:
                             ),
                             "gpu": preset.gpu,
                             "axes": preset.axes,
-                            "members": [m.summary() for m in preset.members],
+                            **preset.space,
+                            "configurations": len(preset.members),
+                            "predictable": (
+                                None
+                                if any(m.missing is None and not m.error for m in preset.members)
+                                else sum(1 for m in preset.members if predictable(m))
+                            ),
+                            "default": default_member(preset.members, predictable).params,
                         }
                         for preset in by_checkpoint.get(checkpoint, [])
                     ],

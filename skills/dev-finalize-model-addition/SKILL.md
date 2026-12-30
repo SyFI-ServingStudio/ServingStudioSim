@@ -1,33 +1,38 @@
 ---
 name: dev-finalize-model-addition
 description: >-
-  Use when a new model's arch is built and aligned and the user wants it landed on main: check the alignment
-  results, publish presets and captures, finish profiling, merge main, review, draft and open the PR. Not for
-  building the arch (top-add-new-arch) or only walking a diff (dev-present-changes-for-review).
+  Land a built and aligned model on main: alignment results, public presets, captures, profiling, merge, review,
+  and PR. Not for building the model (top-add-new-arch).
 ---
 
 # Finalize a Model Addition
 
-This skill runs after `top-add-new-arch` Phase 5. Work through the steps in order. Each step ends with a
+This skill runs after `top-add-new-arch`. Work through the steps in order. Each step ends with a
 check; do not start the next step until that check passes. Stop and ask the user where a step says so.
 Uploading captures, pushing, and opening the PR are public and hard to undo, so each one needs the user's
 go-ahead.
 
 ## 1. Check the alignment results
 
-Two kinds of evidence must exist and be reasonable:
+The PR merges on **alignment Phase 1** only. Both alignment phases are defined in
+`top-align-with-framework`; an alignment is one checkpoint on one deployment.
 
-- **diverse_100.** Run the `trace/diverse_100.csv` capture through Check 1 (kernel) and Check 3 (E2E from
-  the `workload_metrics` pass), per `top-align-with-framework`.
-- **Campaign cases.** Take these from the model's pack under `presets/alignment/<pack>/` (the 15 standard
-  operating points). Run at least one high-concurrency case, one prefill-heavy case, one decode-only case,
-  and one long-context case, and cover `chunk_size` 2048, 4096 and 8192 (see `operate-run-alignment`).
-  Run more if the GPU budget allows. Produce the table with
-  `alignment-campaign compare --measured --markdown`.
+- **alignment Phase 1 (required).** For every deployment the PR adds, the model's pack under
+  `presets/alignment/<pack>/` has one `phase: 1` case replaying `trace/diverse_100.csv`. Run it through
+  Check 1 (kernel), Check 2 (duty cycle) and Check 3 (E2E), per `top-align-with-framework`, with the
+  command block in `operate-run-alignment` ("Alignment Phase 1 and alignment Phase 2") at `AP=1`. It
+  writes the table to `<root>/alignment_phase1.md`.
+- **alignment Phase 2 (not required to merge).** The full matrix, Phase 1 cases included. The pack must
+  already declare it, and `alignment-campaign check --pack <pack>` must pass. Run it now only if the user
+  asks; its table goes to `<root>/alignment_phase2.md`. Otherwise, once the PR is open, ask the user before
+  filing an issue for it. The issue names the pack, the checkpoint snapshot and the host profile keys, and
+  pastes that `operate-run-alignment` command block with `AP=2`; do not restate the commands. The pack must
+  run end to end from that block with no hand edits.
 
 "Reasonable" means one of two things. The case is within the tolerances in the pack's `acceptance.yaml`,
 or its miss has a stated, checked cause. Either way, mapping coverage must meet the `map_coverage_pct` floor
-(97% in current packs) and no large measured kernel may be unmapped. Write the result table and each miss's cause in `logs/<experiment>/summary.md`.
+(97% in current packs) and no large measured kernel may be unmapped. Write the result table and each miss's
+cause in `logs/<experiment>/summary.md`.
 
 When a miss has no cause yet, return to `top-align-with-framework`. Any change to the cost model, a
 calibration constant, or the acceptance bounds needs the user's approval. Do not tune a number to close a
@@ -35,7 +40,7 @@ gap.
 
 ## 2. Maintain the presets
 
-The public site reads these files. Add or update them for the new model:
+The public site reads these files. Add or update them for the model:
 
 - `presets/public/<checkpoint>/<arch type>.yaml`, the arch presets;
 - `presets/public_sim/<checkpoint>/<name>.yaml`, the deployment presets;
@@ -48,12 +53,16 @@ timing-predict case file to `logs/<experiment>/` before the PR. The one exceptio
 `presets/alignment/<pack>/`, because `alignment-campaign` reads packs from that directory. To find strays,
 run `git diff --name-only origin/main... -- presets/` and `git status --short presets/`.
 
-Check: `just test-presets` passes.
+The arch goldens cover every deployment under `presets/`, so record the added ones as `impl-wire-new-arch`
+describes under "Goldens".
+
+Check: `just test-presets` passes, and `uv run python tests/golden/arch/deployments.py --check` reports no
+difference.
 
 ## 3. Upload the captures
 
 Each public workload row names its routing capture by an `hf://` path pinned to a commit of the Hugging Face
-dataset `UW-SyFI/servingstudio-workload`. Upload every capture the new presets read. For a MoE model that is
+dataset `UW-SyFI/servingstudio-workload`. Upload every capture the added presets read. For a MoE model that is
 at least the diverse_100 token corpus (`manifest.json`, `routes.u16`). For a speculative model it also
 includes the `trace.csv` that carries the measured per-request acceptance. A dense model without speculation
 has nothing to upload; go to step 4.
@@ -74,27 +83,34 @@ when a MoE member states no routing.
 
 ## 4. Finish kernel profiling
 
-`just test-presets` builds every public preset member against the shipped `profiling/profile.db`.
+`just test-presets` builds every public preset member against the shipped `profiling/profile_db/`.
 `test_every_member_is_measured` lists each member with missing rows. Fill those rows on GPU through
 `operate-profile-existing-kernel` (Slurm, per `run-gpu-job`) and repeat until the test passes.
+
+Rows that were missing were also missing in the goldens. Run `just update-arch-golden <tag>`
+and commit the files it changes.
 
 Check: `just test-presets` passes with no missing rows.
 
 ## 5. Merge main and review
 
 1. Run `git fetch origin && git merge origin/main` on the feature branch. Resolve every conflict.
-2. Fold the local `profiling/profile.db` into main's copy. The file is `skip-worktree`, so the rows step 4
-   filled are not committed and `git status` does not show them. Never resolve it by choosing one side.
-   - Write main's copy out with `git show origin/main:profiling/profile.db > $TMPDIR/main.db`.
-   - Upgrade both copies in place with `uv run python -m launcher kernel-profile migrate-db <db>`.
-   - Merge them with `uv run python -m launcher kernel-profile merge-db $TMPDIR/main.db profiling/profile.db
-     --output $TMPDIR/merged.db --report $TMPDIR/merge.json`. Read the report, then copy the merged file over
-     `profiling/profile.db`.
-   - Commit the database as its own commit: `git update-index --no-skip-worktree profiling/profile.db`, then
-     `git add` and `git commit`, then `git update-index --skip-worktree profiling/profile.db`.
+2. Fold the local `profiling/profile_db/` (one SQLite file per kind) into main's copy. Its tracked files
+   are `skip-worktree`, so the rows step 4 filled are not committed and `git status` does not show them.
+   Never resolve a kind file by choosing one side.
+   - Write main's copy out with `mkdir $TMPDIR/main && git archive origin/main profiling/profile_db |
+     tar -x -C $TMPDIR/main`.
+   - Upgrade both copies in place with `uv run python -m launcher kernel-profile migrate-db <dir>`.
+   - Merge them with `uv run python -m launcher kernel-profile merge-db $TMPDIR/main/profiling/profile_db
+     profiling/profile_db --output $TMPDIR/merged --report $TMPDIR/merge.json`. Read the report, then
+     replace the directory: `rm -rf profiling/profile_db && mv $TMPDIR/merged profiling/profile_db`.
+   - Commit the database as its own commit: `git ls-files -z profiling/profile_db | xargs -0 git
+     update-index --no-skip-worktree`, then `git add profiling/profile_db` (it also adds the kinds main
+     lacked) and `git commit`, then `git ls-files -z profiling/profile_db | xargs -0 git update-index
+     --skip-worktree`. Only the kind files whose rows changed appear in the commit.
 3. Read every resolved hunk against both sides with `git show --remerge-diff <merge commit>`. A file-level
    check misses a wrong hunk.
-4. Run `just test-cpu` and `just test-presets`. Run `just test-gpu` through Slurm.
+4. Run `just test-cpu`, `just test-presets` and `just test-arch-golden`. Run `just test-gpu` through Slurm.
 5. Review each changed core file with `dev-file-design-review`. Fix the findings on the feature branch and
    rerun the tests.
 
@@ -109,18 +125,21 @@ Write `doc/pr/<feature>/PR.md` and `doc/pr/<feature>/README.md`. Follow `doc/pr/
   kernels, Check 1, the simulation, changes that reach other models, modeling choices, known gaps, and how
   to reproduce the results.
 - `PR.md`'s Test Result carries the performance numbers from step 1 as tables, not as ranges:
-  - for each deployment, the diverse_100 Check 1 table (signed median per phase, coverage, multiplier) and
-    the E2E table (TTFT, TPOT, E2E, throughput);
-  - the campaign table with one row per case run: kernel abs and signed error, coverage, E2E, output tps,
-    TPOT, and TTFT.
+  - for each deployment, the alignment Phase 1 (diverse_100) Check 1 table (signed median per phase,
+    coverage, multiplier) and the E2E table (TTFT, TPOT, E2E, throughput);
+  - if alignment Phase 2 cases were run, their table with one row per case: kernel abs and signed error,
+    coverage, E2E, output tps, TPOT, and TTFT. Otherwise, say that alignment Phase 2 is not yet run and
+    link the issue once it exists.
 
-  Paste the campaign table from the generated `alignment-campaign compare --markdown` output, and commit
-  that output as `doc/pr/<feature>/alignment_matrix.md` beside the metrics JSON. Name each table's source
-  file and never retype a number.
+  Paste each table from the generated `alignment-campaign compare --markdown` output. Commit the
+  alignment Phase 1 output as `doc/pr/<feature>/alignment_phase1.md` and, if run, the alignment Phase 2
+  output as `doc/pr/<feature>/alignment_phase2.md`, each beside its metrics JSON
+  (`metrics_phase1.json`, `metrics_phase2.json`). Name each table's source file and never retype a
+  number.
 - List every out-of-tolerance item with its cause, and every change that alters other models' predictions.
 
-Stop: show the user the draft. Before showing it, check that every case in the pack's run appears as a row
-in `PR.md`.
+Stop: show the user the draft. Before showing it, check that every case that was run appears as a row in
+`PR.md`.
 
 ## 7. Create the review worktree
 

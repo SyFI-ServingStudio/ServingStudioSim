@@ -1,6 +1,6 @@
 """PLE dilated depthwise short convolution with state update.
 
-Source: alignment fork, ``vllm/models/qwen4_exp/nvidia/ops/ple.py`` ``ple_conv``
+Source: alignment fork, ``vllm/models/qwen4_exp/common/ops/ple.py`` ``ple_conv``
 (called from ``ple_layer.py`` ``_short_conv`` -> ``_short_conv_dilated_dispatch``,
 an eager break under piecewise graphs). One call is ``_ple_conv_kernel``,
 grid ``(tokens, ceil(channels / 512))``, plus, in ``spec`` and ``prefill``
@@ -87,6 +87,9 @@ DOC = KernelDoc(
         "Requests have equal query_len; mixed batches pass a token map that the "
         "runner does not exercise.",
         "Every request has prior state (continuing prefill chunks).",
+        "20 B200 rows of vllm_triton of 20 us and more that deployments read keep the times of "
+        "an earlier timer. 65 pairs of an old and a new time in the same ranges of duration "
+        "differ by at most 1.2% in a range's median; the largest single difference is 9%.",
     ),
     reference="profiling.runners.ple.ple_short_conv",
 )

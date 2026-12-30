@@ -9,7 +9,7 @@ Triton program gathers its own ``BLOCK_SIZE_M`` rows before multiplying.
 
 The cost consequence is the reason this needs its own table: work is quantized
 to ``BLOCK_SIZE_M``-row blocks *per expert*, so an expert holding 2 rows costs a
-whole block. Against a measured vLLM Qwen3.6-35B-A3B-FP8 EP1 run -- 64 decode
+whole block. Against a measured vLLM FP8 EP1 run -- 64 decode
 tokens, top-8, 256 experts, i.e. ~2 rows per expert -- costing these launches on
 the TRT-LLM grouped-GEMM curve over-predicted the down projection by 45.8% and
 the gate/up projection by 11.2%. Neither is a cache-fidelity error; they are
@@ -120,6 +120,7 @@ DOC = KernelDoc(
     ),
     # No separate PyTorch reference module exists for this launch.
     reference=None,
+    routed_experts=True,
 )
 
 

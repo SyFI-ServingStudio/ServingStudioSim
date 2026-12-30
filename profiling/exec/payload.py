@@ -35,7 +35,10 @@ def resolve_chunk_backend(kernel_kind: KernelKind, chunk_specs: list[dict]) -> s
 
 def metrics_to_payload(metrics: Metrics) -> dict[str, Any]:
     if isinstance(metrics, ComputeMetrics):
-        return {"kind": "compute", **asdict(metrics)}
+        values = asdict(metrics)
+        if values["exposed_time_ms"] is None:
+            del values["exposed_time_ms"]
+        return {"kind": "compute", **values}
     if isinstance(metrics, CommMetrics):
         return {"kind": "comm", **asdict(metrics)}
     raise TypeError(f"unsupported metrics type {type(metrics).__name__}")
@@ -64,6 +67,8 @@ def chunk_result_from_payload(result_payload: dict[str, Any]) -> ChunkResult:
         observed_gpu_name=result_payload.get("gpu_name"),
         cuda_version=result_payload.get("cuda_version"),
         backend_version=result_payload.get("backend_version"),
+        doubt=result_payload.get("doubt"),
+        retries=result_payload.get("retries", 0),
     )
 
 

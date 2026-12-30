@@ -100,6 +100,11 @@ SUBCATEGORIES: dict[str, tuple[Subcategory, ...]] = {
             "mHC: each token keeps several residual streams, mixed before and after "
             "every block; these calls fuse the mixing with RMSNorm.",
         ),
+        Subcategory(
+            "LayerNorm",
+            "Mean-and-variance normalization with a weight and bias, fused into "
+            "the call that produces or splits its input.",
+        ),
     ),
 }
 
@@ -116,6 +121,7 @@ class MetricDoc:
 #: (``profiling/runners/metrics.py``), by name.
 METRICS: dict[str, MetricDoc] = {
     "time_ms": MetricDoc("Time", "ms"),
+    "exposed_time_ms": MetricDoc("Incremental device busy time", "ms"),
     "tflops": MetricDoc("Throughput", "TFLOPS"),
     "memory_bandwidth_gbps": MetricDoc("Memory bandwidth", "GB/s"),
     "algbw_gbps": MetricDoc("Algorithm bandwidth", "GB/s"),
@@ -136,18 +142,29 @@ def arg(*, doc: str, unit: str | None = None) -> Any:
     return field(metadata={"doc": doc, "unit": unit})
 
 
-def optional_arg(*, doc: str, same_as: str, unit: str | None = None) -> Any:
+def optional_arg(
+    *,
+    doc: str,
+    same_as: str | None = None,
+    absent: Any = None,
+    unit: str | None = None,
+) -> Any:
     """Declare a ``KernelArgs`` field that a spec may leave out.
 
-    Absent (``None``) means the field equals the field ``same_as``, and a value
-    equal to it is stored as absent too, so one call has one key. An absent
-    value is stored as NULL and left out of ``args_hash``: rows written before
-    the field existed keep their keys, and a table gains the column (appended,
-    nullable) only when a row first sets it. Declare it after every required
-    field.
+    Absent (``None``) means the field equals the field ``same_as``, or, for a
+    field with no such partner, the fixed value ``absent``; a value equal to it
+    is stored as absent too, so one call has one key. An absent value is stored
+    as NULL and left out of ``args_hash``: rows written before the field existed
+    keep their keys, and a table gains the column (appended, nullable) only when
+    a row first sets it. Declare it after every required field.
     """
 
-    return field(default=None, metadata={"doc": doc, "unit": unit, "same_as": same_as})
+    if (same_as is None) == (absent is None):
+        raise ValueError("optional_arg takes exactly one of same_as and absent")
+    return field(
+        default=None,
+        metadata={"doc": doc, "unit": unit, "same_as": same_as, "absent": absent},
+    )
 
 
 def arg_docs(args_schema: type) -> dict[str, dict[str, str | None]]:
@@ -173,8 +190,26 @@ class BackendDoc:
 #: How ``Timer.cupti`` measures with its defaults (``profiling/profilers/timer.py``).
 CUPTI_METHOD = (
     "GPU kernel time from CUPTI activity records, averaged over repeated launches "
-    "in one capture. The L2 cache is flushed before each launch, so the numbers are "
-    "cold-cache times."
+    "in one capture. The L2 cache is cleared before each launch by reading at least "
+    "twice its size, so the kernel finds none of its data there and nothing it has to "
+    "write back. If the launch before it had left the whole L2 modified, a kernel of 5 "
+    "to 10 us would take longer: 19 to 30% on an H200 and 13 to 23% on a B200, over "
+    "three shapes of two kernels. Where kernels in a real server lie between the two "
+    "has not been checked."
+)
+
+#: Follows :data:`CUPTI_METHOD` where several launches are timed with ``capture_graph``
+#: (``profiling/runners/cuda_graph.py``), as the fused MoE calls are.
+MOE_GRAPH_METHOD = (
+    "Overlapping launches count once, by the time the GPU is busy. The call is "
+    "captured in a CUDA graph and its replays are timed, because vLLM and SGLang "
+    "replay graphs in decode, and in prefill up to 8,192 tokens by default; the "
+    "routing kernel then overlaps the first GEMM, which it does not when the host "
+    "launches each kernel. Larger prefill steps are launched from the host, but are "
+    "timed the same way here. On a B200 a replay took 2 to 12% less time at 1 token, "
+    "up to 6% less at 64, and within 1.6% of the time from 384 to 1,048,576 tokens. "
+    "Rows of more than 512 tokens measured before 2026-12-29 were launched from the "
+    "host, and are kept within that 1.6%."
 )
 
 
@@ -213,7 +248,7 @@ class ConfigView:
 #: Expert compute split over expert-parallel ranks. The simulator folds each
 #: step's routed demand onto the EP ranks and orders the ranks by active
 #: experts, then routed rows (``fold_layerwise_expert_counts`` in
-#: ``simulator/src/timing/routing.rs``); it builds one config per position in
+#: ``simulator/kernel/routing.rs``); it builds one config per position in
 #: that order (``folded_rank_position``), all from one ``expert_demand``.
 EP_RANKS_BY_LOAD = ConfigView(
     title="EP ranks by load",
@@ -252,7 +287,17 @@ class KernelDoc:
     ``reference`` is the module path of a PyTorch reference implementation, or
     None when a measured backend is itself the reference. ``view`` declares a
     chart over several of the kind's configs (:class:`ConfigView`), for a kind
-    whose Rust config carries both of its fields.
+    whose Rust config carries both of its fields. ``fuses_communication`` marks a
+    kind that moves data between GPUs inside a launch that also computes (a GEMM
+    fused with an all-gather, a MoE layer that dispatches and combines its own
+    tokens): optimality keeps it a local kernel whose limit is never below its
+    network bytes at the link. Such a kind module also defines ``work(args)``
+    (:mod:`profiling.db.work`), the half of its work its row's metric family
+    lacks.
+    ``routed_experts`` marks a kind that runs routed MoE experts: its work is
+    whatever the router put on this rank's experts, so optimality counts all of
+    it as necessary (R6 is its own R5, local work only) instead of a model-level
+    estimate of which experts a step reads.
     """
 
     title: str
@@ -266,6 +311,15 @@ class KernelDoc:
     caveats: tuple[str, ...] = ()
     reference: str | None = None
     view: ConfigView | None = None
+    fuses_communication: bool = False
+    routed_experts: bool = False
+
+    def __post_init__(self) -> None:
+        # A one-item tuple without its trailing comma is a bare string, which
+        # the public API would serve as a string where readers expect a list.
+        for name in ("formula", "caveats"):
+            if not isinstance(getattr(self, name), tuple):
+                raise TypeError(f"KernelDoc.{name} must be a tuple of strings")
 
 
 def kernel_doc(kernel_kind: str) -> KernelDoc | None:
@@ -281,7 +335,8 @@ def kernel_doc(kernel_kind: str) -> KernelDoc | None:
 
 
 def kind_vocabulary() -> dict:
-    """Each registered kind's title and category, and the categories in order.
+    """Each registered kind's title, category, ``fuses_communication`` and
+    ``routed_experts`` flags, and the categories in order.
 
     What a view needs to name a kernel and group it by family. ``analyze
     serve`` serves it as ``GET /api/analyzer/v1/kernel-kinds``, so the UI groups
@@ -296,7 +351,12 @@ def kind_vocabulary() -> dict:
         "schema_version": 1,
         "categories": list(CATEGORIES),
         "kinds": {
-            kind: {"title": doc.title, "category": doc.category}
+            kind: {
+                "title": doc.title,
+                "category": doc.category,
+                "fuses_communication": doc.fuses_communication,
+                "routed_experts": doc.routed_experts,
+            }
             for kind, doc in docs.items()
             if doc is not None
         },

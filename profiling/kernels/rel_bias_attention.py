@@ -4,7 +4,7 @@ All Python-side per-kernel knowledge for ``rel_bias_attention`` lives here: the
 wire string ``KIND``, the ``RelBiasAttentionArgs`` schema, and the
 ``register(...)`` call that wires the kind into ``profiling.db.registry``.
 
-Source: the alignment vLLM fork (``alignment/profiler/vllm``). Per layer,
+Source: the vLLM reference engine (``reference_engines/vllm``). Per layer,
 ``InklingAttention._attention`` (``vllm/models/inkling/nvidia/attention.py``)
 computes ``num_splits = inkling_fa4_num_splits(...)`` and makes ONE call to
 ``InklingFA4RelAttentionKernel.kernel``
@@ -122,6 +122,9 @@ DOC = KernelDoc(
         "The cache insert and the logits projection belong to the QKV-prep kind, not to this call.",
         "KV pages are shuffled across a pool sized to the batch; the page table is "
         "max_model_len / page_size wide, as vLLM's.",
+        "4,306 B200 rows of tml_fa4 of 20 us and more that deployments read keep the times of "
+        "an earlier timer. 700 pairs of an old and a new time in the same ranges of duration "
+        "differ by at most 1.8% in a range's median; the largest single difference is 19%.",
     ),
     reference="profiling.runners.attention.rel_bias_attention_reference",
 )

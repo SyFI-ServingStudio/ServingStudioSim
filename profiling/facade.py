@@ -23,6 +23,7 @@ from profiling.db.batch import (
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec, iter_kernel_profiler_specs
 from profiling.db.table import MissingEntry, Table
+from profiling.db.work import FusedMetrics, kernel_work_fn, with_work
 from profiling.gpu_policy import NO_GPU_ENV, gpu_disabled
 from profiling.plan import active_collector
 from profiling.profilers.energy import require_measured_energy
@@ -62,7 +63,7 @@ class GetTimesFn(Protocol[SpecT]):
         backend: str,
         gpu_name: str | None = None,
         force: bool = False,
-    ) -> list[Metrics | MissingEntry]: ...
+    ) -> list[Metrics | FusedMetrics | MissingEntry]: ...
 
 
 class CountMissingFn(Protocol[SpecT]):
@@ -158,6 +159,20 @@ def run_kind_times(
     )
 
 
+def rows_present(
+    kernel_kind: KernelKind,
+    specs: Sequence[Mapping[str, Any] | KernelArgs],
+    *,
+    backend: str,
+    gpu_name: str,
+    db_path: Path,
+) -> list[bool]:
+    """Per spec, whether the table has its row; a miss is not recorded as work."""
+    table = Table(find_kernel_profiler_spec(kernel_kind, backend), db_path)
+    args_list = _coerce_input_specs(kernel_kind, backend, specs)
+    return table.exists(args_list, backend=backend, gpu_name=_resolve_gpu_name(gpu_name))
+
+
 # Function factories. They close over KernelKind only; backend remains an
 # explicit public argument so a single KernelKind can support multiple backends.
 def _make_get_times(
@@ -172,9 +187,9 @@ def _make_get_times(
         backend: str,
         gpu_name: str | None = None,
         force: bool = False,
-    ) -> list[Metrics | MissingEntry]:
+    ) -> list[Metrics | FusedMetrics | MissingEntry]:
         args_list = _coerce_input_specs(kernel_kind, backend, specs)
-        return _get_times(
+        results = _get_times(
             kernel_kind,
             args_list,
             backend=backend,
@@ -183,6 +198,16 @@ def _make_get_times(
             jit_enabled=jit_enabled(),
             force=force,
         ).results
+        # A kind that fuses communication into compute gets its row's missing
+        # half (FLOPs and HBM bytes, or network bytes) from its `work`, so the
+        # simulator logs it as a local kernel that also moves network bytes.
+        work = kernel_work_fn(kernel_kind)
+        if work is None:
+            return results
+        return [
+            result if isinstance(result, MissingEntry) else with_work(result, work(args))
+            for args, result in zip(args_list, results, strict=True)
+        ]
 
     wrapper.__name__ = public_name
     wrapper.__qualname__ = public_name
@@ -246,12 +271,17 @@ def _get_times(
         # return the freshly persisted rows through the same table path.
         profile_specs = [dict(args_to_spec(args), backend=backend) for args in args_list]
         if profile_specs:
-            outcome = execute_profile_batch(
-                kernel_kind,
-                profile_specs,
-                db_path=db_path if persist else None,
-                gpu_name=resolved_gpu,
-            )
+            from profiling.exec.local import refreshing_rows
+
+            # Re-measuring rows: autotuning is forbidden unless --allow-autotune
+            # (the policy table is profiling/exec/local.py:autotune_policy).
+            with refreshing_rows():
+                outcome = execute_profile_batch(
+                    kernel_kind,
+                    profile_specs,
+                    db_path=db_path if persist else None,
+                    gpu_name=resolved_gpu,
+                )
         results = (
             table.query(args_list, backend=backend, gpu_name=resolved_gpu)
             if persist
@@ -288,7 +318,7 @@ def _reject_unmeasured_energy(
     """Fail the run when energy was asked for and a row does not carry it.
 
     ``energy_j = 0.0`` means "not measured" on every path that can produce it --
-    the NVML window skipped, pynvml missing, the handle unresolvable, or a
+    the NVML window skipped, the handle unresolvable, or a
     column default -- so nothing downstream can tell it from a real zero. The
     simulator writes the value straight into its output parquet, where a cache
     filled without the energy window would read as a run that drew no power.

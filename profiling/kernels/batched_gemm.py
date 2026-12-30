@@ -6,6 +6,10 @@ or V-up views, or the padded group-slot attention output a DeepGEMM MXFP8
 einsum reads) instead of presenting its constants as generic batched GEMM
 behavior. Any per-rank head count launches, except that the padded V-up layout
 holds at most 64 heads.
+
+``deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out`` is DeepInfer's grouped output
+projection: the same einsum on a contiguous attention output, writing e4m3 with
+UE8M0 scales per 32 (DeepGEMM's FP8-casting epilogue) instead of bf16.
 """
 
 from __future__ import annotations
@@ -61,7 +65,10 @@ DOC = KernelDoc(
         "packed weight, activation and output that vLLM passes to torch.bmm. "
         "A grouped low-rank attention output projection is the same shape of "
         "work: each group of 8 heads' 4,096-wide attention output is multiplied "
-        "by that group's weight, as one DeepGEMM einsum on MXFP8 operands."
+        "by that group's weight, as one DeepGEMM einsum on MXFP8 operands. "
+        "Two or more same-shape linears whose inputs are adjacent column slices "
+        "of one packed activation can also run as one torch.bmm "
+        "(torch_bmm_packed_lhs), in place of one linear call each."
     ),
     category="GEMM",
     formula=(
@@ -79,14 +86,19 @@ DOC = KernelDoc(
     caveats=(
         "GB/s counts the logical operand elements, not the gaps in the packed "
         "storage the strided views skip.",
-        "Each backend fixes k and n to its layout: k = 192 or 256, n = 512 for "
-        "query absorption and k = 512, n = 256 for value expansion.",
+        "Each MLA backend fixes k and n to its layout: k = 192 or 256, n = 512 for "
+        "query absorption and k = 512, n = 256 for value expansion. "
+        "torch_bmm_packed_lhs takes any k and n.",
         "torch_mla_v_up reads an attention output padded to 64 heads, so it takes "
         "at most 64 heads.",
         "The grouped output projection's activation is the FP8 attention output "
         "with UE8M0 scales, stored in 8 padded group slots of which the call reads "
         "the first num_batches. Its GB/s counts one byte per input element plus one "
         "scale byte per 32, and two bytes per output element.",
+        "deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out reads a contiguous "
+        "[m, num_batches, k] activation and writes an e4m3 output with a UE8M0 "
+        "scale per 32 (DeepInfer's FP8-output einsum); its GB/s counts one byte "
+        "plus 1/32 scale byte per input and output element.",
     ),
     reference="profiling.runners.gemm.batched_gemm_reference",
 )
@@ -139,8 +151,10 @@ register(
 )
 
 
-# An MLA layout with qk_nope 256 and no RoPE part, v_head 256, kv_lora 512 and an
-# unpadded attention output. Same torch.bmm call as the two backends above.
+# MLA layouts with an unpadded attention output: qk_nope 256 with no RoPE part,
+# v_head 256 (the first pair), and qk_nope 128 + RoPE 64, v_head 128 (the second
+# pair); kv_lora 512 for both. Same torch.bmm call as the two
+# backends above.
 _MLA_URL = "https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/attention/mla_attention.py"
 for _backend, _function, _summary in (
     (
@@ -154,6 +168,18 @@ for _backend, _function, _summary in (
         "profile_mla_v_up_unpadded",
         "torch.bmm for value expansion from an attention output with no head "
         "padding, on vLLM's packed W_UV view.",
+    ),
+    (
+        "torch_mla_q_absorb_nope128_rope64",
+        "profile_mla_q_absorb_nope128_rope64",
+        "torch.bmm for query absorption of the 128-wide nope part of a 192-wide "
+        "head, on vLLM's packed W_UK view.",
+    ),
+    (
+        "torch_mla_v_up_v128_unpadded",
+        "profile_mla_v_up_v128_unpadded",
+        "torch.bmm for value expansion to 128-wide heads from an attention output "
+        "with no head padding, on vLLM's packed W_UV view.",
     ),
 ):
     register(
@@ -202,6 +228,72 @@ register(
                 'DeepGEMM fp8_einsum("bhr,hdr->bhd") with a (1, 1, 32) MXFP8 recipe, '
                 "as vLLM's DeepGemmMxfp8BmmLinearKernel applies a grouped output "
                 "projection to the fused attention's FP8 output."
+            ),
+            url="https://github.com/deepseek-ai/DeepGEMM",
+        ),
+    )
+)
+
+# Two or more same-shape low-rank linears whose inputs are adjacent column
+# slices of one packed activation (for example the up halves of two low-rank
+# gates read from one fused down projection), merged into one torch.bmm over
+# stacked (n, k) weights. Same Torch stack as single_gemm's torch_linear_vllm,
+# which prices the linears run one by one.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="torch_bmm_packed_lhs",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.batched_gemm",
+            function_name="profile_bmm_packed_lhs",
+        ),
+        table_name=KIND,
+        args_schema=BatchedGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "torch.bmm over num_batches linears: each LHS is a k-wide column "
+                "slice of one packed (m, num_batches*k) activation, the weights "
+                "are stacked (n, k) linear weights, the output (num_batches, m, n)."
+            ),
+            url="https://pytorch.org/docs/stable/generated/torch.bmm.html",
+        ),
+    )
+)
+
+# DeepInfer's grouped output projection (wv / wo_a): the same DeepGEMM fp8_einsum
+# "bhr,hdr->bhd" with recipe (1, 1, 32), on a contiguous [m, h, k] MXFP8 attention
+# output, writing an FP8 (e4m3 + UE8M0 per 32) output tuple: DeepGEMM's
+# CastToFP8WithClamp epilogue, a different kernel instance from the bf16 one above.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out",
+        # DeepGEMM's fp8_einsum asserts arch_major == 10 for an FP8 output pair
+        # and runs per-32 scales only on its SM100 path (csrc/apis/einsum.hpp).
+        supports=BackendSupport(
+            compute=frozenset({DType.MXFP8_E4M3}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.deepgemm_mxfp8_einsum_fp8_out",
+            function_name="profile_batched_gemm_deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out",
+        ),
+        table_name=KIND,
+        args_schema=BatchedGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="deepinfer_env",
+        doc=BackendDoc(
+            summary=(
+                'DeepInfer\'s V4 attention wv projection: DeepGEMM fp8_einsum("bhr,hdr->bhd") '
+                "with a (1, 1, 32) MXFP8 recipe and an FP8 output tuple (e4m3 + UE8M0 "
+                "per 32) for the next linear. One sm100_fp8_fp4_gemm_1d1d launch."
             ),
             url="https://github.com/deepseek-ai/DeepGEMM",
         ),

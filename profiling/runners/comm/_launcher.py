@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import socket
+import traceback
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
@@ -22,6 +24,20 @@ class MultiGpuLauncher(ABC):
         if num_gpus < 1:
             raise ValueError("num_gpus must be >= 1")
         self.num_gpus = num_gpus
+
+    def _reserve_port(self) -> int:
+        """Pick a free rendezvous port and keep it for this launcher's lifetime.
+
+        Ranks take seconds to start, and a port that is only looked up can go to
+        another process meanwhile. A socket bound here, never listening, keeps
+        the kernel from handing the port out; rank 0's TCPStore can still listen
+        on it because both sockets set SO_REUSEADDR.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        weakref.finalize(self, sock.close)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", 0))
+        return int(sock.getsockname()[1])
 
     @abstractmethod
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
@@ -42,7 +58,7 @@ class TorchMpLauncher(MultiGpuLauncher):
         super().__init__(num_gpus)
         self.backend = backend
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         try:
@@ -50,29 +66,24 @@ class TorchMpLauncher(MultiGpuLauncher):
         except ImportError as exc:
             raise ProfilerNotImplemented("torch.multiprocessing is unavailable") from exc
 
-        ctx = mp.get_context("spawn")
-        result_queue = ctx.SimpleQueue()
-        try:
-            mp.spawn(
-                _torch_mp_entry,
-                args=(
-                    self.num_gpus,
-                    self.backend,
-                    self.master_addr,
-                    self.master_port,
-                    per_rank_fn,
-                    kwargs,
-                    result_queue,
-                ),
-                nprocs=self.num_gpus,
-                join=True,
-            )
-        except Exception as exc:
-            raise KernelLaunchFailed(str(exc)) from exc
-
-        if result_queue.empty():
+        received, error = _spawn_and_collect(
+            mp,
+            _torch_mp_entry,
+            (
+                self.num_gpus,
+                self.backend,
+                self.master_addr,
+                self.master_port,
+                per_rank_fn,
+                kwargs,
+            ),
+            self.num_gpus,
+        )
+        if error is not None:
+            raise KernelLaunchFailed(str(error)) from error
+        if not received:
             return None
-        ok, payload = result_queue.get()
+        ok, payload = received[0]
         if not ok:
             raise KernelLaunchFailed(str(payload))
         return payload
@@ -98,7 +109,7 @@ class NvshmemLauncher(MultiGpuLauncher):
     ):
         super().__init__(num_gpus)
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         try:
@@ -106,28 +117,17 @@ class NvshmemLauncher(MultiGpuLauncher):
         except ImportError as exc:
             raise ProfilerNotImplemented("torch.multiprocessing is unavailable") from exc
 
-        ctx = mp.get_context("spawn")
-        result_queue = ctx.SimpleQueue()
-        try:
-            mp.spawn(
-                _nvshmem_mp_entry,
-                args=(
-                    self.num_gpus,
-                    self.master_addr,
-                    self.master_port,
-                    per_rank_fn,
-                    kwargs,
-                    result_queue,
-                ),
-                nprocs=self.num_gpus,
-                join=True,
-            )
-        except Exception as exc:
-            raise KernelLaunchFailed(str(exc)) from exc
-
-        if result_queue.empty():
+        received, error = _spawn_and_collect(
+            mp,
+            _nvshmem_mp_entry,
+            (self.num_gpus, self.master_addr, self.master_port, per_rank_fn, kwargs),
+            self.num_gpus,
+        )
+        if error is not None:
+            raise KernelLaunchFailed(str(error)) from error
+        if not received:
             return None
-        ok, payload = result_queue.get()
+        ok, payload = received[0]
         if not ok:
             raise KernelLaunchFailed(str(payload))
         return payload
@@ -145,7 +145,7 @@ class VllmLauncher(MultiGpuLauncher):
     ):
         super().__init__(num_gpus)
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         return _spawn_vllm_ranks(self, _vllm_mp_entry, "vLLM rank group", per_rank_fn, kwargs)
@@ -173,7 +173,7 @@ class VllmTpGroupLauncher(MultiGpuLauncher):
     ):
         super().__init__(num_gpus)
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         return _spawn_vllm_ranks(
@@ -198,35 +198,69 @@ def _spawn_vllm_ranks(
     except ImportError as exc:
         raise ProfilerNotImplemented("torch.multiprocessing is unavailable") from exc
 
+    received, error = _spawn_and_collect(
+        mp,
+        entry,
+        (launcher.num_gpus, launcher.master_addr, launcher.master_port, per_rank_fn, kwargs),
+        launcher.num_gpus,
+    )
+    for ok, error_kind, payload in received:
+        if not ok:
+            _raise_remote_error(error_kind, payload)
+    if error is not None:
+        raise KernelLaunchFailed(str(error)) from error
+    if not received:
+        raise KernelLaunchFailed(f"{group} returned no result")
+    return received[0][2]
+
+
+#: How often the parent drains the result queue while its ranks run.
+_RESULT_POLL_S = 0.1
+
+
+def _spawn_and_collect(
+    mp: Any,
+    entry: Callable[..., None],
+    args: tuple[Any, ...],
+    nprocs: int,
+) -> tuple[list[Any], BaseException | None]:
+    """Spawn ``entry(rank, *args, result_queue)`` on ``nprocs`` ranks.
+
+    Returns every item the ranks put on the queue, in arrival order, and the
+    error ``join`` raised (``None`` when every rank exited cleanly).
+
+    The queue is drained while the ranks run, never only after they are
+    joined: it is an OS pipe, so a rank whose pickled result is larger than
+    the pipe buffer (64 KiB on Linux) blocks in ``put`` until somebody reads,
+    and a parent that joins first then waits forever on a rank that waits on
+    it. A 2720-spec mega MoE chunk (about 130 KB of results) hung that way
+    (``wt-dsv41-deepinfer/logs/20261115_15_hang_rootcause``).
+    """
     context = mp.get_context("spawn")
     result_queue = context.SimpleQueue()
-    try:
-        mp.spawn(
-            entry,
-            args=(
-                launcher.num_gpus,
-                launcher.master_addr,
-                launcher.master_port,
-                per_rank_fn,
-                kwargs,
-                result_queue,
-            ),
-            nprocs=launcher.num_gpus,
-            join=True,
-        )
-    except Exception as exc:
-        if not result_queue.empty():
-            ok, error_kind, payload = result_queue.get()
-            if not ok:
-                _raise_remote_error(error_kind, payload)
-        raise KernelLaunchFailed(str(exc)) from exc
+    received: list[Any] = []
 
-    if result_queue.empty():
-        raise KernelLaunchFailed(f"{group} returned no result")
-    ok, error_kind, payload = result_queue.get()
-    if not ok:
-        _raise_remote_error(error_kind, payload)
-    return payload
+    def drain() -> None:
+        while not result_queue.empty():
+            received.append(result_queue.get())
+
+    try:
+        processes = mp.spawn(entry, args=(*args, result_queue), nprocs=nprocs, join=False)
+        while not processes.join(timeout=_RESULT_POLL_S):
+            drain()
+    except Exception as exc:
+        drain()
+        return received, exc
+    drain()
+    return received, None
+
+
+def _drop_locals(exc: BaseException | None) -> None:
+    """Free what a failed runner's frames hold before its rank leaves the group: with a
+    captured graph of collectives still alive, ``destroy_process_group`` never returns."""
+    while exc is not None:
+        traceback.clear_frames(exc.__traceback__)
+        exc = exc.__cause__ or exc.__context__
 
 
 def _vllm_tp_group_entry(
@@ -274,6 +308,7 @@ def _vllm_tp_group_entry(
     except Exception as exc:
         error_kind = "OOMError" if type(exc).__name__ == "OutOfMemoryError" else type(exc).__name__
         result_queue.put((False, error_kind, str(exc)))
+        _drop_locals(exc)
         raise
     finally:
         if initialized:
@@ -319,6 +354,9 @@ def _torch_mp_entry(
         dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
         try:
             result = per_rank_fn(rank=rank, world_size=world_size, **fn_kwargs)
+        except Exception as exc:
+            _drop_locals(exc)
+            raise
         finally:
             dist.destroy_process_group()
     except Exception as exc:
@@ -371,6 +409,9 @@ def _nvshmem_mp_entry(
             )
             try:
                 result = per_rank_fn(rank=rank, world_size=world_size, **fn_kwargs)
+            except Exception as exc:
+                _drop_locals(exc)
+                raise
             finally:
                 nc.finalize()
         finally:
@@ -426,6 +467,7 @@ def _vllm_mp_entry(
     except Exception as exc:
         error_kind = "OOMError" if type(exc).__name__ == "OutOfMemoryError" else type(exc).__name__
         result_queue.put((False, error_kind, str(exc)))
+        _drop_locals(exc)
         raise
     finally:
         if communicator is not None:
@@ -451,9 +493,3 @@ def _raise_remote_error(error_kind: str, message: str) -> None:
     if error_kind == "ValueError":
         raise ValueError(message)
     raise KernelLaunchFailed(message)
-
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])

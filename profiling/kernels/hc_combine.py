@@ -23,6 +23,9 @@ class HcCombineArgs(KernelArgs):
     num_tokens: int = arg(unit="tokens", doc="Token rows.")
     hidden_size: int = arg(unit="elements", doc="Features in each residual stream.")
     hc_mult: int = arg(unit="streams", doc="Parallel residual streams per token.")
+    gated_addend: bool = arg(
+        doc="Whether the block output is still a sum: first + sigmoid(gate) * second, one gate per token."
+    )
     hidden_dtype: DType = arg(doc="Element type of the streams, block output and outputs.")
 
 
@@ -35,13 +38,17 @@ DOC = KernelDoc(
         "next (for example an addition into the streams). One Triton program per "
         "(token, 512-feature tile) reads the block tile once and all hc_mult "
         "stream tiles, and writes the combined streams. coeff = 2·sigmoid(logit "
-        "/ hc_mult). Inputs are seeded random bf16 rows."
+        "/ hc_mult). With gated_addend the same launch first adds a second block "
+        "output, scaled by the sigmoid of one logit per token. Inputs are seeded "
+        "random bf16 rows."
     ),
     category="Normalization",
     subcategory="Hyper-connections",
     formula=(
         "s_j ← s_j + 2·σ(logit_j / hc_mult) · block",
-        "GB/s = 2 · num_tokens · (2·hc_mult·hidden_size + hidden_size + hc_mult) / time",
+        "with gated_addend: block = first + σ(gate) · second",
+        "GB/s = 2 · num_tokens · (2·hc_mult·hidden_size + hidden_size + hc_mult "
+        "[+ hidden_size + 1 with gated_addend]) / time",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
@@ -74,8 +81,8 @@ register(
         batch_outlier_policy=BatchOutlierPolicy(),
         subprocess_env="vllm_env",
         doc=BackendDoc(
-            summary="The fork's hc_combine Triton op (learned injection logits).",
-            url="https://github.com/serendipity-zk/vllm/blob/892da0822f7e866cec8e519727f014c45a5ad792/vllm/models/qwen4_exp/nvidia/ops/hc.py",
+            summary="vLLM's hc_combine Triton op (learned injection logits).",
+            url="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/models/qwen4_exp/nvidia/ops/hc.py",
         ),
     )
 )

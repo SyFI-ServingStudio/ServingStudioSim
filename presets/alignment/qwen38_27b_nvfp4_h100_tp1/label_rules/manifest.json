@@ -3,11 +3,11 @@
  "rule_files": [
   "rules.json"
  ],
- "note": "Qwen3.8-27B-NVFP4 on one H100 80GB HBM3 (ptc), ServingStudio vLLM fork e1423a4d TP1, labeled against the SM90 kernel path of the qwen35_vllm_nvfp4_gdn_dense CostTree (Marlin W4A16, Cutlass SM90 FP8, FlashAttention 3). One order-independent rule set (rules.json), written by gen_rules.py; the H100 and H200 packs carry the same rules. Every forward kernel of the four campaign cases is mapped.",
+ "note": "Qwen3.8-27B-NVFP4 on one H100 80GB HBM3, vLLM TP1, labeled against the SM90 kernel path of the qwen35_vllm_nvfp4_gdn_dense CostTree (Marlin W4A16, CUTLASS FP8, FlashAttention 3). One order-independent rule set (rules.json), written by gen_rules.py of the H100 pack; both packs carry the same rules. The kernel names come from vLLM fork e1423a4d captures of 2026-11-03; the slot names were moved to the current CostTree and have not been run against a capture.",
  "source": {
-  "capture": "the four cases (03, 04, 05, 11) of this pack, captured 2026-11-03 on H100 (ptc ~/ss-hopper/campaign) and H200 (coriander /m-coriander/home/yilegu/ss-hopper/campaign)",
-  "cost_manifest": "timing_predict/raw/cost_manifest/worker_predict_0.json of each case",
-  "arch": "qwen35_vllm_nvfp4_gdn_dense (KernelPath::Sm90), model/config/qwen3_8_27b_nvfp4.json"
+  "capture": "cases 03, 04, 05 and 11, captured 2026-11-03 on H100 80GB HBM3 and H200 (doc/pr/qwen38-27b-hopper/README.md)",
+  "cost_manifest": "cost_manifest of the SM90 program of this checkout",
+  "arch": "qwen35_vllm_nvfp4_gdn_dense on SM90, model/config/qwen3_8_27b_nvfp4.json"
  },
  "unmapped_decisions": {
   "forward": {},

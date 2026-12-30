@@ -36,7 +36,9 @@ from typing import Any
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners import tactic_labels
 from profiling.runners.autotune_cache import autotune_cached
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.moe.exact_topk import exact_topk_ids
@@ -110,14 +112,10 @@ def _validate_args(**kwargs: Any) -> dict[str, Any]:
 
 
 def tuning_label(args: dict[str, Any]) -> str:
-    """Persisted tactic file for this configuration (see nvfp4_fused_moe's
-    ``tuning_label``: FlashInfer's key omits the expert counts and sizes)."""
+    """Persisted tactic file for this configuration
+    (``profiling.runners.tactic_labels.mxfp4_bf16_fused_moe``)."""
 
-    return (
-        f"nvfp4_fused_moe.mxfp4_bf16_vllm.{args['routing_method']}"
-        f".e{args['num_experts']}.l{args['num_local_experts']}"
-        f".h{args['hidden_size']}.i{args['intermediate_size']}"
-    )
+    return tactic_labels.mxfp4_bf16_fused_moe(**args)
 
 
 def _build_case(
@@ -244,14 +242,15 @@ def profile_mxfp4_bf16_fused_moe_sm100(
 
         torch, call_kwargs, _weights = _build_case(args)
 
-        def run_once() -> None:
-            _call(call_kwargs)
+        def run_once() -> Any:
+            return _call(call_kwargs)
 
         with autotune_cached(autotune, tuning_label(args)):
             run_once()
         torch.cuda.synchronize()
-        time_ms = Timer.cupti(run_once, warmup=3, interval_union=True)
-        energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
+        graph, _ = capture_graph(torch, run_once)
+        time_ms = Timer.cupti(graph.replay, captured_call=run_once, warmup=3, interval_union=True)
+        energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise
     except Exception as exc:

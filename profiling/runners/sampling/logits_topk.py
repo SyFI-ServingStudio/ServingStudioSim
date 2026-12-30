@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -149,7 +150,10 @@ def profile_logits_topk_torch(
         def kernel():
             return torch.topk(scores, args.top_k, dim=-1)
 
-        time_ms = Timer.cupti(kernel)
+        # A wide matrix takes PyTorch's multi-block radix selection (should_use_multiblock in
+        # TensorTopK.cu), which clears its digit sums and its per-block counts with
+        # cudaMemsetAsync on every call. The selection needs both cleared.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         return _metrics(args, time_ms, energy_j)
     except torch.OutOfMemoryError as exc:

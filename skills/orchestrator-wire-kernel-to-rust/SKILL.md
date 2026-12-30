@@ -1,7 +1,7 @@
 ---
 name: orchestrator-wire-kernel-to-rust
 description: >-
-  Use when owning the Rust timing/cache wiring for a ServingStudio Sim L1 kernel
+  Use when owning the Rust kernel/cache wiring for a ServingStudio Sim L1 kernel
   after the Python profiling side is defined, either as the coordinator who
   briefs an implementer or as the agent a whole kernel was handed to. Turns a
   Python-to-Rust handoff into Rust steps, verifies KernelSpec/cache/bridge
@@ -12,7 +12,7 @@ description: >-
 # Orchestrator Wire Kernel To Rust
 
 This skill takes the Python-side facts for a kernel and turns them into the
-Rust timing/cache wiring steps under `simulator/src/timing/`, each with
+Rust kernel/cache wiring steps under `simulator/kernel/`, each with
 completion criteria. It is written for the orchestrator who briefs an
 implementer. When a whole kernel was handed to you (`top-add-kernel`), you own
 it: do the steps yourself and run their checks yourself.
@@ -25,12 +25,12 @@ missing, return to `orchestrator-add-kernel-to-python-profile`.
 
 Before issuing tasks, read the current Rust timing implementation:
 
-- `simulator/src/timing/README.md`
-- the closest `simulator/src/timing/kernels/<kind>.rs`
-- `simulator/src/timing/kernels/engine.rs`
-- `simulator/src/timing/kernels/mod.rs`
-- `simulator/src/timing/slot_input.rs`
-- `simulator/src/timing/cache/mod.rs`
+- `simulator/kernel/README.md`
+- the closest `simulator/kernel/kernels/<kind>.rs`
+- `simulator/kernel/kernels/engine.rs`
+- `simulator/kernel/kernels/mod.rs`
+- `simulator/kernel/slot_input.rs`
+- `simulator/kernel/cache/mod.rs`
 - `skills/impl-validate-kernel-cache/SKILL.md` when interpolation or quantization
   fidelity matters.
 
@@ -68,7 +68,7 @@ Things to verify:
   `uv run python -c "from profiling import perf_api; assert hasattr(perf_api, 'get_<kind>_times')"`;
 - the Python profiling smoke succeeds through the public CLI with a temporary
   DB, e.g.
-  `uv run python -m profiling run <kind> --backend <backend> --db /tmp/<kind>_<backend>_handoff.db --spec '<json spec>' --json`;
+  `uv run python -m profiling run <kind> --backend <backend> --db /tmp/<kind>_<backend>_handoff_db --spec '<json spec>' --json`;
 - `KIND` matches the Python table/facade stem exactly;
 - every Python `KernelArgs` field has a Rust source: either a Config field or an
   Input field emitted by `enumerate`;
@@ -86,7 +86,7 @@ already fit, there is no shape to decide: confirm the fit and go on to R.3.
 Otherwise, ask the implementer to propose the Rust `KernelSpec` shape before
 writing code:
 
-- new `simulator/src/timing/kernels/<kind>.rs` or reuse/variant of an existing
+- new `simulator/kernel/kernels/<kind>.rs` or reuse/variant of an existing
   kind via `profile_kind()`;
 - `Config` fields: static identity, including `backends` and `gpu_name`;
 - `Input` fields: runtime query shape;
@@ -111,7 +111,7 @@ Things to verify:
 - Config fields and Input fields explain the model/kernel shape in stable terms;
 - cache axes are not confused with public query fields when a re-axis is used;
 - the proposal reports its feasible-coordinate count and it is at most 500;
-- `CacheKind` is one currently built in `timing/cache/mod.rs`, unless the user
+- `CacheKind` is one currently built in `kernel/cache/mod.rs`, unless the user
   explicitly approved adding a new cache variant;
 - the change stays in the kernel's own leaf and `slot_input.rs`. Changing the
   shared engine, bridge, or cache code to fit one kernel needs the user's
@@ -138,7 +138,7 @@ Things to verify:
 - focused Rust tests in the new kernel file cover Config identity,
   `describe_config`, Input coords, `sweep_grid`, `cache_kind`, and `enumerate`
   field shape;
-- `uv run cargo test --lib timing` passes;
+- `uv run cargo test -p kernel --lib` passes;
 - `uv run cargo build --release -p simulator` succeeds when a binary is needed;
 - `simulator kernel-query` `grid` works for a representative Config and returns
   `input_fields` / `grid_axes` without GPU profiling.
@@ -170,7 +170,7 @@ Things to verify:
 - the reported error is acceptable under the user-specified threshold, or the
   default fidelity bar from `impl-validate-kernel-cache`;
 - deviations are localized by region and failure mode: interior interpolation,
-  extrapolation, quantization bucket boundaries, re-axis mismatch, or noisy
+  extrapolation, re-axis mismatch, or noisy
   backend measurements;
 - unacceptable error on a kernel whose share justifies it gets one concrete
   remediation attempt: a denser sweep grid, a different built-in cache kind, a
@@ -182,10 +182,6 @@ Things to verify:
   before continuing;
 - after remediation, rerun fidelity and validate the new final result.
 
-Use `Cache1DDirect` quantization the same way: probe inside buckets and at
-boundaries through the fidelity harness, then compare Rust cache output to
-`perf_api` ground truth.
-
 ## Closeout
 
 End with a short Rust wiring report:
@@ -196,7 +192,7 @@ End with a short Rust wiring report:
 - chosen sweep grid, cache kind, and any infeasible mask;
 - files changed;
 - cargo/kernel-query/fidelity commands run;
-- open blockers before L2/L3/L4 consumers should use this kernel.
+- open blockers before an op should use this kernel.
 
 Do not ask the implementer to modify Python runners, profile new backend
-sources, or wire L2/L3/L4 users in this skill.
+sources, or write the op that calls the kernel in this skill.

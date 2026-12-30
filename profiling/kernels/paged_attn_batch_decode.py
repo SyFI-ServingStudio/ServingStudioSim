@@ -32,7 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -59,6 +59,22 @@ class PagedAttnBatchDecodeArgs(KernelArgs):
     )
     max_kv_len: int = arg(unit="tokens", doc="Context of the longest request, its query included.")
     total_kv_len: int = arg(unit="tokens", doc="Context tokens summed over the batch.")
+    sliding_window: int | None = optional_arg(
+        unit="tokens",
+        absent=0,
+        doc=(
+            "Sliding window including the query token itself; absent or 0 means full causal "
+            "attention (window_left=-1). Positive W passes window_left=W-1."
+        ),
+    )
+    q_len: int | None = optional_arg(
+        unit="tokens",
+        absent=1,
+        doc=(
+            "Uniform query tokens per decode request (q_len_per_req); absent or 1 means "
+            "standard 1-token decode. Speculative verification passes K+1 (e.g. 9)."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -85,7 +101,7 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "Both launches of the call count: FlashInfer's counter memset and the "
+        "For vLLM both launches count: FlashInfer's counter memset and the "
         "decode kernel. The planning bound max_seq_len is the larger of max_kv_len "
         "and 512 tokens per SM, which saturates the split choice as vLLM's FULL "
         "CUDA graph captured at max_model_len does. Before timing, the output is "
@@ -93,8 +109,8 @@ DOC = KernelDoc(
     ),
     caveats=(
         "Queries, keys and values are random; the quantization scales are 1.",
-        "Pages hold 32 tokens: 16, 32 and 64 measured within 1%, so the page size "
-        "is not part of the key.",
+        "vLLM uses 32-token pages, SGLang uses 64-token pages. Page size "
+        "is fixed by the backend.",
         "An eager mixed step passes the whole batch's longest context as the "
         "bound; below the saturating bound that is up to about 3 us faster for "
         "batches of at most 4 requests with contexts of at most 4096 tokens.",
@@ -107,11 +123,11 @@ DOC = KernelDoc(
 )
 
 
-# trtllm-gen decode cubins ship for sm_100f; vLLM routes FP8 queries over an
-# FP8 cache to them (flashinfer.py use_trtllm_attention).
+# trtllm-gen decode cubins ship for sm_100f; vLLM routes FP8 or BF16 queries over
+# FP8 or BF16 caches to them (flashinfer.py use_trtllm_attention).
 _SUPPORT = BackendSupport(
-    compute=frozenset({DType.FP8_E4M3}),
-    kv=frozenset({DType.FP8_E4M3}),
+    compute=frozenset({DType.FP8_E4M3, DType.BF16}),
+    kv=frozenset({DType.FP8_E4M3, DType.BF16}),
     sm_targets=frozenset({"sm_100f"}),
 )
 
@@ -138,16 +154,13 @@ register(
     )
 )
 
-# Hopper: vLLM's FLASH_ATTN backend (FlashAttention 3, FlashAttnFwdSm90) over the FP8 cache,
-# one flash_attn_varlen_func(fa_version=3) call as FlashAttentionImpl.forward makes it
-# for the step's decode requests (Hopper alignment captures, 2026-11-03).
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
-        backend="vllm_fa3",
+        backend="sglang_trtllm_gen_kv_splits32",
         runner_ref=RunnerRef(
-            module_name="profiling.runners.attention.paged_attn_batch_vllm_fa3",
-            function_name="profile_paged_attn_batch_decode",
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_sglang_paged_attn_batch_decode",
         ),
         table_name=KIND,
         args_schema=PagedAttnBatchDecodeArgs,
@@ -156,14 +169,14 @@ register(
         supports=BackendSupport(
             compute=frozenset({DType.FP8_E4M3}),
             kv=frozenset({DType.FP8_E4M3}),
-            sm_targets=frozenset({"sm_90a"}),
+            sm_targets=_SUPPORT.sm_targets,
         ),
-        subprocess_env="vllm_env",
+        subprocess_env="sglang_env",
         doc=BackendDoc(
             summary=(
-                "vLLM's FlashAttentionImpl.forward on SM90: flash_attn_varlen_func(fa_version=3) "
-                "with an FP8 query over the paged FP8 K/V caches (1568-token blocks), AOT "
-                "scheduler metadata, causal."
+                "SGLang trtllm_mha FP8 paged decode with separate K/V pools, "
+                "64-token pages, persistent counters, BF16 output and 32 KV splits "
+                "on global layers subject to workspace and native splitting."
             ),
         ),
     )

@@ -1,10 +1,12 @@
 """Label rules for Qwen3.8-27B-NVFP4 on one Hopper GPU (H100 / H200; ServingStudio vLLM fork e1423a4d, TP1)
-against the SM90 kernel path of the qwen35_vllm_nvfp4_gdn_dense CostTree. Writes rules.json beside this file.
-The H100 and H200 packs carry the same file: both GPUs run the same kernels (the captures differ only in a few
-cuBLASLt / Marlin tilings, which the name fragments below cover).
+against the SM90 kernel path of the qwen35_vllm_nvfp4_gdn_dense CostTree. Writes the same rules.json into the H100
+and the H200 pack: both GPUs run the same kernels (the captures differ only in a few cuBLASLt / Marlin tilings, which
+the name fragments below cover).
 
 The kernel side is read from the folded inventories of the four campaign cases (03, 04, 05, 11) captured on H100
-(ptc) and H200 (coriander) on 2026-11-03. The slot side is the SM90 cost manifest (`alignment label slots`).
+and H200 on 2026-11-03. The slot side is the SM90 cost manifest (`alignment label slots`). The Inductor names
+(`triton_*`) come from that fork's graphs; a capture of another vLLM version may fuse differently and needs them
+read again.
 
 One forward, as captured (FULL / PIECEWISE graph nodes, one track). Where it differs from the B200 graph:
   layer 0 input RMSNorm with the embedding gather and the FP8 row fused (Inductor)
@@ -21,22 +23,18 @@ One forward, as captured (FULL / PIECEWISE graph nodes, one track). Where it dif
        vLLM launches one Marlin GEMM as 1-3 kernels (it splits m); all of them belong to that GEMM.
   final add + RMSNorm; the sample phase runs the logits row select, the LM-head Marlin GEMM, then sampling.
 
-Attention. vLLM's FLASH_ATTN backend makes one FA3 call per layer and step, and the simulator prices it as the
-`prefill_attention` and `decode_attention` slots summed (`paged_attn_batch_vllm_fa3`: a mixed step is the two rows
-summed; a step without prefill or decode rows prices that slot at zero). So one operation, `gqa.attention`,
-owns both slots, and the FA3 main kernel and its combine are both that operation. FA3's
+Attention. vLLM's FLASH_ATTN backend makes one FA3 call per layer and step over its decode and prefill rows, and the
+simulator prices that call as one slot, `gqa.attention` (`fa3_varlen_attention`). The FA3 main kernel and its split-KV
+combine are both that operation. FA3's
 `prepare_varlen_num_blocks` runs in the preprocess phase and stays unmapped with the other input preparation.
 
 Run from the repo root:
   uv run python presets/alignment/qwen38_27b_nvfp4_h100_tp1/label_rules/gen_rules.py
-  cp presets/alignment/qwen38_27b_nvfp4_h100_tp1/label_rules/{gen_rules.py,rules.json,manifest.json} \
-     presets/alignment/qwen38_27b_nvfp4_h200_tp1/label_rules/
 """
 import json
 from pathlib import Path
 
-SRC = ("Hopper campaign captures 2026-11-03, cases 03/04/05/11: H100 80GB HBM3 (ptc ~/ss-hopper/campaign) and "
-       "H200 (coriander /m-coriander/home/yilegu/ss-hopper/campaign), vLLM fork e1423a4d")
+SRC = "Hopper campaign captures 2026-11-03, cases 03/04/05/11 on H100 80GB HBM3 and H200, vLLM fork e1423a4d"
 rules: list[dict] = []
 bodies: dict[str, tuple] = {}
 
@@ -73,28 +71,25 @@ QK_ROPE = "_fused_qk_rmsnorm_rope_gate_kernel"
 GDN_SM90 = "kernel_cutlass_kernel_flashinfergdn_kernelsdelta_rule_dsldelta_rule_"
 
 # ---------------------------------------------------------------- norms
-first_norm = op("model.first_input_norm", "model", "embedding gather + layer-0 input RMSNorm + FP8 row (Inductor)",
-                ["gdn_first.input_norm"])
-first_norm(NORM_FIRST)
-gdn_norm = op("gdn.input_norm", "attention", "residual add + input RMSNorm + FP8 row of a GDN layer (Inductor)",
-              ["gdn.input_norm"])
-gdn_norm(NORM_FP8, before="gdn.qkvz")
-gqa_norm = op("gqa.input_norm", "attention", "residual add + input RMSNorm + FP8 row of a GQA layer (Inductor)",
-              ["gqa.input_norm"])
-gqa_norm(NORM_FP8, before="gqa.qkv_proj")
+input_norm = op("input_norm", "model", "input RMSNorm + FP8 row (Inductor), fused with the embedding gather in layer 0 "
+                "and with the residual add in later layers", ["input_norm"])
+input_norm(NORM_FIRST)
+input_norm(NORM_FP8, before="gdn.qkvz")
+input_norm(NORM_FP8, before="gqa.qkv_proj")
 op("ffn.post_attention_norm", "ffn", "post-attention add + RMSNorm (Inductor; BF16 out, Marlin reads it)",
    ["post_attention_norm"])(NORM_POST)
 op("model.final_norm", "model", "final residual add + RMSNorm (Inductor)", ["final_norm"])(NORM_FINAL)
 
 # ---------------------------------------------------------------- GDN
 op("gdn.qkvz", "attention", "in_proj_qkvz static FP8 GEMM (Cutlass SM90)",
-   ["gdn.qkvz"])(FP8_GEMM, before_name=BF16_GEMM)
-ba = op("gdn.ba", "attention", "in_proj_ba BF16 GEMM (cuBLASLt nvjet sm90, with its split-K reduce)", ["gdn.ba"])
+   ["gdn.qkvz_proj"])(FP8_GEMM, before_name=BF16_GEMM)
+ba = op("gdn.ba", "attention", "in_proj_ba BF16 GEMM (cuBLASLt nvjet sm90, with its split-K reduce)", ["gdn.ba_proj"])
 ba(BF16_GEMM, after="gdn.qkvz")
 ba(SPLITK_REDUCE, after="gdn.ba")
 op("gdn.core_output_zero", "attention", "core_attn_out torch.zeros (Inductor)",
    ["gdn.core_output_zero"])("triton_poi_fused_zeros_", after="gdn.ba")
-ba_copy = op("gdn.ba_contiguous", "attention", "b.contiguous() and a.contiguous()", ["gdn.ba_contiguous"])
+ba_copy = op("gdn.ba_contiguous", "attention", "b.contiguous() and a.contiguous()",
+             ["gdn.ba_contiguous.beta", "gdn.ba_contiguous.gate"])
 ba_copy(BF16_COPY, after="gdn.core_output_zero")
 ba_copy(BF16_COPY, after="gdn.ba_contiguous", before_name="_causal_conv1d_")
 op("gdn.decode.causal_conv", "attention", "causal_conv1d_update (decode-only step)",
@@ -107,7 +102,7 @@ op("gdn.prefill.post_conv", "attention", "post-conv split / gating of the prefil
    ["gdn.prefill.post_conv"])("_fused_post_conv_kernel")
 dec_copy = op("gdn.decode_qkv_rearrange", "attention",
               "rearrange_mixed_qkv of a mixed step's decode rows: q / k / v copies and their cat",
-              ["gdn.decode_qk_copy", "gdn.decode_v_copy", "gdn.decode_qkv_cat"])
+              ["gdn.decode_qk_copy.query", "gdn.decode_qk_copy.key", "gdn.decode_v_copy", "gdn.decode_qkv_cat"])
 dec_copy(BF16_COPY, after_name="_fused_post_conv_kernel")
 dec_copy(BF16_COPY, after="gdn.decode_qkv_rearrange", before_name=BF16_COPY)
 dec_copy(BF16_COPY, after="gdn.decode_qkv_rearrange", before_name=CAT)
@@ -120,7 +115,7 @@ dec_copy(BF16_COPY, after_name="<none>", before_name="<none>",
 op("gdn.mixed_decode_recurrent", "attention", "sigmoid-gating delta-rule update of a mixed step's decode rows",
    ["gdn.mixed_decode_recurrent"])("fused_sigmoid_gating_delta_rule_update_kernel")
 op("gdn.prefill_index_copy", "attention", "int32 -> int64 copies of the prefill state indices / masks",
-   ["gdn.prefill_index_copy"])(INDEX_COPY)
+   [f"gdn.prefill_index_copy.{i}" for i in range(3)])(INDEX_COPY)
 gather = op("gdn.state_gather", "attention", "ssm_state[prefill_state_indices] (index or gather)",
             ["gdn.state_gather"])
 gather("index_kernel_impl<at::native::OpaqueType<(int)4>>", after="gdn.prefill_index_copy")
@@ -158,7 +153,7 @@ op("gqa.kv_append", "attention", "FP8 paged KV append (reshape_and_cache_flash)"
 attention = op("gqa.attention", "attention",
                "FlashAttention 3 over the FP8 paged cache: one varlen call for the step's prefill and decode rows, "
                "then its split-KV combine",
-               ["gqa.prefill_attention", "gqa.decode_attention"])
+               ["gqa.attention"])
 attention("flash::FlashAttnFwdSm90", after_name="vllm::reshape_and_cache_flash_kernel")
 attention("flash::FlashAttnFwdCombine", after_name="flash::FlashAttnFwdSm90")
 op("gqa.gate_quant", "attention", "sigmoid output gate + static FP8 quant (Inductor)", ["gqa.gate_quant"])(GATE_QUANT)
@@ -180,10 +175,13 @@ select("index_elementwise_kernel", phase="sample", before_name=MARLIN)
 select("vectorized_gather_kernel", phase="sample", before_name=MARLIN)
 op("head.lm_head", "model", "LM head NVFP4 weight-only GEMM (Marlin W4A16)", ["lm_head"])(MARLIN, phase="sample")
 
-out = Path(__file__).resolve().parent / "rules.json"
-out.write_text(json.dumps({
+text = json.dumps({
     "schema_version": 2,
-    "note": "Generated by gen_rules.py against the SM90 kernel path of the qwen35_vllm_nvfp4_gdn_dense CostTree.",
+    "note": "Generated by qwen38_27b_nvfp4_h100_tp1/label_rules/gen_rules.py against the SM90 kernel path of the "
+            "qwen35_vllm_nvfp4_gdn_dense CostTree; the H100 and H200 packs carry the same rules.",
     "rules": rules,
-}, indent=1) + "\n")
+}, indent=1) + "\n"
+packs = Path(__file__).resolve().parents[2]
+for gpu in ("h100", "h200"):
+    (packs / f"qwen38_27b_nvfp4_{gpu}_tp1/label_rules/rules.json").write_text(text)
 print(len(rules), "rules over", len(bodies), "operations")

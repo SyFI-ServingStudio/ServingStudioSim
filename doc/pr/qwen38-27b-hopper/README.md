@@ -1,227 +1,317 @@
-# Qwen3.8-27B-NVFP4 evidence (Hopper: H100 and H200, vLLM TP1)
+# Qwen3.8-27B-NVFP4 on Hopper (H100, H200), vLLM TP1
 
-This is the evidence for running `nvidia/Qwen3.8-27B-NVFP4` on one H100 or one H200. The B200 model of the
-same checkpoint is described in [`../qwen38-27b/README.md`](../qwen38-27b/README.md); this document only covers
-what Hopper changes.
+What Hopper changes against the B200 model in [`../qwen38-27b/README.md`](../qwen38-27b/README.md), and the
+evidence for it. The captures were taken on 2026-11-03 for PR #111 (author IKACE).
 
-## Maintained artifacts
+**Status.**
 
-| Path | What it is |
-|---|---|
-| `simulator/src/arch/qwen35_vllm_nvfp4_gdn_dense.rs` | `KernelPath` (SM100 / SM90), selected from the GPU name; the SM90 backends |
-| `simulator/src/worklet/vllm_nvfp4_swiglu_mlp_local.rs` | `weight_only`: the MLP without its two NVFP4 activation quants |
-| `simulator/src/timing/kernels/paged_attn_batch_{decode,prefill}.rs` | `vllm_fa3` backend: context knots to 1,048,576, wave edges at 132 SMs |
-| `simulator/src/timing/kernels/gdn_prefill_post_conv.rs` | `infeasible_mask` for grid cells whose int32 offsets overflow |
-| `profiling/runners/gemm/vllm_marlin_nvfp4.py` | Marlin W4A16 NVFP4 linear (`apply_fp4_marlin_linear`) |
-| `profiling/runners/gemm/vllm_cutlass_fp8_tensor.py` | Cutlass SM90 per-tensor FP8 linear |
-| `profiling/runners/attention/paged_attn_batch_vllm_fa3.py` | vLLM's FLASH_ATTN (FlashAttention 3) paged attention over the FP8 cache |
-| `presets/alignment/qwen38_27b_nvfp4_{h100,h200}_tp1/` | The two alignment packs: 4 cases each, SM90 label rules, declared multiplier |
-| `doc/pr/qwen38-27b-hopper/alignment_matrix.md` | The generated campaign matrices |
-| `doc/pr/qwen38-27b-hopper/campaign_metrics_{h100,h200}.json` | The `alignment-campaign extract` documents the matrices are computed from |
+| | H100 | H200 |
+|---|---|---|
+| Rows | complete; one comes from another machine (below) | complete |
+| Kernel time per step against the captures | 1.6% low | 1.4% low |
+| Attention projection on batches off the grid | fails for decode-only steps, twice | passes, twice |
+| Output tokens per second against the captures | 1.8% to 4.8% high | 1.7% to 4.9% high |
+| Public presets | arch and sim preset, against the plan (last section) | arch and sim preset |
 
-## Deployment modeled
+## Captures
+
+vLLM fork `e1423a4d`, one GPU, FP8 KV, FP32 GDN state, prefix caching, `--max-model-len 131072`, chunk 2048. Cases
+03 (balanced, c32), 04 (prefill spectrum, c32), 05 (decode spectrum, c64) and 11 (long-prefill ladder, c1) of the
+B200 pack. There is no `diverse_100` capture.
 
 | | H100 80GB HBM3 | H200 |
 |---|---|---|
-| Captured on | ptc, 2026-11-03 | coriander (Slurm), 2026-11-03 |
-| vLLM | ServingStudio fork `e1423a4d`, TP1 | same |
-| Server | FP8 KV, FP32 GDN state, prefix caching, `--max-model-len 131072`, chunk 2048 | same |
-| `gpu_memory_utilization` | 0.75 (0.85 runs out of memory in start-up profiling on 80 GB) | 0.85 |
+| `gpu_memory_utilization` | 0.75 | 0.85 |
 | `max_num_seqs` | 256 (the default 1,024 runs out of memory at start-up) | vLLM default |
-| KV pool (`Available KV cache memory`) | 36.89 GiB = 39.6103 GB | 95.54 GiB = 102.5853 GB |
-| `gpu_time_multiplier` | 1.01958 | 1.02157 |
+| `Available KV cache memory` | 36.89 GiB | 95.54 GiB |
 
-The cases are B200 pack cases 03 (balanced, c32), 04 (prefill spectrum, c32), 05 (decode spectrum, c64) and 11
-(long-prefill ladder, c1), all at chunk 2048.
-
-## How each model feature is modeled
-
-The graph, KV accounting and GDN modeling are the B200 ones. Hopper changes four things, all selected by
-`KernelPath::of(gpu_name)` (`Sm90` for H100, H200, H800, H20 and GH200):
-
-| | B200 (SM100) | H100 / H200 (SM90) |
-|---|---|---|
-| NVFP4 linears (MLP, lm_head) | `flashinfer_cutedsl`, after an NVFP4 activation quant | `vllm_marlin_nvfp4` (Marlin W4A16) on the BF16 activation; the quant steps are dropped |
-| FP8 linears (GDN qkvz / out_proj, GQA qkv / o_proj) | `flashinfer_fp8_tensor` | `vllm_cutlass_fp8_tensor` (`cutlass_3x_gemm_sm90_fp8`) |
-| Paged attention | `flashinfer_trtllm_gen` | `vllm_fa3`, with the same prefill and decode slots, summed in a mixed step |
-| GDN, norms, copies, KV append | Triton / FlashInfer / Inductor | unchanged kinds and backends (FlashInfer's chunked delta rule dispatches its SM90 kernels) |
-
-## Kernels
-
-What vLLM runs on Hopper, from the folded inventories of all 8 captures: 61 distinct forward kernels. Share of
-measured kernel time, summed over the four cases:
+Share of measured forward kernel time over the four cases:
 
 | Operation | Kernels | H100 | H200 |
 |---|---|---:|---:|
-| `ffn.gate_up` + `ffn.down` | Marlin, 1-3 launches per GEMM by m | 64.7% | 66.5% |
+| `mlp.gate_up` + `mlp.down` | Marlin, 1-3 launches per GEMM by m | 64.7% | 66.5% |
 | `gqa.attention` | `FlashAttnFwdSm90` + `FlashAttnFwdCombine` | 9.2% | 9.4% |
-| FP8 projections (4) | `cutlass_3x_gemm_sm90_fp8` | 10.9% | 9.9% |
+| the four FP8 projections | `cutlass_3x_gemm_sm90_fp8` | 10.9% | 9.9% |
 | `gdn.decode.recurrent` | Triton packed decode | 4.4% | 3.5% |
-| `gdn.prefill.chunk_delta_rule` | FlashInfer SM90: the four context-parallel kernels or the fully fused kernel | 2.0% | 2.0% |
+| `gdn.prefill.chunk_delta_rule` | FlashInfer SM90, context-parallel set or fully fused by shape | 2.0% | 2.0% |
 
-Every new row was measured by this branch's runners, which check their output against an fp32 reference. The
-Marlin runner checks 256 sampled rows; checking all of them ran out of memory at lm_head m = 65536.
+## What the program does differently on SM90
 
-## Labeling
+The GPU's compute capability in `gpu/spec.json` picks the program. Only 9.0 and 10.x build; any other GPU is refused.
 
-The packs' rules (`label_rules/gen_rules.py`, the same file in both packs) have 50 rules over 38 operations:
+| | SM100 | SM90 |
+|---|---|---|
+| NVFP4 linears (MLP, lm_head) | `flashinfer_cutedsl` after an NVFP4 activation quant | `vllm_marlin_nvfp4` (Marlin W4A16) on the BF16 activation; the three quant launches do not exist |
+| FP8 linears | `flashinfer_fp8_tensor` | `vllm_cutlass_fp8_tensor` |
+| Attention | `gqa.prefill_attention` + `gqa.decode_attention` (trtllm-gen) | one `gqa.attention`: `fa3_varlen_attention` over the step's decode and prefill rows |
+| KV append | `vllm_cuda`: 16-token pages, K and V in separate halves of a page | `vllm_cuda_packed_kv`: the engine's 1,568-token page, K and V packed in the last dimension |
+| GDN, norms, copies | Triton / FlashInfer / Inductor | same kinds and backends |
 
-- 26 rules are unchanged from B200: GDN plumbing, KV append, qk-RoPE, gated norm.
-- 24 are rewritten for SM90 kernel names.
-- The three NVFP4 quant operations are removed. Their kernels do not exist on Hopper, and the SM90 cost manifest
-  has no slots for them.
-- **`gqa.attention`** owns both `gqa.prefill_attention` and `gqa.decode_attention`. vLLM makes one
-  `flash_attn_varlen_func` call per layer and step, over prefill and decode rows together; in all 8 captures
-  every GQA position is KV append, then one FA3 main kernel, then its combine. The simulator prices the call as
-  the two slots summed, and zeroes a slot whose rows are absent, so the label compares the one measured call with
-  that sum. In a decode-only step this is one call against one leaf.
-- **Many-to-one** applies where one profiled call launches several kernels: FA3 main + combine; the 1-3 Marlin
-  launches of one GEMM (CUPTI times every launch of the call); the five SM90 delta-rule kernels.
-- Unmapped by design, as on B200: preprocess (input preparation and FA3's `prepare_varlen_num_blocks`), sampling,
-  bookkeeping.
+**Why attention is one kind.** In all eight captures each GQA layer runs KV append, then one FA3 main kernel, then its
+combine, whatever the step holds. PR #111 priced the call as separate prefill and decode rows keyed by batch, longest
+context and mean fill, over batches of one long request and equal short ones. Decode-only steps then read 22.4%
+(H100) and 25.1% (H200) low at c64, 6.1% and 8.8% low at c32, and within 1.4% at c1. That key cannot tell a batch
+with one long request from one with eight. `fa3_varlen_attention` instead projects the step's own (query, context)
+list onto FA3's work: one CTA per KV head, 128-row query tile and split, dispatched in batch order over 132 SMs.
 
-On both GPUs, every forward kernel of the four cases maps, `alignment label check` reports no findings, and
-the labels reach a fixpoint in 3 sweeps with no rule disagreements.
+**The split count.** vLLM passes `num_splits=32` to a step whose decode and prefill tokens together are at most the largest
+capture size (`num_actual_tokens` in `FlashAttentionMetadataBuilder.build`, the same in the fork and v0.36), and 0 past it,
+where FA3 picks another kernel. Query, grid and rows follow that sum: 2,047 prefill tokens beside one decode run with 32,
+2,048 with 0, and no step is interpolated between the two.
 
-## Check 1: kernel alignment
+**The projection counts whole tiles, as the device does.** A request's splits are its 128-token KV tiles over one SM's share, both
+rounded up (flash-attention `9cd61de`, `hopper/flash_prepare_scheduler.cu:159` and `:161`); each split holds
+`ceil(tiles / splits)` of them (`:163`), and the SMs take a chunk's query tiles from the last to the first
+(`hopper/tile_scheduler.hpp:610`). `SHARED_WORK_WEIGHT` (0.1) is unchanged. It was fitted to PR #111's 1,722 decode-only rows,
+not to the rows here, and only decides where on the grid a batch is read. It does not multiply a kernel time.
 
-There is no Hopper `diverse_100` capture, so Check 1 runs on the four campaign cases. Signed error of the
-simulated critical path against the measured one, per iteration, from each case's
-`analysis_kernel/reports/alignment_iteration_report.json`:
+**Many prompts in one step past the graph.** Past 2,048 tokens the grid holds at most two prompts, and a step with more is
+priced as one chunk of equal work. One measured step of this kind, 57 short decodes beside four 128-token prompts, a
+31-token chunk and prompts of 512 and 1,024 tokens, reads 47% (H100) and 49% (H200) high, about 50 us per attention
+layer. How often such steps occur:
 
-| GPU | Case | Iterations | Decode median | Mixed median | All median | All total | Coverage | Recommended multiplier |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| H100 | 03_balanced_anchor_c32 | 185 | -2.57% | -1.03% | -2.41% | -1.42% | 99.74% | 1.0187 |
-| H100 | 04_prefill_spectrum_c32 | 74 | – | -1.03% | -1.03% | -0.97% | 99.87% | 1.0168 |
-| H100 | 05_decode_spectrum_c64 | 500 | -3.65% | -2.46% | -3.62% | -2.73% | 99.17% | 1.0334 |
-| H100 | 11_long_prefill_ladder_c1 | 380 | +1.73% | -0.12% | +1.61% | -0.30% | 99.85% | 1.0154 |
-| H200 | 03_balanced_anchor_c32 | 207 | -2.05% | -1.62% | -2.01% | -2.07% | 99.74% | 1.0199 |
-| H200 | 04_prefill_spectrum_c32 | 77 | – | -1.46% | -1.46% | -1.56% | 99.88% | 1.0148 |
-| H200 | 05_decode_spectrum_c64 | 521 | -3.76% | -2.94% | -3.75% | -2.87% | 99.13% | 1.0339 |
-| H200 | 11_long_prefill_ladder_c1 | 380 | +2.61% | -0.85% | +2.37% | -1.45% | 99.86% | 1.0203 |
+- In both Hopper packs (`diverse_100` and cases 03, 04, 05, 11) and in the B200 public preset: never. The chunk budget and the
+  largest graph are both 2,048 tokens, so no step passes the graph. The B200 workload captures of the same five cases agree: 0 of
+  21,287 steps. Up to 2,048 tokens, 16 of those steps held more than two prompts (`diverse_100` 1, case 04 4, case 05 11).
+- With a larger chunk budget they do occur. In the B200 captures at 4,096 and 8,192 tokens (cases 16 to 20), 0.2% to 14% of the
+  steps passed the graph with more than two prompts, at most seven, and in none were all prompts 256 tokens or shorter. Four of
+  these recorded steps are among the measured batches (`many_recorded` below).
 
-The largest per-operation deviations, ms summed over the four cases (*measured* vs *simulated*):
+**KV cache view.** The hybrid allocator grows a page to 1,568 tokens. FlashAttention accepts any multiple of 16, so on SM90 vLLM
+views the page whole, for the KV append as well as for attention. K and V are the two halves of the last dimension, so a
+head's rows are 512 elements apart and V starts 256 after K. vLLM's append kernel copies a row as one run only when the heads
+are contiguous; on this view it goes head by head. The `vllm_cuda` rows hold K and V apart and time the other branch, so SM90
+has its own backend, `vllm_cuda_packed_kv`, on the view the attention rows read.
 
-| Operation | H100 measured | H100 simulated | Δ | H200 measured | H200 simulated | Δ |
-|---|---:|---:|---:|---:|---:|---:|
-| `ffn.gate_up` | 33534.1 | 34829.3 | +3.9% | 33890.6 | 34906.6 | +3.0% |
-| `ffn.down` | 17270.6 | 16820.2 | -2.6% | 17453.0 | 16651.5 | -4.6% |
-| `gqa.attention` | 7220.1 | 6860.3 | -5.0% | 7251.1 | 6785.0 | -6.4% |
-| `gdn.qkvz` | 4531.6 | 4130.7 | -8.8% | 4041.8 | 3707.4 | -8.3% |
-| `gdn.out_proj` | 2009.5 | 1748.4 | -13.0% | 1870.2 | 1560.1 | -16.6% |
-| `gdn.prefill.chunk_delta_rule` | 1577.6 | 1455.2 | -7.8% | 1556.4 | 1417.7 | -8.9% |
-| `gqa.qkv_proj` | 1319.9 | 1231.6 | -6.7% | 1176.0 | 1111.8 | -5.5% |
-| `gqa.o_proj` | 657.5 | 582.8 | -11.4% | 612.8 | 520.0 | -15.1% |
+**The B200 append rows differ from the engine in three ways**, and are not changed here. The append is 0.58% of the B200 kernel
+time.
 
-- **Marlin.** Decode steps are within 1.5% for both GEMMs. In mixed steps gate_up reads +2.0 to +5.5% and down
-  -2.0 to -5.9%, which nets to about +1% for the MLP.
-- **FP8 projections** read low, more so in mixed steps (qkvz about -10%, out_proj and o_proj -12 to -18%).
-- **Attention** is driven by its decode row. See the first item under Known gaps.
+| | B200 engine | B200 rows (`vllm_cuda`) |
+|---|---|---|
+| Page of the view | 32 tokens (FlashInfer accepts 16, 32, 64 and larger powers of two; the capture ran the `P32` kernels) | 16 tokens |
+| Layout | HND (the capture logged LBHNC) | NHD |
+| K and V | packed in the last dimension | separate halves of a page |
 
-## The multiplier
+Rows of equal width differ by 0-2% (median) between pages of 16, 32 and 64 tokens. The effect of the other two is not measured.
 
-Each case's `recommended_gpu_time_multiplier` is the measured GPU cycle over the measured kernel time, so it does
-not depend on the simulator. Each pack declares the pooled value of its four cases: the sum of measured cycle over
-the sum of measured kernel time, which is each case's value weighted by its kernel time. That gives H100 1.01958
-(per case 1.0154-1.0334) and H200 1.02157 (1.0148-1.0339). It is not fitted to any E2E number. The Qwen3.8-Flash-Next
-preset also derives its multiplier from campaign cases (their median, together with diverse_100).
+**FlashAttention version.** vLLM v0.36 picks FlashAttention 4 for an FP8 cache with 256-wide heads on SM90 unless
+`flash_attn_version` is set. The captured fork ran version 3, which is what the program prices, so both alignment
+packs set it.
 
-## Simulation
+**Larger step budgets.** The captured servers, the packs and the public presets all use a budget of 2,048 tokens, the size of
+the largest graph. A larger `max_batch_tokens` is allowed. It can produce the steps described under "Many prompts in one step
+past the graph", and for those no single-step accuracy holds.
 
-The campaign at the declared multiplier is [`alignment_matrix.md`](alignment_matrix.md). For comparison, the
-same runs at 1.0:
+## Rows
 
-| GPU | Case | E2E at 1.0 | E2E at the multiplier | TTFT at 1.0 | TTFT at the multiplier | TPOT at 1.0 | TPOT at the multiplier |
-|---|---|---:|---:|---:|---:|---:|---:|
-| H100 | 03 | -3.04% | -1.16% | -2.64% | -0.74% | -2.08% | -0.18% |
-| H100 | 04 | -1.17% | +0.76% | -5.41% | -3.55% | +1.26% | +3.24% |
-| H100 | 05 | -4.56% | -2.69% | -1.83% | +0.10% | -4.78% | -2.92% |
-| H100 | 11 | -1.49% | +0.43% | -1.35% | +0.58% | -1.04% | +0.97% |
-| H200 | 03 | -3.86% | -1.81% | -2.71% | -0.61% | -3.04% | -0.97% |
-| H200 | 04 | -2.83% | -0.74% | -5.27% | -3.23% | -0.86% | +1.27% |
-| H200 | 05 | -4.67% | -2.62% | -6.30% | -4.28% | -5.56% | -3.52% |
-| H200 | 11 | -2.05% | +0.06% | -2.04% | +0.07% | +2.57% | +4.74% |
+2,465 H100 rows (H100 80GB HBM3) and 2,354 H200 rows, measured on 2026-12-30 at `9790a709f` in the images
+`vllm:06bfcd935548ec9e` and `default:1d164b041d4e8891`. One row per GPU, `gdn_prefill_post_conv` at 262,144 tokens, was
+added at `ea4a06a9e` in the same vLLM image. On the H200 three older rows measured beside it came out within 0.13%. None of PR #111's rows is included: they came from an
+uncommitted tree, another engine build, and the timer before the full-clock wait. New time over PR #111's for the same key,
+median:
 
-The only out-of-tolerance items are case 04's scheduler-structure counts on both GPUs: iterations -1.75% (H100) /
--1.47% (H200) against a 1% bound, with decode batch, prefill tokens and scheduled KV off by the same amount. B200
-case 04 shows the same signature (-2.04%), which the B200 evidence attributes to closed-loop requests re-entering a
-few steps late through the client and frontend round trip. E2E in case 04 stays within -0.7% to +0.8%.
+| Kind / backend | H100 | H200 |
+|---|---:|---:|
+| `single_gemm` / `vllm_marlin_nvfp4` | +0.6% | +0.4% |
+| `single_gemm` / `vllm_cutlass_fp8_tensor` | +1.1% | +1.1% |
+| `multi_add_rms_norm` / `vllm_inductor` | -3.7% | -6.7% |
+| `static_fp8_quant` / `vllm_inductor` | -4.3% | -13.8% |
+| `gdn_recurrent_decode` / `vllm_triton` (9 rows) | -5.7% | -14.7% |
+| the other kinds | within 3.2% | within 4.2% |
 
-## Changes that reach other models
+The packed KV append costs more than `vllm_cuda` at the same shape: 2.5% to 7% on the H100 and 4% to 15% on the H200 from 32
+tokens on, and 19% and 37% for one token (0.6 and 1.2 us).
 
-- **B200 Qwen3.8-27B:** `KernelPath::Sm100` keeps the B200 graph, backends and attention grids; the `vllm_fa3`
-  knots and 132-SM wave edges apply only to that backend. The B200 regression run is in the PR's Test Result.
-- **GDN post-conv int32 mask.** vLLM's `fused_gdn_prefill_post_conv` indexes rows as `token * stride + column` in
-  int32, and faulted with an illegal address at the 262,144-token knot on H100. Grid cells past `i32::MAX` are now
-  infeasible on every GPU:
+**The H100 row at 262,144 tokens comes from another machine,** with driver 620.70.06 where the other 2,464 H100 rows have 620.70.10.
+It reads 5.607 ms. Three older rows measured beside it came out at -0.36% (2,048 tokens), -2.17% (65,536) and -2.70% (131,072), so
+expect it to sit up to about 3% below what the first machine would read. The value is not adjusted and the older rows are kept. Twice
+the tokens take 2.00 times as long on that machine and 2.01 times on the H200. Between the two H100 rows as shipped the ratio is 1.95,
+because they come from two machines.
 
-  | Model | GDN stride | Masked above | Effect |
-  |---|---:|---:|---|
-  | Qwen3.6-35B-A3B | 8,192 | 262,144 tokens | 262,144 × 8,192 is exactly 2^31, so no cell is masked |
-  | Qwen3.8-27B (B200, Hopper) | 10,240 | about 209,715 tokens | the 262,144 cell; B200's measured row there is no longer read |
-  | Qwen3.8-Flash-Next (B200) | 10,240 | about 209,715 tokens | the 262,144 cell, if its grid has one |
+## Attention on batches the grid does not hold
 
-  Only one GDN prefill launch of more than about 209k tokens reaches these cells. With chunked prefill, a step is at
-  most its chunk (2,048-8,192 tokens).
-- **Other Hopper models** (DeepSeek-V4-Flash, GLM-5.2, Llama-3.1-8B, the Qwen3 MoEs, Qwen3.6) use other kernel
-  kinds and rows. The multiplier is a per-pack value and reaches no other deployment.
+102 batches per GPU, measured apart from the grid. The rule was written before the measurement: a main group passes with a median
+error within 5% and every batch within 10%. The groups come in two sets of 40 batches. Set d showed that the split count was
+modelled wrong and the model was changed, so its verdict is not independent. Set r stayed unread until the model was final and
+main was merged. It was then read once, and nothing was changed after it.
 
-## Modeling choices
+**Main groups: the H200 passes and the H100 fails, on both sets.** Error of the projection against the measured batch, median (worst):
 
-- **One graph, two kernel paths.** The GPU name selects the path. A new Hopper SKU therefore needs its name in
-  `KernelPath::of`, and otherwise falls to SM100, where its rows will be missing.
-- **Attention keeps two slots on Hopper.** It reuses the trtllm-gen decode and prefill kinds with an FA3 backend,
-  and the label merges them. The first item under Known gaps proposes the alternative.
-- **The Marlin row is the whole linear,** however many launches it takes, because the profiler times
-  `apply_fp4_marlin_linear` with CUPTI.
+| Group | Batches per set | H100, set d | H100, set r | H200, set d | H200, set r |
+|---|---:|---:|---:|---:|---:|
+| `c32_decode` | 6 | **+7.1% (+12.4%)** | **+11.1% (+11.9%)** | +3.9% (+8.1%) | +4.7% (+7.8%) |
+| `c64_decode` | 6 | **+9.7% (+11.5%)** | **+10.4% (+12.6%)** | +2.6% (+3.6%) | +2.6% (+3.2%) |
+| `c32_mixed` | 4 | +1.3% (+4.4%) | +1.9% (+8.3%) | +3.4% (+4.5%) | +4.5% (+8.8%) |
+| `c64_mixed` | 4 | -0.7% (+3.5%) | -2.3% (-6.0%) | -1.3% (-2.8%) | -1.6% (-4.6%) |
+| `c32_past` | 4 | +0.5% (-7.1%) | -0.4% (-1.7%) | +2.4% (-5.3%) | +1.8% (+2.8%) |
+| `prefill_mixed` | 4 | +1.6% (+6.4%) | -0.4% (+0.8%) | +1.6% (+6.0%) | +0.4% (+1.3%) |
+| `prefill_past` | 4 | +0.1% (-1.0%) | -1.1% (-2.6%) | +0.5% (+1.0%) | +0.8% (+2.3%) |
+| `boundary` | 4 | +0.2% (+0.7%) | -0.9% (-2.5%) | -0.2% (-0.6%) | -1.1% (-2.4%) |
+| `chunk` | 4 | -1.6% (-3.1%) | +0.0% (+4.6%) | -1.8% (-2.9%) | +0.6% (+5.0%) |
 
-## Known gaps and follow-up
+A set has four or six batches per group. If they were random draws, the range from the lowest to the highest error would hold the
+group's true median with 88% probability for four and 97% for six. For set r's failing groups that range is +2.8% to +11.9%
+(`c32_decode`) and +7.0% to +12.6% (`c64_decode`) on the H100. Two passing H200 groups have a range that crosses 5%:
+`c32_decode` (+2.6% to +7.8%) and `c32_mixed` (+3.4% to +8.8%).
 
-- **FA3 decode attention at high concurrency reads low.** In decode-only steps: -22.4% (H100) / -25.1% (H200) at c64
-  (case 05), -6.1% / -8.8% at c32 (case 03), +0.4% / +1.4% at c1 (case 11). Per layer on H100 at batch 64 the FA3
-  main kernel measures 73-101 µs and the combine 1-2 µs, against 60-78 µs simulated.
-  - The cause is not the merged label: a decode-only step compares one call with one leaf.
-  - The likely cause is the decode cache key, inherited from trtllm-gen: `(batch, max_kv_len, fill)` over canonical
-    batches (one request at the maximum, the rest even). The worklet has the exact `decode_kv_lens`, but collapses
-    them to three numbers before the lookup. A c64 step holds about 8 requests near its maximum context, so FA3
-    has many more long (request, KV head) blocks than the canonical row of the same key. The error grows with batch
-    size and length spread. The "same key, within about 10%" property in the kind's header was measured for
-    trtllm-gen on B200.
-  - A second contributor is not excluded: in serving, FA3's split count is fixed at CUDA-graph capture.
-  - Follow-up: an FA3 SM90 implementation of the varlen makespan projection (`fa4_varlen_projection.rs`: CTAs per
-    request, KV head, tile and split over 132 SMs, giving an equivalent context), priced as one call per step, and
-    validated by replaying case 05's `decode_kv_lens` through the FA3 runner. That is a cost-model change with a
-    re-profile, so it is a separate PR.
-- **FP8 projections read 6-18% low.** The labels are unambiguous, so this is about row accuracy. Not investigated;
-  on B200 the analogous gap came from the serving process's autotune cache.
-- **Marlin at large m:** gate_up reads high and down reads low, partly cancelling. Not investigated.
-- **Small-kernel decode biases:** norms read 10-21% low, decode SiLU 21-35% high, quants +3 to +14%, together about
-  3% of kernel time. These are the same pattern as on B200.
-- **Coverage of the campaign:** 4 of the B200 pack's 20 cases, all at chunk 2048. There is no `diverse_100` capture
-  and no 4096 / 8192 chunk, high-concurrency saturation or IO-quadrant case on Hopper.
-- **Capture file names:** the 2026-11-03 captures were run under the B200 pack's `run_name_prefix`, so their files
-  are named `qwen38_27b_nvfp4_b200_tp1_*`. The packs now name themselves.
-- **Simulated-only copy time:** about 40 ms each of `gdn.ba_contiguous` and `gdn.core_output_copy` (about 0.1% of
-  simulated time) sit at layer positions where the capture has no copy. Every iteration still pairs.
+Absolute error of the 40 batches, p50 / p90 / worst: H100 2.6 / 10.7 / 12.4% (d) and 1.9 / 11.1 / 12.6% (r), H200
+2.7 / 5.1 / 8.1% (d) and 2.3 / 5.0 / 8.8% (r). A second measurement of set d's batches agreed within 4%.
 
-## Reproduce
+**Many prompts in one step past the graph (`many_past`, six batches): outside the limits on both GPUs.** Median +0.8% (H100) and
++2.0% (H200), worst +47% and +49%, one batch (above). The four steps recorded in B200 captures, `many_recorded`, are within
+2.3% and 3.5%.
 
-From the repository root, with `PACK=presets/alignment/qwen38_27b_nvfp4_h100_tp1` (or `_h200_tp1`), a host
-profile for a Hopper machine, and a fresh `OUT`:
+**A limit of the projection: unequal lengths are priced as equal ones.** A batch is read from the rows at one equivalent length, as
+if all its requests had it. The last batch of `c64_decode` in set r has 64 decodes with a mean length of 2,025 tokens and is read at
+2,515:
 
-```bash
-uv run python -m launcher alignment-campaign check --pack "$PACK"
-uv run python -m launcher alignment-campaign render --pack "$PACK" --host <host profile> --out-root "$OUT"
-for phase in profile_workload profile_nsys timing_predict; do
-  uv run python -m launcher alignment-campaign run --pack "$PACK" --out-root "$OUT" --phase "$phase"
-done
-uv run python -m launcher alignment-campaign label --pack "$PACK" --out-root "$OUT"
-for phase in analysis_kernel simulation analysis_e2e; do
-  uv run python -m launcher alignment-campaign run --pack "$PACK" --out-root "$OUT" --phase "$phase"
-done
-uv run python -m launcher alignment-campaign extract --pack "$PACK" --runs "$OUT" --out metrics.json
-uv run python -m launcher alignment-campaign compare --pack "$PACK" --measured metrics.json --markdown
-```
+| | Predicted | Measured | Error |
+|---|---:|---:|---:|
+| H100 | 230.1 us | 204.4 us | +12.6% |
+| H200 | 205.5 us | 199.0 us | +3.2% |
 
-The profile phases need one Hopper GPU per pass. On an 80 GB H100 the pack's `gpu_memory_utilization` 0.75 and
-`max_num_seqs` 256 are required.
+All its requests get one split, and 64 decodes is a grid point, so neither the split count nor the decode axis explains the miss.
+Over the group's six batches the H100 is predicted 11.6% slower than the H200 and measured 3.6% slower (medians). Rows of equal
+length are that much slower on the H100, and the real unequal batches are not: that is where the error enters. Reading the
+batches at their plain mean length is no fix: the H100 then reads 15.6% low and the H200 21.1% (medians; an independent
+recomputation gave 14.8% for the H100, and the difference was not traced). Why the hardware behaves so is not known.
+
+## Kernel time against the captures
+
+PR #111's captures of cases 03, 04, 05 and 11, analyzed with these rows at multiplier 1.0. Every run loaded vLLM
+`0.1.dev21921+ge1423a4d7`, FlashAttention 3 and 1,568-token pages. 99.1% to 99.9% of the kernel time is mapped. Signed / absolute
+error over the four cases, with the absolute error per step at p50, p90 and p99:
+
+| Steps | H100 | p50 / p90 / p99 | H200 | p50 / p90 / p99 |
+|---|---:|---:|---:|---:|
+| prefill | -1.1 / 1.2% | 0.9 / 2.8 / 5.7% | -1.1 / 1.5% | 0.6 / 4.2 / 10.4% |
+| mixed | -1.6 / 1.9% | 1.9 / 4.6 / 13.4% | -1.1 / 1.8% | 1.4 / 4.2 / 13.6% |
+| decode | -2.5 / 2.5% | 2.7 / 3.1 / 4.4% | -2.9 / 2.9% | 3.1 / 3.6 / 4.5% |
+| all | -1.6 / 1.7% | | -1.4 / 1.9% | |
+
+Largest operations of the decode steps, share of measured kernel time and signed error:
+
+| Operation | H100 | H200 |
+|---|---:|---:|
+| `ffn.gate_up` (Marlin) | 24.2%, -1.5% | 26.3%, +0.4% |
+| `gdn.decode.recurrent` | 22.5%, -1.3% | 19.1%, -3.8% |
+| `ffn.down` (Marlin) | 16.4%, -0.6% | 17.8%, +0.5% |
+| `gdn.qkvz` (FP8) | 8.5%, -2.3% | 7.4%, -4.0% |
+| `gqa.attention` | 7.2%, +5.7% | 7.8%, +1.5% |
+| `gdn.out_proj` (FP8) | 4.3%, -17.3% | 3.7%, -14.6% |
+
+In the mixed and prefill steps the two MLP linears are 70% to 71%, at +2.5% and -1.2% (H100) and +3.3% and -2.5% (H200).
+
+**What the attention error leaves in a decode step:**
+
+| Case | H100: share, error, effect on the step | H200 |
+|---|---:|---:|
+| 03, 32 concurrent | 11.1%, +11.0%, +1.2% | 11.4%, +5.8%, +0.7% |
+| 05, 64 concurrent | 6.2%, +6.8%, +0.4% | 6.7%, +1.4%, +0.1% |
+| 11, one request | 8.8%, -2.2%, -0.2% | 9.1%, -2.7%, -0.2% |
+
+Each attention call is two captured kernels, `FlashAttnFwdSm90` and `FlashAttnFwdCombine`, one pair per layer and step.
+Their durations overlap by 1.2% (H100) and 1.3% (H200) of their sum, and the row times the pair as one call. The one to
+three Marlin kernels of a linear do not overlap.
+
+**Operations that read low.** Share of the measured kernel time of the decode steps and of the mixed steps, and signed error:
+
+| Operation | H100, decode | H100, mixed | H200, decode | H200, mixed |
+|---|---:|---:|---:|---:|
+| `gdn.qkvz` (FP8) | 8.5%, -2.3% | 5.1%, -10.2% | 7.4%, -4.0% | 4.7%, -7.7% |
+| `gdn.out_proj` (FP8) | 4.3%, -17.3% | 2.1%, -12.8% | 3.7%, -14.6% | 2.1%, -18.2% |
+| `gqa.qkv_proj` (FP8) | 2.6%, -2.2% | 1.5%, -7.6% | 2.3%, -2.6% | 1.4%, -4.5% |
+| `gqa.o_proj` (FP8) | 1.3%, -12.0% | 0.7%, -13.0% | 1.2%, -8.5% | 0.7%, -18.5% |
+| `input_norm` | 1.5%, -18.5% | 0.9%, -8.4% | 1.7%, -20.5% | 0.9%, -11.3% |
+| `ffn.post_attention_norm` | 1.1%, -25.8% | 0.5%, -9.0% | 1.2%, -24.9% | 0.4%, -11.4% |
+| `gdn.decode.recurrent` | 22.5%, -1.3% | | 19.1%, -3.8% | |
+| `gdn.ba` (BF16) | 1.7%, -10.8% | 0.3%, -11.9% | 2.0%, -15.1% | 0.3%, -18.0% |
+| `gdn.prefill.chunk_delta_rule` | | 2.5%, -6.2% | | 2.5%, -7.6% |
+
+Share times error gives what each leaves in a decode step: the four FP8 projections 1.2% (H100) and 1.0% (H200), the two norms
+0.6% on both, the recurrence 0.3% and 0.7%.
+
+## Are the rows and the captures the same kernels?
+
+The rows ran on vLLM v0.36.0 (`770a0d5e`, image `vllm:06bfcd935548ec9e`: torch 2.14.0, Triton 3.8.0, FlashInfer 0.7.6.post1). The
+captures ran the fork's `e1423a4d`. Its requirements pin torch 2.13.0 and FlashInfer 0.7.0, but the captures do not record what was
+installed. The table compares the two sources. All kinds use the vLLM image but for the last line.
+
+| Kind / backend | Function the row times | Same implementation in `e1423a4d`? |
+|---|---|---|
+| `single_gemm` / `vllm_cutlass_fp8_tensor` (FP8 projections) | `cutlass_scaled_mm` | Yes: same SM90 kernel and CUTLASS revision (v4.7.1); only includes and an operand check moved. The compiler may differ |
+| `multi_add_rms_norm` / `vllm_inductor` (both norms) | native `rms_norm`, `fused_add_rms_norm` | Same Python. torch generates the kernel at run time, and its version differs |
+| `static_fp8_quant`, `silu_and_mul` / `vllm_inductor` | `QuantFP8`, `SiluAndMul` | As above |
+| `gdn_recurrent_decode` / `vllm_triton` | `fused_recurrent_gated_delta_rule_packed_decode` | **No.** With FP32 state on SM90, v0.36.0 tiles the value dimension by 4 and `e1423a4d` by 32. The captured launches have 4 tiles for 128 values, so they ran the latter |
+| `gdn_recurrent_decode` / `vllm_triton_sigmoid_gating` | `fused_sigmoid_gating_delta_rule_update` | Yes. v0.36.0 adds a scale constant, 1.0 |
+| `gdn_chunk_delta_rule` / `flashinfer` | FlashInfer's SM90 delta rule | **No.** `delta_rule_sm90.py` differs in 474 lines between 0.7.0 and 0.7.6.post1, `delta_rule_cp_sm90.py` in 12 |
+| `gdn_prefill_post_conv` / `vllm_triton` | `fused_post_conv_prep` | Same work. Row offsets are int64 in v0.36.0, int32 in `e1423a4d` |
+| `gdn_gated_rms_norm`, `qk_rms_norm_rope_gate` / `vllm_triton` | `rmsnorm_fn`, the fused q/k norm | Same work. The row index is int64 in v0.36.0 |
+| `gdn_causal_conv_prefill`, `gdn_causal_conv_decode` / `vllm_triton` | `causal_conv1d_fn`, `causal_conv1d_update` | Same path. v0.36.0 drops a branch that is off, and a launch dependency in the decode kernel |
+| `single_gemm` / `vllm_marlin_nvfp4` | `apply_fp4_marlin_linear` | Same path for BF16 activations |
+| `fa3_varlen_attention` / `vllm_fa3` | `flash_attn_varlen_func` | Same `hopper/` files (flash-attention `cb32b88`, captures `9cd61de`) |
+| `kv_cache_append` / `vllm_cuda_packed_kv` | `reshape_and_cache_flash` | Same copy. v0.36.0 adds a layout option that is off |
+| `single_gemm` / `torch_linear_vllm` (`gdn.ba`) | torch's linear, through cuBLAS | Same call. The torch and cuBLAS versions differ |
+| `elementwise`, `indexed_row_copy` | torch and Triton operations | Image `default:1d164b041d4e8891` (torch 2.10.0, CUDA 12.8), not vLLM's torch |
+
+- **FP8 projections:** the sources give no reason for the low reading.
+- **The two norms and `gdn.ba`:** another torch version is a candidate cause, not a shown one.
+- **`gdn.decode.recurrent` and `gdn.prefill.chunk_delta_rule`:** the captured kernel is another one. vLLM's source calls the tile of 4
+  the fastest at every shape it measured, which has the sign of the error. How much of the error this explains is not measured.
+
+**The int32 offset of `gdn_prefill_post_conv`.** PR #111 masked the grid cells past 2^31 because its engine faulted at 262,144 tokens
+on an H100. The offset is int32 only in `e1423a4d`. v0.36.0 computes it in int64, and B200 and H200 have measured rows at that shape,
+so no cell is masked.
+
+## End to end against the captures
+
+The four captured workloads, simulated with these rows at multiplier 1.0 and the KV pool each server logged (36.80 GiB for case 03
+on the H100 and 36.89 GiB for the others, with at most 256 sequences; 95.54 GiB on the H200). All eight cases can be compared: every
+request finishes on both sides with the same output length, the requests arrive as in the capture, the prefix cache hit rate is 0%,
+and nothing is preempted. TTFT and TPOT are the engine's own, without the HTTP front end. Each cell is the measured value
+and the simulation's error:
+
+| Case | Output tok/s | TTFT p50, ms | TTFT p90, ms | TTFT p99, ms | TPOT p50, ms | TPOT p90, ms | TPOT p99, ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **H100** 03, c32 | 524.1, +4.0% | 557, +0.3% | 4,499, -3.3% | 7,799, -3.0% | 55.1, -1.9% | 59.8, -0.3% | 75.0, -1.5% |
+| 04, c32 | 143.1, +1.8% | 1,269, -19.1% | 7,545, -2.4% | 12,695, -2.3% | 200.6, +1.2% | 205.4, +0.6% | 207.5, -0.3% |
+| 05, c64 | 1,840.0, +4.8% | 230, +6.4% | 2,104, -1.4% | 2,488, +0.0% | 25.3, -4.0% | 35.7, -4.6% | 158.1, -6.8% |
+| 11, c1 | 3.8, +2.5% | 6,570, -2.1% | 23,511, -2.2% | 25,557, -2.2% | 11.1, -3.1% | 12.8, -3.8% | 13.0, -3.0% |
+| **H200** 03, c32 | 543.9, +4.0% | 462, +19.0% | 4,444, -3.7% | 7,692, -3.3% | 53.8, -3.1% | 59.3, -2.8% | 74.0, -3.0% |
+| 04, c32 | 145.2, +2.4% | 1,254, -19.8% | 7,496, -3.6% | 12,548, -3.0% | 199.6, -0.3% | 204.6, -1.0% | 206.1, -1.6% |
+| 05, c64 | 2,045.1, +4.9% | 217, +9.3% | 2,120, -4.2% | 2,504, -2.6% | 22.8, -5.4% | 34.3, -8.4% | 148.8, -3.7% |
+| 11, c1 | 3.9, +1.7% | 6,490, -2.0% | 23,127, -1.2% | 25,134, -1.2% | 9.8, -1.0% | 11.3, -1.8% | 11.5, -1.9% |
+
+- **Throughput is 2% to 5% high.** Two known parts have that sign: the kernels read 1% to 3% low, and at multiplier 1.0 the simulation
+  has no time between kernels.
+- **Three TTFT medians are about 20% off,** with p90 and p99 within 4%: case 04 on both GPUs and case 03 on the H200 (below).
+- **At the client,** the measured TTFT p50 is 12 to 227 ms later than at the engine. The simulation has no such time.
+
+**The three TTFT medians, request by request.** The first 32 requests arrive together, the other 96 one by one as others finish:
+
+| TTFT p50, measured to simulated | All 128 | First 32 | Other 96 | Simulated minus measured per request, median / mean |
+|---|---:|---:|---:|---:|
+| H100 04 | 1,269 to 1,027 ms, -243 ms (-19.1%) | -190 ms (-2.9%) | -218 ms (-17.6%) | -212 / -146 ms |
+| H200 04 | 1,254 to 1,006 ms, -248 ms (-19.8%) | +342 ms (+5.7%) | -117 ms (-10.5%) | -37 / -115 ms |
+| H200 03 | 462 to 549 ms, +88 ms (+19.0%) | -154 ms (-3.8%) | +5 ms (+1.3%) | -22 / -28 ms |
+
+- **Case 03 on the H200 is where the median falls, not a slower simulation.** Request by request the simulation is 22 ms early. Few
+  requests have a TTFT near the median: the two middle ones are at 460 and 463 ms measured, and at 516 and 582 ms simulated.
+- **Case 04 is a real difference, and not one of the first arrivals:** the other 96 requests alone are 141 ms (H100) and 126 ms (H200)
+  early on average, in steps of about 200 ms. Both sides cut the prompts into chunks of the same sizes. The engine takes 173 and 181 ms
+  longer from scheduling a request to its first token, about one step, and queues it 32 and 55 ms less. An engine that schedules a
+  step while the one before still runs would look like this. The captures do not record that setting, so the cause is not shown.
+
+**Measured GPU cycle over the critical path of the measured kernels**, the multiplier the Analyzer recommends per case (03, 04, 05,
+11): H100 1.0187, 1.0168, 1.0334, 1.0154; H200 1.0199, 1.0148, 1.0339, 1.0203. No preset uses them.
+
+## What is open
+
+- **H100 decode-only attention** reads 7% to 11% high (median). The plan written before the measurement keeps attention rows that fail
+  set r out of the public presets. Set r failed on the H100, and the H100 is offered all the same. That was decided later, because
+  the effect on a whole step is at most about 1.2% in the captures.
+- **FP8 projections and the two norms** read low, not explained (above).
+- **Steps past 2,048 tokens with many short prompts** have no single-step accuracy (above).
+- **Alignment.** [`qwen38_27b_nvfp4_h100_tp1`](../../../presets/alignment/qwen38_27b_nvfp4_h100_tp1/campaign.yaml) and
+  [`qwen38_27b_nvfp4_h200_tp1`](../../../presets/alignment/qwen38_27b_nvfp4_h200_tp1/campaign.yaml) hold `diverse_100`
+  and the four cases. They have not been captured, and their Inductor kernel names come from the fork above.

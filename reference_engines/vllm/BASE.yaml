@@ -1,0 +1,10 @@
+# vLLM reference engine: the upstream commit patches/ apply to and its official image.
+# Read by reference_engines (README.md); change it with `just ref bump-base vllm`.
+upstream_repo: https://github.com/vllm-project/vllm.git
+upstream_commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
+image: docker.io/vllm/vllm-openai:v0.36.0
+platforms:
+  linux/amd64:
+    digest: sha256:c2e25b009b8319d13555ef770547208444d6d5d8ab6eed6ef407871863a32ec1
+  linux/arm64:
+    digest: sha256:9007d5ec6d68eaa46ce396b0c69fa260e970a7ac16be78e89d74c07ebba42fea

@@ -15,12 +15,5 @@ THIRD-PARTY NOTICES
 This repository redistributes third-party source that carries its own notice
 requirements. Those notices are not superseded by the notice above.
 
-vLLM (Apache License 2.0)
-  Files under profiling/runners/attention/dsa_persistent_topk_native/upstream/
-  are copied byte-for-byte from vLLM v0.23.0, commit
-  0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665, and remain licensed under
-  Apache-2.0. A copy of that license is at LICENSES/Apache-2.0.txt.
-  Copyright the vLLM project contributors.
-
 See THIRD_PARTY_NOTICES.md for the full inventory, including submodules and
 components that are referenced rather than vendored.

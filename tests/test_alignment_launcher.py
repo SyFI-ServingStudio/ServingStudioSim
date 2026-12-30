@@ -94,7 +94,7 @@ def _phase_configs(tmp_path: Path, suffix: str = ".yaml") -> dict[str, Path]:
                                 "type": "llama3_dense",
                                 "model_config": "model/config/llama3_8b.json",
                             },
-                            "worker": {"type": "barebone"},
+                            "worker": {"type": "whole_prompt"},
                         }
                     ]
                 }
@@ -403,7 +403,7 @@ def test_profile_config_is_profile_only_and_config_relative(tmp_path, monkeypatc
         ),
     )
 
-    assert alignment_launcher.main(["profile", str(paths["profile"])]) == 0
+    assert alignment_launcher.main(["profile", str(paths["profile"]), "--runtime", "host"]) == 0
     assert resumed == [False]
     config = profiled[0]
     assert not hasattr(config, "analysis")
@@ -619,13 +619,7 @@ def test_sglang_profile_requires_an_explicit_prebuilt_runtime(tmp_path):
     assert config.python_runtime.environment == {"FLASHINFER_DISABLE_JIT": "1"}
 
 
-@pytest.mark.parametrize(
-    "python_runtime",
-    [None, PythonRuntimeConfig(packages=[], environment={})],
-)
-def test_direct_sglang_profile_fails_before_replay_without_strict_jit_policy(
-    tmp_path, monkeypatch, python_runtime
-):
+def test_direct_sglang_profile_fails_before_replay_without_python_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(
         load_runner,
         "prepare_replay",
@@ -637,10 +631,9 @@ def test_direct_sglang_profile_fails_before_replay_without_strict_jit_policy(
         gpu="NVIDIA B200",
         engine="sglang",
         server=ServerConfig(model_path="model"),
-        python_runtime=python_runtime,
     )
 
-    with pytest.raises(ValueError, match="FLASHINFER_DISABLE_JIT=1"):
+    with pytest.raises(ValueError, match="explicit python_runtime"):
         alignment_runner.run_profile(config)
 
 
@@ -1579,7 +1572,7 @@ def test_an_authored_eplb_config_keeps_its_settings_and_gains_the_log(tmp_path, 
 
     [config] = [arg for arg in argv if arg.startswith("--eplb-config")]
     merged = json.loads(config.split("=", 1)[1])
-    assert merged == {"window_size": 1000, "log_balancedness": True, "rearrange": False}
+    assert merged == {"window_size": 1000, "log_balancedness": True, "rebalance": False}
 
 
 def test_a_routing_pass_asks_for_the_expert_load_stream_only_where_it_exists(tmp_path):
@@ -1597,7 +1590,7 @@ def test_a_routing_pass_asks_for_the_expert_load_stream_only_where_it_exists(tmp
     )
     assert json.loads(argv[argv.index("--eplb-config") + 1]) == {
         "log_balancedness": True,
-        "rearrange": False,
+        "rebalance": False,
     }
     assert "--enable-return-routed-experts" in argv
 
@@ -1649,7 +1642,7 @@ _SIMULATION_SCHEMA = {
     "deployments": {"unified": {"pools": {"main": "iter_wise"}}},
     "providers": {
         "arch": {"iter_wise": {"llama3_dense": {"params": []}}},
-        "worker": {"iter_wise": {"barebone": {"params": []}}},
+        "worker": {"iter_wise": {"whole_prompt": {"params": []}}},
     },
     "arch_common": [
         {"name": "model_config", "type": "string", "required": True, "description": ""},
@@ -1763,13 +1756,13 @@ def test_timing_predict_preserves_simulation_backend_policy(
     # re-nests them into {pool: {role: [...]}} for the offline predictor so the
     # predicted CostTree matches the simulation's backend identity.
     preset = yaml.safe_load(paths["simulation"].read_text())
-    preset["backends"] = {"main/unified.pre_attn.qkv_proj": ["torch_linear"]}
+    preset["backends"] = {"main/unified.attn_block.qkv_proj": ["torch_linear"]}
     paths["simulation"].write_text(yaml.safe_dump(preset))
     monkeypatch.setattr(alignment_launcher, "_launch_timing_predict", lambda *args, **kwargs: 0)
 
     assert alignment_launcher.main(["timing-predict", str(paths["timing"])]) == 0
     assert _predict_config(tmp_path)["backends"] == {
-        "main": {"unified.pre_attn.qkv_proj": ["torch_linear"]}
+        "main": {"unified.attn_block.qkv_proj": ["torch_linear"]}
     }
 
 
@@ -1780,13 +1773,13 @@ def test_timing_predict_reads_the_backends_file(tmp_path, monkeypatch, simulatio
     # too; the inline block loses to the file on a shared key, as it does there.
     _write_config(
         tmp_path / "backends.yaml",
-        {"backends": {"main/unified.pre_attn.qkv_proj": ["torch_linear"]}},
+        {"backends": {"main/unified.attn_block.qkv_proj": ["torch_linear"]}},
     )
     preset = yaml.safe_load(paths["simulation"].read_text())
     preset["backends_file"] = "./backends.yaml"
     preset["backends"] = {
-        "main/unified.pre_attn.qkv_proj": ["cublas"],
-        "main/unified.post_attn.o_proj": ["cublas"],
+        "main/unified.attn_block.qkv_proj": ["cublas"],
+        "main/unified.attn_block.o_proj": ["cublas"],
     }
     paths["simulation"].write_text(yaml.safe_dump(preset))
     monkeypatch.setattr(alignment_launcher, "_launch_timing_predict", lambda *args, **kwargs: 0)
@@ -1794,8 +1787,8 @@ def test_timing_predict_reads_the_backends_file(tmp_path, monkeypatch, simulatio
     assert alignment_launcher.main(["timing-predict", str(paths["timing"])]) == 0
     assert _predict_config(tmp_path)["backends"] == {
         "main": {
-            "unified.pre_attn.qkv_proj": ["torch_linear"],
-            "unified.post_attn.o_proj": ["cublas"],
+            "unified.attn_block.qkv_proj": ["torch_linear"],
+            "unified.attn_block.o_proj": ["cublas"],
         }
     }
 
@@ -1992,6 +1985,7 @@ def test_timing_predict_snapshots_private_labeler_params(tmp_path):
         "arch": {
             "iter": {
                 "type": "glm52_vllm_dsa_moe",
+                "routing": "uniform",
                 "model_config": "model/config/glm52.json",
                 "fp8": False,
                 "ep_size": 8,
@@ -2524,3 +2518,47 @@ def test_a_model_without_eplb_opts_out_of_the_expert_load_stream(tmp_path):
     assert not cfg.captures_expert_load
     assert "--enable-eplb" not in argv
     assert "--enable-return-routed-experts" in argv
+
+
+def test_warm_caches_from_the_host_is_the_images_warm_pass(tmp_path, monkeypatch):
+    import alignment.image_runtime as image_runtime
+
+    paths = _phase_configs(tmp_path)
+    monkeypatch.delenv(image_runtime.RUNTIME_ENV, raising=False)
+    calls = []
+    monkeypatch.setattr(
+        image_runtime,
+        "run_profile_in_image",
+        lambda config, **kwargs: calls.append(kwargs) or 0,
+    )
+    monkeypatch.setattr(
+        alignment_launcher,
+        "run_profile",
+        lambda *args, **kwargs: pytest.fail("the host must not profile on --warm-caches"),
+    )
+
+    assert alignment_launcher.main(["profile", str(paths["profile"]), "--warm-caches"]) == 0
+    assert calls == [{"warm_caches": True}]
+    # The capture's own log_dir gets no bundle marker or config snapshot.
+    from launcher.alignment_config import load_profile_config
+
+    log_dir = Path(load_profile_config(paths["profile"]).log_dir)
+    assert not log_dir.exists() or not any(log_dir.iterdir())
+
+
+def test_an_explicit_host_warm_up_logs_beside_the_capture(tmp_path, monkeypatch):
+    import alignment.image_runtime as image_runtime
+
+    paths = _phase_configs(tmp_path)
+    monkeypatch.delenv(image_runtime.RUNTIME_ENV, raising=False)
+    warmed = []
+    monkeypatch.setattr(
+        alignment_launcher,
+        "run_profile",
+        lambda config, *, warm_only=False, **_: warmed.append((config.log_dir, warm_only)) or {},
+    )
+
+    argv = ["profile", str(paths["profile"]), "--runtime", "host", "--warm-caches"]
+    assert alignment_launcher.main(argv) == 0
+    (log_dir, warm_only), = warmed
+    assert warm_only and log_dir.endswith(".warm-caches")

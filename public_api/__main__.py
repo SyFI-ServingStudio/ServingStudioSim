@@ -9,6 +9,16 @@ from pathlib import Path
 
 from profiling.perf_api import DB_PATH
 
+# Startup runs one simulator subprocess per preset chunk, member and capture,
+# so it scales with the CPUs it may use (on a 256-core host: 8 jobs 120 s,
+# 64 jobs 27 s, 128 no faster). The cap keeps a shared host usable while it starts.
+MAX_DEFAULT_JOBS = 64
+
+
+def default_jobs() -> int:
+    return max(1, min(MAX_DEFAULT_JOBS, len(os.sched_getaffinity(0))))
+
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -23,11 +33,17 @@ def main(argv: list[str] | None = None) -> int:
         "--db",
         type=Path,
         default=DB_PATH,
-        help="profile.db to read, opened read-only. Defaults to the one the profiler uses.",
+        help=(
+            "Profile DB directory to read, opened read-only. Defaults to the one the profiler uses."
+        ),
     )
     serve.add_argument("--build-type", default="release", help="Simulator build to introspect.")
     serve.add_argument(
-        "--jobs", type=int, default=8, help="Presets built, and members checked, at once."
+        "--jobs",
+        type=int,
+        default=default_jobs(),
+        help="Presets built, and members checked, at once. Defaults to the CPUs this "
+        f"process may use, at most {MAX_DEFAULT_JOBS}.",
     )
     serve.add_argument(
         "--runs-dir",
@@ -80,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     from public_api.sim_preset import SimIndex
     from public_api.sources import Sources
 
-    # Every simulator and launcher call it makes reads this profile.db and
+    # Every simulator and launcher call it makes reads this profile DB and
     # measures nothing: a row it lacks is an error, never a profile.
     disable_gpus()
     os.environ["VIBESIM_PROFILE_DB"] = str(args.db.resolve())
@@ -89,8 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             f"{sources.binary} is missing; run `uv run cargo build --release -p simulator`"
         )
-    if not args.db.exists():
-        parser.error(f"{args.db} does not exist")
+    if not args.db.is_dir():
+        parser.error(f"{args.db} is not a profile DB directory")
     if not TRACEGEN.exists():
         parser.error(
             f"{TRACEGEN} is missing; run `cargo build --release --manifest-path "

@@ -11,15 +11,19 @@ Agent note:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
+import math
 import sys
 import time
 from pathlib import Path
 
+from profiling.container.images import DERIVED_IMAGES, IMAGES
 from profiling.db.batch import args_to_spec, coerce_args
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec
+from profiling.exec.env import IMAGE_MANIFEST
 from profiling.exec.payload import metrics_to_payload, resolve_chunk_backend
 from profiling.instrument import emit, span
 from profiling.profilers.energy import set_energy_enabled
@@ -28,8 +32,10 @@ from profiling.profilers.measure_context import (
     clear_measure_context,
     set_measure_context,
 )
+from profiling.profilers.timer import append_trace
 from profiling.runners.device import unsupported_device
 from profiling.runners.metrics import RunnerResult
+from reference_engines import autotune_guard
 
 _PROCESS_STARTED = time.time()
 
@@ -39,6 +45,10 @@ def _worker_main(input_path: Path, output_path: Path) -> None:
     # interpreter's own start-up cost as seen from inside: torch and the backend
     # import, CUDA context creation, registry resolution.
     boot_started = _PROCESS_STARTED
+    # Before any runner imports a tuner. The parent decided VIBESIM_AUTOTUNE
+    # (profiling/exec/local.py:autotune_policy); an engine image has already
+    # installed its own copy at interpreter start, which this then leaves alone.
+    autotune_guard.install()
     worker_request = json.loads(input_path.read_text(encoding="utf-8"))
     kernel_kind: KernelKind = worker_request["kernel_kind"]
     chunk_specs = worker_request["specs"]
@@ -88,6 +98,10 @@ def _worker_main(input_path: Path, output_path: Path) -> None:
     finally:
         if measure_context is not None:
             clear_measure_context()
+    for result, kwargs in zip(results, kwargs_list, strict=True):
+        if result.trace:
+            row = {"kernel_kind": str(kernel_kind), "backend": backend, "args": kwargs}
+            append_trace(row | result.trace)
     gpu_name = _current_gpu_name()
     runtime_versions = _runtime_versions(backend)
     row_provenance = profiler_spec.load_row_provenance()
@@ -100,7 +114,12 @@ def _worker_main(input_path: Path, output_path: Path) -> None:
         for result, kwargs in zip(results, kwargs_list, strict=True)
     ]
 
-    output: dict = {"results": worker_results}
+    # The cards this worker actually measured on; the controller rejects the
+    # chunk unless they are exactly the ones it reserved (worker_gpu_mismatch).
+    output: dict = {"results": worker_results, "gpu_uuids": _visible_gpu_uuids()}
+    # What an allowed run tuned, for the parent's per-kernel log; the guard of
+    # whichever copy installed first holds the tally.
+    output["autotune"] = _tuned()
     if measure_context is not None:
         # `consumed` stays False when the runner never reached Timer.cupti — the
         # driver reads this to reject non-CUPTI kernels for the `measure` verb.
@@ -110,6 +129,13 @@ def _worker_main(input_path: Path, output_path: Path) -> None:
             "artifacts": measure_context.artifacts,
         }
     output_path.write_text(json.dumps(output), encoding="utf-8")
+
+
+def _tuned() -> list[dict]:
+    # An engine image's site-packages copy installs first and so holds the
+    # hooks; on any other interpreter this checkout's copy does.
+    image_copy = sys.modules.get("vibesim_autotune_guard")
+    return autotune_guard.tuned() + (image_copy.tuned() if image_copy is not None else [])
 
 
 def _build_measure_context(
@@ -146,10 +172,14 @@ def _to_payload(
     ``chunk_result_from_payload`` consumes (unchanged from the single-spec loop)."""
     if result.error is not None or result.metrics is None:
         return {"ok": False, "error": result.error}
+    time_ms = result.metrics.time_ms
+    if not (math.isfinite(time_ms) and time_ms > 0):
+        return {"ok": False, "error": f"a time of {time_ms} ms is no measurement"}
     return {
         "ok": True,
         "metrics": metrics_to_payload(result.metrics),
         "gpu_name": gpu_name,
+        **({"doubt": result.doubt, "retries": result.retries} if result.doubt else {}),
         **(runtime_versions or {}),
     }
 
@@ -182,6 +212,34 @@ def _current_gpu_name() -> str | None:
     return None
 
 
+def _visible_gpu_uuids() -> list[str] | None:
+    """UUIDs of the CUDA devices this process can see, in device order, spelled as
+    ``nvidia-smi`` spells them (``GPU-…``)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return [
+                f"GPU-{torch.cuda.get_device_properties(index).uuid}"
+                for index in range(torch.cuda.device_count())
+            ]
+    except ImportError:
+        pass
+    return None
+
+
+def _image_version(inputs: str) -> str:
+    """The image's input hash. A derived image has its base's manifest and is told apart by
+    the files it patched, so those name it: by its own tag."""
+    for variant in DERIVED_IMAGES.values():
+        if variant["base_inputs"] == inputs and all(
+            Path(file).is_file() and hashlib.sha256(Path(file).read_bytes()).hexdigest() == digest
+            for file, digest in variant["files"].items()
+        ):
+            return variant["image"].rpartition(":")[2]
+    return inputs
+
+
 def _runtime_versions(backend: str) -> dict[str, str | None]:
     try:
         import torch
@@ -193,6 +251,13 @@ def _runtime_versions(backend: str) -> dict[str, str | None]:
         backend_version = importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
         backend_version = None
+    # Most backends are not a package of their own, and a package version does not
+    # say which patches the image carries; the image's input hash covers both.
+    if IMAGE_MANIFEST.is_file():
+        manifest = json.loads(IMAGE_MANIFEST.read_text())
+        name = next(i.name for i in IMAGES.values() if manifest["envs"][0] in i.envs)
+        image = f"image {name}:{_image_version(manifest['inputs'])}"
+        backend_version = f"{backend_version}; {image}" if backend_version else image
     return {
         "cuda_version": str(torch.version.cuda) if torch.version.cuda else None,
         "backend_version": backend_version,

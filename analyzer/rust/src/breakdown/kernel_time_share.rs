@@ -17,7 +17,7 @@
 //! flat plan, and repeated slot vectors (common across AFD layers) reuse the last
 //! computed position shares instead of replaying the tree again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 
 use crate::io::{read_cost_manifests, SCHEMA_VERSION};
 use crate::session::{col, collect, register_cost_log, require_columns, value_f64, COST_LOG_TABLE};
-use crate::trace::manifest::{FlatCostNode, Manifest};
+use crate::trace::manifest::{Attribution, FlatCostNode, Manifest, RankFold, TieBreak};
 
 const COST_COLUMNS: &[&str] = &[
     "pool_tag",
@@ -43,7 +43,6 @@ const COST_COLUMNS: &[&str] = &[
 /// single iteration owns many layer-wise rows.
 const MAX_REPLAY_ROWS: u64 = 250_000;
 const TIME_EPSILON_MS: f64 = 1e-12;
-const TIE_REL_EPSILON: f64 = 1e-9;
 
 #[derive(Clone)]
 struct Position {
@@ -94,15 +93,14 @@ struct WorkerScan {
     exact_kernel_time_ms: f64,
 }
 
-/// A manifest section compiled into flat scratch arrays. `last_slot_bits` and
+/// A validated manifest section with its reused attribution buffers. `last_slot_bits` and
 /// `last_shares` are a one-entry hot cache: layer-wise AFD repeatedly logs the
 /// same cost vector for adjacent homogeneous layers, so most rows avoid another
 /// bottom-up/top-down tree replay.
 struct SectionPlan {
-    nodes: Vec<FlatCostNode>,
+    manifest: Manifest,
     slot_position_ids: Vec<usize>,
-    node_times: Vec<f64>,
-    node_weights: Vec<f64>,
+    attribution: Attribution<1>,
     last_slot_bits: Vec<u32>,
     last_shares: Vec<(usize, f64)>,
     cache_hits: u64,
@@ -113,10 +111,9 @@ impl SectionPlan {
     fn new(manifest: &Manifest, slot_position_ids: Vec<usize>) -> Result<Self> {
         validate_tree(manifest)?;
         Ok(Self {
-            nodes: manifest.nodes.clone(),
+            manifest: manifest.clone(),
             slot_position_ids,
-            node_times: vec![0.0; manifest.nodes.len()],
-            node_weights: vec![0.0; manifest.nodes.len()],
+            attribution: Attribution::default(),
             last_slot_bits: Vec::new(),
             last_shares: Vec::new(),
             cache_hits: 0,
@@ -141,94 +138,38 @@ impl SectionPlan {
         }
         self.cache_misses += 1;
 
-        for idx in (0..self.nodes.len()).rev() {
-            self.node_times[idx] = match &self.nodes[idx] {
-                FlatCostNode::Leaf(slot) => {
-                    let value = f64::from(slot_times[*slot]);
-                    if !value.is_finite() || value < 0.0 {
-                        bail!("slot {slot} has invalid time {value}");
-                    }
-                    value
-                }
-                FlatCostNode::Sum { children } => {
-                    children.clone().map(|child| self.node_times[child]).sum()
-                }
-                FlatCostNode::Max { overlap, children }
-                | FlatCostNode::Parallel { overlap, children } => {
-                    let max_child = children
-                        .clone()
-                        .map(|child| self.node_times[child])
-                        .fold(0.0_f64, f64::max);
-                    max_child / f64::from(*overlap).max(TIME_EPSILON_MS)
-                }
-                FlatCostNode::Scale { n, children } => {
-                    f64::from(*n) * self.node_times[children.start]
-                }
-            };
+        if let Some((slot, value)) = slot_times
+            .iter()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite() || **value < 0.0)
+        {
+            bail!("slot {slot} has invalid time {value}");
         }
 
-        let root_time = self.node_times[0];
-        self.node_weights.fill(0.0);
         self.last_shares.clear();
-        if root_time > TIME_EPSILON_MS {
-            self.node_weights[0] = 1.0 / root_time;
-            for idx in 0..self.nodes.len() {
-                let weight = self.node_weights[idx];
-                if weight == 0.0 {
-                    continue;
+        let (positions, shares) = (&self.slot_position_ids, &mut self.last_shares);
+        let [root_time] = self.manifest.attribute(
+            &mut self.attribution,
+            0,
+            RankFold::Slowest,
+            TieBreak::Split,
+            1.0,
+            |slot| [f64::from(slot_times[slot])],
+            |slot, [contribution_ms]| {
+                if contribution_ms > 0.0 {
+                    add_sparse_share(shares, positions[slot], contribution_ms);
                 }
-                match &self.nodes[idx] {
-                    FlatCostNode::Leaf(slot) => {
-                        let share = f64::from(slot_times[*slot]) * weight;
-                        if share > 0.0 {
-                            add_sparse_share(
-                                &mut self.last_shares,
-                                self.slot_position_ids[*slot],
-                                share,
-                            );
-                        }
-                    }
-                    FlatCostNode::Sum { children } => {
-                        for child in children.clone() {
-                            self.node_weights[child] += weight;
-                        }
-                    }
-                    FlatCostNode::Scale { n, children } => {
-                        self.node_weights[children.start] += weight * f64::from(*n);
-                    }
-                    FlatCostNode::Max { overlap, children }
-                    | FlatCostNode::Parallel { overlap, children } => {
-                        let max_child = children
-                            .clone()
-                            .map(|child| self.node_times[child])
-                            .fold(0.0_f64, f64::max);
-                        let tolerance = TIE_REL_EPSILON * max_child.abs().max(1.0);
-                        let critical: Vec<usize> = children
-                            .clone()
-                            .filter(|&child| {
-                                (self.node_times[child] - max_child).abs() <= tolerance
-                            })
-                            .collect();
-                        if !critical.is_empty() {
-                            let child_weight = weight
-                                / f64::from(*overlap).max(TIME_EPSILON_MS)
-                                / critical.len() as f64;
-                            for child in critical {
-                                self.node_weights[child] += child_weight;
-                            }
-                        }
-                    }
-                }
-            }
+            },
+        );
+        if root_time <= TIME_EPSILON_MS {
+            self.last_shares.clear();
+        } else {
             self.last_shares
                 .sort_by_key(|(position_id, _)| *position_id);
+            // The contributions sum to the root time up to floating-point drift.
             let share_sum: f64 = self.last_shares.iter().map(|(_, share)| share).sum();
-            if share_sum > TIME_EPSILON_MS {
-                // Remove only floating-point fold drift; the semantic attribution
-                // above already determined which branches own the root.
-                for (_, share) in &mut self.last_shares {
-                    *share /= share_sum;
-                }
+            for (_, share) in &mut self.last_shares {
+                *share /= share_sum;
             }
         }
         self.last_slot_bits.clear();
@@ -240,7 +181,7 @@ impl SectionPlan {
 
 pub async fn run(ctx: &SessionContext, log_dir: &Path) -> Result<(Value, Value)> {
     if !register_cost_log(ctx, log_dir).await? {
-        let reason = "cost_log/ dir not found";
+        let reason = crate::io::read_cost_log_coverage(log_dir).absent_reason();
         return Ok((
             unavailable(log_dir, reason),
             unavailable_payload(log_dir, reason),
@@ -258,7 +199,7 @@ pub async fn run(ctx: &SessionContext, log_dir: &Path) -> Result<(Value, Value)>
         }
     };
 
-    let worker_scans = plan_worker_scans(ctx).await?;
+    let worker_scans = plan_worker_scans(ctx, crate::io::read_cost_log_coverage(log_dir)).await?;
     if worker_scans.is_empty() {
         let reason = "cost_log has no rows";
         return Ok((
@@ -383,7 +324,13 @@ pub async fn run(ctx: &SessionContext, log_dir: &Path) -> Result<(Value, Value)>
     Ok((report, payload))
 }
 
-async fn plan_worker_scans(ctx: &SessionContext) -> Result<BTreeMap<(String, u16), WorkerScan>> {
+/// Each worker's scan stride and exact kernel time. Under a sampled cost log
+/// (`coverage`), the stride counts logged iterations and the exact time is the
+/// logged sum weighted to the whole run.
+async fn plan_worker_scans(
+    ctx: &SessionContext,
+    coverage: crate::io::CostLogCoverage,
+) -> Result<BTreeMap<(String, u16), WorkerScan>> {
     let batches = collect(
         ctx,
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, COUNT(*) AS raw_rows, \
@@ -413,13 +360,13 @@ async fn plan_worker_scans(ctx: &SessionContext) -> Result<BTreeMap<(String, u16
     Ok(counts
         .into_iter()
         .map(|(pool_tag, worker_id, raw_rows, exact_kernel_time_ms)| {
-            let stride = raw_rows.div_ceil(target_per_worker).max(1);
+            let stride = coverage.logged_stride(raw_rows.div_ceil(target_per_worker).max(1));
             (
                 (pool_tag, worker_id),
                 WorkerScan {
                     raw_rows,
                     stride,
-                    exact_kernel_time_ms,
+                    exact_kernel_time_ms: exact_kernel_time_ms * coverage.weight(),
                 },
             )
         })
@@ -446,6 +393,8 @@ fn compile_plans(
     let mut worker_ids: WorkerIds = HashMap::new();
     let mut worker_specs = Vec::new();
 
+    let sections = manifests.values().flat_map(|doc| &doc.sections);
+    let several_kinds = names_of_several_kinds(sections.map(|section| &section.manifest));
     for ((pool_tag, worker_id), doc) in manifests {
         let Some(scan) = worker_scans.get(&(pool_tag.clone(), *worker_id)) else {
             continue;
@@ -457,8 +406,12 @@ fn compile_plans(
             .or_default()
             .insert(*worker_id, worker_index);
         for section in &doc.sections {
-            let slot_position_ids =
-                slot_positions(&section.manifest, &mut positions, &mut position_ids)?;
+            let slot_position_ids = slot_positions(
+                &section.manifest,
+                &several_kinds,
+                &mut positions,
+                &mut position_ids,
+            );
             let plan_index = plans.len();
             plans.push(SectionPlan::new(&section.manifest, slot_position_ids)?);
             let old = plan_ids
@@ -499,36 +452,43 @@ fn compile_plans(
     Ok((positions, plans, plan_ids, worker_ids, workers))
 }
 
+/// Slot names that stand for kernels of more than one kind. A recorded (Unison) tree
+/// names a slot by its call, and one call can run another kernel in other layers
+/// (NVFP4 experts in the target, BF16 in the MTP layer).
+fn names_of_several_kinds<'a>(manifests: impl Iterator<Item = &'a Manifest>) -> HashSet<&'a str> {
+    let mut kind_by_name: HashMap<&str, &str> = HashMap::new();
+    manifests
+        .flat_map(|manifest| &manifest.slots)
+        .filter(|leaf| *kind_by_name.entry(&leaf.name).or_insert(&leaf.kind) != leaf.kind)
+        .map(|leaf| leaf.name.as_str())
+        .collect()
+}
+
 /// Each slot's position id, registering positions not seen before. A position
-/// is a leaf's full semantic name, so slots sharing a name pool into one.
+/// is a leaf's full semantic name, so slots sharing a name pool into one; a name in
+/// `several_kinds` is one position per kind, `<name> (<kind>)`.
 fn slot_positions(
     manifest: &Manifest,
+    several_kinds: &HashSet<&str>,
     positions: &mut Vec<Position>,
     position_ids: &mut HashMap<String, usize>,
-) -> Result<Vec<usize>> {
+) -> Vec<usize> {
     manifest
         .slots
         .iter()
         .map(|leaf| {
-            if let Some(&position_id) = position_ids.get(&leaf.name) {
-                if positions[position_id].kind != leaf.kind {
-                    bail!(
-                        "leaf position {:?} has conflicting kinds {:?} and {:?}",
-                        leaf.name,
-                        positions[position_id].kind,
-                        leaf.kind
-                    );
-                }
-                Ok(position_id)
+            let name = if several_kinds.contains(leaf.name.as_str()) {
+                format!("{} ({})", leaf.name, leaf.kind)
             } else {
-                let position_id = positions.len();
-                position_ids.insert(leaf.name.clone(), position_id);
+                leaf.name.clone()
+            };
+            *position_ids.entry(name).or_insert_with_key(|name| {
                 positions.push(Position {
-                    name: leaf.name.clone(),
+                    name: name.clone(),
                     kind: leaf.kind.clone(),
                 });
-                Ok(position_id)
-            }
+                positions.len() - 1
+            })
         })
         .collect()
 }
@@ -546,7 +506,13 @@ pub(crate) fn row_composition(
         bail!("cost-log row has invalid root time {total_time_ms}");
     }
     let mut positions = Vec::new();
-    let slot_position_ids = slot_positions(manifest, &mut positions, &mut HashMap::new())?;
+    let several_kinds = names_of_several_kinds(std::iter::once(manifest));
+    let slot_position_ids = slot_positions(
+        manifest,
+        &several_kinds,
+        &mut positions,
+        &mut HashMap::new(),
+    );
     let mut plan = SectionPlan::new(manifest, slot_position_ids)?;
     let mut totals = ScopeTotals::with_positions(positions.len());
     totals.kernel_time_ms = total_time_ms;
@@ -791,7 +757,7 @@ fn definitions() -> Value {
         "kernel_time_ms": "exact DataFusion SUM(cost_log.total_time_ms) for the scope; sampled position mixtures are normalized to each worker's exact root total",
         "share_pct": "position-attributed kernel_time_ms / scope kernel_time_ms × 100; segments sum to 100%",
         "kinds": "the scope's segments summed by kernel kind, largest first; kinds sum to 100%",
-        "tree_attribution": "Sum forwards to all children; Scale multiplies its child; Max and Parallel forward to the critical child and divide by overlap; exactly tied critical children split evenly",
+        "tree_attribution": "Sum forwards to all children; Scale multiplies its child; Max forwards to the critical child divided by overlap; Parallel to the stream that ends last, plus the time the other adds by contention (older logs: the critical child divided by overlap); exactly tied critical children split evenly",
         "levels": "workers are keyed by (pool_tag, worker_id); pools sum their workers; overall sums all pools",
         "sampling": "DataFusion first counts scalar rows per worker, then predicate/projection-pushes a worker-local regular iter_id stride into the heavy slot_time_ms scan; meta.exact=false marks estimates",
     })
@@ -823,7 +789,7 @@ fn unavailable_payload(log_dir: &Path, reason: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::manifest::LeafDesc;
+    use cost_tree::LeafDesc;
 
     fn leaf(name: &str) -> LeafDesc {
         LeafDesc {
@@ -852,7 +818,26 @@ mod tests {
                 FlatCostNode::Leaf(2),
             ],
             node_labels: vec![None; 6],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         }
+    }
+
+    /// One call, NVFP4 in some layers and BF16 in others.
+    #[test]
+    fn a_name_of_two_kinds_is_one_position_per_kind() {
+        let mut manifest = mixed_manifest();
+        manifest.slots[1].name = "m.a".into();
+        manifest.slots[1].kind = "other".into();
+        let several_kinds = names_of_several_kinds([&manifest].into_iter());
+        let (mut positions, mut position_ids) = (Vec::new(), HashMap::new());
+        let ids = slot_positions(&manifest, &several_kinds, &mut positions, &mut position_ids);
+        assert_eq!(ids, [0, 1, 2]);
+        let names: Vec<&str> = positions
+            .iter()
+            .map(|position| position.name.as_str())
+            .collect();
+        assert_eq!(names, ["m.a (k)", "m.a (other)", "m.c"]);
     }
 
     #[test]
@@ -922,6 +907,8 @@ mod tests {
                 FlatCostNode::Leaf(1),
             ],
             node_labels: vec![None; 3],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         };
         let mut plan = SectionPlan::new(&manifest, vec![0, 1]).unwrap();
         let first = plan.position_shares(&[5.0, 5.0]).unwrap().to_vec();

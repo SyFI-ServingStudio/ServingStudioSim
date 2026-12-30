@@ -58,34 +58,33 @@ completion condition should be obvious.
 ## Current Tree
 
 ```text
-top-add-new-arch - add a whole model architecture end to end (capture → split → build L1–L4, largest kernel first)
-├── dev-parallelize-arch-addition - single-agent mode only: run the phases as parallel lanes: capture beside the build, one lane per kernel family and per worklet, one serial arch lane
-├── operate-run-alignment - Phase 0: capture the real vLLM/SGLang kernel sequence that drives the split (profile phase only; needs no arch)
+top-add-new-arch - add a whole model architecture end to end (capture → split → kernels → ops → program → wiring and goldens → work label → alignment)
+├── dev-parallelize-arch-addition - single-agent mode only: run the phases as parallel lanes: capture beside the build, one lane per kernel family and per mechanism, one serial program and wiring lane
+├── operate-run-alignment - first step: capture the real vLLM/SGLang kernel sequence that drives the split (profile step only; needs no simulator model)
 ├── top-split-model-into-kernels - explore + break the forward into the kernel/op sequence
-├── top-add-kernel - create each new L1 kernel (L1-Python impl-register-kernel + L1-Rust impl-wire-kernel-to-rust)
-├── impl-compose-op - compose kernels into L2 ops
-├── impl-compose-worklet - compose ops into L3 sync-section worklets
-├── impl-compose-arch - wire worklets into the L4 model_arch cost file
-├── impl-wire-new-arch - integrate the arch into dispatch/build/timing-predict/deployment (Phase 3)
-├── impl-add-model-work-label - add the independent model.work label and semantic location maps for R6/R7 (Phase 4, before Validate)
-├── top-align-with-framework - Phase 5: close the loop on the same capture; ranks which placeholder to promote next
-└── dev-finalize-model-addition - after Phase 5: check results, publish presets and captures, merge main, review, open the PR
+├── top-add-kernel - create each missing L1 kernel (L1-Python impl-register-kernel + L1-Rust impl-wire-kernel-to-rust)
+├── impl-compose-op - write an L2 op over existing kernels, when no op fits
+├── impl-compose-arch - write the model program: blocks, partition, batch rule, backends, KV layout
+├── impl-wire-new-arch - selector, worker pairing, timing-predict proof, catalogs, goldens
+├── impl-add-model-work-label - add the independent model.work label and semantic location maps for R6/R7
+├── top-align-with-framework - last step: compare with the same capture; ranks which placeholder to promote next
+└── dev-finalize-model-addition - after alignment: check results, publish presets and captures, merge main, review, open the PR
 
 top-add-kernel - add an L1 kernel end to end; one kernel is one delegated task (several at once: fan out one subagent per kernel, 3 at a time)
 ├── orchestrator-add-kernel-to-python-profile - plan and verify Python profiling
 │   ├── dev-explore-kernel - search vLLM/SGLang/FlashInfer for a source to wrap (shared)
 │   └── impl-register-kernel - register a Python profiler kind or backend
-└── orchestrator-wire-kernel-to-rust - plan and verify Rust timing/cache wiring
+└── orchestrator-wire-kernel-to-rust - plan and verify Rust kernel/cache wiring
     ├── impl-wire-kernel-to-rust - implement KernelSpec and cache wiring
     └── impl-validate-kernel-cache - measure Rust cache fidelity
 
-top-explore-models - understand a new model or checkpoint from HF/public sources
-├── dev-calculate-kv-cache-capacity - KV capacity: read it from the sim for an existing arch, derive the layout for a new model
+top-explore-models - understand a model or checkpoint from HF/public sources
+├── dev-calculate-kv-cache-capacity - KV capacity: read it from the simulator for a model it has, derive the layout for one it lacks
 └── dev-lookup-transformers-model - inspect local Transformers/Torch semantics
 
 top-split-model-into-kernels - break a model forward into the ServingStudioSim kernel sequence, ordered by measured share
 ├── top-explore-models - step 1: establish the architecture (entry above)
-├── operate-run-alignment - measured launch granularity, when no capture was supplied (profile phase only)
+├── operate-run-alignment - measured launch granularity, when no capture was supplied (profile step only)
 ├── dev-lookup-transformers-model - what math each op computes (shared)
 └── dev-explore-kernel - which callable to wrap; and, with no capture, whether a real fused kernel exists (shared)
 
@@ -98,7 +97,7 @@ top-align-with-framework - consume the Align ServingStudioSim to framework side 
 
 top-compose-real-framework-from-sim - actively build a real serving framework from ServingStudioSim evidence in a Tick (sim) / Tock (one measured trial) / Probe (attribute and decide) loop; the orchestrator owns the workflow and delegates only actual code writing
 ├── top-explore-models - establish exact checkpoint architecture and support requirements
-├── top-add-new-arch - add missing ServingStudioSim L1–L4 support before selecting a real-code trial
+├── top-add-new-arch - add missing simulator support for the model before selecting a real-code trial
 ├── top-add-kernel - add missing measured kernel/backend support
 ├── operate-run-simulation - produce the comparable serving-workload target and analyzer artifacts
 ├── operate-run-alignment - consume the Align framework to ServingStudioSim side of the same shared labeled evidence
@@ -111,8 +110,10 @@ top-compose-real-framework-from-sim - actively build a real serving framework fr
 
 operate-run-simulation - run deployment simulations from presets (DES, workload trace)
 operate-run-timing-predict - offline per-building-block cost prediction (no DES; iter=PD, attn+ffn=AFD)
+add-analyzer-subject - add an Analyzer subject
 operate-use-analyzer - select, read, interpret, and cite Analyzer-owned simulation, prediction, profile, and measurement results
 operate-run-alignment - produce one shared ServingStudioSim↔framework comparison for vLLM or SGLang; Align ServingStudioSim to framework through top-align-with-framework, or Align framework to ServingStudioSim through top-compose-real-framework-from-sim
+operate-run-remote-profile - run the GPU half of a campaign (nsys capture, missing-kernel fill) on a remote GPU host over ssh+docker; everything else stays here
 operate-align-moe-kernel - diagnose one existing fused MoE kernel with exact-input, iteration-popularity, and full-run comparisons
 operate-gpu-spec - query or update the GPU spec catalog
 operate-manage-jit-and-autotune-caches - reuse JIT/autotune work across engine restarts and profiling worker processes instead of rebuilding it every time
@@ -143,7 +144,7 @@ When adding or renaming a skill:
 - update this tree if the skill becomes part of a routed workflow;
 - update parent skill descriptions so agents can discover the relationship from
   metadata alone;
-- run the skill validator for each changed skill;
+- run `uv run pytest tests/test_doc_references.py`: every file, `just` recipe and Rust symbol a skill names must exist;
 - search for stale names with `rg "<old-skill-name>" ServingStudioSim/skills`.
 
 If a lower-level skill starts duplicating a parent, move the duplicated details

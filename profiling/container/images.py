@@ -2,11 +2,19 @@
 
 A built image's tag is a hash of what decides its contents apart from the
 worker source: the envs it serves, the Dockerfile, the files it copies before
-the source, and the commit of each alignment checkout it installs (the
-superproject's gitlink, so the tag is known without that checkout). Any checkout
-with the same inputs names the same image, and a host that has the tag has the
-image. Workers overlay the checkout's ``profiling/``, ``launcher/`` and ``gpu/``
-(`exec/local.py`).
+the source, the commit of each submodule it builds (the superproject's gitlink,
+so the tag is known without that checkout) and the image it starts `FROM`. Any
+checkout with the same inputs names the same image, and a host that has the tag
+has the image. Workers overlay the checkout's ``profiling/``, ``launcher/`` and
+``gpu/`` (`exec/local.py`).
+
+The `vllm` and `sglang` images are the reference engines (`reference_engines/`):
+the official image pinned by digest, with the engine's patches, serving both
+L1 kernels and alignment captures. `deepinfer` is a reference engine with no
+official image: its Dockerfile builds BASE.yaml's upstream commit (and the
+vendor submodules it pins) with the patches on the pinned CUDA image. It serves
+no profile env yet and runs no alignment capture (no req-frontend, no capture
+interpreter); it runs DeepInfer's own benchmark.
 
 ``VIBESIM_PROFILE_IMAGES`` (a JSON object, env name -> tag) overrides the
 computed tags; `--remote` uses it to hand a job the tags its sender verified,
@@ -61,53 +69,70 @@ def _git(root: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _scm_version(checkout: Path) -> str:
-    """The version setuptools-scm gives an untagged checkout, as a host install sees it.
+def _engine_base(engine: str) -> Callable[[Path], str]:
+    """The official image an engine image starts `FROM`, pinned for this host's platform."""
 
-    An image is built without the checkout's .git, where setuptools-scm cannot
-    read it; neither fork carries upstream's tags.
-    """
+    def base(root: Path) -> str:
+        from reference_engines import BaseError, host_platform, parse_base
 
-    count = _git(checkout, "rev-list", "--count", "HEAD")
-    return f"0.1.dev{count}+g{_git(checkout, 'rev-parse', '--short=9', 'HEAD')}"
+        path = root / "reference_engines" / engine / "BASE.yaml"
+        try:
+            return parse_base(path.read_text(encoding="utf-8"), str(path)).image_for(
+                host_platform()
+            )
+        except (OSError, BaseError) as exc:
+            raise ImageError(str(exc)) from None
 
-
-def _vllm_args(root: Path) -> dict[str, str]:
-    """The precompiled-wheel base of the alignment fork (alignment/profiler/README.md)."""
-
-    checkout = root / "alignment" / "profiler" / "vllm"
-    first = _git(
-        checkout,
-        "log",
-        "--reverse",
-        "--format=%H",
-        "--fixed-strings",
-        "--grep=feat(alignment):",
-        "HEAD",
-    ).splitlines()
-    if not first:
-        raise ImageError("cannot resolve the vLLM fork's first alignment commit")
-    base = _git(checkout, "rev-parse", f"{first[0]}^")
-    native = [
-        name
-        for name in _git(checkout, "diff", "--name-only", f"{base}..HEAD").splitlines()
-        if name.endswith((".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".rs"))
-    ]
-    if native:
-        raise ImageError(f"the vLLM fork changes native code ({native[:3]}); build it from source")
-    return {
-        "VLLM_REVISION": _git(checkout, "rev-parse", "HEAD"),
-        "VLLM_BASE_REVISION": base,
-        "VLLM_VERSION": _scm_version(checkout),
-    }
+    return base
 
 
-def _sglang_args(root: Path) -> dict[str, str]:
-    checkout = root / "alignment" / "profiler" / "sglang"
-    return {
-        "SGLANG_REVISION": _git(checkout, "rev-parse", "HEAD"),
-        "SGLANG_VERSION": _scm_version(checkout),
-    }
+def _engine_args(engine: str, req_frontend: bool = True) -> Callable[[Path], dict[str, str]]:
+    def args(root: Path) -> dict[str, str]:
+        from reference_engines import host_platform, parse_base
+
+        base = parse_base((root / "reference_engines" / engine / "BASE.yaml").read_text())
+        platform = host_platform()
+        digest = base.digests[platform].removeprefix("sha256:")
+        args = {
+            "VIBESIM_UPSTREAM_COMMIT": base.commit_for(platform),
+            # The engine half of the persistent-cache key (the official base),
+            # read at run time by profiling/exec/local.py:image_cache_key.
+            "VIBESIM_CACHE_KEY": f"{engine}-{digest[:12]}",
+        }
+        if req_frontend:
+            args["VIBESIM_REQ_FRONTEND_REVISION"] = gitlink(root, _REQ_FRONTEND)
+        return args
+
+    return args
+
+
+_REQ_FRONTEND = "alignment/load_generator/req-frontend"
+
+
+def _engine_image(
+    engine: str, envs: tuple[str, ...], python: str, inputs: tuple[str, ...] = ()
+) -> Image:
+    directory = f"reference_engines/{engine}"
+    return Image(
+        engine,
+        f"{directory}/Dockerfile",
+        envs,
+        inputs=(
+            f"{directory}/BASE.yaml",
+            f"{directory}/patches",
+            "reference_engines/capture-requirements.txt",
+            "reference_engines/autotune_guard.py",
+            *inputs,
+        ),
+        submodules=(_REQ_FRONTEND,),
+        build_args=_engine_args(engine),
+        base_image=_engine_base(engine),
+        python=python,
+        capture_python=CAPTURE_PYTHON,
+    )
+
+
+CAPTURE_PYTHON = "/opt/vibesim-capture/.venv/bin/python"
 
 
 @dataclass(frozen=True)
@@ -115,18 +140,30 @@ class Image:
     name: str
     dockerfile: str
     envs: tuple[str, ...]
-    # Files the Dockerfile copies into its dependency layers, relative to the
-    # checkout root (the build context).
+    # The interpreter that runs a worker (`python -m profiling.exec.local_worker`).
+    python: str = "/opt/venv/bin/python"
+    # Files (or directories, every file under them) the Dockerfile copies into
+    # its layers, relative to the checkout root (the build context).
     inputs: tuple[str, ...] = ()
-    # Alignment checkouts the image installs; named by their gitlink.
+    # Submodules the image builds; named by their gitlink.
     submodules: tuple[str, ...] = ()
     build_args: Callable[[Path], dict[str, str]] = field(default=lambda root: {})
+    # A pinned `repository@sha256:...` the image is built `FROM`, passed as the
+    # `BASE_IMAGE` build argument. It is an input of the tag.
+    base_image: Callable[[Path], str] | None = None
+    # The alignment capture runner's interpreter, in an image that runs captures.
+    capture_python: str | None = None
 
     def tag(self, root: Path = REPO_ROOT) -> str:
         digest = hashlib.sha256(f"{' '.join(self.envs)}\0".encode())
+        if self.base_image is not None:
+            digest.update(f"FROM {self.base_image(root)}\0".encode())
         for relative in (self.dockerfile, *self.inputs):
-            digest.update(relative.encode() + b"\0")
-            digest.update((root / relative).read_bytes() + b"\0")
+            path = root / relative
+            files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+            for file in files:
+                digest.update(file.relative_to(root).as_posix().encode() + b"\0")
+                digest.update(file.read_bytes() + b"\0")
         for path in self.submodules:
             digest.update(f"{path}\0{gitlink(root, path)}\0".encode())
         return f"vibesim-profiler-{self.name}:{digest.hexdigest()[:16]}"
@@ -141,20 +178,25 @@ IMAGES = {
             ("default_env", "flashinfer_pip_env", "causal_conv1d_env"),
             inputs=("pyproject.toml", "uv.lock", ".python-version"),
         ),
-        Image(
-            "vllm",
-            "profiling/container/vllm.Dockerfile",
-            ("vllm_env",),
-            submodules=("alignment/profiler/vllm",),
-            build_args=_vllm_args,
+        _engine_image("vllm", ("vllm_env",), "/usr/bin/python3"),
+        _engine_image(
+            "sglang",
+            ("sglang_env",),
+            "/opt/sglang/bin/python",
+            inputs=("reference_engines/complete_flashinfer_aot.py",),
         ),
         Image(
-            "sglang",
-            "profiling/container/sglang.Dockerfile",
-            ("sglang_env",),
-            inputs=("profiling/container/sglang.Dockerfile.dockerignore",),
-            submodules=("alignment/profiler/sglang",),
-            build_args=_sglang_args,
+            "deepinfer",
+            "reference_engines/deepinfer/Dockerfile",
+            ("deepinfer_env",),
+            python="/opt/deepinfer-venv/bin/python",
+            inputs=(
+                "reference_engines/deepinfer/BASE.yaml",
+                "reference_engines/deepinfer/patches",
+                "reference_engines/autotune_guard.py",
+            ),
+            build_args=_engine_args("deepinfer", req_frontend=False),
+            base_image=_engine_base("deepinfer"),
         ),
         Image(
             "flashinfer-kda",
@@ -162,8 +204,40 @@ IMAGES = {
             ("flashinfer_kda_env",),
             inputs=("profiling/container/requirements/flashinfer_kda.txt",),
         ),
+        Image(
+            "msa2",
+            "profiling/container/msa2.Dockerfile",
+            ("msa2_env",),
+            inputs=("profiling/container/requirements/msa2.txt",),
+        ),
+        Image(
+            "vllm-deepgemm",
+            "profiling/container/vllm_deepgemm.Dockerfile",
+            ("vllm_deepgemm_e1f418c2_env",),
+            python="/usr/bin/python3",
+        ),
     )
 }
+
+
+# A derived image is a built image with a few installed files patched
+# (`build` is the directory with its Dockerfile, build.sh and patches). It serves an
+# env of its own, inherits the base image's manifest (envs, inputs) and is
+# identified by the digests of the files it replaces, which an in-image worker
+# checks before it runs (`exec/env.py`).
+DERIVED_IMAGES: dict[str, dict] = json.loads(
+    Path(__file__).with_name("derived_images.json").read_text(encoding="utf-8")
+)
+
+
+def manifest_identity(env_name: str, tag: str) -> tuple[str, str]:
+    """The (env, inputs) the manifest of image ``tag`` records for ``env_name``:
+    the base image's for a derived image, else the env itself and the tag's hash."""
+
+    variant = DERIVED_IMAGES.get(env_name)
+    if variant and tag == variant["image"]:
+        return variant["base_env"], variant["base_inputs"]
+    return env_name, tag.rpartition(":")[2]
 
 
 def _overrides() -> dict[str, str]:
@@ -181,12 +255,24 @@ def _overrides() -> dict[str, str]:
     return overrides
 
 
+def python_for_env(env_name: str) -> str | None:
+    """The interpreter a worker for ``env_name`` runs on in its image, or None."""
+
+    env_name = DERIVED_IMAGES.get(env_name, {}).get("base_env", env_name)
+    for image in IMAGES.values():
+        if env_name in image.envs:
+            return image.python
+    return None
+
+
 def image_for_env(env_name: str, root: Path = REPO_ROOT) -> str | None:
     """The image tag that runs ``env_name``, or None when no image does."""
 
     override = _overrides().get(env_name)
     if override:
         return override
+    if env_name in DERIVED_IMAGES:
+        return DERIVED_IMAGES[env_name]["image"]
     for image in IMAGES.values():
         if env_name in image.envs:
             return image.tag(root)
@@ -194,7 +280,7 @@ def image_for_env(env_name: str, root: Path = REPO_ROOT) -> str | None:
 
 
 # Directory names `.dockerignore` keeps out of every build context.
-_DOCKER_IGNORED = frozenset({".git", ".venv", "__pycache__"})
+_DOCKER_IGNORED = frozenset({".git", ".venv", "__pycache__", "target"})
 
 
 def _require_pinned_checkouts(image: Image, root: Path) -> None:
@@ -221,16 +307,47 @@ def _require_pinned_checkouts(image: Image, root: Path) -> None:
             )
 
 
-def build(name: str, root: Path = REPO_ROOT) -> str:
+def _image_exists(tag: str) -> bool:
+    found = subprocess.run(
+        ["docker", "image", "inspect", tag], capture_output=True, text=True, check=False
+    )
+    if found.returncode and "no such image" not in found.stderr.lower():
+        raise RuntimeError(f"docker image inspect {tag} failed: {found.stderr.strip()}")
+    return found.returncode == 0
+
+
+def build_plan(name: str, root: Path = REPO_ROOT) -> tuple[str, dict[str, str]]:
+    """The tag and build arguments of image ``name``, checked as `build` checks them."""
+
     image = IMAGES[name]
     _require_pinned_checkouts(image, root)
+    if image.base_image is not None:
+        from reference_engines import patched_paths_not_installed
+
+        stray = patched_paths_not_installed(name)
+        if stray:
+            raise RuntimeError(
+                f"{name}: patches change files the image does not install (a native "
+                "change needs a source build, not this image): " + "; ".join(stray)
+            )
     tag = image.tag(root)
+    base_args = {}
+    if image.base_image is not None:
+        base = image.base_image(root)
+        base_args = {"BASE_IMAGE": base, "VIBESIM_BASE_IMAGE": base}
     args = {
+        **base_args,
         **image.build_args(root),
         "VIBESIM_PROFILE_ENVS": " ".join(image.envs),
         "VIBESIM_REVISION": _git(root, "rev-parse", "HEAD"),
         "VIBESIM_IMAGE_INPUTS": tag.rpartition(":")[2],
     }
+    return tag, args
+
+
+def build(name: str, root: Path = REPO_ROOT) -> str:
+    image = IMAGES[name]
+    tag, args = build_plan(name, root)
     command = ["docker", "build", "--file", str(root / image.dockerfile), "--tag", tag]
     for key, value in args.items():
         command += ["--build-arg", f"{key}={value}"]

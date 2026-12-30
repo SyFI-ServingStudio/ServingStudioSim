@@ -44,6 +44,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.row_slices import relative_frobenius_error, row_slices
 
 BACKEND = "deepgemm_mxfp8_einsum_grouped_o_proj"
 MXFP8_BLOCK = 32
@@ -103,7 +104,9 @@ def _load_runtime() -> tuple[Any, Any, Any, Any]:
         raise ProfilerNotImplemented(f"DeepGEMM MXFP8 BMM unavailable: {reason}")
 
     def make_kernel(num_batches: int) -> Any:
-        return DeepGemmMxfp8BmmLinearKernel(Mxfp8LinearLayerConfig(bmm_batch_size=num_batches))
+        return DeepGemmMxfp8BmmLinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=(WO_A_N, WO_A_K), bmm_batch_size=num_batches)
+        )
 
     return torch, make_kernel, alloc_mega_attn_output, fp8_einsum
 
@@ -139,10 +142,13 @@ def check_against_dequantized_reference(
     packed MN-major activation scale or the transformed weight scale shows up
     as a large error instead of being shared with the oracle.
     """
-    ref = torch.einsum(
-        "bhr,hdr->bhd", dequantize_mxfp8(torch, a_q, a_s), dequantize_mxfp8(torch, w_q, w_s)
+    weight = dequantize_mxfp8(torch, w_q, w_s)
+    err = relative_frobenius_error(
+        out,
+        lambda rows: torch.einsum(
+            "bhr,hdr->bhd", dequantize_mxfp8(torch, a_q[rows], a_s[rows]), weight
+        ),
     )
-    err = ((out.float() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
     if not err <= REL_FROBENIUS_TOL:
         raise KernelLaunchFailed(
             f"{BACKEND} output mismatch: relative Frobenius error {err:.3e} "
@@ -166,12 +172,21 @@ def profile_batched_gemm_deepgemm_mxfp8_einsum_grouped_o_proj(
 
         # Activation: the production mega-attention output buffer, all slots filled.
         attn_out = alloc_mega_attn_output(m, MEGA_ATTN_GROUP_SLOTS, device)
-        a_full, a_scale_full = quantize_mxfp8(
-            torch, torch.randn(m, MEGA_ATTN_GROUP_SLOTS, k, device=device, dtype=torch.bfloat16)
-        )
-        attn_out.data.copy_(a_full)
-        # Four consecutive K-block exponents pack little-endian into one int32.
-        attn_out.scale.copy_(a_scale_full.contiguous().view(torch.int32))
+        a_scale = torch.empty((m, num_batches, k // MXFP8_BLOCK), dtype=torch.uint8, device=device)
+        for rows in row_slices(m):
+            values = torch.randn(
+                rows.stop - rows.start,
+                MEGA_ATTN_GROUP_SLOTS,
+                k,
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            data, scale = quantize_mxfp8(torch, values)
+            attn_out.data[rows] = data
+            # Four consecutive K-block exponents pack little-endian into one int32.
+            attn_out.scale[rows] = scale.contiguous().view(torch.int32)
+            a_scale[rows] = scale[:, :num_batches]
+        del values, data, scale
         a_arg = (attn_out.data[:, :num_batches], attn_out.scale[:, :num_batches])
 
         # Weight: [h * N, K] MXFP8 through the production BMM weight transform.
@@ -193,13 +208,13 @@ def profile_batched_gemm_deepgemm_mxfp8_einsum_grouped_o_proj(
         torch.cuda.synchronize()
         check_against_dequantized_reference(
             torch,
-            a_full[:, :num_batches],
-            a_scale_full[:, :num_batches],
+            attn_out.data[:, :num_batches],
+            a_scale,
             w_q.view(num_batches, n, k),
             w_s.view(num_batches, n, k // MXFP8_BLOCK),
             out,
         )
-        del a_full, a_scale_full, w_q, w_s
+        del a_scale, w_q, w_s
 
         time_ms = Timer.cupti(run_once, warmup=3)
         energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)

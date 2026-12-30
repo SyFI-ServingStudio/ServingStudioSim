@@ -22,6 +22,8 @@ csv = "1"
 # Per-iteration reduction and detail serialization are independent pure maps.
 # Rayon keeps those CPU-heavy maps off the serial, order-sensitive fold.
 rayon = "1"
+# Counting requests by length; already in the tree through DataFusion.
+ahash = "0.8"
 # DataFusion drives the parquet scan / filter / grouped aggregation. arrow-array
 # is pinned to the version DataFusion 45 re-exports so downcasts on its
 # RecordBatches resolve to the same arrow types (matches ref/moesim-rs analyze-rust).
@@ -40,6 +42,8 @@ tower-http = { version = "0.6", features = ["compression-br", "compression-gzip"
 # Per-iteration alignment shards are one zstd frame per record (12x smaller on
 # a large capture); already in the tree through parquet.
 zstd = "0.13"
+# The only timing rules and cost_manifest format, shared with the simulator (no PyO3).
+cost-tree = { path = "../../simulator/cost-tree" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sha2 = "0.10"
 # Pure-Rust linear algebra — used only by `src/pca.rs` for the symmetric

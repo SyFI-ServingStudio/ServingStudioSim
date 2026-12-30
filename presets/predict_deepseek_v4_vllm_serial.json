@@ -2,8 +2,11 @@
   "arch": {
     "iter": {
       "type": "deepseek_v4_vllm_serial_streams",
+      "routing": "popularity",
+      "expert_popularity_file": "hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/deepseek_v4_flash/vllm/shape_grid_128/capture/20260822/popularity.json",
       "model_config": "model/config/deepseek_v4_flash_0731.json",
-      "fp8": true
+      "fp8": true,
+      "max_num_batched_tokens": 8192
     }
   },
   "gpu": "NVIDIA H200",

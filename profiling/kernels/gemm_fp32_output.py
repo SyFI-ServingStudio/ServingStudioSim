@@ -37,7 +37,10 @@ DOC = KernelDoc(
         "torch_cublas. SGLang's MoE router computes router logits in fp32, "
         "measured by sglang_router_auto. The alignment vLLM fork's "
         "_linear_with_fp32_out, which picks cute-DSL ll_bf16 or cuBLAS by m, is "
-        "measured by vllm_ll_bf16_auto. m is the tokens; n "
+        "measured by vllm_ll_bf16_auto; vLLM's MoE GateLinear (ll_bf16 up to 16 "
+        "tokens, cuBLAS above) by vllm_gate_linear. DeepInfer's lm_head "
+        "(sampler_utils.get_logits, target and DFlash draft) calls DeepGEMM's "
+        "bf16_gemm_nt into an fp32 buffer, measured by deepgemm_cublaslt. m is the tokens; n "
         "and k are the output and input features."
     ),
     category="GEMM",
@@ -114,12 +117,11 @@ register(
         subprocess_env="sglang_env",
         doc=BackendDoc(
             summary=(
-                "SGLang's router dispatch: dsv3_router_gemm when m ≤ 16 (m ≤ 4 on "
-                "SM100/103), k % 1024 == 0 and n is 256 or 384; otherwise "
-                "linear_bf16_fp32."
+                "SGLang's router dispatch (MoEGate.forward): tiny_gemm_bf16 when m is "
+                "at most tiny_router_gemm_max_tokens (16 on SM90+ for a BF16 weight "
+                "can_use_tiny_gemm accepts, else never); otherwise linear_bf16_fp32."
             ),
-            # SGLang main replaced dsv3_router_gemm (#34693); pin the last upstream revision.
-            url="https://github.com/sgl-project/sglang/blob/ee462b5899c02db4e9d250f43c4c54d81253c4c6/python/sglang/kernels/ops/gemm/dsv3_router_gemm.py",
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/deepseek_v2.py",
         ),
     )
 )
@@ -151,6 +153,63 @@ register(
                 "out_dtype=float32."
             ),
             url=None,
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_gate_linear",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.gemm_fp32_output_vllm_gate_linear",
+            function_name="profile_gemm_fp32_output_vllm_gate_linear",
+        ),
+        table_name=KIND,
+        args_schema=GemmFp32OutputArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        # The runner refuses below SM90, where GateLinear takes F.linear.
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+        ),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's MoE GateLinear with a bf16 weight and fp32 logits: cute-DSL "
+                "ll_bf16_gemm when m ≤ 16 (LL_BF16_MAX_TOKENS) on SM90+, otherwise "
+                "torch.mm with out_dtype=float32."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/router/gate_linear.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_cublaslt",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.gemm_fp32_output_deepgemm",
+            function_name="profile_gemm_fp32_output_deepgemm",
+        ),
+        table_name=KIND,
+        args_schema=GemmFp32OutputArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        # No capability rule: the plain-store path goes to cuBLASLt on any
+        # architecture (gemm.hpp bf16_gemm_nt checks cuBLASLt before arch).
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+        ),
+        subprocess_env="deepinfer_env",
+        doc=BackendDoc(
+            summary=(
+                "DeepGEMM bf16_gemm_nt(a, b, d) with an fp32 d, as DeepInfer's lm_head "
+                "calls it; DeepGEMM forwards a plain store to cuBLASLt (32F_FAST_TF32, "
+                "all-SM target, first heuristic algorithm)."
+            ),
+            url="https://github.com/deepseek-ai/DeepGEMM",
         ),
     )
 )

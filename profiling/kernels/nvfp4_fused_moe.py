@@ -25,7 +25,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, EP_RANKS_BY_LOAD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import (
+    CUPTI_METHOD,
+    EP_RANKS_BY_LOAD,
+    MOE_GRAPH_METHOD,
+    BackendDoc,
+    KernelDoc,
+    arg,
+    optional_arg,
+)
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -34,6 +42,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.runners import tactic_labels
 
 KIND = "nvfp4_fused_moe"
 
@@ -95,6 +104,18 @@ class Nvfp4FusedMoeArgs(KernelArgs):
     per_expert_batches: tuple[int, ...] = arg(
         unit="tokens", doc="Selected token count for each global expert, in expert order."
     )
+    gated_activation: str | None = optional_arg(
+        absent="swiglu",
+        doc=(
+            "GEMM1's gated activation. Absent means swiglu (FlashInfer"
+            " ActivationType.Swiglu, no alpha, beta or clamp), what every row measured"
+            " before the field existed. 'situ:beta=<b>,linear_beta=<lb>' is"
+            " SiTU-GLU (ActivationType.Situ) with the model's activation_situ_beta and"
+            " activation_situ_linear_beta, passed per expert as gemm1_alpha and"
+            " gemm1_beta the way vLLM's TRT-LLM NVFP4 experts pass them; it runs the"
+            " siTuGlu GEMM1 cubins. Only the vLLM NVFP4 backends take it."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -154,10 +175,9 @@ DOC = KernelDoc(
     default_metric="time_ms",
     method=(
         f"{CUPTI_METHOD} "
-        "Overlapping launches count once, by the time the GPU is busy. The vLLM"
-        " backend autotunes the call first, as vLLM does; the SGLang backend "
-        "does not, because SGLang tunes a different signature. Three warm-up "
-        "calls follow."
+        f"{MOE_GRAPH_METHOD} "
+        "The vLLM backends autotune the call first, as vLLM does; the SGLang "
+        "backend does not, because SGLang tunes a different signature."
     ),
     caveats=(
         "The backends end at different points, so their times cover "
@@ -179,6 +199,9 @@ DOC = KernelDoc(
         "The vLLM NVFP4 backends tune up to max(8192, next power of two ≥ num_tokens); "
         "vLLM tunes up to max_num_batched_tokens·dp_size, which picks the same "
         "bucket for every shape it serves.",
+        "gated_activation selects SwiGLU (absent) or SiTU-GLU for the vLLM NVFP4 "
+        "backends; SiTU rows pass the SiTU constants but keep the SwiGLU rows' "
+        "scale scalars, which change values, not kernels or timing.",
         "The NVFP4 backends pass no SwiGLU clamp (gemm1_clamp_limit is None); vLLM "
         "passes the model's swiglu_limit when it has one. FP8 block-scale "
         "deepseek_v3 rows were measured with SwiGLU clamp 10, renormalize_naive rows "
@@ -191,6 +214,7 @@ DOC = KernelDoc(
     # No separate PyTorch reference module exists for this fused call.
     reference=None,
     view=EP_RANKS_BY_LOAD,
+    routed_experts=True,
 )
 
 
@@ -208,6 +232,7 @@ register(
             module_name="profiling.runners.moe.nvfp4_fused_moe",
             function_name="profile_nvfp4_fused_moe_sm100",
         ),
+        tactic_label=tactic_labels.nvfp4_fused_moe_vllm,
         table_name=KIND,
         args_schema=Nvfp4FusedMoeArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -236,6 +261,7 @@ register(
             module_name="profiling.runners.moe.nvfp4_fused_moe",
             function_name="profile_nvfp4_fused_moe_routed_sm100",
         ),
+        tactic_label=tactic_labels.nvfp4_fused_moe_vllm_routed,
         table_name=KIND,
         args_schema=Nvfp4FusedMoeArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -247,6 +273,38 @@ register(
                 "weights are selected before dispatch, and the call finalizes."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py",
+        ),
+        subprocess_env="vllm_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="cutedsl_routed_fused_fc1_fc2_sm100",
+        # Same logical I/O as flashinfer_trtllm_routed_sm100 (top-k IDs and fp32
+        # weights in, finalized BF16 out). The kernels are a temporary vendored copy
+        # (runners/moe/pfused_vendor) built for H=4096 I=2048 top-8 and 1..128 local
+        # experts in one call (EP8 36, EP4 72); other shapes raise ProfilerNotImplemented.
+        supports=BackendSupport(
+            compute=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_100a"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.nvfp4_fused_moe_cutedsl_fused",
+            function_name="profile_nvfp4_fused_moe_cutedsl_fused",
+        ),
+        table_name=KIND,
+        args_schema=Nvfp4FusedMoeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "A routing kernel that permutes and gathers the NVFP4 tokens per local "
+                "expert, then one persistent CuTe DSL launch that runs FC1 with SwiGLU "
+                "and NVFP4 requantization, FC2, and the weighted finalize, overlapped "
+                "with the router by PDL. The chain is fixed per token band."
+            ),
         ),
         subprocess_env="vllm_env",
     )
@@ -269,6 +327,7 @@ register(
             module_name="profiling.runners.moe.nvfp4_fused_moe",
             function_name="profile_nvfp4_fused_moe_routed_sm100",
         ),
+        tactic_label=tactic_labels.nvfp4_fused_moe_vllm_routed,
         table_name=KIND,
         args_schema=Nvfp4FusedMoeArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -327,6 +386,7 @@ register(
             module_name="profiling.runners.moe.fp8_block_fused_moe",
             function_name="profile_fp8_block_fused_moe_sm100",
         ),
+        tactic_label=tactic_labels.fp8_block_fused_moe,
         table_name=KIND,
         args_schema=Nvfp4FusedMoeArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -356,6 +416,7 @@ register(
             module_name="profiling.runners.moe.mxfp4_fused_moe",
             function_name="profile_mxfp4_fused_moe_sm100",
         ),
+        tactic_label=tactic_labels.mxfp4_fused_moe,
         table_name=KIND,
         args_schema=Nvfp4FusedMoeArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -388,6 +449,7 @@ register(
             module_name="profiling.runners.moe.mxfp4_bf16_fused_moe",
             function_name="profile_mxfp4_bf16_fused_moe_sm100",
         ),
+        tactic_label=tactic_labels.mxfp4_bf16_fused_moe,
         table_name=KIND,
         args_schema=Nvfp4FusedMoeArgs,
         metric_family=MetricFamily.COMPUTE,

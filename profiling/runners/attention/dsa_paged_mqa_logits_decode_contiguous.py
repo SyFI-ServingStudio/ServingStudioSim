@@ -11,7 +11,12 @@ from typing import Any
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention.dsa_paged_mqa_logits_decode import (
+    _HEAD_WEIGHT_STD,
+    _OPERAND_SEED,
     _check_deepgemm_launch_bounds,
+    _fill_random_pages,
+    _key_passes,
+    _random_fp8,
 )
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
@@ -102,14 +107,6 @@ def _validate_args(
     return _max_ragged_context_lengths(batch_size, context_len)
 
 
-def _stable_values(torch: Any, shape: tuple[int, ...], phase: int, device: Any) -> Any:
-    element_count = 1
-    for dimension in shape:
-        element_count *= dimension
-    values = torch.arange(element_count, dtype=torch.int64, device=device)
-    return (((values + phase) % 17 - 8).to(torch.float32) / 16.0).reshape(shape)
-
-
 def _allocate_aligned_cache(
     torch: Any,
     *,
@@ -180,16 +177,15 @@ def _build_operands(
         head_dim=head_dim,
         device=device,
     )
-    key_template = _stable_values(torch, (block_size, 1, head_dim), 5, device).to(
-        torch.float8_e4m3fn
+    # Seeded random values, as the uniform-layout runner (no repeated logits).
+    generator = torch.Generator(device=device).manual_seed(_OPERAND_SEED)
+    q = _random_fp8(
+        torch, (batch_size, next_n, num_heads, head_dim), generator=generator, device=device
     )
-    scale_template = 0.75 + _stable_values(torch, (block_size, 1), 13, device) / 8.0
-    key_view.copy_(key_template)
-    scale_view.copy_(scale_template)
-    q = _stable_values(torch, (batch_size, next_n, num_heads, head_dim), 1, device).to(
-        torch.float8_e4m3fn
+    weights = _HEAD_WEIGHT_STD * torch.randn(
+        (batch_size * next_n, num_heads), generator=generator, device=device
     )
-    weights = _stable_values(torch, (batch_size * next_n, num_heads), 9, device) / 4.0
+    _fill_random_pages(torch, key_view, scale_view, generator=generator)
     # Every next_n row of a request sees the request's context, as in the
     # uniform-layout runner.
     context_lens = (
@@ -219,12 +215,15 @@ def _launch(public_op: Any, operands: _Operands, schedule_metadata: Any, max_mod
         operands.block_table,
         schedule_metadata,
         max_model_len,
-        clean_logits=False,
     )
 
 
-def _expected_logits_row(torch: Any, operands: _Operands, request_index: int) -> Any:
-    """Torch logits of the request's first next_n row."""
+# Largest error of a sampled logit, relative to the sum of its terms' sizes.
+_CHECK_TOLERANCE = 2e-4
+
+
+def _expected_logits_row(torch: Any, operands: _Operands, request_index: int) -> tuple[Any, Any]:
+    """Torch logits of the request's first next_n row, and the sum of their terms' sizes."""
     _batch, next_n, _heads, head_dim = operands.q.shape
     block_size = operands.key_view.shape[1]
     context_len = int(operands.context_lens[request_index, 0].item())
@@ -234,7 +233,8 @@ def _expected_logits_row(torch: Any, operands: _Operands, request_index: int) ->
     scales = operands.scale_view.index_select(0, blocks).reshape(-1)[:context_len]
     per_head = operands.q[request_index, 0].float() @ keys.T
     weights = operands.weights[request_index * next_n, :, None]
-    return (per_head.relu() * weights).sum(dim=0) * scales
+    terms = per_head.relu() * weights
+    return terms.sum(dim=0) * scales, terms.abs().sum(dim=0) * scales
 
 
 def _check_output(torch: Any, actual: Any, operands: _Operands, max_model_len: int) -> None:
@@ -243,16 +243,52 @@ def _check_output(torch: Any, actual: Any, operands: _Operands, max_model_len: i
         raise KernelLaunchFailed(f"{_BACKEND} returned the wrong output shape or dtype")
     sampled_requests = sorted({0, batch_size // 2, batch_size - 1})
     for request_index in sampled_requests:
-        expected = _expected_logits_row(torch, operands, request_index)
+        expected, term_sizes = _expected_logits_row(torch, operands, request_index)
         context_len = expected.numel()
         sampled_columns = sorted({0, context_len // 2, context_len - 1})
         columns = torch.tensor(sampled_columns, dtype=torch.int64, device=actual.device)
-        torch.testing.assert_close(
-            actual[request_index * next_n].index_select(0, columns),
-            expected.index_select(0, columns),
-            atol=2e-4,
-            rtol=2e-4,
-        )
+        # The head weights have both signs, so a logit can be far smaller than the
+        # terms it sums; the rounding error follows the terms.
+        got = actual[request_index * next_n].index_select(0, columns)
+        error = (got - expected.index_select(0, columns)).abs()
+        error /= term_sizes.index_select(0, columns).clamp_min(1e-30)
+        if not bool((error <= _CHECK_TOLERANCE).all()):
+            worst = error.max().item()
+            raise KernelLaunchFailed(f"{_BACKEND} is off by {worst:.1e} of the summed terms")
+
+
+def _logical_bytes(
+    context_lengths: tuple[int, ...],
+    context_len: int,
+    next_n: int,
+    num_heads: int,
+    head_dim: int,
+    block_size: int,
+) -> int:
+    """Queries, weights, whole key pages once per pass over them, the block
+    table, context lengths and logits."""
+    rows = len(context_lengths) * next_n
+    keys = sum(_round_up(length, block_size) for length in context_lengths)
+    return (
+        rows * num_heads * head_dim
+        + rows * num_heads * 4
+        + keys * (head_dim + 4) * _key_passes(next_n, num_heads)
+        + len(context_lengths) * ((context_len + block_size - 1) // block_size) * 4
+        + rows * 4
+        + next_n * keys * 4
+    )
+
+
+def moved_bytes(**args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone."""
+    return _logical_bytes(
+        _validate_args(**args),
+        args["context_len"],
+        args["next_n"],
+        args["num_heads"],
+        args["head_dim"],
+        args["block_size"],
+    )
 
 
 def profile_contiguous_deepgemm_fp8(
@@ -332,13 +368,8 @@ def profile_contiguous_deepgemm_fp8(
         # presenting only mathematically valid rows as the hardware workload.
         scheduled_tokens = next_n * sum(_round_up(length, block_size) for length in context_lengths)
         nominal_flops = 2 * scheduled_tokens * num_heads * head_dim
-        logical_bytes = (
-            batch_size * next_n * num_heads * head_dim
-            + batch_size * next_n * num_heads * 4
-            + scheduled_tokens * (head_dim + 4)
-            + batch_size * ((context_len + block_size - 1) // block_size) * 4
-            + batch_size * next_n * 4
-            + scheduled_tokens * 4
+        logical_bytes = _logical_bytes(
+            context_lengths, context_len, next_n, num_heads, head_dim, block_size
         )
         elapsed_seconds = time_ms / 1000.0
         return ComputeMetrics(

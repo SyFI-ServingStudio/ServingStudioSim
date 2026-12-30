@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -47,6 +47,14 @@ class PagedAttnBatchPrefillArgs(KernelArgs):
     o_dtype: DType = arg(doc="Output element type.")
     requests: tuple[tuple[int, int], ...] = arg(
         doc="(cached prefix tokens, new tokens) per prefill request in the call."
+    )
+    sliding_window: int | None = optional_arg(
+        unit="tokens",
+        absent=0,
+        doc=(
+            "Sliding window including the query token itself; absent or 0 means full causal "
+            "attention (window_left=-1). Positive W passes window_left=W-1."
+        ),
     )
 
 
@@ -89,10 +97,11 @@ DOC = KernelDoc(
 
 
 # trtllm-gen context cubins ship for sm_100f; vLLM routes FP8 queries over an
-# FP8 cache to them (flashinfer.py use_trtllm_attention).
+# FP8 cache or BF16 queries over a BF16 cache to them (flashinfer.py; when
+# q_dtype=bf16 with an FP8 cache, vLLM dequantizes KV to BF16 before this call).
 _SUPPORT = BackendSupport(
-    compute=frozenset({DType.FP8_E4M3}),
-    kv=frozenset({DType.FP8_E4M3}),
+    compute=frozenset({DType.FP8_E4M3, DType.BF16}),
+    kv=frozenset({DType.FP8_E4M3, DType.BF16}),
     sm_targets=frozenset({"sm_100f"}),
 )
 
@@ -119,16 +128,15 @@ register(
     )
 )
 
-# Hopper: vLLM's FLASH_ATTN backend (FlashAttention 3, FlashAttnFwdSm90) over the FP8 cache,
-# one flash_attn_varlen_func(fa_version=3) call as FlashAttentionImpl.forward makes it
-# for the step's prefill requests (Hopper alignment captures, 2026-11-03).
+# SGLang uses the same SM100 TRTLLM-gen context cubin through FlashInfer,
+# with separate K/V pools, 64-token pages and token-based cumulative lengths.
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
-        backend="vllm_fa3",
+        backend="sglang_trtllm_gen",
         runner_ref=RunnerRef(
-            module_name="profiling.runners.attention.paged_attn_batch_vllm_fa3",
-            function_name="profile_paged_attn_batch_prefill",
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_sglang_paged_attn_batch_prefill",
         ),
         table_name=KIND,
         args_schema=PagedAttnBatchPrefillArgs,
@@ -137,14 +145,13 @@ register(
         supports=BackendSupport(
             compute=frozenset({DType.FP8_E4M3}),
             kv=frozenset({DType.FP8_E4M3}),
-            sm_targets=frozenset({"sm_90a"}),
+            sm_targets=_SUPPORT.sm_targets,
         ),
-        subprocess_env="vllm_env",
+        subprocess_env="sglang_env",
         doc=BackendDoc(
             summary=(
-                "vLLM's FlashAttentionImpl.forward on SM90: flash_attn_varlen_func(fa_version=3) "
-                "with an FP8 query over the paged FP8 K/V caches (1568-token blocks), AOT "
-                "scheduler metadata, causal."
+                "SGLang trtllm_mha FP8 paged prefill with separate K/V pools, "
+                "64-token pages and BF16 output."
             ),
         ),
     )

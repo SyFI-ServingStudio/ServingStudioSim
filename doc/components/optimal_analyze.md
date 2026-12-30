@@ -26,8 +26,6 @@ R1 Busy
 R2 Balanced
   - batching
 R3 Per-config best
-  - communication
-R4 Ignore network
   - kernel gap
 R4a Sustained limit
   - power gap
@@ -54,7 +52,7 @@ another parallel degree. If the roster is unavailable, the analyzer degrades to
 The base ladder is monotone after defensive clamping:
 
 ```text
-R0 ≥ R1 ≥ R2 ≥ R3 ≥ R4 ≥ R4a ≥ R4b ≥ R5 ≥ 0
+R0 ≥ R1 ≥ R2 ≥ R3 ≥ R4a ≥ R4b ≥ R5 ≥ 0
 ```
 
 R6 and R7 are optional independent bounds. In the intended accounting they obey
@@ -73,7 +71,9 @@ fold used for runtime is:
 - `Leaf`: the leaf value;
 - `Sum`: sum of children;
 - `Max`: `max(children) / overlap` — the same section on different ranks;
-- `Parallel`: `max(children) / overlap` — concurrent streams on one GPU;
+- `Parallel`: the last stream to end, each side slowed while they overlap —
+  concurrent streams on one GPU (`simulator/kernel/COST_TREE.md`; older logs:
+  `max(children) / overlap`);
 - `Scale(n)`: `n × child`.
 
 Each rung substitutes its own leaf values and re-evaluates this tree. The fold
@@ -85,13 +85,13 @@ Max(children) / overlap  →  mean(children) / overlap
 
 The mean is the perfectly balanced load across ranks. A `Parallel` holds
 different work sharing one GPU, so there is no load to balance: it keeps
-`max(children) / overlap` at every rung and selects its slowest child again with
-that rung's values.
+its rule at every rung and is evaluated again with that rung's values.
 
 The fold attributes each row value to its leaves. `Sum` forwards its weight to
 every child, `Scale(n)` multiplies it by `n`, `Max` divides it by
-`number_of_children × overlap`, and `Parallel` forwards `weight / overlap` only to
-that rung's slowest child (an exact tie splits evenly). Leaf `l`'s contribution
+`number_of_children × overlap`, and `Parallel` forwards it to the child that ends
+last in that rung (an exact tie splits evenly) and, times the share of its time that
+it adds by contention, to the other side. Leaf `l`'s contribution
 is `c_l(v) = weight_l × v_l` for the chosen leaf values `v`, and
 
 ```text
@@ -100,7 +100,7 @@ row value = Σ_l c_l(v)
 
 In a tree without `Parallel`, `weight_l` is the constant
 `∏ 1 / (number_of_children × overlap)` over `Max` ancestors `× ∏ n` over `Scale`
-ancestors. Under a `Parallel` it also depends on which child is slowest in that
+ancestors. Under a `Parallel` it also depends on the children's times in that
 row and rung. The same contributions give the worker total and the leaf/location
 attribution, so per-location R2–R5 values add back to the scope rung.
 
@@ -115,13 +115,97 @@ For worker `w`, the sampled fold is anchored to exact R1 with:
 
 ```text
 A_w = exact_busy_ms_w × G_w / sampled_busy_ms_w
-Rk_w = A_w × sampled_fold_Rk_w / 1000,  k ∈ {2, 3, 4, 4a, 5}
+Rk_w = A_w × sampled_fold_Rk_w / 1000,  k ∈ {2, 3, 4a, 4b, 5}
 ```
 
 This anchor includes both the sample upscaling and the worker GPU count. If a
 worker has no sampled rows, R2–R5 are set to R1 rather than zero.
 
 ## 3. Exact definition of every rung
+
+### Communication leaves are limited by the network
+
+A communication leaf is an ordinary leaf whose resource is the network rather
+than the tensor cores or HBM. Its work unit is `bytes_l`, the bytes it moves
+per GPU (the cost log records bus bandwidth × time, so a collective's bytes are
+already per-GPU wire bytes), and each rung divides them by a link rate:
+
+| Rung | Local leaf rate | Communication leaf rate |
+|---|---|---|
+| R3 | config's grid TFLOP/s or GB/s | config's grid bus GB/s |
+| R4a | sustained GEMM / large copy | the R4b rate (no sustained link rate is measured) |
+| R4b | best measured GEMM / large copy | best bus GB/s any grid config of the kind reached on this GPU |
+| R5 | spec compute / HBM peak | one-way interconnect: `interconnect_bandwidth_gbps / 2` |
+
+`gpu/spec.json` lists `interconnect_bandwidth_gbps` **bidirectionally** (H200
+NVLink: 900), and one GPU's send rate is half of it (450), so R5 uses the
+one-way rate. The R4b bus rate is the highest `gbps` among the run's
+`raw/kernel_grid_peaks.json` entries of the same kind, so it is the best this
+collective reached at any message size and degree the run profiled, capped at
+the one-way spec rate. Without a grid peak for that kind, R4a and R4b keep the
+leaf's R3 time and its whole gap shows at R5. Batch-locked analysis reads the
+same cached sidecar for this rate (its R3 still equals R2).
+
+Communication kinds are the named collectives and point-to-point operations in
+`prepare.rs` (`is_communication_kind`, the one list every ladder uses), plus
+kinds prefixed by `p2p`, `nccl`, or `comm`. `moe_alltoall` is on that list: it
+is the expert-parallel exchange itself, and leaving it out would limit hundreds
+of milliseconds of fabric traffic by HBM, as local work. Its sibling
+`moe_alltoall_prepare` is deliberately **not** — its time is the local
+atomics/index kernels that build the send layout, wrapped around a tiny
+metadata exchange. A new comm kind must be added to that list in the same change
+that introduces it.
+
+`sparse_mla_shard_q` is on the list too: each call is one Triton kernel that
+only stores query or output rows into the peers' symmetric-memory buffers
+between two barriers, with no arithmetic of its own.
+
+### Fused communication and compute leaves
+
+A kernel that fuses communication into compute (`fused_ag_gemm`,
+`cute_gemm_rs`, `mega_moe`, `mega_moe_relu2_postnorm`,
+`rs_sconv_ag_residual_rms_norm`, `moe_ep_quantize_and_all_gather`,
+`moe_alltoall_prepare`) stays a **local** leaf; its kind's DOC declares
+`fuses_communication`, and the scoped report lists such leaves. A profile row
+stores one metric family, so such a row holds only half its work: the fused
+GEMM + collective rows are communication rows (bus bandwidth only, no FLOPs),
+the mega-MoE rows are compute rows (no network bytes). Each such kind module
+therefore defines `work(args) -> KernelWork` (`profiling/db/work.py`), the
+missing half derived from the row's arguments:
+
+| Kind | Added from its arguments |
+|---|---|
+| `fused_ag_gemm` | FLOPs `2·m·n·k`; HBM bytes: gathered activations, weight and output once each |
+| `cute_gemm_rs` | FLOPs `2·m·n·k`; HBM bytes: activations, weight and this GPU's output shard |
+| `mega_moe`, `mega_moe_relu2_postnorm` | network bytes of the busiest GPU's busier direction: the remote `(ep−1)/ep` share of the MXFP8 rows dispatched to it (and of its own `num_tokens·top_k`) plus the bf16 results combined back |
+| `rs_sconv_ag_residual_rms_norm`, `moe_ep_quantize_and_all_gather`, `moe_alltoall_prepare` | HBM bytes of the local read / write (no FLOPs) |
+
+The simulator-facing `get_<kind>_times` facade turns each such row into
+`FusedMetrics` (FLOP/s, HBM GB/s and bus GB/s); the stored row is unchanged.
+The leaf then logs FLOPs and HBM bytes like any local kernel. Its network
+bytes ride through the fitted cache as one ratio per kernel config,
+`network_bytes_per_flop` (or `network_bytes_per_byte` for a kind without
+FLOPs): `Σ network / Σ FLOPs` over the profiled grid, exported by
+`kernel-query peak` into `raw/kernel_grid_peaks.json`. For the fused GEMMs it
+is exact (both scale with `m`); for a MoE layer it holds while routed rows
+scale with tokens. A sidecar without these fields is regenerated.
+
+Every rung of a fused leaf is its local limit at that rung's rate, never
+below its network bytes at the one-way interconnect, and capped by the rung
+above:
+
+```text
+network_l = FLOPs_l × network_bytes_per_flop + bytes_l × network_bytes_per_byte
+t_rung_l  = min(t_above_l, max(local_rung_l, network_l / (interconnect_bandwidth_GB/s / 2)))
+```
+
+The link floor uses the spec link at every rung: no sustained or burst link
+rate is measured apart from the fused kernel's compute. `kernel-limits`
+reports `network_bytes` for these leaves and `bound = network` where the
+floor binds at R5.
+
+R6 and R7 count communication as unnecessary work: an ideal single device moves
+nothing, so every communication leaf's R5 time sits in `excess_over_necessary`.
 
 
 ### R0 — Real
@@ -176,6 +260,72 @@ critical-path load imbalance. It is not assigned to individual kernels because
 there is no unique additive leaf attribution for a `max - mean` critical-path
 gap.
 
+#### Routed-expert imbalance inside a fused EP MoE leaf
+
+A fused expert-parallel MoE call (`mega_moe`) is **one** leaf, not a `Max` over
+ranks: one kernel synchronizes the EP group, its profiled time is the slowest
+rank's (`max` over ranks per launch, median over launches), and the slot
+histogram that sets that rank's load is a key of the row. Replacing `Max` by the
+mean therefore never sees expert or rank routing imbalance; it sits inside the
+leaf's observed time. Before this section the leaf's FLOPs and HBM bytes were
+those the profiler counted on its rank 0, which `fold_layerwise_expert_counts`
+orders first: the rank with the most non-empty slots, ties broken by rows. That
+rank's routed rows lie between the mean and the busiest rank's (a DeepSeek-V4.1
+EP4 corpus layer at 1024 tokens per rank: 6300 against a mean of 6144 and a max
+of 6464), so part of the imbalance was counted as hardware-necessary work (R5)
+and the rest read as kernel gap.
+
+The leaf also reports the same call at a balanced histogram:
+
+- **Simulator.** `op::mega_moe` with `report_routing_imbalance` set (MiniMax-M4 sets
+  it, DeepSeek-V4.1 and GLM-5.2 do not) builds a `MegaMoeBalancedReference`
+  (`simulator/op/compound/mega_moe_balanced.rs`), which also prices the call under forced-balance
+  routing (`MegaMoeKernelConfig::with_balanced_routing`: every token's `top_k`
+  distinct slots drawn uniformly over the same physical slots, DeepInfer's
+  `force_load_balance`), which has the same total routed rows and equal expected
+  rows on every slot and rank, from the same kernel cache. When the routed call
+  is slower, the leaf reports `LeafMetrics::routing_imbalance_ms = t_routed −
+  t_balanced` and logs the balanced call's FLOPs and bytes; its time and energy
+  stay the routed call's. A skewed router that touches fewer experts can make
+  the call faster than balanced; that leaf reports nothing. A forced-balance run
+  builds no reference. The value rides in the
+  `cost_log` column `slot_routing_imbalance_ms` (slot-aligned, null for a row in
+  which every slot is 0).
+- **What it covers.** The reference is uniform over every physical slot, not
+  only balanced over ranks, so `imbalance_routing` is cross-rank imbalance
+  (the busiest rank's rows above the mean) **plus** within-rank expert skew
+  (a rank's hot experts' extra M blocks against an even spread over its own
+  slots). At EP1 there is no cross-rank part: the whole value is within-rank
+  expert skew.
+- **Analyzer.** Every rung from R2 down takes the leaf at its balanced time,
+  `slot_time_ms − slot_routing_imbalance_ms`, with the balanced work, so
+  batching, kernel, power and hardware gaps are those of the balanced call. The
+  rows that carry a value are folded once more at observed times; the difference
+  is the routing share of `R1 − R2`:
+
+  ```text
+  imbalance_routing_w = A_w × (Σ_rows fold(observed) − Σ_rows fold(balanced R2)) / 1000
+  imbalance           = R1 − R2 = rank-Max imbalance + imbalance_routing
+  imbalance_routing   = cross-rank imbalance + within-rank expert skew (fused EP MoE leaves)
+  ```
+
+  The waterfall keeps one `imbalance` bucket (its buckets still sum to R0);
+  each level carries `imbalance_routing` beside it when non-zero, and each
+  `kernels[]` entry its additive share as `routing_imbalance` (observed minus
+  balanced contribution, so the shares add to the scope value). Such an entry's
+  `real` is the balanced reference; `observed_gpu_s = real + routing_imbalance`
+  is the time the leaf was priced at. Scoped and
+  `kernel-limits` reports take the same balanced leaf time.
+
+The reference is a seeded draw, so at small token counts its own histogram is
+not perfectly flat; that residual stays inside the balanced time and
+understates the routing share. Even a `routing: uniform` run with EPLB slots
+reports a small share: its replicas sit on whichever experts the uniform history
+favoured. Applying this to another fused EP MoE kind
+(`mega_moe_relu2_postnorm`) means building a `MegaMoeBalancedReference` in its op;
+for another model, setting `report_routing_imbalance`. Both need profiling of the forced-balance
+rows of its configs.
+
 ### R3 — Per-config best
 
 R3 asks what the same fixed structural kernel configuration could cost at its
@@ -186,7 +336,7 @@ In **batch-unlocked** mode, the analyzer queries one grid ceiling for each uniqu
 
 - compute basis if any fitted grid point reaches the GPU ridge point;
 - bandwidth basis otherwise;
-- communication leaves use the bandwidth basis.
+- communication leaves use the bandwidth basis (their grid bus GB/s).
 
 For a compute-classified leaf:
 
@@ -216,32 +366,6 @@ Therefore the batching section is exactly zero in batch-locked output.
 If the grid-peak sidecar cannot be loaded or generated, the affected leaf falls
 back to its observed time, also making its R3 contribution equal to R2.
 
-### R4 — Ignore network
-
-R4 retains each non-communication leaf's R3 value and sets communication leaves
-to zero:
-
-```text
-t4_l = 0      if l is communication
-t4_l = t3_l   otherwise
-```
-
-Communication kinds include the named collectives and point-to-point operations
-in `prepare.rs`, plus kinds prefixed by `p2p`, `nccl`, or `comm`. `moe_alltoall`
-is on that list: it is the expert-parallel exchange itself, and omitting it made
-R4 count hundreds of milliseconds of fabric traffic as optimizable local compute.
-Its sibling `moe_alltoall_prepare` is deliberately **not** — its time is the
-local atomics/index kernels that build the send layout, wrapped around a tiny
-metadata exchange, so classifying it as communication would erase real local
-work.
-
-A leaf whose kind is not on that list but which is genuinely a collective will be
-silently misclassified, so a new comm kind must be added there in the same change
-that introduces it.
-
-The `R3 - R4` difference is the modeled communication cost under the R3 batching
-assumption.
-
 ### R4a — Sustained limit
 
 R4a asks what the leaf would cost if it ran at the rate a real kernel of the
@@ -251,29 +375,40 @@ flushes L2 and pays host dispatch between launches, so a short kernel runs on a
 partly idle board and keeps clocks that back-to-back work cannot hold under the
 board power limit. On a 1000 W B200 the best NVFP4 GEMM row reads 6.66 PF/s at
 1965 MHz; the same GEMM replayed back to back from a CUDA graph settles at
-5.40 PF/s at about 1420 MHz, with the software power cap as the throttle reason.
+5.19 PF/s at about 1425 MHz, with the software power cap as the throttle reason.
 
 The rates are the entry's `sustained` block in `gpu/spec.json`:
 
 ```json
-"sustained": {"tflops": {"bf16": 1403, "fp8_e4m3": 2526, "nvfp4_e2m1": 5395},
-              "copy_gbps": 6943}
+"sustained": {"tflops": {"bf16": 1440, "fp8_e4m3": 2778, "mxfp8_e4m3": 2495,
+                         "nvfp4_e2m1": 5186},
+              "copy_gbps": 6986}
 ```
 
-`gpu/measure_sustained.py` measures them on an idle GPU of that model: for each
-dtype it takes the shape and backend of the fastest `single_gemm` row, and for
-the copy the fastest ≥ 1 GiB `elementwise` copy row, and runs each through
-`python -m profiling measure --cuda-graph --no-clear-l2` for 10 s. The rate over
-the window's last second is the sustained one. A class takes its best dtype
-string. Each rate is capped at the R4b rate of the same class, so R4a ≥ R4b.
-Communication leaves remain zero.
+`gpu/measure_sustained.py` measures them on an idle GPU of that model. The
+fastest row is the wrong kernel to replay: a short GEMM reads fast because it
+ran at boost clocks between flushes, not because it uses its cycles well. On
+the B200 the fastest FP8 row (2048×16384×5120, 3.52 PF/s) holds 2.68 PF/s back
+to back, while a larger 8192×16384×5120 GEMM of the same backend holds
+2.78 PF/s. So for each dtype the script measures a few candidate rows — per
+backend the fastest row, the fastest row lasting at least 1 ms (the power
+limiter acts within about a millisecond, so such a row already reads near its
+sustained rate), and the row with the most FLOPs — and keeps the highest
+sustained rate. The copy applies the same rule to `elementwise` copy rows of at
+least 1 GiB. Each candidate runs through
+`python -m profiling measure --cuda-graph --no-clear-l2` for 10 s, and its rate
+over the window's last second is its sustained rate; the script records every
+candidate and the winning backend and shape in its `sustained.json` artifact. A class
+takes its best dtype string. Each rate is capped at the R4b rate of the same class, so R4a ≥ R4b.
+Communication leaves use their R4b link rate.
 
 ```text
-tA_l = min(t4_l, FLOPs_l / sustained_TFLOP/s(dtype class))   compute-classified
-tA_l = min(t4_l, bytes_l / sustained_copy_GB/s)              bandwidth-classified
+tA_l = min(t3_l, FLOPs_l / sustained_TFLOP/s(dtype class))   compute-classified
+tA_l = min(t3_l, bytes_l / sustained_copy_GB/s)              bandwidth-classified
+tA_l = min(t3_l, bytes_l / best_bus_GB/s(kind))              communication
 ```
 
-The `R4 - R4a` difference is the **kernel gap**: how far the modeled kernels are
+The `R3 - R4a` difference is the **kernel gap**: how far the modeled kernels are
 from what the best GEMM or copy sustains on the same GPU. It is attainable by a
 real kernel in principle, though a non-GEMM operation need not reach a GEMM's
 rate. A kernel that was profiled faster than the sustained rate (a short
@@ -307,6 +442,7 @@ classification.
 ```text
 tB_l = min(tA_l, FLOPs_l / best_gemm_TFLOP/s(dtype class))   compute-classified
 tB_l = min(tA_l, bytes_l / best_large_copy_GB/s)             bandwidth-classified
+tB_l = min(tA_l, bytes_l / best_bus_GB/s(kind))              communication
 ```
 
 The `R4a - R4b` difference is the **power gap**: what the same work would save
@@ -317,7 +453,8 @@ dtype class has no qualifying rows, the affected leaf keeps its R4a value.
 ### R5 — Hardware limit
 
 R5 replaces the achievable peak with the matching dense compute peak or HBM
-bandwidth from `gpu/spec.json`. Communication leaves remain zero.
+bandwidth from `gpu/spec.json`. Communication leaves use the one-way
+interconnect bandwidth.
 
 In batch-unlocked mode, R4a, R4b and R5 reuse the compute-versus-bandwidth classification
 chosen for R3. In batch-locked mode, it classifies every observed leaf from its
@@ -335,10 +472,25 @@ For a bandwidth-classified non-communication leaf:
 t5_l = min(tB_l, bytes_l / hardware_HBM_GB/s)
 ```
 
+For a communication leaf:
+
+```text
+t5_l = min(tB_l, bytes_l / (interconnect_bandwidth_GB/s / 2))
+```
+
+A fused communication + compute leaf takes the larger of its local R5 and its
+network bytes at the one-way interconnect (see "Fused communication and compute
+leaves").
+
+The compute peak is the dtype of the kind's `#[compute_dtype]` field, except
+that a mixed-precision MMA runs at its wider operand's rate: when the config
+also names a wider `activation_dtype` (DeepGEMM's mega MoE: MXFP8 activations
+on MXFP4 weights, `kind::mxf8f6f4`), the peak is the FP8 one, not FP4.
+
 The dtype peak is selected from the leaf config (`dtype`, `q_dtype`,
 `input_dtype`, then `kv_dtype`; default `bf16`). Because the achievable rates
 are capped at the spec peaks, R5 equals what it would be computed directly from
-R4. The `R4b - R5` difference is the **hardware gap**: the best measured kernel
+R4a. The `R4b - R5` difference is the **hardware gap**: the best measured kernel
 versus the spec sheet under that selected regime. No measured kernel closes it,
 so it is not a prediction that the spec peak is attainable.
 
@@ -347,9 +499,10 @@ upper bound, so R5 collapses onto R4b and hardware gap is zero.
 
 ### R6 — Segmented necessary work
 
-R6 is independent of CostTree `slot_flops` and `slot_bytes`. Rust reconstructs
-the workload from logged workload groups, and `model.work` computes the minimum
-semantic FLOPs and bytes for the model.
+R6 is independent of CostTree `slot_flops` and `slot_bytes`, except for
+routed-expert calls (below). Rust reconstructs the workload from logged
+workload groups, and `model.work` computes the minimum semantic FLOPs and bytes
+for the model.
 
 For semantic segment `s` inside one allowed composition boundary:
 
@@ -378,10 +531,26 @@ activation traffic. Batch-unlocked analysis applies this to the aggregated scope
 workload. Batch-locked analysis evaluates each fixed iteration shape first, applies
 its occurrence count, and then sums those boundary results.
 
+**Routed experts.** Which experts a step reads is the router's choice, a run
+fact the model cannot supply, and nothing inside a routed-expert call is
+unnecessary. `model.work` therefore keeps a routed-expert row (`Segment.routed`)
+in the label with zero work, and every leaf whose kind DOC declares
+`KernelDoc.routed_experts` keeps its own R5 contribution as necessary work, in
+the same mode and amortization as R5 (locked: the logged slot FLOPs/bytes at
+the current point; unlocked: the R3 regime's bound at the spec peak). Every EP
+rank's leaf contributes its own work. For a kind that fuses dispatch/combine
+into the call (`mega_moe*`) only the local part counts; its network floor stays
+communication. The routed work adds unchanged to the location, to R6 and to R7
+at every scope (run levels, exact iteration, scoped selection), split by the
+resource its leaf divides by so unlocked parents can still recompute
+`max(compute, memory)`. If the kind vocabulary cannot be read, R6/R7 are
+withheld rather than read routed work as zero.
+
 For a kernel ladder, a versioned semantic-location map must cover every
 non-communication manifest location and consume every semantic segment exactly
 once. Only then is `N_s` attached to locations. Communication locations receive
-zero necessary local work. Attribution is all-or-nothing; a partial mapping does
+zero necessary work: an ideal single device moves nothing, so their whole R5
+time is excess. Attribution is all-or-nothing; a partial mapping does
 not silently turn missing work into zero.
 
 ### R7 — Scope-fused necessary work
@@ -416,10 +585,9 @@ All values below are GPU·seconds.
 - **R1 — Busy:** `sum of all logged iteration durations × physical GPU count`.
 - **R2 — Balanced:** R1 after replacing each parallel group's slowest branch with its average branch time.
 - **R3 — Per-config best:** R2 with every fixed kernel configuration run at its best measured grid rate.
-- **R4 — Ignore network:** R3 with all communication time removed.
-- **R4a — Sustained limit:** R4 with compute work run at the rate the fastest GEMM of the same precision holds back to back, and memory work at the rate a large copy holds.
-- **R4b — Achievable peak:** R4a with compute work run at the fastest measured GEMM of the same precision and memory work at the fastest measured large copy.
-- **R5 — Hardware limit:** R4b with compute and memory work run at the GPU's theoretical hardware limits.
+- **R4a — Sustained limit:** R3 with compute work run at the best rate a GEMM of the same precision holds back to back, and memory work at the best rate a large copy holds back to back.
+- **R4b — Achievable peak:** R4a with compute work run at the fastest measured GEMM of the same precision, memory work at the fastest measured large copy, and each collective at the best bus bandwidth its kind reached.
+- **R5 — Hardware limit:** R4b with compute, memory and network work run at the GPU's theoretical hardware limits (the one-way interconnect for the network).
 - **R6 — Segmented necessary:** the minimum semantic compute and memory work, with each semantic segment paying its own roofline cost.
 - **R7 — Scope-fused necessary:** the same minimum semantic work, with all segments in the allowed scope fully fused or overlapped before one roofline cost is paid.
 
@@ -436,7 +604,6 @@ The additive kernel baseline starts at R2:
 ```text
 kernel R2 = anchored Σ c_l(observed_time)
 kernel R3 = anchored Σ c_l(per_config_best)
-kernel R4 = anchored Σ c_l(ignore_network)
 kernel R4a = anchored Σ c_l(sustained_limit)
 kernel R4b = anchored Σ c_l(achievable_limit)
 kernel R5 = anchored Σ c_l(hardware_limit)
@@ -461,7 +628,6 @@ The complete worker kernel ladder reconciles as:
 ```text
 Σ_kernel R2 = worker R2
 Σ_kernel R3 = worker R3
-Σ_kernel R4 = worker R4
 Σ_kernel R4a = worker R4a
 Σ_kernel R4b = worker R4b
 Σ_kernel R5 = worker R5
@@ -475,7 +641,7 @@ worker R0 = worker R1 + aggregate idle
 For every base rung:
 
 ```text
-Rk_pool = Σ_workers_in_pool Rk_worker,  k ∈ {0, 1, 2, 3, 4, 4a, 5}
+Rk_pool = Σ_workers_in_pool Rk_worker,  k ∈ {0, 1, 2, 3, 4a, 4b, 5}
 ```
 
 Pool idle and imbalance are therefore sums of worker gaps, not a newly measured
@@ -490,7 +656,7 @@ it from worker JSON.
 For every base rung:
 
 ```text
-Rk_cluster = Σ_all_workers Rk_worker,  k ∈ {0, 1, 2, 3, 4, 4a, 5}
+Rk_cluster = Σ_all_workers Rk_worker,  k ∈ {0, 1, 2, 3, 4a, 4b, 5}
 ```
 
 As at pool level, cluster R0 is the sum of worker-held GPU capacity, not
@@ -549,8 +715,7 @@ Without R6/R7, the left-to-right sections are:
 | `hardware_optimal` | R5 | Hardware-roofline work remaining after all modeled headroom above it |
 | `hardware_gap` | R4b−R5 | Best measured GEMM / large copy versus spec-sheet compute/HBM peak |
 | `power_gap` | R4a−R4b | Sustained back-to-back rate versus the best measured (boost-clock) rate |
-| `kernel_gap` | R4−R4a | Profiled kernel versus the sustained GEMM / large copy |
-| `communication` | R3−R4 | Communication leaves removed at R4 |
+| `kernel_gap` | R3−R4a | Profiled kernel versus the sustained GEMM / large copy (a collective: versus its kind's best bus bandwidth) |
 | `batching` | R2−R3 | Loss relative to the best fitted rate for the fixed config |
 | `imbalance` | R1−R2 | Rank `Max` critical path versus balanced mean |
 | `idle` | R0−R1 | Gaps between worker rows inside its held span |
@@ -594,10 +759,10 @@ there are no idle or imbalance sections.
 Without mapped necessary work:
 
 ```text
-R2 = (R2-R3) + (R3-R4) + (R4-R4a) + (R4a-R4b) + (R4b-R5) + R5
+R2 = (R2-R3) + (R3-R4a) + (R4a-R4b) + (R4b-R5) + R5
 ```
 
-The sections are batching, communication, kernel gap, power gap, hardware gap, and
+The sections are batching, kernel gap, power gap, hardware gap, and
 hardware optimal, with R5 drawn at the left.
 
 With mapped necessary work, `viz-ui` splits R5 per location:
@@ -608,8 +773,7 @@ With mapped necessary work, `viz-ui` splits R5 per location:
 | `redundant` | `max(R5_location - R6_location, 0)` |
 | `hardwareGap` | `max(R4b_location - R5_location, 0)` |
 | `powerGap` | `max(R4a_location - R4b_location, 0)` |
-| `kernelGap` | `max(R4_location - R4a_location, 0)` |
-| `communication` | `max(R3_location - R4_location, 0)` |
+| `kernelGap` | `max(R3_location - R4a_location, 0)` |
 | `batching` | `max(R2_location - R3_location, 0)` |
 
 If the independent R6 location floor exceeds R5 by more than 0.5% of R6, the
@@ -640,7 +804,6 @@ For the complete-scope view:
 - R1 uses all R2 kernel pieces, then appends aggregate imbalance;
 - R2 uses the attributable balanced kernel pieces;
 - R3 uses each kernel's per-config-best value;
-- R4 uses each kernel's ignore-network value; communication locations disappear;
 - R4a uses each kernel's sustained-limit value;
 - R4b uses each kernel's achievable-peak value;
 - R5 uses each kernel's hardware-limit value;
@@ -669,8 +832,7 @@ These identities are the quickest way to interpret or audit a payload:
 R0 = R1 + idle
 R1 = R2 + imbalance
 R2 = R3 + batching
-R3 = R4 + communication
-R4 = R4a + kernel_gap
+R3 = R4a + kernel_gap
 R4a = R4b + power_gap
 R4b = R5 + hardware_gap
 R5 = displayed_R6 + excess_over_necessary
@@ -701,7 +863,10 @@ scope-fused and aggregate-only.
 - Missing `profile.db` rows for the GPU or dtype class: R4b collapses toward R4a
   (`meta.achievable_peaks.source`).
 - Missing GPU spec or dtype peak: R5 collapses toward R4b; hardware gap is
-  understated or zero.
+  understated or zero. A spec without `interconnect_bandwidth_gbps` leaves
+  communication leaves at R4b.
+- No grid peak for a communication kind: its R4a and R4b keep the R3 time, and
+  its whole link headroom shows as hardware gap.
 - Missing `model.work` label: the bar ends at R5 and uses
   `hardware_optimal`; this does not prove all R5 work is semantically necessary.
 - Missing or non-reconciling semantic-location map: scope waterfall floors may

@@ -5,7 +5,7 @@ The arch presets are fixtures (a dense one and an MoE speculative one with a
 capture row); the sim presets are written for each test; a run is a small
 script standing in for the launcher's child process. The simulator's trace
 loading (``simulator workload-plan``) is stood in for by reading the trace's
-rows, except in the tests marked ``needs_binary``, which run it; tracegen runs
+rows, except in the tests on ``binary_client``, which run it; tracegen runs
 where it is built. Whether a trace fits a pool is the simulator's check on the
 run config, which these fixture archs cannot build: it is the real members'
 test (``test_public_sim_presets``), and here a stand-in that refuses.
@@ -23,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from alignment.load_generator.runner import TRACEGEN
+from launcher.schema.loader import schema_from_dict
 from public_api import preset as public_preset
 from public_api import sim_preset, simulate, workloads
 from public_api.app import PREFIX, create_app
@@ -53,7 +54,7 @@ pools:
         arch:
           preset: dense
           tp_size: ${tp_size}
-        worker: {type: barebone}
+        worker: {type: whole_prompt}
 sweep:
   tp_size: [1, 2]
   replicas: [1, 2]
@@ -74,12 +75,12 @@ pools:
     groups:
       - replicas: 1
         arch: {preset: dense, tp_size: 1}
-        worker: {type: pd_prefill}
+        worker: {type: pipeline_chunked_prefill, max_batch_tokens: 8192}
   decode:
     groups:
       - replicas: ${decode_replicas}
         arch: {preset: dense, tp_size: 2}
-        worker: {type: pd_decode}
+        worker: {type: chunked_prefill, max_batch_tokens: 8192, batch_policy: mix}
 sweep:
   decode_replicas: [1, 2]
 """
@@ -160,7 +161,7 @@ def sims(tmp_path: Path, arch_presets: Path) -> SimIndex:
     """Three sim presets; the dense one's tp 2 x 2 replicas member lacks a row."""
     root = tmp_path / "public_sim"
     paths = [
-        _write(root, "Llama/dense_barebone", DENSE_SIM),
+        _write(root, "Llama/dense_whole_prompt", DENSE_SIM),
         _write(root, "Llama/dense_pd", PD_SIM),
         _write(root, "GLM/spec_speculative", SPEC_SIM),
     ]
@@ -315,7 +316,7 @@ def _client(
     sims: SimIndex, queue: simulate.Simulations, runs_dir: Path | None = None, **limits
 ) -> TestClient:
     uploads = workloads.Workloads(queue.runs_dir.parent / "uploads")
-    service = simulate.SimulationService(sims, None, queue, uploads)
+    service = simulate.SimulationService(sims, schema_from_dict({}), queue, uploads)
     kernels = KernelLibrary(Sources(db_path=Path("/nonexistent")), sims.index)
     return TestClient(create_app(kernels, runs_dir, None, service, **limits))
 
@@ -341,7 +342,7 @@ def _post(client: TestClient, preset: str, params: dict, **workload):
     )
 
 
-DENSE = ("Llama/dense_barebone", {"tp_size": 1, "replicas": 1})
+DENSE = ("Llama/dense_whole_prompt", {"tp_size": 1, "replicas": 1})
 SPEC = ("GLM/spec_speculative", {})
 SMALL = {
     "type": "synthetic",
@@ -383,33 +384,56 @@ def _independent(rows) -> str:
 # -- presets -------------------------------------------------------------------
 
 
-def test_presets_list_members_captures_and_what_cannot_run(client: TestClient) -> None:
+def test_presets_list_axes_captures_and_a_configuration_says_what_it_runs(
+    client: TestClient,
+) -> None:
     answer = client.get(f"{PREFIX}/simulations/presets").json()
 
     assert answer["sim_commit"] == "abc123"
     assert answer["limits"]["max_requests"] == workloads.MAX_REQUESTS
     assert "accept_rate" in answer["workload"]["properties"]
     presets = {preset["id"]: preset for preset in answer["presets"]}
-    assert set(presets) == {"Llama/dense_barebone", "Llama/dense_pd", "GLM/spec_speculative"}
+    assert set(presets) == {"Llama/dense_whole_prompt", "Llama/dense_pd", "GLM/spec_speculative"}
 
-    dense = presets["Llama/dense_barebone"]
+    dense = presets["Llama/dense_whole_prompt"]
     # A dense arch routes nothing: it replays any published capture's trace.
     assert [c["name"] for c in dense["captures"]] == [DENSE_TRACE]
     assert dense["pools"]["main"] == {
         "arch_preset": "Llama/dense",
         "arch": "dense",
         "gpu": "NVIDIA H200",
-        "worker": "barebone",
+        "worker": "whole_prompt",
     }
-    members = {json.dumps(m["params"], sort_keys=True): m for m in dense["members"]}
-    assert len(members) == 4
-    lacking = members[json.dumps({"replicas": 2, "tp_size": 2})]
+    # The list describes a preset by its parameters, never member by member.
+    assert "members" not in dense
+    assert dense["axes"] == [
+        {"name": "tp_size", "values": [1, 2]},
+        {"name": "replicas", "values": [1, 2]},
+    ]
+    assert dense["derived"] == {} and dense["constraints"] == []
+    assert dense["configurations"] == 4
+    assert dense["default"] == {"tp_size": 1, "replicas": 1}
+
+    def configuration(preset: str, **params) -> dict:
+        answer = client.get(f"{PREFIX}/simulations/presets/{preset}", params=params)
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    lacking = configuration("Llama/dense_whole_prompt", tp_size=2, replicas=2)
+    assert lacking["preset"] == "Llama/dense_whole_prompt"
+    assert lacking["params"] == {"tp_size": 2, "replicas": 2}
     assert lacking["gpus"] == 4
     # `arch_params` leave the limit to the model; the pool still states it.
     assert "max_model_len" not in lacking["pools"]["main"]["arch_params"]
     assert lacking["pools"]["main"]["max_model_len"] == 131072
     assert lacking["unavailable"] == {DENSE_TRACE: {"missing": {"layer.qkv": 1}}}
-    assert members[json.dumps({"replicas": 1, "tp_size": 1})]["unavailable"] == {}
+    assert configuration("Llama/dense_whole_prompt", tp_size=1, replicas=1)["unavailable"] == {}
+    bad = client.get(
+        f"{PREFIX}/simulations/presets/Llama/dense_whole_prompt", params={"tp_size": 4, "replicas": 1}
+    )
+    assert bad.status_code == 400
+    assert bad.json()["detail"]["axes"] == dense["axes"]
+    assert client.get(f"{PREFIX}/simulations/presets/Llama/nope").status_code == 404
 
     # An MoE arch offers its capture rows, never the uniform one.
     spec = presets["GLM/spec_speculative"]
@@ -430,8 +454,8 @@ def test_presets_list_members_captures_and_what_cannot_run(client: TestClient) -
             "facts": facts,
         }
     ]
-    pd = presets["Llama/dense_pd"]
-    assert [m["gpus"] for m in pd["members"]] == [3, 5]
+    gpus = [configuration("Llama/dense_pd", decode_replicas=n)["gpus"] for n in (1, 2)]
+    assert gpus == [3, 5]
 
 
 def test_a_capture_too_long_for_a_member_is_that_captures_misfit(sims) -> None:
@@ -546,8 +570,8 @@ def test_without_a_simulation_service_the_routes_answer_503(sims) -> None:
     ("preset", "params", "workload", "status", "message"),
     [
         ("Llama/nope", {}, {}, 404, None),
-        ("Llama/dense_barebone", {"tp_size": 4, "replicas": 1}, {}, 400, "has no member"),
-        ("Llama/dense_barebone", {"tp_size": 1}, {}, 400, "missing ['replicas']"),
+        ("Llama/dense_whole_prompt", {"tp_size": 4, "replicas": 1}, {}, 400, "has no member"),
+        ("Llama/dense_whole_prompt", {"tp_size": 1}, {}, 400, "missing ['replicas']"),
         (*DENSE, {"capture": "nope"}, 400, "has no capture 'nope'"),
         (*DENSE, {"run_to_end": False}, 400, "needs duration_ms"),
         (*DENSE, {"source": "generated"}, 400, "a generated workload needs workload.generator"),
@@ -556,7 +580,7 @@ def test_without_a_simulation_service_the_routes_answer_503(sims) -> None:
         (*DENSE, {"source": "upload", "upload": "abc"}, 400, "no upload 'abc'"),
         (*DENSE, {"accept_rate": 0.5}, 400, "only to a speculative worker"),
         (*SPEC, {}, 400, "needs workload.accept_rate"),
-        ("Llama/dense_barebone", {"tp_size": 2, "replicas": 2}, {}, 409, "lacks profile.db"),
+        ("Llama/dense_whole_prompt", {"tp_size": 2, "replicas": 2}, {}, 409, "lacks profile.db"),
         (*DENSE, {"num_requests": 2}, 422, None),
         (*DENSE, {"load": {}}, 422, None),
         (*DENSE, {"load": {"rate": 1, "concurrency": 8}}, 422, None),
@@ -643,7 +667,7 @@ def test_a_simulation_runs_reports_its_summary_and_is_deleted(client, tmp_path) 
             "gpu": "NVIDIA H200",
             "replicas": 1,
             "arch": {"type": "dense", "tp_size": 1, "model_config": str(tmp_path / "llama.json")},
-            "worker": {"type": "barebone"},
+            "worker": {"type": "whole_prompt"},
         }
     ]
     with (run / "workload.csv").open() as stream:
@@ -948,6 +972,74 @@ def test_an_uploaded_workload_is_kept_and_simulated(client, tmp_path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"frontend_workers": 2},
+        {"frontend_workers": 2, "frontend_fixed_ms": 0.25, "frontend_us_per_prompt_token": 1.5},
+    ],
+)
+def test_cpu_prompt_processing_is_opt_in_for_independent_traces(client, run_plans, options):
+    upload = _upload(client, _independent(TRACE_ROWS)).json()["workload_id"]
+    started = _post(client, *DENSE, source="upload", upload=upload, **options)
+    assert started.status_code == 202, started.json()
+    recorded = _wait(client, started.json()["simulation_id"])["workload"]
+    for block in (run_plans.configs[0]["workload"], recorded):
+        assert {k: v for k, v in block.items() if k.startswith("frontend_")} == options
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"frontend_workers": 0},
+        {"frontend_workers": workloads.MAX_REQUESTS + 1},
+        {"frontend_workers": True},
+        {"frontend_fixed_ms": 0.25},
+        {"frontend_us_per_prompt_token": 1.5},
+        {"frontend_workers": 2, "frontend_fixed_ms": -1},
+        {"frontend_workers": 2, "frontend_us_per_prompt_token": -1},
+    ],
+)
+def test_invalid_cpu_prompt_processing_is_rejected(client, options):
+    assert _post(client, *DENSE, **options).status_code == 422
+
+
+@pytest.mark.parametrize("field", ["frontend_fixed_ms", "frontend_us_per_prompt_token"])
+@pytest.mark.parametrize("value", ["NaN", "1e309"])
+def test_cpu_prompt_cost_must_be_finite(client, field, value):
+    # Exercise the actual HTTP error response, including its serialization.
+    payload = {
+        "preset": DENSE[0],
+        "params": DENSE[1],
+        "workload": {"frontend_workers": 1, field: "bad"},
+    }
+    answer = client.post(
+        f"{PREFIX}/simulate",
+        content=json.dumps(payload).replace('"bad"', value),
+        headers={"Content-Type": "application/json"},
+    )
+    assert answer.status_code == 422
+    assert answer.json()["detail"][0]["loc"][-1] == field
+
+
+def test_cpu_prompt_processing_rejects_single_round_session_upload(client, run_plans, tmp_path):
+    upload = _upload(client, _sessions(TRACE_ROWS)).json()["workload_id"]
+    answer = _post(client, *DENSE, source="upload", upload=upload, frontend_workers=1)
+    assert answer.status_code == 400
+    assert "requires independent requests" in answer.json()["detail"]
+    assert not run_plans.configs
+    assert not any((tmp_path / "sims").iterdir())
+
+
+def test_cpu_prompt_processing_rejects_the_session_tag(tmp_path):
+    trace = workloads.TraceSource(
+        tmp_path / "trace.csv", "text-generation-independent", ("session",)
+    )
+    with pytest.raises(workloads.BadWorkload, match="session tag"):
+        simulate.workload_block(simulate.Workload(frontend_workers=1), trace, {})
+
+
 def test_an_upload_carries_its_own_acceptance_or_takes_the_requests(client, tmp_path) -> None:
     rows = 'id,arrival_time,input_len,output_len,accept_rate\na,0.0,10,5,"[0.9,0.8,0.7]"\n'
     record = _upload(client, rows).json()
@@ -1001,7 +1093,7 @@ def test_an_upload_past_the_limits_is_refused(client, tmp_path, monkeypatch) -> 
 
 
 @pytest.fixture
-def binary_client(sims, trace, tmp_path, runner, monkeypatch) -> TestClient:
+def binary_client(debug_build, sims, trace, tmp_path, runner, monkeypatch) -> TestClient:
     """Like ``client``, but the simulator itself loads every trace. The fixture
     archs do not build, so a run's trace is loaded without its pools."""
     monkeypatch.setattr(
@@ -1012,7 +1104,6 @@ def binary_client(sims, trace, tmp_path, runner, monkeypatch) -> TestClient:
     return _client(sims, _queue(tmp_path, runner))
 
 
-@pytest.mark.needs_binary
 def test_the_simulator_refuses_what_a_run_would_refuse(binary_client) -> None:
     # An upload is read as the format it declares, before it is kept.
     answer = _upload(
@@ -1030,7 +1121,6 @@ def test_the_simulator_refuses_what_a_run_would_refuse(binary_client) -> None:
     assert sessions["input_file_format"] == "text-generation-session-execution-v2"
 
 
-@pytest.mark.needs_binary
 @needs_tracegen
 def test_a_generated_session_trace_runs_through_the_simulators_loader(binary_client) -> None:
     generator = SMALL | {"rounds": "2"}
@@ -1065,11 +1155,11 @@ def test_a_generated_session_trace_runs_through_the_simulators_loader(binary_cli
         (DENSE_SIM.replace("worker:", "gpu: NVIDIA H200\n        worker:"), "its GPU is"),
         (
             DENSE_SIM.replace(
-                "        worker: {type: barebone}\n",
-                "        worker: {type: barebone}\n"
+                "        worker: {type: whole_prompt}\n",
+                "        worker: {type: whole_prompt}\n"
                 "      - replicas: 1\n"
                 "        arch: {preset: dense, tp_size: 1}\n"
-                "        worker: {type: barebone}\n",
+                "        worker: {type: whole_prompt}\n",
             ),
             "exactly one group",
         ),

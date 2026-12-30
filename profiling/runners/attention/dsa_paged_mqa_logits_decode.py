@@ -9,12 +9,14 @@ transactions or Torch intermediates.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention._ragged_contexts import RAGGED_SHAPE, ragged_context_lens
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -24,6 +26,8 @@ _SCALE_DTYPE = DType.FP32
 _WEIGHT_DTYPE = DType.FP32
 _OUTPUT_DTYPE = DType.FP32
 _CONTEXT_MODE = "uniform"
+# Requests of different lengths.
+_RAGGED_CONTEXT_MODE = re.compile(rf"ragged_({RAGGED_SHAPE})")
 _PAGE_MAPPING = "unique_scattered"
 _CACHE_FORMAT = "page_planar_fp8_fp32_scale"
 # Request-contiguous, 576-byte-aligned pages: see dsa_paged_mqa_logits_decode_contiguous.
@@ -156,10 +160,10 @@ def _validate_args(
             "scale_dtype=weight_dtype=output_dtype=fp32, got "
             f"{scale_dtype.value}, {weight_dtype.value}, and {output_dtype.value}"
         )
-    if context_mode != _CONTEXT_MODE:
+    if context_mode != _CONTEXT_MODE and not _RAGGED_CONTEXT_MODE.fullmatch(context_mode):
         raise ValueError(
-            f"dsa_paged_mqa_logits_decode requires context_mode='{_CONTEXT_MODE}', "
-            f"got {context_mode!r}"
+            f"dsa_paged_mqa_logits_decode requires context_mode='{_CONTEXT_MODE}' or "
+            f"ragged_{{power,exp,one_long}}_fill<1-99>, got {context_mode!r}"
         )
     if page_mapping != _PAGE_MAPPING:
         raise ValueError(
@@ -274,13 +278,40 @@ def _paged_mqa_logits_entry_point(deep_gemm: Any) -> Any:
     return None
 
 
-def _stable_values(torch: Any, shape: tuple[int, ...], *, phase: int, device: str) -> Any:
-    total = 1
-    for dimension in shape:
-        total *= dimension
-    values = torch.arange(total, dtype=torch.int64, device=device)
-    values = ((values + phase) % 17 - 8).to(torch.float32) / 16.0
-    return values.reshape(shape)
+# Operand values. Keys and scales are drawn per token, queries and head weights
+# per row, from one seeded generator: a live indexer's logits are continuous,
+# with no repeated values. A page template copied into every page repeats each
+# logit once per page, so every row's top-k boundary is a tie of thousands of
+# equal values, which sends value-dependent consumers of these logits (the
+# decode top-k kernels) down their tie paths. The logits kernel's own time does
+# not depend on the values.
+_OPERAND_SEED = 0
+# fp32 per-token key scales: powers of two in [2^-2, 2^1], as a UE8M0 block
+# scale would give.
+_KEY_SCALE_EXPONENTS = (-2, 2)
+_HEAD_WEIGHT_STD = 0.25
+# Pages filled per step: 4096 pages of 64 x 128 keys is a 128 MiB fp32 source.
+_FILL_PAGES = 4096
+
+
+def _random_fp8(torch: Any, shape: tuple[int, ...], *, generator: Any, device: str) -> Any:
+    return torch.randn(shape, generator=generator, device=device).to(torch.float8_e4m3fn)
+
+
+def _fill_random_pages(torch: Any, key_view: Any, scale_view: Any, *, generator: Any) -> None:
+    """Fill every cache page with its own random E4M3 keys and fp32 scales, in place."""
+    num_pages = key_view.shape[0]
+    device = key_view.device
+    low, high = _KEY_SCALE_EXPONENTS
+    for start in range(0, num_pages, _FILL_PAGES):
+        pages = min(_FILL_PAGES, num_pages - start)
+        key_shape = (pages, *key_view.shape[1:])
+        key_view[start : start + pages].copy_(
+            _random_fp8(torch, key_shape, generator=generator, device=device)
+        )
+        scale_shape = (pages, *scale_view.shape[1:])
+        exponents = torch.randint(low, high, scale_shape, generator=generator, device=device)
+        scale_view[start : start + pages].copy_(torch.exp2(exponents.to(torch.float32)))
 
 
 def _page_views(
@@ -302,34 +333,12 @@ def _page_views(
     return key_view, scale_view
 
 
-def _cache_page_templates(
-    torch: Any,
-    *,
-    block_size: int,
-    head_dim: int,
-    device: str,
-) -> tuple[Any, Any]:
-    """Build deterministic page contents with storage independent of page count."""
-    key_template = _stable_values(
-        torch,
-        (block_size, head_dim),
-        phase=5,
-        device=device,
-    ).to(torch.float8_e4m3fn)
-    scale_template = (
-        0.75
-        + (
-            _stable_values(
-                torch,
-                (block_size,),
-                phase=13,
-                device=device,
-            )
-            + 0.5
-        )
-        / 4.0
-    )
-    return key_template, scale_template
+def _request_context_lens(batch_size: int, context_len: int, context_mode: str) -> tuple[int, ...]:
+    """Each request's key count; the longest holds ``context_len``."""
+    ragged = _RAGGED_CONTEXT_MODE.fullmatch(context_mode)
+    if ragged is None:
+        return (context_len,) * batch_size
+    return ragged_context_lens(batch_size, context_len, ragged.group(1))
 
 
 def _build_operands(
@@ -343,34 +352,38 @@ def _build_operands(
     head_dim: int,
     block_size: int,
     device: str,
+    context_mode: str = _CONTEXT_MODE,
 ) -> _DsaPagedMqaLogitsDecodeOperands:
-    """Construct exact GLM operands and deterministic unique scattered pages."""
+    """Construct exact GLM operands over seeded random values and unique scattered pages.
+
+    A request owns the pages of its own keys; the block-table columns past them
+    stay 0 and are never read.
+    """
     del max_model_len
-    logical_pages = (context_len + block_size - 1) // block_size
+    request_lens = _request_context_lens(batch_size, context_len, context_mode)
+    request_pages = [(length + block_size - 1) // block_size for length in request_lens]
+    logical_pages = max(request_pages)
     padded_context = logical_pages * block_size
-    referenced_page_count = batch_size * logical_pages
+    referenced_page_count = sum(request_pages)
     num_pages = max(256, 2 * referenced_page_count + 1)
 
-    q = _stable_values(
+    generator = torch.Generator(device=device).manual_seed(_OPERAND_SEED)
+    q = _random_fp8(
         torch,
         (batch_size, next_n, num_heads, head_dim),
-        phase=1,
+        generator=generator,
         device=device,
-    ).to(torch.float8_e4m3fn)
-    weights = (
-        _stable_values(
-            torch,
-            (batch_size * next_n, num_heads),
-            phase=9,
-            device=device,
-        )
-        / 4.0
     )
-    context_lens = torch.full(
-        (batch_size, next_n),
-        context_len,
-        dtype=torch.int32,
+    weights = _HEAD_WEIGHT_STD * torch.randn(
+        (batch_size * next_n, num_heads),
+        generator=generator,
         device=device,
+    )
+    context_lens = (
+        torch.tensor(request_lens, dtype=torch.int32, device=device)
+        .unsqueeze(1)
+        .expand(batch_size, next_n)
+        .contiguous()
     )
     physical_pages = (
         2
@@ -381,7 +394,11 @@ def _build_operands(
         )
         + 1
     )
-    block_table = physical_pages.reshape(batch_size, logical_pages).contiguous()
+    owned = torch.arange(logical_pages, device=device) < torch.tensor(
+        request_pages, device=device
+    ).unsqueeze(1)
+    block_table = torch.zeros((batch_size, logical_pages), dtype=torch.int32, device=device)
+    block_table[owned] = physical_pages
 
     cache = torch.empty(
         (num_pages, block_size, 1, head_dim + 4),
@@ -394,17 +411,9 @@ def _build_operands(
         block_size=block_size,
         head_dim=head_dim,
     )
-    key_template, scale_template = _cache_page_templates(
-        torch,
-        block_size=block_size,
-        head_dim=head_dim,
-        device=device,
-    )
-    # Page counts reach O(10^6) at the largest grid points. Never construct
-    # page-sized int64/FP32 initialization ramps; copy_ broadcasts these small
-    # templates directly into the exact production cache allocation.
-    key_view.copy_(key_template)
-    scale_view.copy_(scale_template)
+    # Page counts reach O(10^6) at the largest grid points: fill in place, a
+    # bounded slab of pages at a time, with no page-sized source.
+    _fill_random_pages(torch, key_view, scale_view, generator=generator)
 
     return _DsaPagedMqaLogitsDecodeOperands(
         q=q,
@@ -461,14 +470,31 @@ def _scheduled_work(
     num_heads: int,
     head_dim: int,
     block_size: int,
+    context_mode: str = _CONTEXT_MODE,
 ) -> tuple[int, int, int]:
-    """Return ``(logical_pages, C, nominal_flops)`` for the padded schedule."""
+    """Return ``(pages of all requests, C, nominal_flops)`` for the padded schedule."""
     if min(batch_size, context_len, next_n, num_heads, head_dim, block_size) <= 0:
         raise ValueError("scheduled-work dimensions must be > 0")
-    logical_pages = (context_len + block_size - 1) // block_size
-    scheduled_cells = batch_size * next_n * logical_pages * block_size
+    total_pages = sum(
+        (length + block_size - 1) // block_size
+        for length in _request_context_lens(batch_size, context_len, context_mode)
+    )
+    scheduled_cells = next_n * total_pages * block_size
     nominal_flops = 2 * scheduled_cells * num_heads * head_dim
-    return logical_pages, scheduled_cells, nominal_flops
+    return total_pages, scheduled_cells, nominal_flops
+
+
+# Query-head rows scored per pass over a request's keys. DeepGEMM's SM100 paged
+# MQA logits tiles BLOCK_Q query tokens x num_heads heads as the MMA N side of a
+# 128-row key tile and loads the keys once per such Q block (scheduler
+# RequestInfo.num_q_blocks); B200 rows at H32 are flat for next_n 1-4 and step
+# up at 5-8, and at H64 step up at 3-4 and again at 8, i.e. 128 rows per pass.
+_QUERY_ROWS_PER_KEY_PASS = 128
+
+
+def _key_passes(next_n: int, num_heads: int) -> int:
+    """Passes the kernel makes over each request's keys."""
+    return -(-(next_n * num_heads) // _QUERY_ROWS_PER_KEY_PASS)
 
 
 def _logical_scheduled_bytes(
@@ -479,30 +505,126 @@ def _logical_scheduled_bytes(
     num_heads: int,
     head_dim: int,
     block_size: int,
+    context_mode: str = _CONTEXT_MODE,
 ) -> int:
-    """Return scheduled logical bytes, excluding Torch/TMA intermediates.
+    """Return the DRAM bytes the scheduled kernel reads and writes.
 
     The count covers Q, weights, block-rounded cache keys/scales, block/context
-    metadata, and ``4 * C`` output bytes. ``max_model_len`` deliberately is not
-    an argument: it controls the returned allocation shape, not scheduled cache
-    work in the production kernel model.
+    metadata, and ``4 * C`` output bytes. Each request's keys and scales are
+    counted once per pass over them, not once per query row: one pass scores
+    ``_QUERY_ROWS_PER_KEY_PASS`` query-head rows (``next_n * num_heads``), so a
+    request with more rows reads its keys ``_key_passes`` times. The second pass
+    is a real re-read; counting the keys per row instead would charge 26 TB/s
+    on B200 and hide every gap below the measured time. ``max_model_len``
+    deliberately is not an argument: it controls the returned allocation shape,
+    not scheduled cache work in the production kernel model.
     """
-    logical_pages, scheduled_cells, _nominal_flops = _scheduled_work(
+    total_pages, scheduled_cells, _nominal_flops = _scheduled_work(
         batch_size=batch_size,
         context_len=context_len,
         next_n=next_n,
         num_heads=num_heads,
         head_dim=head_dim,
         block_size=block_size,
+        context_mode=context_mode,
     )
+    scheduled_keys = total_pages * block_size
     return (
         batch_size * next_n * num_heads * head_dim
         + 4 * batch_size * next_n * num_heads
-        + (head_dim + 4) * scheduled_cells
-        + 4 * batch_size * logical_pages
+        + (head_dim + 4) * scheduled_keys * _key_passes(next_n, num_heads)
+        + 4 * total_pages
         + 4 * batch_size * next_n
         + 4 * scheduled_cells
     )
+
+
+def moved_bytes(*, backend: str, **args: Any) -> int:
+    """The bytes a stored row's call moves, from its args alone; the cache
+    layout names the runner that builds it."""
+    if args["cache_format"] == _CONTIGUOUS_CACHE_FORMAT:
+        from profiling.runners.attention import dsa_paged_mqa_logits_decode_contiguous as contiguous
+
+        return contiguous.moved_bytes(**args)
+    if args["cache_format"] != _CACHE_FORMAT:
+        from profiling.runners.attention import dsa_paged_mqa_logits_decode_deepinfer as fp4
+
+        return fp4.moved_bytes(**args)
+    return _logical_scheduled_bytes(
+        batch_size=args["batch_size"],
+        context_len=args["context_len"],
+        next_n=args["next_n"],
+        num_heads=args["num_heads"],
+        head_dim=args["head_dim"],
+        block_size=args["block_size"],
+        context_mode=args["context_mode"],
+    )
+
+
+def _prepare_varlen_mx_call(
+    deep_gemm: Any,
+    entry_point: Any,
+    operands: _DsaPagedMqaLogitsDecodeOperands,
+    *,
+    block_size: int,
+    num_sms: int,
+    max_model_len: int,
+) -> tuple[Any, Any, Any] | None:
+    """The SM100 varlen form of forks whose entry point takes `indices`.
+
+    Those forks require MX-scaled inputs and the varlen layout on SM100, as
+    vLLM's indexer calls them: every (request, draft) row is its own request
+    of one query (q [B * next_n, 1, H, D], one context length and block-table
+    row per row, `indices` naming the owning request), unit UE8M0 query scales
+    with the query scale folded into the fp32 weights, and each cached key's
+    power-of-two scale stored as four equal UE8M0 bytes. The cache is rewritten
+    to that format in place; the returned kernel carries `check_operands`,
+    whose fp32 scales decode the rewritten bytes for the Torch check. A caller
+    with its own query passes ``kernel((q, q_scale), weights)``.
+    """
+    import inspect
+    from dataclasses import replace
+
+    import torch
+
+    if "indices" not in inspect.signature(entry_point).parameters:
+        return None
+    use_mx = getattr(deep_gemm, "mqa_logits_use_mx_scales", None)
+    if not (callable(use_mx) and use_mx()):
+        return None
+    from profiling.runners.attention.dsa_mqa_logits_prefill import ue8m0_x4
+
+    batch_size, next_n, num_heads, head_dim = operands.q.shape
+    rows = batch_size * next_n
+    q = operands.q.reshape(rows, 1, num_heads, head_dim)
+    q_scale, weights = deep_gemm.mqa_logits_mx_inputs(q, None, operands.weights, torch.float32)
+    # DeepGEMM asserts 2-D context lengths: (rows, 1) in the varlen form.
+    context_lens = operands.context_lens.reshape(rows, 1).contiguous()
+    block_table = operands.block_table.repeat_interleave(next_n, dim=0).contiguous()
+    indices = torch.arange(batch_size, dtype=torch.int32, device=q.device).repeat_interleave(next_n)
+    schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
+        context_lens, block_size=block_size, num_sms=num_sms, indices=indices
+    )
+    scale_words = operands.scale_view.view(torch.int32)
+    exponents = (scale_words >> 23) & 0xFF
+    decoded = torch.exp2((exponents - 127).to(torch.float32))
+    scale_words.copy_(ue8m0_x4(torch, decoded))
+
+    def kernel(query: Any = (q, q_scale), weights: Any = weights) -> Any:
+        return entry_point(
+            query,
+            operands.cache,
+            weights,
+            context_lens,
+            block_table,
+            schedule_metadata,
+            max_model_len,
+            logits_dtype=torch.float32,
+            indices=indices,
+        )
+
+    kernel.check_operands = replace(operands, scale_view=decoded)  # type: ignore[attr-defined]
+    return context_lens, schedule_metadata, kernel
 
 
 def _prepare_deepgemm_call(
@@ -515,6 +637,16 @@ def _prepare_deepgemm_call(
 ) -> tuple[Any, Any, Any]:
     """Adapt pinned contexts and build metadata before returning the timed call."""
     entry_point = _paged_mqa_logits_entry_point(deep_gemm)
+    varlen = _prepare_varlen_mx_call(
+        deep_gemm,
+        entry_point,
+        operands,
+        block_size=block_size,
+        num_sms=num_sms,
+        max_model_len=max_model_len,
+    )
+    if varlen is not None:
+        return varlen
     # The unified entry point takes `q = (values, scales_or_None)`; the FP8 path
     # passes None because the per-token scale is folded into `weights`.
     unified = getattr(entry_point, "__name__", "") == "fp8_fp4_paged_mqa_logits"
@@ -541,7 +673,6 @@ def _prepare_deepgemm_call(
             operands.block_table,
             schedule_metadata,
             max_model_len,
-            clean_logits=False,
         )
 
     return runnable_context_lens, schedule_metadata, kernel
@@ -601,6 +732,8 @@ def profile_dsa_paged_mqa_logits_decode_torch(
         cache_format,
         clean_logits,
     )
+    if context_mode != _CONTEXT_MODE:
+        raise ProfilerNotImplemented("the torch composite measures uniform contexts only")
     try:
         import torch
     except ImportError as exc:
@@ -628,7 +761,7 @@ def profile_dsa_paged_mqa_logits_decode_torch(
                 max_model_len=max_model_len,
             )
 
-        time_ms = Timer.cuda_event(kernel, warmup=5)
+        time_ms = Timer.cupti(kernel, warmup=5)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -671,23 +804,37 @@ def _check_first_request(
     context_len: int,
     max_model_len: int,
 ) -> None:
-    """Compare request 0's logits rows with the Torch composite on the valid columns."""
+    """Compare request 0's logits rows with the Torch composite on the valid columns.
+
+    ``context_len`` is request 0's own key count.
+    """
     next_n = operands.q.shape[1]
+    block_size = operands.key_view.shape[1]
+    pages = (context_len + block_size - 1) // block_size
     first = replace(
         operands,
         q=operands.q[:1],
         weights=operands.weights[:next_n],
         context_lens=operands.context_lens[:1],
-        block_table=operands.block_table[:1],
+        block_table=operands.block_table[:1, :pages],
+        logical_pages=pages,
+        padded_context=pages * block_size,
     )
     expected = _torch_composite(first, context_len=context_len, max_model_len=max_model_len)
     expected = expected[:, :context_len]
     actual = output[:next_n, :context_len].float()
-    if not torch.allclose(actual, expected, rtol=_CHECK_TOLERANCE, atol=_CHECK_TOLERANCE):
-        max_abs = float((actual - expected).abs().max())
+    # The head weights have both signs, so a logit can be far smaller than the
+    # terms it sums; the rounding error follows the terms.
+    term_sizes = _torch_composite(
+        replace(first, weights=first.weights.abs()),
+        context_len=context_len,
+        max_model_len=max_model_len,
+    )[:, :context_len]
+    error = (actual - expected).abs() / term_sizes.clamp_min(1e-30)
+    if not bool((error <= _CHECK_TOLERANCE).all()):
         raise KernelLaunchFailed(
-            "dsa_paged_mqa_logits_decode:deepgemm_fp8 disagrees with the Torch "
-            f"composite: max abs error {max_abs:.6f}"
+            "dsa_paged_mqa_logits_decode:deepgemm_fp8 disagrees with the Torch composite: "
+            f"max error {error.max().item():.1e} of the summed terms"
         )
 
 
@@ -724,7 +871,7 @@ def _profile_dsa_paged_mqa_logits_decode_deepgemm_fp8(
         _scale_dtype,
         _weight_dtype,
         _output_dtype,
-        _context_mode,
+        context_mode,
         _page_mapping,
         _cache_format,
         _clean_logits,
@@ -762,6 +909,7 @@ def _profile_dsa_paged_mqa_logits_decode_deepgemm_fp8(
             head_dim=head_dim,
             block_size=block_size,
             device="cuda",
+            context_mode=context_mode,
         )
         _runnable_context_lens, _schedule_metadata, kernel = _prepare_deepgemm_call(
             deep_gemm,
@@ -773,7 +921,11 @@ def _profile_dsa_paged_mqa_logits_decode_deepgemm_fp8(
 
         # Compile, initialize, and check the exact shape before formal CUPTI timing.
         _check_first_request(
-            torch, operands, kernel(), context_len=context_len, max_model_len=max_model_len
+            torch,
+            getattr(kernel, "check_operands", operands),
+            kernel(),
+            context_len=_request_context_lens(batch_size, context_len, context_mode)[0],
+            max_model_len=max_model_len,
         )
         torch.cuda.synchronize()
         time_ms = Timer.cupti(
@@ -792,6 +944,7 @@ def _profile_dsa_paged_mqa_logits_decode_deepgemm_fp8(
             num_heads=num_heads,
             head_dim=head_dim,
             block_size=block_size,
+            context_mode=context_mode,
         )
         # This models the block-rounded DeepGEMM schedule. Metadata construction,
         # JIT work, physical TMA/cache transactions, and intermediates are excluded.
@@ -802,6 +955,7 @@ def _profile_dsa_paged_mqa_logits_decode_deepgemm_fp8(
             num_heads=num_heads,
             head_dim=head_dim,
             block_size=block_size,
+            context_mode=context_mode,
         )
         elapsed_seconds = time_ms / 1000.0
         tflops = nominal_flops / elapsed_seconds / 1e12 if elapsed_seconds > 0 else 0.0

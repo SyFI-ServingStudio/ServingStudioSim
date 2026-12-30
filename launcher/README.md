@@ -116,8 +116,13 @@ sweep.py       Top-level flow: `run_single` / `run_sweep`. Resume markers,
                resource-scheduled parallel launch, sweep-axis aggregation contract.
 cache_build.py Prebuild profile.db per unique cache key, sequentially (INV-3),
                so parallel runs don't race the GPU / SQLite. `--cache-report`.
+               Then one trace cache per distinct trace (`build-trace-cache`).
 kv_report.py   `--kv-report[-json]`: the binary's structure-only `kv-cache` report
                per distinct candidate.
+weight_report.py `--weight-report[-json]`: the binary's structure-only `weights`
+               report per distinct candidate (same plumbing as kv_report.py).
+kernel_listing.py  `export`: what one iteration of a preset's model launches.
+memory_layout.py   `export --layout`: a static address for every buffer of one rank.
 metadata.py    Repro metadata written BEFORE spawn (INV-2): preset.json,
                git_snapshot/, raw/params.json, command.txt, manifest.json.
 
@@ -155,6 +160,7 @@ workflow/      Explicit stage topology and in-process resource scheduling.
    (`validate_unique_log_dirs`).
 5. **Branch:** `--dry-run` prints the expanded configs and stops; `--cache-report`
    probes coverage and stops; `--kv-report` prints KV capacity and stops;
+   `--weight-report` prints the weights and stops;
    otherwise hand off to `sweep`.
 6. **Run** (`sweep.run_single` / `run_sweep`): ensure cache → simulate → validate
    raw artifacts → optional analyzer compute/render/trace → finalize. A sweep
@@ -214,10 +220,38 @@ Two concurrency mechanisms have different ownership:
 | Resource | Lease | Meaning |
 |---|---|---|
 | Cargo target | exclusive | all build profiles share one target/build lease |
-| `profiling/profile.db` | exclusive for cache/predict, shared for simulation | no JIT/SQLite writer races; warm simulations may overlap |
+| `profiling/profile_db/` | exclusive for cache/predict, shared for simulation | no JIT/SQLite writer races; warm simulations may overlap |
 | concrete `log_dir` | exclusive | two launcher instances never write one run concurrently |
 | simulation slot | in-process semaphore | bounds active simulator roots |
+| host memory | in-process memory gate | a run starts only if the host keeps a reserve after it (below) |
 | analysis slot | independent in-process semaphore | renderer/trace load does not consume simulation capacity |
+
+A run takes its simulation slot first, then its `log_dir` lease, and only then
+writes its setup, so a sweep holds about `--parallelism` leases (open files),
+not one per pending run; an already complete run is skipped without a slot.
+Its journal, config, metadata, validation and `.complete` writes run in a
+thread pool, off the event loop, so exits are noticed at once on a slow disk;
+the journal is not fsync'd (`process/journal.py`).
+
+**Memory gate** (`workflow/memory.py`). `--parallelism` counts runs, not
+bytes: on 2026-12-03, 240 AgentX runs at ~7 GB private memory each hung a
+1.5 TB swapless host. A sweep's run therefore also waits, after its slot, until
+`MemAvailable - (what running runs may still grow to) - its estimate >= reserve`.
+A run's estimate is 1.1x the largest private (`RssAnon`) peak of a finished
+successful run with the same deployment and trace files, sampled every 2 s;
+before one finishes, `VIBESIM_RUN_MEM_GB` (default 8) or a running peak if
+larger. The reserve is `VIBESIM_MEM_RESERVE_GB` (default max(16 GB, 5% of
+MemTotal)). The first run always starts; `VIBESIM_MEM_GATE=off` disables the
+gate. It runs wherever the sweep runs, so a `--remote` sweep is gated by the
+remote host's memory. A held sweep prints `[memory] holding runs: ...` at most
+once a minute.
+
+**Launch order** (`--order`). A sweep launches its pending runs
+`longest-first` (default): sorted by `duration_ms x max_concurrency`, largest
+first, ties in expansion order, so the biggest runs do not start last and form
+the batch's tail (replaying a 593-run batch's measured walls, makespan at
+`--parallelism 240` 2636 -> 2425 s). `--order given` keeps expansion order.
+Outputs and the sweep manifest do not depend on the order.
 
 Cross-launcher leases use `fcntl.flock`; lock-file presence is never treated as
 ownership, so kernel cleanup after a crash is authoritative. Per-holder JSON is
@@ -232,7 +266,7 @@ resources, exit code, descendant-leak flag, validated artifacts, and an error.
 States are `PENDING`, `WAITING_RESOURCE`, `RUNNING`, `EXITED`, `VALIDATING`,
 `SUCCEEDED`, `FAILED`, or `CANCELLED`.
 
-## Preset shape (matches the code, not the old flat format)
+## Preset shape
 
 A preset is a **nested config tree** plus up to three launcher control blocks.
 The tree skeleton is fixed launcher knowledge; the *fields* inside each node come
@@ -256,7 +290,7 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: ${tensor_parallel}   # injected (typed int) by the sweep below
         worker:                  # sibling provider tag + its own params
-          type: barebone
+          type: whole_prompt
 
 sweep:                           # optional: independent dims → cartesian product
   tensor_parallel: [1, 2, 4]
@@ -271,7 +305,7 @@ sweep:                           # optional: independent dims → cartesian prod
 
 ### Sweeps: `${name}` placeholders, not list-typed leaves
 
-Unlike the old flat format, a sweep is **named** in the `sweep` block and
+A sweep is **named** in the `sweep` block and
 **referenced** by placeholder:
 
 - **`${}` varies a VALUE, never structure (params-only).** A `${name}` may only
@@ -343,11 +377,11 @@ multi-axis manifest (which would need fragment merging) is rejected.
 ### `backends` / `backends_file`: per-kernel backend selection
 
 Every kernel picks its backend from a candidate set (best-of-N keeps the fastest
-at eval); the default is the arch's const-default. Override it per kernel with a
+at eval); the default is the model's own candidate set (`BackendDefaults`). Override it per kernel with a
 `backends:` block (inline) or a `backends_file:` pointer (an external file with a
 top-level `backends:` map, resolved relative to the preset). Both are **control
-blocks** (schema-exempt, like `sweep:`), keyed by **pool-prefixed dotted role
-name**:
+blocks** (schema-exempt, like `sweep:`), keyed by **role**: the pool, then
+the slot's name (`<model>.<call>`, plus a suffix when an op has several kernels):
 
 ```yaml
 backends_file: backends.yaml           # OR an inline `backends:` block
@@ -373,9 +407,21 @@ backend candidate list cross-products with tp/ep like any axis). Role names are
 shape-invariant, so one file spans a tp/ep sweep; the override is injected in Rust
 at each `Kernel::build` by role name, before caches fit.
 
+To reuse another deployment's file for the same arch, `backends_file` takes
+`{path, rename}`: `rename` maps a key prefix to its replacement, or to null to
+drop the keys under it, and every key must match one prefix (the longest
+applies):
+
+```yaml
+backends_file:
+  path: ../tuned_engine/GLM-5.3-Flash-NVFP4/b200_pp4_prefill.backends.yaml
+  rename: {"stage/pp.": "prefill/pd.", "stage/pp_activation_transfer": null}
+```
+
 Validation (below) re-enumerates per concrete run and rejects an unknown/stale
 role key, a backend the kernel can't run at its dtype/GPU, or a role left
-unassigned (strict coverage). If a sweep yields runs with DIFFERENT role sets
+unassigned in a pool the map names (strict coverage per pool; a pool the map
+does not name keeps its model's defaults). If a sweep yields runs with DIFFERENT role sets
 (e.g. `tp=1` drops `tp_allreduce`), `--emit-backends` hard-rejects — split those
 into separate presets. Shape-only differences are fine (marked `(varies)`).
 
@@ -402,8 +448,6 @@ workload:
 io:
   log_dir: "logs/pd_{prefill_tp}_d{decode_tp}tp_r{decode_replicas}_{kv_budget}"   # {prefill_tp}/{kv_budget} = labels; the rest stringify their values
   log_level: info
-  quiet: false
-  force_cache_build: false
 
 pools:
   prefill:
@@ -417,7 +461,8 @@ pools:
           fp8: true
           tp_size: ${prefill_tp}
         worker:
-          type: pd_prefill
+          type: pipeline_chunked_prefill
+          max_batch_tokens: 8192
           attn_gpu_memory_gb: ${prefill_mem_gb}   # from the `kv_budget` compound group
   decode:
     placement: round-robin
@@ -430,7 +475,9 @@ pools:
           fp8: true
           tp_size: ${decode_tp}
         worker:
-          type: pd_decode
+          type: chunked_prefill
+          max_batch_tokens: 8192
+          batch_policy: mix
           attn_gpu_memory_gb: ${decode_mem_gb}    # co-varies with prefill_mem_gb
 
 sweep:
@@ -494,8 +541,8 @@ python -m launcher pd_sweep.yaml \
   --override pools.decode.groups.0.worker.attn_gpu_memory_gb=140
 ```
 
-> `pd` execution is wired for the supported arch pairings (`llama3_dense_tp` →
-> `llama3_dense_tp`, and `llama3_dense_tp` → `llama3_dp_attn_tp_ffn`); this
+> `pd` execution is wired for the supported arch pairings listed in
+> `simulator/deployment/README.md`; this
 > example uses the first pairing. Schema validation, sweep expansion, cache
 > grouping, metadata, and the run path all share the same concrete config.
 
@@ -529,7 +576,7 @@ postponed to the concrete phase; only required-presence is meaningful now.
 | Structural | a required pool role is missing; a pool has no non-empty `groups`; a group / `arch` / `worker` is not a mapping |
 | Type | a concrete leaf value is not its ParamDef type — `tp_size: "x"`, `trace_files: "a.csv"` (scalar for a list), a `bool` given an int |
 | Closed set | a concrete `choices` leaf holds a value outside the set |
-| Required | a no-default, non-`optional` leaf is absent (even if its whole parent block was dropped) |
+| Required | a no-default, non-`optional` leaf is absent (even if its whole parent block was dropped), for example the `routing` of an MoE arch; the error lists its choices |
 | Structure is literal (params-only) | a `${...}` placeholder on `deployment`, an `arch.type` / `worker.type` tag, or a whole `arch` / `worker` block — structure selects the schema and must be literal; sweep the tag's params, or split variants into separate presets |
 | Control-block shape | `sweep` / `derived` / a `compound` group is not a mapping, `constraints` is not a list of strings, or a `compound` row is not a `{member: value}` mapping (a wrong shape must not silently degrade to a no-op — `sweep: []` is falsy — or crash downstream) |
 | Expression | `derived` / `constraints` use a construct outside {arithmetic, comparison, boolean, ternary, `min`/`max`/`abs`}, or a free variable not from sweep / compound / an earlier derived |
@@ -543,8 +590,8 @@ postponed to the concrete phase; only required-presence is meaningful now.
 ### Concrete, post-expansion (`validate.validate_expanded`)
 
 The **complete** schema judgment and the single gate that says "this config is
-safe to hand to the Rust binary" — the *same* shared walk, now with placeholders
-**no longer deferred**, run on each expanded candidate **before `normalize`** (so
+safe to hand to the Rust binary" — the *same* shared walk, with every placeholder
+**resolved**, run on each expanded candidate **before `normalize`** (so
 a coercion like `bool("false") == True` cannot hide an error). A candidate that
 passes carries zero `${` anywhere, every provider tag resolved, every required
 leaf present, every value the right type / an allowed choice.
@@ -593,6 +640,16 @@ only in non-kernel params (request rate, replicas, `log_dir`, …) collapse to o
 prebuild. `--cache-report` runs the binary's `dry-run` per key to show coverage
 without building anything.
 
+After the kernel caches, `prebuild_trace_caches` runs `simulator
+build-trace-cache` once per distinct trace (trace files + input format + tags),
+up to 4 at once, so a sweep's runs map the parsed trace
+(`simulator/sim/frontend/cache.rs`) instead of each parsing it. A trace
+already cached costs one mapping; a build that fails is only reported (each run
+then parses the trace itself). `--rebuild-trace-cache` rewrites every trace's
+cache; `VIBESIM_TRACE_CACHE=off` turns the cache and this step off. A `--remote`
+job sets `VIBESIM_TRACE_CACHE_DIR` to `<workdir>/trace-cache`, shared by every
+code version on that host, and `.trace_cache/` is never shipped.
+
 ### `energy:` — measure NVML energy, or refuse rows that lack it
 
 ```yaml
@@ -604,13 +661,13 @@ than last-wins.
 
 **Off by default because the window is expensive.** `Energy.perf` opens a second
 loop per spec that runs for a fixed `DEFAULT_MIN_DURATION_MS` (500 ms) plus
-warmup and a `pynvml.nvmlInit()`. Measured on B200: 64 `rms_norm` specs profile
+warmup and a `nvmlInit()`. Measured on B200: 64 `rms_norm` specs profile
 in 3.57 s with it off and 77.95 s with it on, and on a clean tp4/ep4 fill it was
 the single largest cost — larger than the CUPTI timing it accompanies. Nothing
 in the timing path needs it.
 
 **On means rows must actually carry it.** `energy_j = 0.0` means "not measured"
-on every path that can produce it (window skipped, pynvml absent, NVML handle
+on every path that can produce it (window skipped, NVML handle
 unresolvable, column default), and the simulator writes the value straight into
 its output parquet — where a cache filled without the window reads as a run that
 drew no power. So `energy: true` also sets `VIBESIM_REQUIRE_ENERGY`, and
@@ -679,6 +736,7 @@ silently mixing incompatible sweep geometries.
 python -m launcher <preset.yaml|json> [<preset2.yaml|json> ...]
                    [--override path=value ...]
                    [--dry-run] [--cache-report] [--kv-report | --kv-report-json]
+                   [--weight-report | --weight-report-json]
                    [--refresh]
                    [--build-type <cargo-profile>] [--profile [--profile-freq HZ]]
                    [--energy | --no-energy]
@@ -694,7 +752,12 @@ python -m launcher alignment timing-predict <timing_predict.yaml|json> [--build-
 python -m launcher alignment analyze <analyze.yaml|json> [--build-type ...]
 python -m launcher alignment-campaign {check,render,run,label,extract,compare} ...
 python -m launcher migrate-artifact-kinds (--check|--apply) [--registry PATH]
+python -m launcher analyzer view <result-dir> [...] [--port N] [--host H] [--ui-dir DIR]
+                   [--no-build] [--background] [--open] | analyzer view --stop [--port N] | --list
 ```
+
+`analyzer view` opens finished results in the ServingStudio UI without the
+Agent stack; see `analyzer/README.md`, "Viewing results without the full stack".
 
 Global options may be added anywhere to any of these commands (`launcher/cli.py`
 takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
@@ -707,6 +770,10 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
 - `--override path=value` patches the **nested** tree by dotted path
   (`io.log_dir`, `pools.main.groups.0.arch.tp_size`); the value is parsed as JSON
   when possible, else kept as a bare string.
+  For example, a sweep that reads only request metrics can drop the per-iteration
+  cost log with `--override io.cost_log_mode=off`, or keep 1 in 16 iterations with
+  `--override io.cost_log_mode=stride --override io.cost_log_stride_iterations=16`
+  (the same keys work under a preset's `io:`; see `simulator/log/README.md`).
 - `--dry-run` validates + expands + prints the resolved configs; spawns nothing.
 - `--cache-report` reports profile.db coverage per unique cache key, then exits.
 - `--kv-report` prints each KV pool's layout, what one request at `max_model_len`
@@ -717,6 +784,32 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   run's log_dir. `--kv-report-json` prints one document,
   `{schema_version, reports: [{log_dirs, kv_cache}]}`, where `kv_cache` is the
   run's `raw/kv_cache.json`.
+- `--weight-report` prints each pool group's weights, from the compiled model
+  (`simulator/contract/weight_layout.rs`, each model's `weight_layout()`), then exits
+  (`weight_report.py`). It runs the binary's `weights` subcommand: structure
+  only, no profile.db, GPU or log_dir. Only the deployment and each group's
+  `gpu`, `replicas` and `arch` split a report. `--weight-report-json` prints
+  `{schema_version, reports: [{log_dirs, weights}]}` to stdout (redirect it to
+  a file), where `weights` is `{schema_version, pools: [{pool_tag, group, gpu,
+  replicas, arch, weights, reason?}]}`. `weights` is `null`, with a `reason`, for
+  a model that declares no layout. Otherwise it holds `gpus_per_replica`,
+  `stages` and `models` (the target, then a draft if any). Each model has:
+  - `summary`: params, bytes at the served precision, active params per token
+    with and without the embedding table, per-GPU bytes per pipeline stage, and
+    the majority layer kind;
+  - `by_role`: the same per component role (attention, indexer, routed_experts,
+    shared_experts, router, dense_mlp, norms, residual_mix, embedding,
+    lm_head, other);
+  - `layers[]`: `index`, `kind` (e.g. `kda+moe`), `attention` (type, Q/KV heads,
+    head dims, MLA ranks, window, sparse top-k, indexer, KV dtype), params,
+    bytes, active params, `differs_from_majority`, and `components[]` with
+    tensors (shape, format, bytes), placement, per-GPU bytes and, for an expert
+    bank, `experts {count, top_k, per_gpu, bytes_per_expert_per_gpu}`;
+  - `outside`: embedding, final norm and LM head;
+  - `shares_target`: for a draft, the target tables it reads;
+  - `decode_reads`: the inputs of per-step weight reads on one GPU,
+    `reads(B) = dense_bytes_per_gpu + B·lookup_row_bytes + Σ_banks
+    layers·experts_per_gpu·bytes_per_expert_per_gpu·(1-(1-top_k/experts)^B)`.
 - `--emit-backends [FILE]` enumerates the distinct kernels (structural, no GPU) and
   writes the annotated `backends:` skeleton (stdout, or `FILE`), then exits — the
   starting point for a `backends_file` (see the `backends` section above).
@@ -726,7 +819,7 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   itself and every child. Each GPU entry point in `profiling/` and
   `alignment/runner.py` checks it (`profiling/gpu_policy.py`), so a step that
   needs a GPU fails and names itself: a cache prebuild with missing rows
-  (before any builder starts), a timing-predict JIT fill, `kernel-profile
+  (before any builder starts), a timing-predict cache fill, `kernel-profile
   run`/`measure`, and an `alignment profile` capture (`--resume` still works).
   A run over a warm `profile.db` is unaffected.
 - `timing-predict` evaluates explicit batch shapes without a workload, scheduler,
@@ -739,7 +832,7 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   timing-predict does not create simulation `run_meta.json`.
 - `timing-predict --dry-run` builds the model on the simulator's dry-run bridge,
   checks every case against it, and prints the `profile.db` specs a real run
-  would JIT. It costs nothing, writes nothing under `log_dir`, announces no job,
+  would measure. It costs nothing, writes nothing under `log_dir`, announces no job,
   and needs no GPU. `alignment timing-predict --dry-run` builds the measured
   cases in a scratch directory and runs the same check. A real run also checks
   every case before costing the first, so a bad case writes no rows.
@@ -760,14 +853,74 @@ takes them off before dispatch): `--no-gpu`, and `--remote NAME` with repeatable
   result snapshot rather than a later mutable `profile.db` state.
 - `list-params` dumps the Rust-authoritative schema (`--human` for a table).
 
+### `export`: what one iteration launches
+
+`export` lists the kernels one iteration of a preset's model launches, with their inputs and the tensors they read and write. It answers "what does
+an engine have to run for this batch". It builds the structure only: no `profile.db`, no GPU, no times. A kernel therefore shows every candidate
+backend, not the fastest one.
+
+```bash
+uv run python -m launcher export presets/unified_smoke.yaml --call lm_head \
+  --batch '{"groups":[{"prefill_chunk_pairs":[[0,512]],"decode_kv_lens":[900]}]}'
+```
+
+```text
+== unified [forward]
+-- outside the layers
+  + lm_head
+      single_gemm/torch|torch_linear {"m": 2}
+      reads last_tokens[2×4096] bf16
+      reads lm_head.weight[128256×4096] bf16
+      writes lm_head.output[2×128256] bf16
+```
+
+The preset must expand to exactly one run. `--batch` is one `timing-predict` case, as JSON or as a JSON/YAML file, with one group per
+attention-DP rank. A speculative model takes `decode_requests: [[kv_len, query_len], ...]`, the FFN side of `afd` takes `tokens_per_group`.
+
+| Option | Effect |
+|---|---|
+| `--pool P` | which pool; needed when the deployment has several |
+| `--call TEXT` | only the calls whose name contains the text |
+| `--rank R` | the blueprint of one rank: `1`, or `1/0` for nested ranks, outermost first |
+| `--memory` | instead of the calls: the storages the batch uses, when each is first written and last used, and the workspaces the kernels need |
+| `--layout` | a static address for every buffer instead of the list of calls |
+| `--layers 3` / `3-5` | with `--layout`: only these layers |
+| `--size NAME=BYTES` | with `--layout`: the size of a buffer the program does not know, such as a request-state cache; repeatable |
+| `--moe-tile N` | with `--layout`: tokens per tile of FlashInfer's fused MoE, whose workspace is unknown without it |
+| `--override k=v` | as for a run |
+| `--json` | everything as one JSON document |
+
+**Reading the list.** Identical layers are printed once (`-- layer 1-31 (×31)`). `+` marks a call this batch launches and `-` one it does not, with the
+reason. A kernel line is `kind/candidate backends`, `×n` when it runs more than once, and the input. The list also names the preset's `backends` entries
+that no slot uses.
+
+**Approximations.** A call can carry a mark that says where the list stops being a recipe:
+
+- its price is borrowed from a similar kernel, so the kernel shown is not the one an engine runs;
+- part of the operation is not recorded, so do not write an engine from it alone;
+- the op does not say which kernels it launches inside.
+
+**One rank.** `--rank` prints that rank's own program as one graph: each read says which call wrote it (`← #351 L31.mlp_block.down_proj`), or that
+it is a parameter, an input, or comes from another rank. It ends with the number of gaps and a list of them. A gap is something the recording does not
+say, for example a tensor no call of this batch wrote. The exporter reports it and never guesses.
+
+**Static addresses.** `--layout` needs `--rank` when the program has several ranks. It places buffers in three regions, 256-byte aligned: `held` (parameters,
+request state, workspaces whose content is kept), `fixed` (workspaces with a fixed address), and `pool` (activations and one-launch workspaces). Two pool
+buffers that are alive at the same time never share bytes. It prints the pool's size beside its lower bound, and lists every buffer it could not
+place with the reason, usually a workspace whose size is not declared. For `presets/unified_smoke.yaml` with `--rank 0 --layout --layers 1`, the pool is
+48,328,704 bytes, equal to its lower bound, and 10 workspaces are unplaced.
+
+`profiling/program_exec` runs a program on a GPU at these addresses. `python -m alignment.kernel_order` compares the list with an engine
+capture (`alignment/README.md`). Code: `launcher/kernel_listing.py`, `launcher/memory_layout.py`.
+
 ### Remote execution
 
-`--remote NAME` runs a simulation, `timing-predict` or `kernel-profile
-run|measure` on another machine — to use its CPUs, disk or GPUs — and blocks
-until the results are back here. The command is otherwise the one you would run
-locally. A simulation or prediction runs with `--no-gpu --no-plot`, so it never
-profiles and never draws PNGs; a kernel profile runs each worker in its env's
-image (below).
+`--remote NAME` runs a simulation, `timing-predict`, `kernel-profile
+run|measure|fill` or a campaign's capture on another machine — to use its CPUs,
+disk or GPUs — and blocks until the results are back here. The command is
+otherwise the one you would run locally. A simulation or prediction runs with
+`--no-gpu --no-plot`, so it never profiles and never draws PNGs; GPU work runs
+in its env's profiler image (below).
 
 ```
 python -m launcher presets/x.yaml --remote bigbox
@@ -794,8 +947,9 @@ so use a key file without a passphrase) and one shared ControlMaster connection
 under `$TMPDIR`. When `.remote/known_hosts` exists beside remote.yaml it is the
 only host-key store, so a sandbox that cannot write `~/.ssh` still connects;
 seed it once with `ssh-keyscan host >> .remote/known_hosts`. The remote needs
-`bash`, `rsync`, `flock`, `uv` and `cargo` on its login-shell PATH; Slurm needs
-the workdir on a filesystem its compute nodes share.
+`bash`, `rsync` and `flock` on its login-shell PATH, plus `uv` and `cargo` for a
+simulation or prediction, or docker for GPU work (below); Slurm needs the
+workdir on a filesystem its compute nodes share.
 
 **What happens** (`remote/run.py`):
 
@@ -862,46 +1016,85 @@ launcher recomputes the hash against its own checkout and refuses a set built
 from other sources or another Python, and checks the schema against the
 simulator's own `list-params`. Only `--build-type release` can use it.
 
-**Kernel profiling** (`kernel-profile run|measure --remote`). The remote job
-runs with `VIBESIM_PROFILE_RUNTIME=container`: every worker runs in the image
-`profiling/container/images.py` assigns its profile env — never on a host
-interpreter, and an env with no image is refused — so the remote needs only
-docker with the NVIDIA runtime. The image is named by a hash of its dependency
-inputs; when the remote lacks it, it is sent from here, so build it here first.
-Only the layers the remote lacks move (`remote/image_send.py`): the image is
-pushed to a `registry` container on this machine's loopback, over a persistent
-store (`~/.cache/vibesim-profiler/registry`, or `VIBESIM_PROFILE_REGISTRY_DIR`),
-and the remote pulls it through an `ssh -R` forward, then the image id is
-checked against this one. A new tag of an image the remote already has costs
-its last few layers (seconds); the first send of an image pays for compressing
-all of it into the store, and a remote whose layers came from `docker load`
-pulls them once more, since docker cannot match them to registry digests. `python -m launcher.remote.image_send clear` empties the store.
-Under Slurm the job
-asks for the GPUs its specs need (`--gres=gpu:N`, or more with `launch.slurm.gpus`)
-and the controller addresses them by UUID. The JIT cache persists in
-`<workdir>/cache`.
+**GPU work** (`kernel-profile run|measure|fill` and `alignment-campaign run
+--phase <profile pass>`). A GPU job always runs on the interpreters of its env's
+profiler image (`profiling/container/images.py`) over the shipped tree — never
+on a host venv, and an env with no image is refused. Nothing GPU-side is built
+or installed on the remote: no venv, no torch, no cargo. With `profile_runtime:
+docker` (the default) each GPU job is one container of that image
+(`remote/launch.py` `container_script`), a temporary in-image pod: the shipped
+tree, job directory, node-local scratch and every `mounts` entry are
+bind-mounted at the same absolute path, and `node.py` runs on the image's
+interpreter. So a remote used only for GPU work needs ssh, rsync, and docker
+with GPU support (the user in the docker group, a driver that runs the image's
+CUDA).
 
-`--output-dir` is required and must be under `logs/`; `--db` is refused. The job
-measures into its own profile.db copy, which is fetched and merged into this
-checkout's (`VIBESIM_PROFILE_DB` or `profiling/profile.db`) under the profile-DB
-write lease. A conflicting row merges nothing: the report is left in the output
-directory. `--fresh` writes no rows and merges nothing. The whole output
-directory comes back; `remote-run.json` adds the image and its id, and the
-artifact metadata carries the observed GPU as for a local run. Under a managed
-job the `kp_`/`km_` id is registered here and seeded into the remote output
-directory, as for a prediction.
+The image is named by a hash of its dependency inputs; when the remote lacks
+it, it is sent from here, so build it here first. Only the layers the remote
+lacks move (`remote/image_send.py`): the image is pushed to a `registry`
+container on this machine's loopback, over a persistent store
+(`~/.cache/vibesim-profiler/registry`, or `VIBESIM_PROFILE_REGISTRY_DIR`), and
+the remote pulls it through an `ssh -R` forward, then the image id is checked
+against this one. A new tag of an image the remote already has costs its last
+few layers (seconds); the first send of an image pays for compressing all of it
+into the store, and a remote whose layers came from `docker load` pulls them
+once more, since docker cannot match them to registry digests. `python -m
+launcher.remote.image_send clear` empties the store.
+
+The container's GPUs are named by UUID, in the device request and in
+`CUDA_VISIBLE_DEVICES` (as `profiling/exec/local.py` does: under Slurm's device
+cgroup an index means another card to dockerd, and rootless Podman ignores the
+request). Under Slurm the job asks for the GPUs it needs (`--gres=gpu:N`, or
+more with `launch.slurm.gpus`) and takes those it was allocated; a direct
+remote lists its `gpus`, or says `gpus: auto` to take idle ones (no compute
+process, little memory used) when the job starts. Where other users run GPU
+work outside the scheduler, `gpu_wait: {min_free_mib, quiet_s, timeout_s}`
+holds the container until its GPUs have that much free memory, logging who
+holds them, and gives up with exit 75. `/cache` (JIT, compile and tactic
+caches, `HOME`) is `<workdir>/cache/<key>`, keyed per image base and GPU
+architecture as `image_cache_key` keys it locally.
+
+- `kernel-profile run|measure --remote NAME`: the controller and its workers
+  run in one container (`VIBESIM_PROFILE_RUNTIME=in-image`). `--output-dir` is
+  required and must be under `logs/`; `--db` is refused. The job measures into
+  its own copy of the profile DB directory, which is fetched and merged into
+  this checkout's (`VIBESIM_PROFILE_DB` or `profiling/profile_db/`) under the
+  profile-DB write
+  lease. A conflicting row merges nothing: the report is left in the output
+  directory. `--fresh` writes no rows and merges nothing. The whole output
+  directory comes back; `remote-run.json` adds the image and its id, and the
+  artifact metadata carries the observed GPU as for a local run. Under a
+  managed job the `kp_`/`km_` id is registered here and seeded into the remote
+  output directory, as for a prediction.
+- `kernel-profile fill --work WORK.json --output-dir logs/... --remote NAME`:
+  measure the work list `python -m launcher PRESET --export-missing WORK.json`
+  wrote (the specs a cache build would measure, found without a GPU), split
+  per profiler image, one job each; the rows merge into this profile.db.
+- `alignment-campaign run --phase <profile pass> --remote NAME`: the cases are
+  rendered here, with a host profile that names the remote's model and corpus
+  paths and device role `"0"` (the container sees only its GPUs,
+  `presets/alignment/hosts/example.yaml`). The ready cases are sent, and one
+  job captures them in turn on the image's capture interpreter, with the
+  image's own engine and nsys whatever the profile names. With no host-side
+  runner around it, the capture owns its autotune policy
+  (`alignment/image_runtime.py` `run_profile_unhosted`): without
+  `--allow-autotune` it needs a warm-caches manifest in `/cache`, and when there
+  is none for the deployment a warm-up pass runs first in the same job (under
+  `<phase>.warm-caches`), so the capture itself never tunes. Each case's phase
+  directory comes back whole, `.nsys-rep` included, and profile results record
+  paths relative to their directory, so a copy reads here. Every other
+  campaign verb and phase runs here.
 
 **A remote that is a profiler image** (`profile_runtime: in-image`, e.g. a
-RunPod pod started from one). There is no docker inside, so the job runs with
-`VIBESIM_PROFILE_RUNTIME=in-image`: controller and workers run on the image's
-own interpreter, and only the envs that image serves. Before anything runs, the
-remote's `/etc/vibesim-profiler-image.json` (written by every profiler
-Dockerfile) must name the inputs of the image this checkout assigns the
-backend's env; nothing is built, synced or sent. Such a remote runs
-`kernel-profile` only. The image's entrypoint is the worker, so start the pod
-with entrypoint `bash -c` and this command, which installs ssh and rsync, keeps
-the image's environment for ssh sessions, and authorizes the pod's
-`PUBLIC_KEY`:
+RunPod pod started from one). There is no docker inside, so the GPU jobs above
+run on the pod's own interpreters, and only for the envs that image serves.
+Before anything runs, the remote's `/etc/vibesim-profiler-image.json` (written
+by every profiler Dockerfile) must name the inputs of the image this checkout
+assigns the env; nothing is built, synced or sent. Such a remote runs GPU work
+only. Workers never use an image's entrypoint (an engine image has none,
+others' is the worker), so start the pod with entrypoint `bash -c` and this
+command, which installs ssh and rsync, keeps the image's environment for ssh
+sessions, and authorizes the pod's `PUBLIC_KEY`:
 
 ```
 export -p | grep -vE '^declare -x (HOME|PWD|OLDPWD|SHLVL)=' > /etc/profile.d/00-vibesim-image.sh

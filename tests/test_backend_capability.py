@@ -36,7 +36,11 @@ def test_gemm_backend_is_locked_to_dtype():
     assert not backend_supports("single_gemm", "torch_linear", DType.FP8_E4M3)
     # MXFP8 block-scaled compute is its own dtype: only the MXFP8 linear runs it,
     # and that backend never serves per-tensor FP8 or BF16 rows.
-    assert supported_backends("single_gemm", DType.MXFP8_E4M3) == ["flashinfer_mxfp8"]
+    assert supported_backends("single_gemm", DType.MXFP8_E4M3) == [
+        "flashinfer_mxfp8",
+        "flashinfer_mxfp8_prequantized",
+        "deepgemm_mxfp8",
+    ]
     assert not backend_supports("single_gemm", "flashinfer_mxfp8", DType.FP8_E4M3)
     assert not backend_supports("single_gemm", "flashinfer_mxfp8", DType.BF16)
     assert not backend_supports(
@@ -88,12 +92,24 @@ def test_supported_backends_filters_options_by_dtype():
     assert "flashinfer_fp8_tensor" in supported_backends(
         "single_gemm", DType.FP8_E4M3, gpu="NVIDIA B200"
     )
+    # vLLM's quantized linears on SM90: one backend per format, neither on SM10x.
+    for dtype, backend in (
+        (DType.FP8_E4M3, "vllm_cutlass_fp8_tensor"),
+        (DType.NVFP4_E2M1, "vllm_marlin_nvfp4"),
+    ):
+        for gpu in ("NVIDIA H100", "NVIDIA H200"):
+            assert backend_supports("single_gemm", backend, dtype, gpu=gpu)
+        assert not backend_supports("single_gemm", backend, dtype, gpu="NVIDIA B200")
+    assert supported_backends("single_gemm", DType.NVFP4_E2M1, gpu="NVIDIA H200") == [
+        "vllm_marlin_nvfp4"
+    ]
     assert supported_backends("single_gemm", DType.BF16) == [
         "torch",
         "torch_linear_vllm",
         "torch_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
+        "flashinfer_cutedsl_bf16",
     ]
     assert supported_backends("flashinfer_attn_prefill", DType.FP8_E4M3) == ["fa3"]
     assert set(supported_backends("flashinfer_attn_prefill", DType.BF16)) == {
@@ -106,16 +122,17 @@ def test_supported_backends_filters_options_by_dtype():
 def test_trtllm_gen_paged_attention_is_blackwell_gated():
     # trtllm-gen cubins ship for the SM10x family (sm_100f), so fp8 is legal on
     # B200/B300 but NOT on H200. An unknown GPU (None) skips the axis.
-    backend = "flashinfer_trtllm_gen"
     fp8 = DType.FP8_E4M3
-    for kind in ("paged_attn_batch_prefill", "paged_attn_batch_decode"):
-        assert backend_supports(kind, backend, fp8, fp8, gpu="NVIDIA B200")
-        assert backend_supports(kind, backend, fp8, fp8, gpu="NVIDIA B300")
-        assert not backend_supports(kind, backend, fp8, fp8, gpu="NVIDIA H200")
-        assert backend_supports(kind, backend, fp8, fp8)  # gpu=None → skip
-        # Hopper serves FP8-KV paged attention through FlashAttention 3 instead.
-        assert supported_backends(kind, fp8, fp8, gpu="NVIDIA H200") == ["vllm_fa3"]
-        assert supported_backends(kind, fp8, fp8, gpu="NVIDIA B200") == [backend]
+    for kind, sglang in (
+        ("paged_attn_batch_prefill", "sglang_trtllm_gen"),
+        ("paged_attn_batch_decode", "sglang_trtllm_gen_kv_splits32"),
+    ):
+        expected = ["flashinfer_trtllm_gen", sglang]
+        for gpu in ("NVIDIA B200", "NVIDIA B300", None):
+            assert supported_backends(kind, fp8, fp8, gpu=gpu) == expected
+        assert supported_backends(kind, fp8, fp8, gpu="NVIDIA H200") == []
+        assert not backend_supports(kind, sglang, DType.BF16, fp8, gpu="NVIDIA B200")
+        assert not backend_supports(kind, sglang, fp8, DType.BF16, gpu="NVIDIA B200")
 
 
 def test_vllm_mla_rope_is_bf16_on_sm80_and_newer():
@@ -205,3 +222,21 @@ def test_validate_registry_rejects_empty_dtype_set():
     )
     with pytest.raises(ValueError, match="empty compute dtype set"):
         _validate_registry([bad])
+
+
+def test_backends_compute_rejects_a_backend_of_another_format():
+    # The simulator's build-time guard (Kernel::build -> perf_api.backends_compute): a
+    # config of one numeric format may only list backends registered for it.
+    from profiling.perf_api import backends_compute
+
+    assert backends_compute(
+        "mega_moe", ["deepgemm_nvfp4_sm100", "deepgemm_sm100"], "nvfp4_e2m1", None
+    ) == [True, False]
+    assert backends_compute(
+        "nvfp4_fused_moe",
+        ["flashinfer_trtllm_routed_sm100", "flashinfer_trtllm_sm100_mxfp4"],
+        "nvfp4_e2m1",
+        None,
+    ) == [True, False]
+    # A kernel without a compute dtype is not checked.
+    assert backends_compute("mega_moe", ["deepgemm_sm100"], None, None) == [True]

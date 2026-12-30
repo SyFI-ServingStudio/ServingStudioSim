@@ -34,8 +34,10 @@ from profiling.artifacts import (
 )
 from profiling.db.args import KernelArgs
 from profiling.db.batch import ProfileProvenance
+from profiling.db.merge import VersionStamp, merge_profile_databases, parse_replace_group
 from profiling.db.registry import KernelProfilerSpec, iter_kernel_profiler_specs
 from profiling.db.table import MissingEntry
+from profiling.exec.local import set_allow_autotune
 from profiling.facade import run_kind_times
 from profiling.gpu_catalog import resolve_gpu_spec
 from profiling.profilers.energy import energy_enabled, set_energy_enabled
@@ -95,6 +97,15 @@ def build_parser(*, prog: str = "python -m profiling") -> argparse.ArgumentParse
                 ),
             )
             command_parser.add_argument(
+                "--allow-autotune",
+                action="store_true",
+                help=(
+                    "Let --force/--fresh tune kernel tactics. Without it a refresh "
+                    "measures under the persisted tactics and fails before any worker "
+                    "starts when a spec has none (a jit-fill run always may tune)."
+                ),
+            )
+            command_parser.add_argument(
                 "--output-dir",
                 type=Path,
                 help=(
@@ -133,6 +144,23 @@ def build_parser(*, prog: str = "python -m profiling") -> argparse.ArgumentParse
                 "run": _cmd_run,
             }[command]
         )
+
+    fill_parser = subparsers.add_parser(
+        "fill",
+        help="Measure a work list a cache build wrote (launcher --export-missing).",
+    )
+    fill_parser.add_argument(
+        "--work", type=Path, required=True, help="work list JSON (profiling/plan.py write_units)"
+    )
+    fill_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="Where to write fill_report.json (under logs/ for --remote).",
+    )
+    fill_parser.add_argument(
+        "--db", type=Path, help="Profile DB directory to fill (default VIBESIM_PROFILE_DB)."
+    )
+    fill_parser.set_defaults(command_fn=_cmd_fill)
 
     measure_parser = subparsers.add_parser(
         "measure",
@@ -179,31 +207,64 @@ def build_parser(*, prog: str = "python -m profiling") -> argparse.ArgumentParse
         action="store_false",
         help="Skip the NVML energy window; the reported energy_j is then 0.0 (not measured).",
     )
-    measure_parser.set_defaults(
-        command_fn=_cmd_measure, clear_l2=True, telemetry=True, energy=None
-    )
+    measure_parser.set_defaults(command_fn=_cmd_measure, clear_l2=True, telemetry=True, energy=None)
 
     merge_parser = subparsers.add_parser(
         "merge-db",
         help="Merge profile databases by semantic row identity.",
     )
-    merge_parser.add_argument("left", type=Path, help="First input profile.db.")
-    merge_parser.add_argument("right", type=Path, help="Second input profile.db.")
-    merge_parser.add_argument("--output", type=Path, required=True, help="New merged profile.db.")
+    merge_parser.add_argument(
+        "left", type=Path, help="First input profile DB directory (or legacy single file)."
+    )
+    merge_parser.add_argument(
+        "right", type=Path, help="Second input profile DB directory (or legacy single file)."
+    )
+    merge_parser.add_argument(
+        "--output", type=Path, required=True, help="New merged profile DB directory."
+    )
     merge_parser.add_argument(
         "--report",
         type=Path,
         help="JSON report path. Defaults to <output>.merge-report.json.",
+    )
+    merge_parser.add_argument(
+        "--replace",
+        action="append",
+        default=[],
+        metavar="KIND/BACKEND",
+        help="Take this backend's rows whole from RIGHT, on each GPU RIGHT measured it on, "
+        "instead of LEFT's. Refused if RIGHT's rows carry more than one version or lack a "
+        "spec LEFT has. Repeatable.",
+    )
+    merge_parser.add_argument(
+        "--drop-specs",
+        type=Path,
+        metavar="FILE",
+        help="JSON list of the specs a --replace may lose, as the merge report's "
+        "`missing_specs` writes them.",
     )
     merge_parser.add_argument("--json", action="store_true", help="Emit the report as JSON.")
     merge_parser.set_defaults(command_fn=_cmd_merge_db)
 
     migrate_parser = subparsers.add_parser(
         "migrate-db",
-        help="Upgrade a profile.db to this checkout's schema in place, then VACUUM it.",
+        help="Upgrade a profile DB to this checkout's schema in place, then VACUUM it.",
     )
-    migrate_parser.add_argument("db", type=Path, help="profile.db to upgrade.")
+    migrate_parser.add_argument(
+        "db", type=Path, help="Profile DB directory (or legacy single file) to upgrade."
+    )
     migrate_parser.set_defaults(command_fn=_cmd_migrate_db)
+
+    split_parser = subparsers.add_parser(
+        "split-db",
+        help="Split a legacy single-file profile.db into a per-kind profile DB directory.",
+    )
+    split_parser.add_argument("db", type=Path, help="Legacy single-file profile.db.")
+    split_parser.add_argument(
+        "--output", type=Path, required=True, help="New profile DB directory."
+    )
+    split_parser.add_argument("--json", action="store_true", help="Emit the report as JSON.")
+    split_parser.set_defaults(command_fn=_cmd_split_db)
 
     provenance_parser = subparsers.add_parser(
         "audit-provenance",
@@ -212,7 +273,7 @@ def build_parser(*, prog: str = "python -m profiling") -> argparse.ArgumentParse
     provenance_parser.add_argument(
         "--db",
         type=Path,
-        help="profile.db path. Defaults to profiling.perf_api.DB_PATH.",
+        help="Profile DB directory. Defaults to profiling.perf_api.DB_PATH.",
     )
     provenance_parser.add_argument("--json", action="store_true", help="Emit the report as JSON.")
     provenance_parser.set_defaults(command_fn=_cmd_audit_provenance)
@@ -236,7 +297,7 @@ def _add_common_profile_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--db",
         type=Path,
-        help="profile.db path. Defaults to profiling.perf_api.DB_PATH.",
+        help="Profile DB directory. Defaults to profiling.perf_api.DB_PATH.",
     )
     parser.add_argument("--gpu-name", help="DB gpu_name key. Defaults to CUDA device 0 name.")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
@@ -245,29 +306,70 @@ def _add_common_profile_args(parser: argparse.ArgumentParser) -> None:
 def _cmd_migrate_db(args: argparse.Namespace) -> int:
     from profiling.db.migrate import SCHEMA_VERSION, migrate
 
-    before = args.db.stat().st_size
+    before = _db_bytes(args.db)
     upgraded = migrate(args.db)
-    after = args.db.stat().st_size
+    after = _db_bytes(args.db)
     state = "upgraded" if upgraded else "already current"
     print(f"{args.db}: {state} (schema v{SCHEMA_VERSION}), {before:,} -> {after:,} bytes")
     return 0
 
 
-def _cmd_merge_db(args: argparse.Namespace) -> int:
-    from profiling.db.merge import merge_profile_databases
+def _db_bytes(db: Path) -> int:
+    """Bytes of a profile DB directory's kind files, or of a legacy single file."""
+    from profiling.db import layout
 
+    if layout.is_legacy_file(db):
+        return db.stat().st_size
+    return sum(path.stat().st_size for path in layout.kind_files(db))
+
+
+def _cmd_split_db(args: argparse.Namespace) -> int:
+    from profiling.db.split import split_profile_db
+
+    report = split_profile_db(args.db, args.output)
+    if args.json:
+        print(json.dumps({"ok": True, **report.as_dict()}, indent=2, sort_keys=True))
+        return 0
+    summary = report.summary
+    print(f"Split {report.source} -> {report.output}")
+    print(
+        f"Files: {summary['files']} ({summary['rows']:,} rows); "
+        f"empty tables skipped: {summary['empty_tables']}; "
+        f"runs no row references, not copied: {summary['unreferenced_runs']}"
+    )
+    if summary["orphan_rows"]:
+        print(
+            f"Kept as they were: {summary['orphan_rows']:,} rows whose run_key has no "
+            f"_profile_run row ({summary['orphan_run_keys']} keys):"
+        )
+        for table in report.tables:
+            if table.orphan_rows:
+                print(f"  {table.table}: {table.orphan_rows} rows")
+    return 0
+
+
+def _stamp_text(stamp: VersionStamp) -> str:
+    return (
+        f"{stamp.backend_version or 'no version recorded'}, "
+        f"CUDA {stamp.cuda_version or 'not recorded'}: {stamp.rows} rows"
+    )
+
+
+def _cmd_merge_db(args: argparse.Namespace) -> int:
     report = merge_profile_databases(
         args.left,
         args.right,
         args.output,
         report_path=args.report,
+        replace_groups=[parse_replace_group(text) for text in args.replace],
+        drop_specs=json.loads(args.drop_specs.read_text()) if args.drop_specs else [],
     )
     payload = report.to_dict()
     if args.json:
         print(json.dumps({"ok": report.published, **payload}, indent=2, sort_keys=True))
     else:
         summary = payload["summary"]
-        status = "published" if report.published else "not published: conflicts require review"
+        status = "published" if report.published else "not published: review the report"
         report_path = (
             args.report.resolve()
             if args.report is not None
@@ -280,8 +382,32 @@ def _cmd_merge_db(args: argparse.Namespace) -> int:
             "Rows: "
             f"{summary['inserted_rows']} inserted, "
             f"{summary['duplicate_rows']} duplicates, "
-            f"{summary['conflict_rows']} conflicts"
+            f"{summary['conflict_rows']} conflicts, "
+            f"{summary['replaced_rows']} replaced"
         )
+        for group in report.replacements:
+            print(
+                f"{'Refused' if group.refused else 'Replaced'} {group.kind}/{group.backend} on "
+                f"{group.gpu_name}: {group.left_rows} rows by {group.right_rows}, "
+                f"{len(group.dropped_specs)} specs dropped as named"
+            )
+            if len(group.right_versions) != 1:
+                print("  its new rows carry more than one version:")
+                for stamp in group.right_versions:
+                    print(f"    {_stamp_text(stamp)}")
+            if group.missing_specs:
+                print("  specs the new rows lack:")
+                for spec in group.missing_specs:
+                    print(f"    {json.dumps(spec, sort_keys=True)}")
+        added = [group for group in report.mixed_versions if group.mixed_by_merge]
+        print(
+            f"Groups with more than one version: {len(report.mixed_versions)}, "
+            f"{len(added)} of them given another one by this merge"
+        )
+        for group in added:
+            print(f"  {group.kind}/{group.backend} on {group.gpu_name}")
+            for stamp in group.versions:
+                print(f"    {_stamp_text(stamp)}")
     return 0 if report.published else 1
 
 
@@ -342,6 +468,42 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fill(args: argparse.Namespace) -> int:
+    """Measure every unit of a work list, one whole unit per idle GPU, as a cache build would."""
+
+    from profiling.exec.local import find_idle_gpus
+    from profiling.gpu_policy import require_gpu
+    from profiling.plan import issue, read_units
+
+    collector = read_units(args.work)
+    _set_db_path(args.db)
+    report_payload: dict[str, Any] = {"work": str(args.work), "specs": len(collector)}
+    if collector:
+        require_gpu(f"measuring {len(collector)} spec(s) from {args.work}")
+        gpus = find_idle_gpus()
+        if not gpus:
+            raise RuntimeError("no idle GPU to measure the work list on")
+        report = issue(collector, db_path=perf_api.DB_PATH, gpu_name=None, gpus=gpus)
+        report_payload |= {
+            "gpus": gpus,
+            "units": report.units,
+            "pieces": report.pieces,
+            "failures": report.failures,
+        }
+    print(
+        f"[fill] {report_payload['specs']} spec(s) in {report_payload.get('units', 0)} unit(s) "
+        f"on GPU(s) {report_payload.get('gpus', [])}; {len(report_payload.get('failures', []))} failed"
+    )
+    for failure in report_payload.get("failures", []):
+        print(f"[fill] failed: {failure}")
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / "fill_report.json").write_text(
+            json.dumps(report_payload, indent=2) + "\n", "utf-8"
+        )
+    return 1 if report_payload.get("failures") else 0
+
+
 def _cmd_count_missing(args: argparse.Namespace) -> int:
     specs = _load_specs(args.spec, args.specs)
     _set_db_path(args.db)
@@ -382,6 +544,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # clobber an inherited VIBESIM_PROFILE_ENERGY=0.
     if args.energy is not None:
         set_energy_enabled(args.energy)
+    set_allow_autotune(args.allow_autotune)
     # --force and --fresh both re-measure every spec; only --force keeps the rows.
     measure_all = args.force or args.fresh
     mode = "fresh" if args.fresh else "force-refresh" if args.force else "jit-fill"

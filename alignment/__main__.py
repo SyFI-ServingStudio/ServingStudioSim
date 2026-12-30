@@ -2,6 +2,8 @@
 
     python -m alignment parse   --sqlite T.sqlite --metrics M.jsonl \
                                 [--iteration-start N --iteration-end M]
+    python -m alignment parse-rocm --captures RANK0 [RANK1 ...] [--metrics M.jsonl] \
+                                --output parsed.json --sequences-output S.json
     python -m alignment overlap --sqlite T.sqlite --metrics M.jsonl \
                                 --iteration-start N --iteration-end M
     python -m alignment ranges  T.sqlite --range-prefix framework.phase.
@@ -9,12 +11,12 @@
 
 Launching belongs to `python -m launcher alignment
 {sim,profile,timing-predict,analyze}`. Configs may be YAML or JSON. `parse` is
-the nsys ingestion boundary. Comparison, statistics, and rendering belong to
-the repository-level analyzer. The GPU-time duty-cycle multiplier is derived by
-the analyzer's kernel-align pass (Σ measured_gpu_cycle_ms / Σ measured_ms), not
-a standalone command. `label` holds the tools for the one step that is a
-person's judgement rather than a command: mapping measured kernels onto modelled
-operations.
+the nsys ingestion boundary and `parse-rocm` its ROCm counterpart. Comparison,
+statistics, and rendering belong to the repository-level analyzer. The GPU-time
+duty-cycle multiplier is derived by the analyzer's kernel-align pass (Σ
+measured_gpu_cycle_ms / Σ measured_ms), not a standalone command. `label` holds
+the tools for the one step that is a person's judgement rather than a command:
+mapping measured kernels onto modelled operations.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from .labeling import cli as labeling_cli
 from .nsys import evidence as nsys_evidence
 from .nsys import overlap as nsys_overlap
 from .nsys import parse as nsys_parse
+from .rocm import parse as rocm_parse
 
 
 def _usage() -> int:
@@ -40,6 +43,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "parse":
         return nsys_parse.main(rest)
+
+    if cmd == "parse-rocm":
+        return rocm_parse.main(rest)
 
     if cmd == "ranges":
         return nsys_evidence.main(rest)

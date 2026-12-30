@@ -17,7 +17,9 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
+from profiling.db import layout
 from profiling.db.metadata import (
     DbMetadata,
     ProfilerVersion,
@@ -32,9 +34,14 @@ from profiling.facade import build_kind_facades
 from profiling.facade import get_current_gpu_name as _get_current_gpu_name
 from profiling.plan import WorkCollector
 
-DB_PATH = Path(os.environ.get("VIBESIM_PROFILE_DB", Path(__file__).resolve().parent / "profile.db"))
+# The profile DB directory (`profiling.db.layout`): VIBESIM_PROFILE_DB or profiling/profile_db.
+DB_PATH = layout.configured_root()
 
 _jit_enabled = False
+
+#: Set to a path: `issue_collected` writes the collected work there as JSON
+#: (`profiling.plan.write_units`) instead of measuring it.
+COLLECT_EXPORT_ENV = "VIBESIM_COLLECT_EXPORT"
 
 
 def enable_jit_profiling() -> None:
@@ -91,6 +98,15 @@ def issue_collected(expected_specs: int | None = None) -> None:
         raise RuntimeError("issue_collected without begin_collect")
 
     recorded = len(collector)
+    export = os.environ.get(COLLECT_EXPORT_ENV, "").strip()
+    if export:
+        # Measured elsewhere (`kernel-profile fill`, e.g. on a remote GPU host):
+        # write the work instead of issuing it, and need no GPU here.
+        from profiling.plan import write_units
+
+        write_units(collector, Path(export))
+        logging.getLogger(__name__).info("wrote %d missing spec(s) to %s", recorded, export)
+        return
     if expected_specs:
         if recorded == 0:
             raise RuntimeError(
@@ -172,6 +188,34 @@ def measure_kernel(
         telemetry=telemetry,
         cuda_graph=cuda_graph,
     )
+
+
+def backends_compute(
+    kernel_kind: str, backends: list[str], compute_dtype: str | None, kv_dtype: str | None
+) -> list[bool]:
+    """Per backend, whether its registration (``BackendSupport``) admits a config of these
+    dtypes: the simulator's guard against pricing a kernel config on a backend that computes
+    another numeric format (an MXFP4 x MXFP8 MoE kernel for an NVFP4 config). The device is
+    not checked here. ``kernel_kind`` is the profile.db kind the backends are registered on."""
+    from profiling.db.args import DType
+    from profiling.db.registry import find_kernel_profiler_spec
+
+    compute = DType.from_value(compute_dtype) if compute_dtype is not None else None
+    kv = DType.from_value(kv_dtype) if kv_dtype is not None else None
+    return [
+        compute is None or find_kernel_profiler_spec(kernel_kind, backend).supports.allows(compute, kv)
+        for backend in backends
+    ]
+
+
+def rows_present(
+    kernel_kind: str, specs: list[dict[str, Any]], backend: str, gpu_name: str
+) -> list[bool]:
+    """Per spec, whether profile.db has its row: what a GPU nobody can measure on is priced
+    from (the simulator's ``BackendCells``)."""
+    from profiling.facade import rows_present as present
+
+    return present(kernel_kind, specs, backend=backend, gpu_name=gpu_name, db_path=DB_PATH)
 
 
 def get_current_gpu_name() -> str:

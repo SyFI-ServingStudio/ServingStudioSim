@@ -1,8 +1,9 @@
 """The remote half of `--remote`: build a shipped version, run one job.
 
 The sending launcher calls this module on the remote with the shipped tree's
-own interpreter, ``src/<version>/.venv/bin/python -m launcher.remote.node``,
-so it runs the same code as the job it serves:
+own interpreter, ``src/<version>/.venv/bin/python -m launcher.remote.node``, or,
+for GPU work, a profiler image's interpreter in the shipped tree (``job.json``
+then names it as ``python``), so it runs the same code as the job it serves:
 
 ``build WORKDIR VERSION``
     Give ``src/<version>`` its binaries. Cargo always builds in the fixed
@@ -14,7 +15,7 @@ so it runs the same code as the job it serves:
 
 ``run-job JOBDIR``
     Run the launcher command recorded in ``JOBDIR/job.json`` and record its
-    output and exit code there. The job gets a private copy of profile.db on
+    output and exit code there. The job gets a private copy of the profile DB on
     node-local disk (SQLite must not run on a network filesystem), a node-local
     TMPDIR (the launcher's leases are flocks there), the prebuilt binaries, and
     no managed-job context: the sending machine registered the job and reports
@@ -52,6 +53,10 @@ from .layout import Layout
 # The managed-job context variables (launcher/managed_client.py).
 MANAGED_CONTEXT_VARIABLES = ("VIBESIM_MANAGED_JOB_CONTEXT", "VIBESIM_MANAGED_RUN_CONTEXT")
 PROFILE_DB_ENV = "VIBESIM_PROFILE_DB"
+# The profile DB directory's name, under `profiling/` in the source and in each
+# job's scratch (its private copy) and job directory (kept to merge back).
+PROFILE_DB_DIR = "profile_db"
+TRACE_CACHE_DIR_ENV = "VIBESIM_TRACE_CACHE_DIR"
 _BUILD_EXCLUDES = ("/target", "/.venv", "/bin", "/logs")
 _BUILT_FILES = ("simulator", "analyze")
 # Overrides `.cargo/config.toml`'s `-fuse-ld=mold` (cargo reads config from env).
@@ -165,6 +170,12 @@ def _job_venv(job: dict) -> Path:
     return Path(job.get("venv") or Path(job["src"]) / ".venv").resolve()
 
 
+def _job_python(job: dict) -> str:
+    """The interpreter that runs ``launcher``: a profiler image's own, or the venv's."""
+
+    return job.get("python") or str(_job_venv(job) / "bin" / "python")
+
+
 def _job_environment(job: dict, scratch: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in MANAGED_CONTEXT_VARIABLES}
     env.update(job.get("env", {}))
@@ -176,11 +187,18 @@ def _job_environment(job: dict, scratch: Path) -> dict[str, str]:
     # project's default groups (the whole GPU profiling stack) into the shared
     # venv. That venv is made once, by `run.py`, for its key's groups only.
     env["UV_NO_SYNC"] = "1"
-    venv = str(_job_venv(job))
-    env["VIRTUAL_ENV"] = venv
-    # The project `uv run` resolves to, which would otherwise be the version's `.venv`.
-    env["UV_PROJECT_ENVIRONMENT"] = venv
-    env[PROFILE_DB_ENV] = str(scratch / "profile.db")
+    if not job.get("python"):
+        venv = str(_job_venv(job))
+        env["VIRTUAL_ENV"] = venv
+        # The project `uv run` resolves to, which would otherwise be the version's `.venv`.
+        env["UV_PROJECT_ENVIRONMENT"] = venv
+    env[PROFILE_DB_ENV] = str(scratch / PROFILE_DB_DIR)
+    # Parsed-trace caches outlive a code version: they are keyed by the trace
+    # files' size and mtime, which a shipped copy keeps, so every version on
+    # this remote shares one directory instead of re-parsing per version.
+    env.setdefault(
+        TRACE_CACHE_DIR_ENV, str(Path(job["src"]).resolve().parents[1] / "trace-cache")
+    )
     return env
 
 
@@ -209,8 +227,12 @@ def run_job(jobdir: Path) -> int:
     scratch.mkdir(parents=True, exist_ok=True)
     exit_code = 1
     try:
-        shutil.copy2(src / "profiling" / "profile.db", scratch / "profile.db")
-        argv = [str(_job_venv(job) / "bin" / "python"), "-m", "launcher", *job["argv"]]
+        source_db = src / "profiling" / PROFILE_DB_DIR
+        if source_db.is_dir():
+            shutil.copytree(source_db, scratch / PROFILE_DB_DIR)
+        else:
+            (scratch / PROFILE_DB_DIR).mkdir()
+        argv = [_job_python(job), "-m", "launcher", *job["argv"]]
         with (jobdir / "stdout.log").open("ab") as log:
             if stopped:
                 exit_code = 128 + stopped[0]
@@ -230,7 +252,7 @@ def run_job(jobdir: Path) -> int:
             if exit_code < 0:
                 exit_code = 128 - exit_code
         if job.get("keep_db"):
-            shutil.copy2(scratch / "profile.db", jobdir / "profile.db")
+            shutil.copytree(scratch / PROFILE_DB_DIR, jobdir / PROFILE_DB_DIR)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
         temporary = jobdir / "exit_code.tmp"

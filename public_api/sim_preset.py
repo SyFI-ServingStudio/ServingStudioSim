@@ -12,7 +12,7 @@ its parameters in the launcher's sweep language (``sweep`` / ``compound`` /
         groups:
           - replicas: ${prefill_replicas}
             arch: {preset: llama3_dense_tp, tp_size: ${prefill_tp}}
-            worker: {type: pd_prefill}
+            worker: {type: pipeline_chunked_prefill, max_batch_tokens: 8192}
       decode: ...
     sweep:
       prefill_tp: [1, 2, 4, 8]
@@ -39,7 +39,6 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -47,6 +46,7 @@ from typing import Any
 import yaml
 
 from launcher.corpus import ROUTING_FILES, resolve_reference
+from profiling.db.storage import canonical_json
 from public_api import preset as public_preset
 from public_api.deployments import (
     BadMember,
@@ -54,8 +54,10 @@ from public_api.deployments import (
     Member,
     UnknownDeployment,
     _axes,
+    default_member,
     find_member,
 )
+from public_api.forked import forked_map
 
 REPO_ROOT = public_preset.REPO_ROOT
 SIM_PRESET_ROOT = REPO_ROOT / "presets" / "public_sim"
@@ -115,7 +117,8 @@ def load(path: Path) -> dict:
 def members(preset: dict) -> list[dict]:
     """Every member of a sim preset as ``{labels, deployment, pools}``: per role,
     ``{placement?, replicas, arch_preset, arch_params, worker}``. ``labels``
-    names the member by its swept values, a compound group by its row label."""
+    names the member by its swept values, a compound group by its row label. A
+    worker field a row leaves null is left out: the simulator's default applies."""
     tree = {key: preset[key] for key in ("deployment", "pools")}
     out = []
     for candidate, labels in public_preset.expand(preset, tree):
@@ -128,7 +131,7 @@ def members(preset: dict) -> list[dict]:
                 "replicas": group["replicas"],
                 "arch_preset": arch.pop("preset"),
                 "arch_params": arch,
-                "worker": group["worker"],
+                "worker": {k: v for k, v in group["worker"].items() if v is not None},
             }
         out.append(
             {
@@ -248,10 +251,6 @@ class SimMember:
     # Its pools' request bounds as the simulator's build gives them
     # (`dry-run --report-json` `pools`: role, max_model_len, draft_tokens).
     bounds: list[dict] | None = None
-    # Its KV pools as the same build gives them (`dry-run --report-json`
-    # `kv_cache`: the run's `raw/kv_cache.json`). The workload never changes
-    # them, so the first build's stands for every capture.
-    kv_cache: dict | None = None
 
     @property
     def dense(self) -> bool:
@@ -310,7 +309,21 @@ class SimMember:
             params[public_preset.WORKLOAD] = capture.arch_row
         return index.member(pool["arch_preset"], params)[1]
 
-    def summary(self, index: DeploymentIndex) -> dict:
+    def pool_key(self, role: str) -> str:
+        """What a pool's KV cache depends on: its arch member and its worker,
+        not its replicas, the other pools or the workload."""
+        pool = self.pools[role]
+        return canonical_json(
+            {key: pool.get(key) for key in ("placement", "arch_preset", "arch_params", "worker")}
+        )
+
+    def summary(
+        self, index: DeploymentIndex, kv_caches: dict[str, dict | None] | None = None
+    ) -> dict:
+        """What the member runs: its GPUs, and per pool its replicas, arch
+        params, request bound, GPUs per replica, worker and KV cache (from
+        ``kv_caches``, :attr:`SimIndex.kv_caches`); and why it cannot run
+        each capture it cannot (``unavailable``)."""
         gpus = 0
         pools = {}
         # Its GPUs from the first capture its pools bind for; `_bind` records
@@ -330,13 +343,14 @@ class SimMember:
                 gpus += per_replica * pool["replicas"]
             pools[role] = {
                 "replicas": pool["replicas"],
+                "gpu": member.gpu if member else None,
                 "arch_params": pool["arch_params"],
                 # The longest request the pool serves, as the build bounds it,
                 # also when `arch_params` leave it to the model's own limit.
                 "max_model_len": limits.get(role),
                 "gpus_per_replica": per_replica,
                 "worker": pool["worker"],
-                "kv_cache": pool_kv_cache(self.kv_cache, role),
+                "kv_cache": (kv_caches or {}).get(self.pool_key(role)),
             }
         return {
             "params": self.params,
@@ -380,6 +394,8 @@ class SimPreset:
     axes: list[dict]
     captures: list[Capture]
     members: list[SimMember]
+    # The preset's `derived` names and `constraints` (`public_preset.space`).
+    space: dict = field(default_factory=lambda: {"derived": {}, "constraints": []})
 
 
 class SimIndex:
@@ -388,6 +404,10 @@ class SimIndex:
     def __init__(self, index: DeploymentIndex) -> None:
         self.index = index
         self.presets: dict[str, SimPreset] = {}
+        # Each pool's KV cache (:func:`pool_kv_cache`) by what it depends on
+        # (:meth:`SimMember.pool_key`): kept from the first build that gives
+        # it, so members that share a pool share one report.
+        self.kv_caches: dict[str, dict | None] = {}
 
     @classmethod
     def build(cls, index: DeploymentIndex, paths: list[Path] | None = None) -> SimIndex:
@@ -427,7 +447,9 @@ class SimIndex:
                     role: {
                         "arch_preset": roles[role],
                         "arch": arch_presets[role].arch,
-                        "gpu": arch_presets[role].gpu,
+                        "gpu": sim_members[0].pools[role]["arch_params"].get(
+                            "gpu", arch_presets[role].gpu
+                        ),
                         "worker": preset["pools"][role]["groups"][0]["worker"]["type"],
                     }
                     for role in roles
@@ -435,6 +457,7 @@ class SimIndex:
                 axes=_axes(preset),
                 captures=captures,
                 members=sim_members,
+                space=public_preset.space(preset),
             )
         return sims
 
@@ -506,26 +529,34 @@ class SimIndex:
                         built = capture in member.checked
                         (builds if built else fits).append((member, capture, built))
 
+        # Runs in a forked worker (public_api.forked): it returns the answer
+        # alone, and the members here are updated from it.
         def one(item):
             member, capture, build = item
             try:
-                return member, capture, check(member, capture, build), None
+                return check(member, capture, build), None
             except Exception as error:  # noqa: BLE001 — the build's own message
-                return member, capture, None, str(error)
+                return None, str(error)
 
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            for work in (builds, fits):
-                for member, capture, answer, error in pool.map(one, work):
-                    if error is not None:
-                        member.failures[capture.name] = error
-                        continue
-                    missing, misfit, bounds, kv_cache = answer
-                    if missing is not None:
-                        member.missing[capture.name] = missing
-                        member.bounds = bounds
-                        member.kv_cache = member.kv_cache or kv_cache
-                    if misfit is not None:
-                        member.misfits[capture.name] = misfit
+        # Each pass forks its own workers: a fit is checked against the bounds
+        # the builds recorded, which a worker forked before them would not see.
+        for work in (builds, fits):
+            for (member, capture, _), (answer, error) in zip(
+                work, forked_map(one, work, jobs), strict=True
+            ):
+                if error is not None:
+                    member.failures[capture.name] = error
+                    continue
+                missing, misfit, bounds, kv_cache = answer
+                if missing is not None:
+                    member.missing[capture.name] = missing
+                    member.bounds = bounds
+                    for role in member.pools:
+                        self.kv_caches.setdefault(
+                            member.pool_key(role), pool_kv_cache(kv_cache, role)
+                        )
+                if misfit is not None:
+                    member.misfits[capture.name] = misfit
 
     def preset(self, preset_id: str) -> SimPreset:
         if preset_id not in self.presets:
@@ -538,9 +569,24 @@ class SimIndex:
         """The member whose axis values are ``params``, compared as a query
         string spells them."""
         preset = self.preset(preset_id)
-        return find_member(preset_id, preset.axes, preset.members, params)[1]
+        return find_member(preset_id, preset.axes, preset.space, preset.members, params)[1]
+
+    def configuration(self, preset_id: str, params: dict[str, Any]) -> dict:
+        """One member, named by its axis values: what it runs and why it
+        cannot run a capture (:meth:`SimMember.summary`)."""
+        member = self.member(preset_id, params)
+        return {
+            "sim_commit": self.index.sim_commit,
+            "preset": preset_id,
+            **member.summary(self.index, self.kv_caches),
+        }
 
     def catalog(self) -> list[dict]:
+        """Every sim preset, described by its parameters, not by its members:
+        its ``axes``, ``derived`` names and ``constraints``, how many members
+        they make (``configurations``), and the member a reader opens on
+        (``default``: the first that runs its first capture). One member's
+        details are :meth:`configuration`'s."""
         return [
             {
                 "id": preset.id,
@@ -548,8 +594,12 @@ class SimIndex:
                 "deployment": preset.deployment,
                 "pools": preset.pools,
                 "axes": preset.axes,
+                **preset.space,
                 "captures": [capture.document() for capture in preset.captures],
-                "members": [member.summary(self.index) for member in preset.members],
+                "configurations": len(preset.members),
+                "default": default_member(
+                    preset.members, lambda m: m.blocker(m.captures[0]) is None
+                ).params,
             }
             for preset in self.presets.values()
         ]

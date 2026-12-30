@@ -1,6 +1,6 @@
 ---
 name: orchestrator-add-kernel-to-python-profile
-description: Use when owning the Python-side ServingStudio Sim L1 profiling work for a new kernel kind or a new backend of an existing kind, either as the coordinator who writes implementer briefs or as the agent a whole kernel was handed to. Defines the steps, their completion checks, and the order of Torch reference work before framework backends. It does not cover Rust timing/cache wiring.
+description: Use when owning the Python-side ServingStudio Sim L1 profiling work for a new kernel kind or a new backend of an existing kind, either as the coordinator who writes implementer briefs or as the agent a whole kernel was handed to. Defines the steps, their completion checks, and the order of Torch reference work before framework backends. It does not cover Rust kernel/cache wiring.
 ---
 
 # Orchestrator Add Kernel To Python Profile
@@ -11,7 +11,7 @@ It is written for the orchestrator who briefs an implementer. When a whole
 kernel was handed to you (`top-add-kernel`), you own it: do the steps yourself
 and run their checks yourself.
 
-This skill deliberately stops before Rust timing/cache wiring. Any Rust
+This skill deliberately stops before Rust kernel/cache wiring. Any Rust
 `KernelSpec`, cache, bridge, or simulator integration belongs to a later skill.
 
 ## Verification Ownership
@@ -140,11 +140,11 @@ Things to verify:
   `uv run python -c "from profiling import perf_api; assert hasattr(perf_api, 'get_<kind>_times')"`;
 - a real profiling smoke succeeds through the public CLI on a representative
   spec, writing only a temporary DB, e.g.
-  `uv run python -m profiling run <kind> --backend <backend> --db "$TMPDIR/<kind>_<backend>_smoke.db" --spec '<json spec>' --json`;
+  `uv run python -m profiling run <kind> --backend <backend> --db "$TMPDIR/<kind>_<backend>_smoke_db" --spec '<json spec>' --json`;
 - the production callable is what the runner measures, while the Task A.2
   reference checks it outside timing;
 - the implementer produced tests and smoke evidence, without writing shared
-  `profiling/profile.db` unless the user explicitly authorized it.
+  `profiling/profile_db/` unless the user explicitly authorized it.
 
 Once the production backend is in place, ask whether additional implementations
 are needed. Use Path B for each added backend; do not repeat Path A or change the
@@ -209,7 +209,7 @@ Things to verify:
 - the existing generated perf API symbol still resolves for that kind;
 - a real profiling smoke succeeds through the public CLI on a representative
   spec for that backend, writing only a temporary DB, e.g.
-  `uv run python -m profiling run <kind> --backend <backend> --db "$TMPDIR/<kind>_<backend>_smoke.db" --spec '<json spec>' --json`;
+  `uv run python -m profiling run <kind> --backend <backend> --db "$TMPDIR/<kind>_<backend>_smoke_db" --spec '<json spec>' --json`;
 - focused tests and smoke evidence cover the new backend. If no compatible
   GPU/environment is available, treat the task as not fully verified and return
   the exact blocker instead of accepting it as done.
@@ -230,7 +230,7 @@ Keep briefs short and concrete. A good task brief names:
 - verification checks you will perform before accepting the task.
 
 Do not ask the implementer to wire Rust timing, cache selection, simulator
-bridge code, or L2/L3/L4 consumers. End the task with a **Python-to-Rust
+bridge code, or the op that calls the kernel. End the task with a **Python-to-Rust
 handoff** section for the later role that will add the Rust `KernelSpec` /
 bridge/cache wiring. This is not Rust implementation work; it is a short list
 of facts the Python work established: `KIND` / facade stem, backend strings,

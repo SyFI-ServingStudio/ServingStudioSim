@@ -60,10 +60,13 @@ DOC = KernelDoc(
         "vllm_cuda works in place, so it is timed on zero inputs with a weight of "
         "ones: repeated calls then cannot overflow fp16, and the launch and memory "
         "access are unchanged.",
+        "52 B200 rows of vllm_cuda that deployments read keep the times of an earlier timer. 69 "
+        "pairs of an old and a new time in the same ranges of duration differ by at most 2.2% "
+        "in a range's median; the largest single difference is 11%.",
     ),
     method=(
-        f"{CUPTI_METHOD} vllm_cuda counts only its fused_add_rms_norm_kernel launch; torch counts "
-        "every launch of the reference."
+        f"{CUPTI_METHOD} vllm_cuda counts only its fused_add_rms_norm_kernel launch; torch, "
+        "vllm_inductor and flashinfer count every launch of the call."
     ),
     reference="profiling.runners.norm.residual_rms_norm_reference",
 )
@@ -106,6 +109,55 @@ register(
         doc=BackendDoc(
             summary="vLLM's fused_add_rms_norm CUDA kernel: one in-place launch.",
             url="https://github.com/vllm-project/vllm/blob/main/csrc/libtorch_stable/layernorm_kernels.cu",
+        ),
+        subprocess_env="vllm_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_inductor",
+        # Inductor emits a portable Triton reduction; Triton lowers bf16 only on SM80+.
+        supports=BackendSupport(compute=frozenset({DType.BF16}), min_compute_capability=(8, 0)),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.norm.residual_rms_norm_vllm_inductor",
+            function_name="profile_residual_rms_norm_vllm_inductor",
+        ),
+        table_name=KIND,
+        args_schema=ResidualRmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "vLLM's native fused_add_rms_norm compiled by Inductor into one Triton "
+                "reduction (the multi_add_rms_norm runner with two addends, sum and "
+                "normalized rows stored)."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/ir/ops/layernorm.py",
+        ),
+        subprocess_env="vllm_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer",
+        # The default fused_add_rmsnorm path is CuTe-DSL on SM100+; older parts fall
+        # back to the CUDA kernel, which this backend name does not describe.
+        supports=BackendSupport(compute=frozenset({DType.BF16, DType.FP16}), min_compute_capability=(10, 0)),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.norm.residual_rms_norm_flashinfer",
+            function_name="profile_residual_rms_norm_flashinfer",
+        ),
+        table_name=KIND,
+        args_schema=ResidualRmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary="FlashInfer's in-place fused_add_rmsnorm, CuTe-DSL path.",
+            url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/norm.py",
         ),
         subprocess_env="vllm_env",
     )

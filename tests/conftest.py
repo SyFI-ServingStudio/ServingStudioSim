@@ -7,7 +7,8 @@ ones the host can't run, so bare ``uv run pytest`` "just works" anywhere:
   - ``needs_binary`` requires the built ``simulator`` binary (release).
   - ``gpu``         requires a CUDA device.
   - ``needs_db``    requires warm ``profile.db`` rows for the config under test.
-  - ``needs_vllm_fork`` requires the ``alignment/profiler/vllm`` submodule checkout
+  - ``needs_vllm_fork`` requires the materialized vLLM reference engine
+    (``just ref materialize vllm``)
                     (the pinned vLLM fork whose alignment records the tests consume).
   - ``agent``       Codex runner+judge runtime — opt-in only (``--run-agent``).
   - ``bench``       perf/timing, non-deterministic — opt-in only (``-m bench``).
@@ -23,12 +24,14 @@ Run under ``uv`` so torch / the venv interpreter resolve (see
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
 import pytest
 
-from launcher.exec import binary_path
+from launcher.binaries import BIN_DIR_ENV
+from launcher.exec import binary_path, cargo_build
 from launcher.golden import GOLDEN_ROOT, Golden
 
 #: Intra-op threads the CPU reference kernels are allowed. Torch otherwise sizes
@@ -71,8 +74,8 @@ _TIER_MARKERS = {
 # is shared rather than duplicated on either side.
 assert GOLDEN_ROOT == Path(__file__).resolve().parent / "golden"
 
-# The pinned vLLM fork is a submodule a plain worktree does not initialize.
-VLLM_FORK = Path(__file__).resolve().parents[1] / "alignment/profiler/vllm"
+# The patched vLLM source, which a plain worktree does not materialize.
+VLLM_FORK = Path(__file__).resolve().parents[1] / "reference_engines/vllm/src"
 
 
 # ── registration + CLI options ───────────────────────────────────────────────
@@ -80,6 +83,13 @@ VLLM_FORK = Path(__file__).resolve().parents[1] / "alignment/profiler/vllm"
 def pytest_configure(config: pytest.Config) -> None:
     for name, desc in _TIER_MARKERS.items():
         config.addinivalue_line("markers", f"{name}: {desc}")
+    # The presets tier runs the release build: made once, before any xdist worker reads its schema.
+    expression = config.getoption("markexpr") or ""
+    presets_requested = "presets" in expression and "not presets" not in expression
+    is_worker = hasattr(config, "workerinput")
+    if presets_requested and not is_worker and not config.option.collectonly:
+        if not cargo_build("release"):
+            raise pytest.UsageError("the release build failed")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -128,8 +138,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             reason="release simulator not built (uv run cargo build --release -p simulator)"),
         "needs_db": None,  # presence is config-specific; the test asserts/skips itself
         "needs_vllm_fork": None if has_vllm_fork else pytest.mark.skip(
-            reason="vLLM fork submodule not checked out "
-            "(git submodule update --init alignment/profiler/vllm)"),
+            reason="vLLM reference engine not materialized (just ref materialize vllm)"),
         "agent": None if run_agent else pytest.mark.skip(reason="agent tier opt-in (--run-agent)"),
         "bench": None if bench_requested else pytest.mark.skip(reason="bench tier opt-in (-m bench)"),
     }
@@ -159,6 +168,22 @@ def sim_bin() -> Path:
     if not path.is_file():
         pytest.skip("release simulator not built")
     return path
+
+
+@pytest.fixture(scope="session")
+def debug_sim_bin() -> Path:
+    """A debug simulator built from the sources as they are; seconds after a Rust
+    change, where a release build takes minutes."""
+    if shutil.which("cargo") is None:
+        pytest.skip("no cargo to build the simulator")
+    assert cargo_build("debug", build_analyzer=False), "the debug build failed"
+    return binary_path("debug")
+
+
+@pytest.fixture
+def debug_build(debug_sim_bin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Launcher code under test that asks for the release build gets the debug one."""
+    monkeypatch.setenv(BIN_DIR_ENV, str(debug_sim_bin.parent))
 
 
 @pytest.fixture

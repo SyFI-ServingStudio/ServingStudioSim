@@ -108,15 +108,12 @@ match wins. A rule never overwrites an existing mapping unless it says
 decision; a position already carrying the rule's own operation is reported as
 *confirmed*.
 
-Slots are claimed by suffix because one logical slot exists once per layer
-variant (dense, initial-shared, cycle-full-index, cycle-shared) and a measured
-kernel covers all of them. Suffixes resolve against the run's own cost manifest,
-so a rule naming a slot the model no longer emits fails loudly.
+Slots are claimed by suffix because one call has a slot for every group of layers
+that is priced apart, and a measured kernel covers all of them. Suffixes resolve against the run's own cost manifest,
+so a rule naming a slot the model does not have fails loudly.
 
-Re-applying a rule file to the inventory it produced is the file's own test:
-`logs/20260803_8_glm52_fp8_dp8_ep8_alignment_ctx8k_out1k_c64/labeling_rules.json`
-re-runs to 241 confirmations, 28 identical rewrites, no conflicts, and a
-byte-identical inventory.
+Re-applying a rule file to the inventory it produced is the file's own test: it must
+give confirmations and identical rewrites, no conflicts, and a byte-identical inventory.
 
 ## Transfer
 

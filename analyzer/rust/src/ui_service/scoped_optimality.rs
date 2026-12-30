@@ -41,9 +41,10 @@ pub(super) async fn scoped_optimality_report(
     artifact_root: &Path,
     path: Option<&str>,
     label: Option<&str>,
+    lock_batch_size: bool,
 ) -> Result<Value> {
     let context = build_session();
-    let (report, _) = compute_scoped(&context, artifact_root, path, label).await?;
+    let (report, _) = compute_scoped(&context, artifact_root, path, label, lock_batch_size).await?;
     Ok(serde_json::to_value(report)?)
 }
 

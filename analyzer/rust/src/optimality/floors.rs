@@ -39,12 +39,12 @@ use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, Context, Result};
 use datafusion::prelude::SessionContext;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::conservation::workload::{
     collect_iteration_workload, collect_workload_by_worker, collect_workload_shapes_by_worker,
-    WeightedWorkload, WorkloadTotals,
+    RequestCounts, WeightedWorkload, WorkloadTotals,
 };
 use crate::kernel_query::owning_repo_root;
 
@@ -58,6 +58,13 @@ pub(super) struct Floors {
 }
 
 impl Floors {
+    /// Add routed-expert calls' own work (GPU·s), which the labeler leaves to
+    /// the run: necessary as is, so it adds to both floors unchanged.
+    pub(super) fn add_routed(&mut self, routed_gpu_s: f64) {
+        self.fused += routed_gpu_s;
+        self.segmented += routed_gpu_s;
+    }
+
     fn add_scaled(&mut self, other: Self, scale: f64) {
         self.fused += other.fused * scale;
         self.segmented += other.segmented * scale;
@@ -137,6 +144,43 @@ struct ParsedLabels {
     composition_stats: HashMap<String, CompositionStats>,
 }
 
+/// One layer stack of a pool's model: the semantic rows named `<tag>.…` cover it.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct LayerStack {
+    pub(super) tag: String,
+    /// Its layers, when the model definition names them; an MTP pass counts as one past
+    /// the decoder's. Empty for a stack this deployment never runs.
+    pub(super) layers: Option<Vec<u32>>,
+}
+
+/// Each pool's layer stacks, or why its model has none.
+pub(super) fn layer_stacks(
+    log_dir: &Path,
+    pools: &[&str],
+) -> Result<BTreeMap<String, Result<Vec<LayerStack>, String>>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Pool {
+        Error { error: String },
+        Stacks { stacks: Vec<LayerStack> },
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        pools: BTreeMap<String, Pool>,
+    }
+    let response = run_labeler_request(log_dir, &json!({ "layer_stacks": pools }))?;
+    let response: Response =
+        serde_json::from_value(response).context("parse the labeler's layer stacks")?;
+    Ok(response
+        .pools
+        .into_iter()
+        .map(|(pool_tag, pool)| match pool {
+            Pool::Stacks { stacks } => (pool_tag, Ok(stacks)),
+            Pool::Error { error } => (pool_tag, Err(error)),
+        })
+        .collect())
+}
+
 /// Per-level floors keyed exactly like `levels.rs`'s level `key`:
 /// `"cluster"` | `<pool_tag>` | `"<pool_tag>/<worker_id>"`.
 pub(super) type FloorsByLevel = HashMap<String, Floors>;
@@ -153,7 +197,12 @@ pub(super) async fn compute_saturated_run_labels(
     if replication_factor == 0 {
         return Err(anyhow!("worker replication factor must be positive"));
     }
-    let by_worker = collect_workload_by_worker(ctx).await?;
+    let mut by_worker = collect_workload_by_worker(ctx).await?;
+    // A sampled cost log's work totals cover 1 in N iterations.
+    let coverage_weight = crate::io::read_cost_log_coverage(log_dir).weight();
+    for totals in by_worker.values_mut() {
+        totals.scale(coverage_weight);
+    }
     if by_worker.is_empty() {
         return Err(anyhow!("no cost_log workload rows to aggregate"));
     }
@@ -226,6 +275,7 @@ pub(super) async fn compute_batch_locked_run_labels(
 ) -> Result<RunLabels> {
     let samples_by_worker = collect_workload_shapes_by_worker(
         ctx,
+        crate::io::read_cost_log_coverage(log_dir).every(),
         target_sampled_decode_iterations,
         target_sampled_prefill_iterations,
     )
@@ -367,7 +417,7 @@ pub(super) async fn compute_iteration_label(
     Ok(label)
 }
 
-fn saturated_worker_key(pool_tag: &str, worker_id: u16) -> String {
+pub(super) fn saturated_worker_key(pool_tag: &str, worker_id: u16) -> String {
     // `model.work.floors` resolves the model spec from the first slash-delimited
     // component, so this private key remains batchable with ordinary level keys.
     format!("{pool_tag}/__saturated_worker__/{worker_id}")
@@ -690,7 +740,7 @@ struct WorkloadColumns<'a> {
     prefill_requests: Vec<f64>,
     prefill_stateful_requests: Vec<f64>,
     speculative_geometry: Vec<&'a BTreeMap<String, f64>>,
-    request_geometry: Vec<&'a BTreeMap<String, f64>>,
+    request_geometry: Vec<&'a RequestCounts>,
 }
 
 #[derive(Serialize)]

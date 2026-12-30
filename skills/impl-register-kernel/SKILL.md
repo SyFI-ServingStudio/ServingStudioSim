@@ -6,7 +6,7 @@ description: >-
   current profiling/ contracts: per-kind kernel module, co-located Args schema,
   lazy RunnerRef, BackendSupport, runner contract, tests, and no shared
   profile.db writes unless authorized. Does not cover Torch semantic reference
-  design, framework research, or Rust timing/cache wiring.
+  design, framework research, or Rust kernel/cache wiring.
 ---
 
 # Impl Register Kernel
@@ -66,7 +66,7 @@ Keep these invariants:
   the env's image by default, so a new env also needs an image in
   `profiling/container/images.py` (prefer adding the dependency to an existing
   image); `profiling/container/README.md`;
-- `perf_api.py` gets no hand-written `get_<kind>_times` or
+- `perf_api.py` gets no per-kind `get_<kind>_times` or
   `count_missing_<kind>` wrappers.
 
 Keep the schema physical and minimal. Add a field only when it can change the
@@ -126,11 +126,10 @@ ratio-boundary, multi-request, padding, inactive-row, and poison-sentinel cases.
 For framework and specialized GPU callables, compute profile rows use the sum
 of CUPTI kernel durations for one logical invocation. A proven single-launch
 callable may filter by a stable kernel name; a compound callable uses
-`kernel_name=None` so every launch in its fixed sequence is counted. Keep the
-documented `Timer.do_bench` path for simple Torch GEMM; do not replace an
-established runner family's timing method without evidence. CUDA-event elapsed
-time is diagnostic only. Allocation, input construction, compilation, warmup,
-correctness, and synchronization stay outside the timed closure.
+`kernel_name=None` so every launch in its fixed sequence is counted. Do not
+replace an established runner family's timing method without evidence.
+Allocation, input construction, compilation, warmup, correctness, and
+synchronization stay outside the timed closure.
 
 Use `Energy.perf(..., per_iter_time_ms=time_ms)` for energy. A different timing
 boundary requires an explicit operation contract and orchestrator approval, not
@@ -151,7 +150,7 @@ copied checklist in every kernel file. Ordinary unit tests must not build a DB
 or invoke a GPU; use the public smoke below for that evidence. Every new test
 should name the real defect it would catch.
 
-Verify generated metadata without hand-written facades:
+Verify generated metadata without per-kind facades:
 
 ```bash
 uv run python -m profiling list --json
@@ -162,14 +161,14 @@ Then run a real public-entry smoke through the profiling CLI on a representative
 spec:
 
 ```bash
-uv run python -m profiling run <kind> --backend <backend> --db "$TMPDIR/<kind>_<backend>_smoke.db" --spec '<json spec>' --json
+uv run python -m profiling run <kind> --backend <backend> --db "$TMPDIR/<kind>_<backend>_smoke_db" --spec '<json spec>' --json
 ```
 
 This must invoke the registered runner through `profiling.perf_api`, the table
 layer, and the execution backend. Do not call the runner directly as the only
 smoke.
 
-Do not write the shared `profiling/profile.db` unless the orchestrator or user
+Do not write the shared `profiling/profile_db/` unless the orchestrator or user
 explicitly authorized it. Use a temporary DB path for smoke runs and include the
 exact command/output in the report. If no compatible GPU or backend environment
 is available, report that as a verification blocker; do not claim the backend is

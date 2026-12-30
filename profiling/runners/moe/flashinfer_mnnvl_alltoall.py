@@ -37,10 +37,6 @@ Every rank derives the whole ``ep_size x ep_size`` matrix from the same spec, so
 the plans agree by construction — rank ``r``'s send count to ``d`` is rank ``d``'s
 recv count from ``r``, which is what keeps the collective from deadlocking.
 
-The same rule governs the *number* of calls, which is the easier one to get
-wrong: anything deciding how many transfers to launch has to be a function of
-the spec, never of a measurement. See ``_iters_per_graph``.
-
 ``direction`` decides the read-side reuse, the one way the two legs genuinely
 differ: dispatch gathers a token row once per distinct destination it reaches
 (fan-out ``_destinations_per_token``), combine reads each expert-output row
@@ -59,8 +55,8 @@ run back to back with the ranks already locked to each other. So the graph is
 not a trick for a smaller number — it is the mode the alignment target actually
 runs in, and the eager floor is an artefact this benchmark invented.
 
-Capturing N iterations into one graph and replaying it reproduces that, and the
-floor goes away (H200, 8 ranks, tokens/rank on the left):
+Capturing the calls into one graph and replaying it (``comm/_graph``) reproduces that,
+and the floor goes away (H200, 8 ranks, tokens/rank on the left):
 
     prepare   8 tok: eager 78.05 -> graph 15.51 us   (trace: 15.60, -0.6%)
     combine   8 tok: eager 36.22 -> graph 12.22 us   (trace: 15.12)
@@ -82,7 +78,7 @@ it returned 20x the eager value with 2-3x run-to-run spread, and per-kernel it
 was non-monotonic in token count.
 
 ``MnnvlConfig`` needs a CPU communicator with allgather/bcast/barrier. vLLM
-supplies one wrapping its own CPU process group; ``_TorchDistCommBackend`` below
+supplies one wrapping its own CPU process group; ``TorchDistCommBackend`` below
 is the same adapter over the group the launcher already created.
 """
 
@@ -91,6 +87,7 @@ from __future__ import annotations
 from typing import Any
 
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -122,7 +119,7 @@ def _run_batch(kwargs_list: list[dict], per_rank_fn) -> list[RunnerResult]:
     return run_comm_batch(launcher, per_rank_fn, kwargs_list)
 
 
-class _TorchDistCommBackend:
+class TorchDistCommBackend:
     """flashinfer's `CommBackend` over the launcher's process group.
 
     Mirrors vLLM's `CustomCommunicator`. Kept structural rather than imported so
@@ -161,7 +158,7 @@ class _TorchDistCommBackend:
 
         dist.barrier(group=self._group)
 
-    def Split(self, color: int, key: int) -> _TorchDistCommBackend:
+    def Split(self, color: int, key: int) -> TorchDistCommBackend:
         return self
 
 
@@ -183,7 +180,7 @@ def _mnnvl_session(rank: int, world_size: int):
     # workspace spans the whole EP group, which here is every launched rank.
     mapping = Mapping(world_size, rank, world_size, tp_size=world_size)
     config = MnnvlConfig(
-        comm_backend=_TorchDistCommBackend(dist.group.WORLD),
+        comm_backend=TorchDistCommBackend(dist.group.WORLD),
         fabric_page_size=_FABRIC_PAGE_SIZE,
         allocation_granularity=0,
     )
@@ -397,103 +394,6 @@ def _rank_plan(torch, plan: list[list[int]], rank: int, ep_size: int, input_rows
     )
 
 
-# Graph sizing. One captured graph should hold enough iterations that the replay
-# launch is negligible, and the whole measurement should stay short enough that a
-# few hundred shapes finish in a coffee break. One call spans ~8 us at decode and
-# ~13 ms at the top of the row axis, so a fixed count cannot serve both ends.
-#
-# The count comes from the bytes the shape moves, which the spec already states.
-# It could instead come from timing the call first, and an earlier version did
-# exactly that — and deadlocked: each rank timed its own eager loop, two ranks
-# landed on either side of a rounding boundary, captured different iteration
-# counts, and the ones that finished early spun inside the transfer waiting for
-# peers that never came. Anything deciding HOW MANY collectives to launch must be
-# a function of the spec, which every rank has, and not of a measurement, which
-# is per-rank by nature. Deriving it from bytes removes the failure mode instead
-# of synchronising around it.
-#
-# The budget only has to be right to an order of magnitude: the sweep spans 16
-# doublings and this picks the plateau, not the value.
-_GRAPH_BYTE_BUDGET = 8.0 * 1024**3
-_MIN_ITERS_PER_GRAPH = 4
-_MAX_ITERS_PER_GRAPH = 100
-_REPLAYS = 20
-
-
-def _graph_time_ms(torch, run_once, warmup: int, bytes_per_call: int) -> float:
-    """Mean per-call time under CUDA-graph replay.
-
-    See the module docstring for why a graph and not an eager loop.
-
-    Capture needs its warmup on a side stream (torch requires the allocator to
-    have seen the shapes before it starts recording), and a barrier on both
-    sides: capture itself launches nothing, but the replays must start together
-    or the first collective absorbs the skew.
-
-    `bytes_per_call` comes from the spec, so every rank captures the same number
-    of iterations without having to agree on anything at run time — see
-    `_iters_per_graph`.
-
-    A capture failure raises rather than falling back to eager timing. The eager
-    number is not a degraded version of this one — it is 5x larger at decode
-    scale — so a silent fallback would put a floor back into the curve with
-    nothing in the row to say so.
-    """
-    import torch.distributed as dist
-
-    iters_per_graph = _iters_per_graph(bytes_per_call)
-
-    side_stream = torch.cuda.Stream()
-    side_stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side_stream):
-        for _ in range(warmup):
-            run_once()
-    torch.cuda.current_stream().wait_stream(side_stream)
-    torch.cuda.synchronize()
-    dist.barrier()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(iters_per_graph):
-            run_once()
-
-    for _ in range(2):
-        graph.replay()
-    torch.cuda.synchronize()
-    dist.barrier()
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(_REPLAYS):
-        graph.replay()
-    end.record()
-    torch.cuda.synchronize()
-    elapsed_ms = start.elapsed_time(end)
-
-    del graph
-    torch.cuda.empty_cache()
-    return elapsed_ms / (_REPLAYS * iters_per_graph)
-
-
-def _iters_per_graph(bytes_per_call: int) -> int:
-    """How many calls to capture into one graph, from the bytes one call moves.
-
-    Pure, and a function of the spec alone — that is the whole design constraint.
-    Every rank must capture the same length or the replays launch different
-    numbers of collectives and the group deadlocks, so this must not depend on
-    anything measured, sampled, or rank-local.
-
-    Small shapes get the maximum, which is where amortising the replay launch
-    actually matters; large ones get few, which keeps the sweep's wall clock
-    bounded (the top of the row axis moves ~800 MB per call).
-    """
-    if bytes_per_call <= 0:
-        return _MAX_ITERS_PER_GRAPH
-    affordable = int(_GRAPH_BYTE_BUDGET // bytes_per_call)
-    return max(_MIN_ITERS_PER_GRAPH, min(_MAX_ITERS_PER_GRAPH, affordable))
-
-
 def _bandwidths(moved_bytes: int, time_ms: float) -> tuple[float, float]:
     """algbw from the payload this rank moves; p2p-style, so busbw is the same."""
     latency_s = time_ms / 1000.0
@@ -501,26 +401,14 @@ def _bandwidths(moved_bytes: int, time_ms: float) -> tuple[float, float]:
     return algbw_gbps, algbw_gbps
 
 
-# The transfer's own warmup is short: it is one kernel with no autotuning, and
-# every extra eager call pays the rendezvous floor for nothing.
-_WARMUP_CALLS = 10
-
-
 def _alltoall_per_rank_batch(
     *,
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each spawned rank. No per-shape try/except: the ranks must
-    stay in lockstep or the transfer deadlocks (see `comm/_batch`).
-
-    `warmup`/`rep` are the framework's eager-loop knobs and are ignored — the
-    graph path sizes its capture from the spec's byte count, and `rep`'s 100
-    would reserve tens of gigabytes at the top of the row axis.
-    """
+    stay in lockstep or the transfer deadlocks (see `comm/_batch`)."""
     torch, mnnvl_moe, workspace, _prepare_workspace = _mnnvl_session(rank, world_size)
     from flashinfer.comm.trtllm_alltoall import moe_comm
 
@@ -595,20 +483,7 @@ def _time_one_transfer(torch, moe_comm, workspace, spec: dict, rank: int, world_
             world_size,
         )
 
-    # Sizing takes the busier of the two sides at the CELL level — the spec's own
-    # two maxima — never this rank's `send_total`/`recv_total`.
-    #
-    # Those two ARE rank-dependent, by construction: `_transfer_matrix` hands rank
-    # 0 the whole skew (`sum(plan[0]) == max_send_rows`) and gives its peers less.
-    # Feeding them to `_iters_per_graph` made ranks capture different iteration
-    # counts, so they replayed different numbers of collectives: rank 0 ran out
-    # first and sat in the barrier below while ranks 1-7 spun inside a transfer
-    # whose last peer never arrived (GPU 0 at 0% util, 1-7 at 100%, forever).
-    #
-    # The maxima are the right budget anyway — they bound the busiest rank's
-    # traffic, which is what the capture has to fit.
-    graph_budget_bytes = max(max_send_rows, max_recv_rows) * hidden_bytes
-    time_ms = _graph_time_ms(torch, run_once, _WARMUP_CALLS, graph_budget_bytes)
+    time_ms = collective_time_ms(torch, run_once)
     algbw_gbps, busbw_gbps = _bandwidths(send_total * hidden_bytes, time_ms)
     return {"time_ms": time_ms, "algbw_gbps": algbw_gbps, "busbw_gbps": busbw_gbps}
 
@@ -618,8 +493,6 @@ def _prepare_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Times the metadata pass alone — the five index kernels plus the exchange.
 
@@ -635,7 +508,13 @@ def _prepare_per_rank_batch(
         for index, spec in enumerate(specs):
             results.append(
                 _time_one_prepare(
-                    torch, mnnvl_moe, prepare_workspace, spec, rank, world_size, seed=index
+                    torch,
+                    mnnvl_moe.mnnvl_moe_alltoallv_prepare_without_allgather,
+                    prepare_workspace,
+                    spec,
+                    rank,
+                    world_size,
+                    seed=index,
                 )
             )
             torch.cuda.empty_cache()
@@ -650,7 +529,7 @@ def _prepare_per_rank_batch(
 
 
 def _time_one_prepare(
-    torch, mnnvl_moe, prepare_workspace, spec: dict, rank: int, world_size: int, *, seed: int
+    torch, prepare_fn, prepare_workspace, spec: dict, rank: int, world_size: int, *, seed: int
 ) -> dict:
     """One grid cell of the metadata pass. A function for the same scope reason
     as `_time_one_transfer`: the routing table and the graph's captured output
@@ -661,7 +540,7 @@ def _time_one_prepare(
     expert_ids, weights = _routing(torch, tokens, top_k, slot_count, seed=seed)
 
     def run_once():
-        return mnnvl_moe.mnnvl_moe_alltoallv_prepare_without_allgather(
+        return prepare_fn(
             expert_ids,
             weights,
             None,
@@ -674,13 +553,158 @@ def _time_one_prepare(
             top_k,
         )
 
-    # Unlike the transfer, prepare allocates its outputs, so every captured
-    # iteration keeps a `tokens x ep_size x top_k` expert table and an equally
-    # sized scale table alive in the graph's private pool. That, not the routing
-    # table it reads, is what bounds the capture.
-    allocated_bytes_per_call = tokens * world_size * top_k * (4 + 4)
-    time_ms = _graph_time_ms(torch, run_once, _WARMUP_CALLS, allocated_bytes_per_call)
+    time_ms = collective_time_ms(torch, run_once)
     # The metadata pass moves the routing table, not the activations.
     index_bytes = tokens * top_k * 4
     algbw_gbps, busbw_gbps = _bandwidths(index_bytes, time_ms)
     return {"time_ms": time_ms, "algbw_gbps": algbw_gbps, "busbw_gbps": busbw_gbps}
+
+
+# ---------------------------------------------------------------------------
+# FlashInfer >= 0.7 (`flashinfer.moe_ep` NVLink two-sided)
+#
+# FlashInfer 0.7 removed `flashinfer.comm.trtllm_alltoall`; vLLM's
+# `--all2all-backend=flashinfer_nvlink_two_sided` now goes through
+# `flashinfer.moe_ep.NVLinkTwoSidedAlltoAll`. Its kernel-level module
+# (`moe_ep/backends/split/comm/nvlink_two_sided/kernels.py`) exposes the same two
+# calls the runners above time, built from the same CUDA (`moeAllToAllKernel`
+# and the five prepare kernels; the 0.7.3 sources only drop index helpers the
+# old wrapper used and nothing calls):
+#
+#     old (<= 0.6)                                   new (0.7)
+#     MnnvlMoe.mnnvl_moe_alltoallv_prepare_without_   kernels.prepare
+#       allgather
+#     trtllm_alltoall.moe_comm                       kernels.alltoallv
+#
+# The class wraps them the way the old wrapper did: dispatch = prepare + one
+# `alltoallv` per tensor (hidden, then scale when quantised) into a
+# `new_empty(ep_size * tokens_per_rank)` buffer; combine = `new_zeros(tokens *
+# top_k)` + `alltoallv` + `sum` over top-k. So the timed calls, the index
+# construction and the graph-replay basis are shared with the runners above; only
+# the session (workspace allocation through `MnnvlMemory`) differs.
+# ---------------------------------------------------------------------------
+
+
+def profile_moe_alltoall_two_sided_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
+    """`moe_alltoall` through `flashinfer.moe_ep`'s NVLink two-sided `alltoallv`."""
+    return _run_batch(kwargs_list, _two_sided_alltoall_per_rank_batch)
+
+
+def profile_moe_alltoall_prepare_two_sided_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
+    """`moe_alltoall_prepare` through `flashinfer.moe_ep`'s NVLink two-sided `prepare`."""
+    return _run_batch(kwargs_list, _two_sided_prepare_per_rank_batch)
+
+
+def _two_sided_session(rank: int, world_size: int):
+    """Allocate the FIFO and prepare workspaces the way `NVLinkTwoSidedAlltoAll`
+    does, over the launcher's process group. Returns `(torch, kernels, memories,
+    workspace, prepare_workspace)`; `memories` must go to
+    `_release_two_sided_session`."""
+    try:
+        import torch
+        import torch.distributed as dist
+        from flashinfer.comm.mapping import Mapping
+        from flashinfer.comm.mnnvl import MnnvlConfig, MnnvlMemory
+        from flashinfer.moe_ep.backends.split.comm.nvlink_two_sided import kernels
+    except ImportError as exc:
+        raise ProfilerNotImplemented(
+            "torch and flashinfer>=0.7 (moe_ep nvlink_two_sided) are required for the "
+            "NVLink two-sided MoE all-to-all runner"
+        ) from exc
+
+    # Same pure-EP mapping as `moe_ep.backends.split.comm.nvlink_common`.
+    mapping = Mapping(
+        world_size=world_size,
+        rank=rank,
+        gpus_per_node=world_size,
+        tp_size=world_size,
+        moe_ep_size=world_size,
+    )
+    config = MnnvlConfig(comm_backend=TorchDistCommBackend(dist.group.WORLD))
+    try:
+        MnnvlMemory.initialize()
+        MnnvlMemory.set_comm_from_config(mapping, config)
+        memory = MnnvlMemory(mapping, kernels.comm_workspace_size_per_rank(world_size))
+        prepare_memory = MnnvlMemory(mapping, kernels.prepare_workspace_size_per_rank(world_size))
+    except Exception as exc:  # noqa: BLE001 — fabric memory is a host capability
+        raise KernelLaunchFailed(
+            f"MNNVL workspace allocation failed (fabric memory unavailable?): {exc}"
+        ) from exc
+    workspace = memory.as_torch_strided_tensor(torch.uint64)
+    prepare_workspace = prepare_memory.as_torch_strided_tensor(torch.uint64)
+    return torch, kernels, [memory, prepare_memory], workspace, prepare_workspace
+
+
+def _release_two_sided_session(memories: list) -> None:
+    """Unmap the workspaces while the process group is still up; see
+    `_release_mnnvl_session` for why this cannot be left to garbage collection."""
+    import gc
+
+    import torch
+    import torch.distributed as dist
+
+    torch.cuda.synchronize()
+    dist.barrier()
+    memories.clear()
+    gc.collect()
+    dist.barrier()
+
+
+def _two_sided_alltoall_per_rank_batch(
+    *,
+    rank: int,
+    world_size: int,
+    specs: list[dict],
+) -> list[dict] | None:
+    """As `_alltoall_per_rank_batch`, timing `kernels.alltoallv`."""
+    torch, kernels, memories, workspace, _prepare_workspace = _two_sided_session(rank, world_size)
+    results: list[dict] = []
+    try:
+        for spec in specs:
+            results.append(
+                _time_one_transfer(torch, kernels.alltoallv, workspace, spec, rank, world_size)
+            )
+            torch.cuda.empty_cache()
+    except RuntimeError as exc:
+        raise KernelLaunchFailed(str(exc)) from exc
+    finally:
+        del workspace, _prepare_workspace
+        _release_two_sided_session(memories)
+
+    if rank != 0:
+        return None
+    return results
+
+
+def _two_sided_prepare_per_rank_batch(
+    *,
+    rank: int,
+    world_size: int,
+    specs: list[dict],
+) -> list[dict] | None:
+    """As `_prepare_per_rank_batch`, timing `kernels.prepare`."""
+    torch, kernels, memories, _workspace, prepare_workspace = _two_sided_session(rank, world_size)
+    results: list[dict] = []
+    try:
+        for index, spec in enumerate(specs):
+            results.append(
+                _time_one_prepare(
+                    torch,
+                    kernels.prepare,
+                    prepare_workspace,
+                    spec,
+                    rank,
+                    world_size,
+                    seed=index,
+                )
+            )
+            torch.cuda.empty_cache()
+    except RuntimeError as exc:
+        raise KernelLaunchFailed(str(exc)) from exc
+    finally:
+        del _workspace, prepare_workspace
+        _release_two_sided_session(memories)
+
+    if rank != 0:
+        return None
+    return results

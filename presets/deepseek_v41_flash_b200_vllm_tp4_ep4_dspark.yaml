@@ -1,0 +1,57 @@
+# DeepSeek-V4.1-Flash-1017 with its DSpark proposer on one four-GPU B200 NVLink
+# domain: TP4 attention and EP4 experts, vLLM model runner V2,
+# `--speculative-config {"method":"dspark","num_speculative_tokens":5}`.
+# Mirrors the DSpark capture's TP4 diverse workload pass
+# (logs/20261106_0_dsv41_dspark_capture/profile_tp4ep4_diverse_workload.yaml).
+#
+# `accept_rate` is the per-position conditional chain of that pass: its
+# unconditional per-position acceptance 0.795682 / 0.63812 / 0.536145 /
+# 0.464337 / 0.408834 (mean acceptance length 3.843 with the bonus token),
+# each divided by the one before it.
+deployment: unified
+
+workload:
+  trace_files:
+    - presets/deepseek_v41_dspark_diverse_100.csv
+  input_file_format: text-generation-independent
+  input_file_tags: [speculative]
+  arrival_mode: trace_timed
+  max_concurrency: 64
+  run_to_end: true
+
+io:
+  log_dir: logs/deepseek_v41_flash_b200_vllm_tp4_ep4_dspark
+
+pools:
+  main:
+    groups:
+      - gpu: "NVIDIA B200"
+        replicas: 1
+        arch:
+          type: deepseek_v41_vllm_dspark
+          # vLLM's own list up to max_cudagraph_capture_size 2048, as the captures' servers logged it.
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136,
+            144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352,
+            368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 656, 672, 688,
+            704, 720, 736, 752, 768, 784, 800, 816, 832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008, 1024,
+            1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280, 1296,
+            1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568,
+            1584, 1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840,
+            1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
+          model_config: model/config/deepseek_v41_flash.json
+          fp8: true
+          max_model_len: 131072
+          # Recorded target routes of this deployment (TP4 EP4, DSpark k=5),
+          # sampled in verify-width groups. The draft MoE routes uniformly.
+          routing: corpus
+          token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json
+          draft_tokens: 5
+        worker:
+          type: speculative
+          # Decode spends the 2048-token budget in verify rows (6 per request).
+          max_batch_tokens: 2048
+          max_num_seqs: 64
+          draft_tokens: 5
+          # vLLM KV pool per GPU in the capture: 566,723 blocks x 152,064 B
+          # ("GPU KV cache size: 40,746,855 tokens").
+          attn_gpu_memory_gb: 86.178166272

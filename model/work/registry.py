@@ -16,11 +16,13 @@ from pathlib import Path
 from .core import Model
 from .models import (
     deepseek_v41,
+    ergo,
     glm52,
     glm53_flash,
     inkling,
     llama3,
     mimo_v2,
+    minimax_m4,
     qwen3_6,
     qwen3_6_moe,
     qwen3_moe,
@@ -44,9 +46,15 @@ REGISTRY: dict[str, Callable[[dict], Model]] = {
     # MiMo-V2 (Flash): GA/SWA hybrid with asymmetric QK/V heads and SWA sinks, dense
     # layer 0 then MXFP4 MoE; text decoder only.
     "MiMoV2ForCausalLM": mimo_v2.build,
+    # MiniMax-M4: MSA2 sparse attention (one shared FP8 K/V vector, FP4 pooled
+    # indexer), four dense layers then MoE, dense DSpark proposer as staged stacks.
+    "MiniMaxM4ForCausalLM": minimax_m4.build,
     # Qwen3.8-Flash-Next: GDN/QSA hybrid over gated hyper-connections, per-layer
     # n-gram embedding, MoE with a gated shared expert, one MTP layer; text only.
     "Qwen4ExpForConditionalGeneration": qwen4_exp.build,
+    # Amazon-FMR/Ergo: 48 SWA-512 (BF16 KV) + 16 Global NoPE (FP8 KV), L0 non-gated
+    # ReLU² dense + L1..63 MXFP4 routed & BF16 shared MegaMoE.
+    "ErgoForCausalLM": ergo.build,
 }
 
 

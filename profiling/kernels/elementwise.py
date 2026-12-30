@@ -5,7 +5,7 @@ string ``KIND``, the ``ElementwiseArgs`` schema, and the ``register(...)`` call
 that wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"elementwise"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/elementwise.rs`` and the Python facade stem used
+``simulator/kernel/kernels/elementwise.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_elementwise_times`` /
 ``count_missing_elementwise``.
 
@@ -54,18 +54,20 @@ class ElementwiseArgs(KernelArgs):
 
 DOC = KernelDoc(
     title="Elementwise byte pass",
-    summary=("Read a whole multiple of the output size, or nothing, and write the output."),
+    summary="Read the input bytes, if any, and write the output bytes.",
     description=(
         "The simulator prices small memory-bound steps by their bytes alone: a "
         "MoE activation reads 2N bytes and writes N, a reduction over k inputs "
         "reads kN, a copy reads N, and a zero fill reads nothing. The byte counts "
         "cover the whole batch. The triton and torch backends work on uint8 "
-        "buffers and round the input-to-output ratio to a whole fan-in; the "
-        "torch_strided_copy and torch_cat backends price one-input bf16 copies only."
+        "buffers and read exactly the input bytes: Triton takes any ratio, torch a "
+        "whole number of inputs or an output 2, 4 or 8 times the input; the "
+        "torch_strided_copy, torch_cat, torch_cat_transposed and torch_masked_fill "
+        "backends price passes that write as many bf16 bytes as they read."
     ),
     category="Other",
     formula=(
-        "fan-in = max(1, ⌊input_size_bytes / output_size_bytes + 0.5⌋), or 0 for zero-fill",
+        "fan-in = max(1, ⌊input_size_bytes / output_size_bytes⌋), or 0 for zero-fill",
         "GB/s = (input_size_bytes + output_size_bytes) / time",
     ),
     default_metric="memory_bandwidth_gbps",
@@ -76,19 +78,26 @@ DOC = KernelDoc(
     ),
     caveats=(
         "The backends match byte counts, not values: Triton sums each fan-in, "
-        "while torch uses bitwise_not for one input or amax for multiple inputs.",
-        "GB/s uses the requested input bytes, although the rounded fan-in can "
-        "make the buffer actually read larger or smaller.",
-        "The Triton kernel picks its block size by autotuning once in each "
-        "profiling process, so rows measured in different processes can use "
-        "different configurations.",
+        "while torch uses bitwise_not for one input, amax for multiple inputs or an "
+        "integer cast for a wider output.",
+        "Input bytes past the last whole output-sized input are read by the Triton "
+        "kernel in equal shares, in the same pass and as 4-byte words, and enter no "
+        "output byte. The time follows the ratio without a step: on B200, with 80 MiB "
+        "of output, 1.001 times as much input takes 5% longer than an equal input. "
+        "A whole ratio needs no such read and is about 10% faster than one just under "
+        "it (1.999 against 2); at 8 inputs, where the block size changes, 22%. "
+        "An input shorter than the output is read by the leading blocks only.",
+        "The Triton kernel's block size follows the fan-in alone: 4 KiB up to 3 "
+        "inputs, 1 KiB up to 8, 512 bytes beyond. No engine launches this kernel, so "
+        "the choice follows no production setting; on B200 it is at most 18% slower "
+        "than the best block size at the shapes tried.",
     ),
-    # Neither backend uses a separate PyTorch reference implementation.
+    # No backend uses a separate PyTorch reference implementation.
     reference=None,
 )
 
 
-# Two realizations of the one byte contract, and the choice is load-bearing at
+# Two main realizations of the one byte contract, and the choice is load-bearing at
 # small sizes where both kernels are launch-bound: `triton` for a slot the
 # framework hands to a Triton kernel (including torch-compile output), `torch`
 # for a slot whose framework source is eager tensor arithmetic and so lands on
@@ -101,17 +110,24 @@ DOC = KernelDoc(
 # source is a non-contiguous view, which TensorIterator cannot vectorize and so
 # runs the legacy `elementwise_kernel` at about half the unary map's rate, and
 # `torch_cat` for `torch.cat`, which runs `CatArrayBatchedCopy`. Pricing a
-# vLLM Qwen3.8-27B strided core-output copy with the unary map under-predicted
+# vLLM strided core-output copy with the unary map under-predicted
 # it by 55% at 7.8k tokens, and its cat over-predicted by 54%.
 _SUMMARIES = {
     "triton": "Triton kernels: elementwise_fan_kernel sums the fan-in uint8 "
-    "inputs, elementwise_zero_kernel fills zeros.",
+    "inputs and reads the rest beside them, elementwise_zero_kernel fills zeros.",
     "torch": "Eager PyTorch: bitwise_not for fan-in 1, amax over the inputs for "
-    "more, zero_ for a fill.",
+    "more, copy_ into a wider integer dtype for an output 2, 4 or 8 times the "
+    "input, zero_ for a fill.",
     "torch_strided_copy": "Eager PyTorch copy_ from a non-contiguous bf16 view "
     "(two planes of 256-byte rows transposed): the legacy direct_copy "
     "elementwise_kernel. Copies only.",
     "torch_cat": "Eager torch.cat of two bf16 halves: CatArrayBatchedCopy. Copies only.",
+    "torch_cat_transposed": "Eager torch.cat of a transposed head-major bf16 tensor and a zero-width "
+    "one: the strided CatArrayBatchedCopy. Copies of whole 16 KiB rows only.",
+    "torch_masked_fill": "Eager masked_fill_ of bf16 rows with one mask value per row: the legacy "
+    "elementwise_kernel, reading and writing every element. Whole 16 KiB rows only.",
+    "torch_memcpy": "Eager contiguous bf16 copy_: one cudaMemcpyAsync device-to-device "
+    "(a copy-engine memcpy record, captured with CUPTI's memcpy activity). Copies only.",
 }
 
 # Each eager realization is also registered with a `_vllm` suffix: the same
@@ -126,14 +142,37 @@ _EAGER = (
     ),
     ("torch_cat", "profiling.runners.elementwise.torch", "profile_elementwise_cat"),
 )
+# The two layout copies around vLLM's MLA attention: the concat of the head-major query, and the zeroing
+# of the rows that selected no token.
+_VLLM = (
+    (
+        "torch_cat_transposed",
+        "profiling.runners.elementwise.torch",
+        "profile_elementwise_cat_transposed",
+    ),
+    (
+        "torch_masked_fill",
+        "profiling.runners.elementwise.torch",
+        "profile_elementwise_masked_fill",
+    ),
+)
+# The contiguous copy DeepInfer issues (``kv_swa_cur.copy_(kv_swa)`` in
+# v4_modules/attn.py) runs in DeepInfer's own environment.
+_DEEPINFER = (
+    ("torch_memcpy", "profiling.runners.elementwise.torch", "profile_elementwise_memcpy"),
+)
 for _backend, _runner_module, _function, _env in (
     ("triton", "profiling.runners.elementwise.triton", "profile_elementwise", None),
+    ("triton_vllm", "profiling.runners.elementwise.triton", "profile_elementwise", "vllm_env"),
     *((b, m, f, None) for b, m, f in _EAGER),
-    *((f"{b}_vllm", m, f, "vllm_env") for b, m, f in _EAGER),
+    *((f"{b}_vllm", m, f, "vllm_env") for b, m, f in _EAGER + _VLLM),
+    *((f"{b}_deepinfer", m, f, "deepinfer_env") for b, m, f in _DEEPINFER),
 ):
-    _summary = _SUMMARIES[_backend.removesuffix("_vllm")]
-    if _env is not None:
+    _summary = _SUMMARIES[_backend.removesuffix("_vllm").removesuffix("_deepinfer")]
+    if _env == "vllm_env":
         _summary += " Run in vLLM's pinned environment."
+    elif _env is not None:
+        _summary += " Run in DeepInfer's environment."
     register(
         KernelProfilerSpec(
             kernel_kind=KIND,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -79,18 +80,34 @@ class ContainerProfileEnv:
 
     name: str
     image: str
+    # The image's worker interpreter: the worker's entrypoint is explicit,
+    # never the image's own.
+    python: str
 
     def validate(self) -> None:
         if not self.image:
             raise ValueError(f"profiling env {self.name!r} has no container image")
         if shutil.which("docker") is None:
             raise FileNotFoundError("docker is required for container profiling")
+        # This is the first `docker` call of every container chunk (it runs
+        # before `docker run`). A Slurm job's `docker` can be a shim that starts
+        # a job-scoped runtime service in the background on first use; started
+        # from here it would join the caller's process group, outlive the caller
+        # and be reported -- and killed -- as a leaked descendant of whatever
+        # the launcher was running (the predictor). Its own session keeps a
+        # service it starts out of that group; the query itself needs no
+        # signal from the caller.
         inspect = subprocess.run(
             ["docker", "image", "inspect", "--format", "{{.Id}}", self.image],
             capture_output=True,
             text=True,
             check=False,
+            start_new_session=True,
         )
+        if inspect.returncode != 0 and "no such image" not in inspect.stderr.lower():
+            raise RuntimeError(
+                f"docker image inspect {self.image} failed: {inspect.stderr.strip()}"
+            )
         if inspect.returncode != 0:
             # Never pulled: the tag names this checkout's inputs, so a registry
             # copy under it would be some other build.
@@ -104,12 +121,12 @@ class ContainerProfileEnv:
 _PROFILE_ENVS_ROOT = Path.home() / "profile_envs"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _PROJECT_UV_PYTHON = _PROJECT_ROOT / ".venv" / "bin" / "python"
-_SGLANG_CHECKOUT = _PROJECT_ROOT / "alignment" / "profiler" / "sglang"
-# The alignment vLLM checkout (alignment/profiler/vllm) and its own built
-# `.venv`. A separate worktree without the initialized submodule points
-# VIBESIM_VLLM_FORK_ROOT at the checkout that owns the `.venv`.
+# The reference engines' materialized source trees (`just ref materialize
+# ENGINE`, reference_engines/README.md), each with its own built venv. A
+# worktree that has not built one points VIBESIM_VLLM_FORK_ROOT at a tree that has.
+_SGLANG_CHECKOUT = _PROJECT_ROOT / "reference_engines" / "sglang" / "src"
 _VLLM_FORK_CHECKOUT = Path(
-    os.environ.get("VIBESIM_VLLM_FORK_ROOT", _PROJECT_ROOT / "alignment" / "profiler" / "vllm")
+    os.environ.get("VIBESIM_VLLM_FORK_ROOT", _PROJECT_ROOT / "reference_engines" / "vllm" / "src")
 )
 _VLLM_FORK_PYTHON = _VLLM_FORK_CHECKOUT / ".venv" / "bin" / "python"
 _VLLM_FORK_TORCH_LIB = (
@@ -152,9 +169,18 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         _profile_env_python("flashinfer_kda"),
         isolated_site_packages=True,
     ),
-    # SGLang's CUDA extensions are built against the checkout-local Torch and
+    # MiniMax's official MSA v2 kernels (github.com/MiniMax-AI/MSA nv_dev): CUDA 13.4
+    # nvcc, Torch 2.10 cu130 and CuTe DSL >= 4.8.1, which the project venv (cu128)
+    # cannot take. Runs in the `msa2` profiler image.
+    "msa2_env": ProfileEnv(
+        "msa2_env",
+        _profile_env_python("msa2"),
+        isolated_site_packages=True,
+    ),
+    # SGLang's CUDA extensions are built against the tree-local Torch and
     # FlashInfer stack. Keep the interpreter and source tree from the same
-    # checkout so profiling cannot silently import a globally installed build.
+    # materialized tree so profiling cannot silently import a globally
+    # installed build.
     "sglang_env": ProfileEnv(
         "sglang_env",
         _SGLANG_PYTHON,
@@ -170,19 +196,36 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         _default_python(),
         additional_python_paths=(_PROFILE_ENVS_ROOT / "causal_conv1d",),
     ),
-    # The alignment vLLM checkout (alignment/profiler/README.md): upstream
-    # vLLM 04730e8 plus the alignment commits, with the models and the
-    # FlashInfer/DeepGEMM/FlashMLA builds its backends call. Its image builds
-    # the checkout at the gitlink (profiling/container/vllm.Dockerfile). On the
-    # host it is the checkout's own `.venv`: source and native extensions come
-    # from the checkout, Torch's CUDA runtime resolves first as in the alignment
-    # server launch, and inherited site-packages are dropped so the project
-    # Torch cannot shadow the venv's ABI-matched build.
+    # The vLLM reference engine (reference_engines/vllm): upstream at BASE plus
+    # patches/, with the models and the FlashInfer/DeepGEMM/FlashMLA builds its
+    # backends call. Its image is the official image with the patches applied
+    # (reference_engines/vllm/Dockerfile). On the host it is the materialized
+    # tree's own `.venv`: source and native extensions come from that tree,
+    # Torch's CUDA runtime resolves first as in the alignment server launch, and
+    # inherited site-packages are dropped so the project Torch cannot shadow
+    # the venv's ABI-matched build.
     "vllm_env": ProfileEnv(
         "vllm_env",
         _VLLM_FORK_PYTHON,
         additional_python_paths=(_VLLM_FORK_CHECKOUT,),
         additional_library_paths=(_VLLM_FORK_TORCH_LIB,),
+        isolated_site_packages=True,
+    ),
+    # DeepGEMM at the revision SSEngine pins, for the kernel form vLLM does not run
+    # and its own DeepGEMM no longer has. It exists only in the `vllm-deepgemm` image,
+    # so, as for deepinfer_env, this entry names the image's interpreter.
+    "vllm_deepgemm_e1f418c2_env": ProfileEnv(
+        "vllm_deepgemm_e1f418c2_env",
+        Path("/usr/bin/python3"),
+        isolated_site_packages=True,
+    ),
+    # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the
+    # DeepGEMM/DeepEP/FlashMLA/DeepSelect builds DeepInfer vendors. It exists only in its
+    # image (DeepInfer publishes none and nothing installs it on a host), so this host
+    # entry names the image's interpreter and runs only under the in-image runtime.
+    "deepinfer_env": ProfileEnv(
+        "deepinfer_env",
+        Path("/opt/deepinfer-venv/bin/python"),
         isolated_site_packages=True,
     ),
 }
@@ -281,17 +324,26 @@ def profile_runtime() -> str:
 
 
 def resolve_profile_env(name: str | None) -> ProfileEnv | ContainerProfileEnv:
+    from profiling.container.images import DERIVED_IMAGES
+
     env_name = name or "default_env"
+    base_env = DERIVED_IMAGES.get(env_name, {}).get("base_env", env_name)
     try:
-        env = ENV_REGISTRY[env_name]
+        env = ENV_REGISTRY[base_env]
     except KeyError as exc:
-        known_envs = sorted(ENV_REGISTRY)
+        known_envs = sorted([*ENV_REGISTRY, *DERIVED_IMAGES])
         raise ValueError(f"unknown profiling env {env_name!r}; known envs: {known_envs}") from exc
     runtime = profile_runtime()
     if runtime == "container":
-        return ContainerProfileEnv(env_name, container_image(env_name))
+        return ContainerProfileEnv(env_name, container_image(env_name), container_python(env_name))
     if runtime == "in-image":
         return in_image_env(env_name)
+    if base_env != env_name:
+        # The host env has the base image's files, not the patched ones.
+        raise ValueError(
+            f"profiling env {env_name!r} is a derived image ({DERIVED_IMAGES[env_name]['image']}); "
+            "it runs only in that image, not on the host"
+        )
     return env
 
 
@@ -309,17 +361,28 @@ def in_image_env(env_name: str) -> ProfileEnv:
             f"{PROFILE_RUNTIME_ENV}=in-image, but {path} is not a profiler image "
             f"manifest ({exc}); this process does not run in a profiler image"
         ) from None
-    if env_name not in manifest["envs"]:
+    from profiling.container.images import DERIVED_IMAGES, manifest_identity
+
+    expected = container_image(env_name)
+    manifest_env, inputs = manifest_identity(env_name, expected)
+    if manifest_env not in manifest["envs"]:
         raise ValueError(
-            f"profiling env {env_name!r} needs image {container_image(env_name)}; "
+            f"profiling env {env_name!r} needs image {expected}; "
             f"the image this process runs in serves only {manifest['envs']}"
         )
-    expected = container_image(env_name)
-    if expected.rpartition(":")[2] != manifest["inputs"]:
+    if inputs != manifest["inputs"]:
         raise ValueError(
             f"profiling env {env_name!r} needs image {expected}, but this process "
             f"runs in an image built from inputs {manifest['inputs']}"
         )
+    if manifest_env != env_name:
+        # A derived image shares its base's manifest: its patched files tell them apart.
+        for installed, digest in DERIVED_IMAGES[env_name]["files"].items():
+            if hashlib.sha256(Path(installed).read_bytes()).hexdigest() != digest:
+                raise ValueError(
+                    f"profiling env {env_name!r} needs image {expected}, but this process "
+                    f"runs in one whose {installed} differs"
+                )
     return ProfileEnv(
         env_name,
         Path(manifest["python"]),
@@ -340,6 +403,17 @@ def container_image(name: str | None) -> str:
             f"only {PROFILE_RUNTIME_ENV}=host can run it"
         )
     return image
+
+
+def container_python(name: str | None) -> str:
+    """The interpreter a worker for profile env ``name`` runs on in its image."""
+    from profiling.container.images import python_for_env
+
+    env_name = name or "default_env"
+    python = python_for_env(env_name)
+    if python is None:
+        raise ValueError(f"profiling env {env_name!r} has no image (profiling/container/images.py)")
+    return python
 
 
 __all__ = [

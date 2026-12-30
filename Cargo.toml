@@ -13,15 +13,18 @@ publish = false
 
 [[bin]]
 name = "simulator"
-path = "simulator/src/main.rs"
+path = "simulator/main.rs"
 
 [lib]
-path = "simulator/src/lib.rs"
+path = "simulator/lib.rs"
 
 [dependencies]
+# Scratch log dirs for the structural commands (`probe_config` in main.rs) and
+# temp dirs/files for the L7 frontend, tick-driver and parquet writer tests.
+tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 # `rc` enables Serialize/Deserialize for the `Arc<str>` name on `LookupResult`
-# (cheap clone on the hot lookup path — see timing/result.rs).
+# (cheap clone on the hot lookup path — see kernel/result.rs).
 serde = { version = "1", features = ["derive", "rc"] }
 # `preserve_order` keeps `Map` insertion order (it backs Value::Object with an
 # IndexMap instead of the default BTreeMap). Needed so `list-params` emits the
@@ -33,8 +36,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # launcher writes configs for (L7 design).
 serde_yaml = "0.9"
 anyhow = "1"
-thiserror = "2"
-pyo3 = { version = "0.20", features = ["auto-initialize"] }
 
 # Complete input-file formats, typed row loaders, and orthogonal trace tags.
 # Shared with the replay client rather than reimplemented here -- a measured run
@@ -52,7 +53,7 @@ csv = "1"
 
 # Link-time distributed registry: each kernel registers a `KernelQueryEntry` so
 # the `kernel-query` subcommand maps a runtime `kind` -> builder with no central
-# match (see timing/kernels/engine.rs `register_kernel!`).
+# match (see kernel/kernels/engine.rs `register_kernel!`).
 inventory = "0.3"
 
 # Heap profiler, opt-in via `--features dhat-heap`. Off by default (zero cost in
@@ -71,47 +72,82 @@ parquet = { version = "54", default-features = false, features = ["arrow", "zstd
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# In-tree proc-macro crate that powers `#[derive(SweepCoords)]` on per-kernel
-# Input structs (see simulator/src/timing/kernels/engine.rs).
-timing-kernel-derive = { path = "simulator/timing-kernel-derive" }
+# The layers below this crate, one crate each (simulator/README.md).
+common = { path = "simulator/common" }
+contract = { path = "simulator/contract" }
+kernel = { path = "simulator/kernel" }
+language = { path = "simulator/language" }
+op = { path = "simulator/op" }
+model-shared = { path = "simulator/models/shared" }
+# One crate per model family. An edit in one rebuilds that crate and this one, not the layers below or the other models.
+model-deepseek-v4 = { path = "simulator/models/deepseek_v4" }
+model-deepseek-v41 = { path = "simulator/models/deepseek_v41" }
+model-ergo = { path = "simulator/models/ergo" }
+model-glm52 = { path = "simulator/models/glm52" }
+model-glm53-flash = { path = "simulator/models/glm53_flash" }
+model-inkling = { path = "simulator/models/inkling" }
+model-kimi-k31 = { path = "simulator/models/kimi_k31" }
+model-llama3 = { path = "simulator/models/llama3" }
+model-mimo-v2 = { path = "simulator/models/mimo_v2" }
+model-minimax-m4 = { path = "simulator/models/minimax_m4" }
+model-qwen35 = { path = "simulator/models/qwen35" }
+model-qwen36-local = { path = "simulator/models/qwen36_local" }
+model-qwen3-moe = { path = "simulator/models/qwen3_moe" }
+model-qwen4-exp = { path = "simulator/models/qwen4_exp" }
 
+# The only implementation of the timing rules (evaluation, attribution, DAG), shared with analyzer.
+cost-tree = { path = "simulator/cost-tree" }
 # In-tree proc-macro crate powering `#[derive(ParamStruct)]` / `#[derive(
 # ProviderSchema)]`, which generate the launcher `ParamDef` schema directly from
 # the config types so a field and its schema entry cannot drift (§11).
-schema-derive = { path = "simulator/schema-derive" }
+schema-derive = { path = "simulator/derive/schema-derive" }
+# Maps the parsed-trace cache (sim/frontend/cache.rs) read-only, so concurrent
+# runs share one copy of a large trace in the page cache.
+memmap2 = "0.9"
 
 [features]
 # Turn on the dhat heap profiler (global allocator + JSON dump on exit).
 dhat-heap = ["dep:dhat"]
 
 [dev-dependencies]
-# Temp dirs/files for L7 frontend + tick-driver + parquet writer tests.
-tempfile = "3"
+# tests/bridge_smoke.rs calls Python itself.
+pyo3 = { version = "0.20", features = ["auto-initialize"] }
 # Statistical microbenchmark harness for the cache-lookup hot path
 # (benches/cache_lookup.rs). `default-features = false` drops the plotters/rayon
 # pulls; we only need the sampling + confidence-interval estimates.
 criterion = { version = "0.5", default-features = false }
+# The models' test tools, golden files among them.
+model-testing = { path = "simulator/testing" }
+zstd = "0.13"
 
-# Hot-path cache-lookup microbenchmark (1D linear / 1D direct / 2D bilinear over
+# Hot-path cache-lookup microbenchmark (1D linear / 2D bilinear over
 # the real attention sweep grids). `harness = false` hands main() to criterion.
 [[bench]]
 name = "cache_lookup"
 harness = false
 
-# Build profiles mirror ref/moesim-rs. `release` is the everyday run profile:
-# thin LTO + baked-in debuginfo so `perf` resolves the heavily-inlined tick loop
-# directly (no separate profiling build). `maxperf` (fat LTO, codegen-units = 1)
-# is for benchmarks / long experiment runs: `cargo build --profile maxperf`.
+# Cost per transfer start and landing by transfers in flight.
+[[bench]]
+name = "transfer_flows"
+harness = false
+
+# `release` is the everyday run profile. It optimizes inside each crate and keeps its incremental state, so a build
+# after an edit takes half as long or less; simulations run as fast as with thin LTO across crates. Line tables
+# let `perf` resolve the heavily inlined tick loop. `maxperf` (fat LTO, one codegen unit) is for benchmarks and long
+# experiment runs: `cargo build --profile maxperf`.
 [profile.release]
-lto = "thin"
-codegen-units = 16
-debug = true
+lto = false
+codegen-units = 256
+incremental = true
+debug = "line-tables-only"
 split-debuginfo = "unpacked"
 
 [profile.maxperf]
 inherits = "release"
 lto = true
 codegen-units = 1
+incremental = false
+debug = true
 split-debuginfo = "off"
 
 # `profiling` is for trustworthy `perf` call-graphs: LTO off (no cross-crate
@@ -125,7 +161,18 @@ split-debuginfo = "off"
 inherits = "release"
 lto = false
 codegen-units = 16
+incremental = false
 debug = true
+
+# For the arch goldens (`tests/golden/arch/run.py`): they run for seconds, so the build matters more than the
+# speed of the code. A first build takes 130 s, against 280 s with full optimization.
+# Debug assertions check that each op's price and its launch answer agree (`language/compile`).
+[profile.golden]
+inherits = "release"
+lto = "off"
+opt-level = 1
+debug = false
+debug-assertions = true
 
 # Optimize dependencies even in dev/test builds so unoptimized deps don't
 # dominate the tick loop during `cargo test`.
@@ -133,7 +180,7 @@ debug = true
 opt-level = 2
 
 [workspace]
-members = ["simulator/timing-kernel-derive", "simulator/schema-derive", "analyzer/rust"]
+members = ["simulator/common", "simulator/contract", "simulator/cost-tree", "simulator/derive/*", "simulator/kernel", "simulator/language", "simulator/models/*/", "simulator/op", "simulator/testing", "analyzer/rust"]
 # req-frontend declares its own workspace so it can also be built standalone.
 # Nested workspace roots are an error unless the outer one excludes them; the
 # path dependency above still resolves.

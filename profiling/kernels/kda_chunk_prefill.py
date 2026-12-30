@@ -41,9 +41,12 @@ layout, ``safe_gate=True`` and ``lower_bound=-5.0`` are fixed by the
 production path. They are not args.
 
 The ``flashinfer_*`` backends time ``flashinfer.kda.recurrent_kda`` with an
-explicit Blackwell backend, called as vLLM's ``--kda-prefill-backend
-flashinfer`` path calls it, on the same operand layout: the q/k/v copies, then
-one fused kernel that also does the L2 norms, the gate and the beta sigmoid.
+explicit Blackwell backend, on the operands the served engines produce on B200
+(vLLM glm5next with the planar short conv, SSEngine): dense q/k/v planes, so
+no q/k/v copy, then one fused kernel that also does the L2 norms, the gate and
+the beta sigmoid. The persistent backend is SSEngine's kernel; vLLM db7b1a98
+defaults to FlashKDA, and its opt-in FlashInfer path calls
+``backend="cute-dsl"``.
 That call takes the raw bf16 beta logit, so the beta sigmoid that the
 ``vllm_triton`` row leaves outside is inside these rows.
 """
@@ -53,7 +56,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -76,6 +79,13 @@ class KdaChunkPrefillArgs(KernelArgs):
     num_heads: int = arg(unit="heads", doc="Heads, each with its own query, key, value and state.")
     head_dim: int = arg(unit="elements", doc="Features in each query, key and value head.")
     dtype: DType = arg(doc="Element type of queries, keys, values, gate input and output.")
+    strided_qkv: bool | None = optional_arg(
+        absent=False,
+        doc=(
+            "Whether FlashKDA reads the row-strided q, k and v views directly; absent means "
+            "each is first copied to a contiguous tensor. Only flashkda takes it."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -87,7 +97,8 @@ DOC = KernelDoc(
     description=(
         "KDA is a gated delta rule like Gated DeltaNet, but its decay gate has "
         "one value per key channel instead of one per head. In prefill vLLM "
-        "makes one call: it copies the strided q, k and v views, L2-normalizes "
+        "makes one call: it copies the strided q, k and v views (unless "
+        "strided_qkv), L2-normalizes "
         "q and k, computes the gate from the raw projection, and writes every "
         "token's output and each sequence's final state. The vllm_triton "
         "backend is FLA's chunked Triton kernels (chunk_kda_with_fused_gate); "
@@ -171,6 +182,7 @@ register(
         # and process. The runner instead tunes at a documented anchor per
         # worker and records it through row_provenance.
         worker_env=(("TRITON_CACHE_AUTOTUNING", "0"),),
+        tunes_every_worker=True,
         row_provenance_ref=RunnerRef(
             module_name="profiling.runners.attention.kda_chunk_prefill_vllm_triton",
             function_name="row_provenance",
@@ -210,7 +222,7 @@ register(
         doc=BackendDoc(
             summary=(
                 "FlashInfer recurrent_kda(backend='tirx'), the NVlabs KDA-for-KDA TIRx "
-                "kernel: three q/k/v copies, a host-built work plan that uploads its "
+                "kernel on dense q/k/v planes (no copy): a host-built work plan that uploads its "
                 "work list and clears handoff flags (two small fills) on every call, "
                 "then one persistent BT64 kernel that does the L2 norms, gate, beta "
                 "sigmoid and recurrence, handing FP32 state between CTAs."
@@ -241,7 +253,7 @@ register(
         doc=BackendDoc(
             summary=(
                 "FlashInfer recurrent_kda(backend='cute-dsl-persistent'), the CuTe DSL "
-                "persistent prefill kernel: three q/k/v copies, then one kernel that "
+                "persistent prefill kernel on dense q/k/v planes (no copy): one kernel that "
                 "does the L2 norms, gate, beta sigmoid and recurrence. Its work plan "
                 "is cached per sequence layout and adds no launch."
             ),
@@ -282,7 +294,8 @@ register(
         doc=BackendDoc(
             summary=(
                 "FlashKDA (vLLM's _flashkda_C), as vLLM's _flashkda_prefill calls it: "
-                "q, k and v copies, then one fwd that transposes beta, runs a "
+                "q, k and v copies (vLLM before 602811546b; strided_qkv leaves them out, "
+                "as later versions do), then one fwd that transposes beta, runs a "
                 "prepare kernel (L2 norms, gate, 16-token chunk factors) and a "
                 "recurrence kernel. Only head_dim 128. Unlike vllm_triton, it "
                 "takes raw beta logits and applies the sigmoid inside the call, "

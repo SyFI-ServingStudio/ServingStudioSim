@@ -5,7 +5,7 @@ string ``KIND``, the ``RmsNormArgs`` schema, and the ``register(...)`` call that
 wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"rms_norm"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/rms_norm.rs`` and the Python facade stem used by
+``simulator/kernel/kernels/rms_norm.rs`` and the Python facade stem used by
 ``profiling.facade`` to generate ``get_rms_norm_times`` /
 ``count_missing_rms_norm``.
 
@@ -78,6 +78,9 @@ DOC = KernelDoc(
         "The backends count work differently: flashinfer's GB/s leaves out the "
         "weight read and its TFLOPS assumes 5 operations per element; vllm_cuda "
         "counts the weight read and 4 operations per element plus 2 per row.",
+        "143 B200 rows of vllm_cuda that deployments read keep the times of an earlier timer. "
+        "95 pairs of an old and a new time in the same ranges of duration differ by at most "
+        "2.7% in a range's median; the largest single difference is 10%.",
     ),
     # No separate PyTorch reference implementation exists for this kind.
     reference=None,

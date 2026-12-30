@@ -20,6 +20,8 @@ from profiling.runners.vllm_inductor import compile_like_vllm
 _BACKEND = "static_fp8_quant:vllm_inductor"
 # A runtime scalar; its value never changes the kernel.
 _FP8_SCALE = 1.0 / 16.0
+# Tokens the check compares at once, so that its float32 copies fit beside the operands.
+_CHECK_TOKENS = 65536
 
 
 def _build_block(gated: bool) -> Any:
@@ -79,9 +81,14 @@ def profile_static_fp8_quant_vllm_inductor(
         inputs = make_inputs(num_tokens)
         actual = compiled(*inputs)
         torch.cuda.synchronize()
-        expected = static_fp8_quant_reference(torch, inputs[0], inputs[1] if gated else None, scale)
-        # One E4M3 step is 2^-3 relative: rounding order may move a value across it.
-        torch.testing.assert_close(actual.float(), expected.float(), rtol=0.13, atol=2e-2)
+        for start in range(0, num_tokens, _CHECK_TOKENS):
+            rows = slice(start, start + _CHECK_TOKENS)
+            expected = static_fp8_quant_reference(
+                torch, inputs[0][rows], inputs[1][rows] if gated else None, scale
+            )
+            # One E4M3 step is 2^-3 relative: rounding order may move a value across it.
+            torch.testing.assert_close(actual[rows].float(), expected.float(), rtol=0.13, atol=2e-2)
+        del actual, expected
 
         def launch() -> None:
             compiled(*inputs)

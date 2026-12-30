@@ -6,7 +6,9 @@ kernel is missing, they (a) launch real CUDA kernels at once → wrong timing
 from contention, and (b) open profile.db for write at once → SQLite lock
 errors. So before any parallel launch we prebuild each unique `cache_key`
 **sequentially** with `build-cache-only` (INV-3). A single distinct key is a
-no-op of one prebuild.
+no-op of one prebuild. The read-only `dry-run` coverage probes that decide
+which keys need a build open profile.db with `mode=ro`, so they run in parallel;
+only the writes are serialized.
 
 **Which params form the key is Rust-authoritative.** The set of
 kernel-determining params is L1 knowledge (only Rust knows which params flow
@@ -111,6 +113,56 @@ def report_cache_coverage(
     return rc
 
 
+def export_missing_work(
+    param_sets: list[dict], registry: Registry, out: Path, build_type: str = "debug"
+) -> int:
+    """Write the specs a cache build would measure to ``out``, measuring nothing.
+
+    Runs `build-cache-only` once per unique cache key, as `prebuild_caches`
+    does, with `issue_collected` told to write its work list instead of issuing
+    it (`profiling.perf_api.COLLECT_EXPORT_ENV`), so no GPU is needed here.
+    `kernel-profile fill --work OUT` measures the list, e.g. on a remote GPU
+    host (`--remote`), and its rows merge back into this profile.db.
+    """
+    from profiling.perf_api import COLLECT_EXPORT_ENV
+
+    binary = binary_path(build_type)
+    out = out.resolve()
+    out.unlink(missing_ok=True)
+    env = {**_build_subprocess_env(), COLLECT_EXPORT_ENV: str(out)}
+    rc = 0
+    with _LAUNCHER_LEASES.profile_database(write=False):
+        for config in _unique_by_cache_key(param_sets, registry):
+            cfg_dir = _prebuild_log_dir(_cache_report_base(param_sets), config)
+            argv = build_cli_command(
+                config, binary, cfg_dir / "run_config.yaml", subcommand="build-cache-only"
+            )
+            result = _PROCESS_SUPERVISOR.run_sync(
+                ProcessSpec(
+                    argv=argv,
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    name="export-missing",
+                )
+            )
+            print(result.output, end="" if result.output.endswith("\n") else "\n")
+            if not result.succeeded:
+                rc = result.exit_code if result.exit_code != 0 else 1
+    if rc == 0:
+        if not out.is_file():
+            # Nothing was missing: an empty list still says so explicitly.
+            from profiling.plan import WorkCollector, write_units
+
+            write_units(WorkCollector(), out)
+        units = json.loads(out.read_text("utf-8"))["units"]
+        print(
+            f"[export-missing] {sum(len(unit['specs']) for unit in units)} spec(s) "
+            f"in {len(units)} unit(s) -> {out}"
+        )
+    return rc
+
+
 def _cache_report_base(param_sets: list[dict]) -> Path:
     first = Path(log_dir_of(param_sets[0])) if param_sets else Path("logs")
     return first.parent
@@ -139,8 +191,104 @@ async def prebuild_caches(
     registry: Registry,
     build_type: str = "debug",
     base_dir: Path | None = None,
+    parallelism: int = 1,
 ) -> bool:
-    """Run one `build-cache-only` per unique cache key, sequentially. Returns
+    """The kernel caches (`_prebuild_kernel_caches`), then the trace caches
+    (`prebuild_trace_caches`). Returns False iff a kernel prebuild failed; a
+    trace cache that cannot be built is only reported, as each run then
+    parses its trace itself."""
+    if not await _prebuild_kernel_caches(
+        param_sets, registry, build_type, base_dir=base_dir, parallelism=parallelism
+    ):
+        return False
+    if base_dir is None:
+        first = Path(log_dir_of(param_sets[0])) if param_sets else Path("logs")
+        base_dir = first.parent
+    await prebuild_trace_caches(param_sets, build_type, base_dir)
+    return True
+
+
+TRACE_CACHE_REBUILD_ENV = "VIBESIM_TRACE_CACHE_REBUILD"
+
+
+def _trace_key(params: dict) -> str:
+    """What a trace cache depends on in a run's config: its trace files and
+    declared schema (the simulator keys the file by their size and mtime)."""
+    workload = params.get("workload") or {}
+    return json.dumps(
+        [
+            workload.get("trace_files"),
+            workload.get("input_file_format"),
+            workload.get("input_file_tags"),
+        ],
+        sort_keys=True,
+    )
+
+
+async def prebuild_trace_caches(
+    param_sets: list[dict], build_type: str, base_dir: Path, parallelism: int = 4
+) -> None:
+    """Run one `build-trace-cache` per distinct trace (files + schema), up to
+    `parallelism` at once, so a sweep's runs map the parsed trace instead of
+    each parsing it (~25 s and ~6 GB per run for the 1.5 GB v3.1 PD trace).
+    A trace already cached costs one mapping. Skipped with
+    `VIBESIM_TRACE_CACHE=off`."""
+    import os
+
+    if os.environ.get("VIBESIM_TRACE_CACHE", "").strip().lower() in ("off", "0", "false", "no"):
+        return
+    # `--rebuild-trace-cache`: rewrite each trace's cache even if one matches.
+    rebuild = os.environ.get(TRACE_CACHE_REBUILD_ENV) == "1"
+    unique: dict[str, dict] = {}
+    for params in param_sets:
+        if (params.get("workload") or {}).get("trace_files"):
+            unique.setdefault(_trace_key(params), params)
+    if not unique:
+        return
+    binary = binary_path(build_type)
+    env = _build_subprocess_env()
+    gate = asyncio.Semaphore(max(1, parallelism))
+
+    async def build(params: dict) -> None:
+        async with gate:
+            cfg_dir = _prebuild_log_dir(base_dir, params)
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            argv = build_cli_command(
+                params,
+                binary,
+                cfg_dir / "trace_cache_config.yaml",
+                subcommand="build-trace-cache",
+            )
+            if rebuild:
+                argv.append("--rebuild")
+            log_path = cfg_dir / "trace_cache.log"
+            try:
+                with log_path.open("ab") as log:
+                    process = await asyncio.create_subprocess_exec(
+                        *argv, cwd=REPO_ROOT, env=env, stdout=log, stderr=log
+                    )
+                    code = await process.wait()
+            except OSError as error:
+                code = f"{error}"
+            if code != 0:
+                print(
+                    f"[trace-cache] build failed (exit {code}); runs will parse the "
+                    f"trace themselves: {log_path}",
+                    file=sys.stderr,
+                )
+
+    await asyncio.gather(*(build(params) for params in unique.values()))
+
+
+async def _prebuild_kernel_caches(
+    param_sets: list[dict],
+    registry: Registry,
+    build_type: str = "debug",
+    base_dir: Path | None = None,
+    parallelism: int = 1,
+) -> bool:
+    """Run one `build-cache-only` per unique cache key, sequentially (the
+    read-only coverage probes before it run up to `parallelism` at once). Returns
     True iff every prebuild succeeded. The key leaves come from the Rust schema
     (`affects_cache`), so two runs differing only in non-kernel params (rate,
     server count, log_dir, ...) share a single prebuild.
@@ -156,10 +304,13 @@ async def prebuild_caches(
     env = _build_subprocess_env()
 
     # Probe under a shared lease first: a warm cache needs no exclusive lock, so
-    # a launcher never waits behind another launcher's running simulations.
-    pending = []
-    async with _LAUNCHER_LEASES.profile_database(write=False):
-        for config in _unique_by_cache_key(param_sets, registry):
+    # a launcher never waits behind another launcher's running simulations. The
+    # probes only read profile.db (`mode=ro`), so they run concurrently, bounded
+    # by `parallelism`; only the fill below is sequential (INV-3).
+    gate = asyncio.Semaphore(max(1, parallelism))
+
+    async def probe(config: dict) -> int | None:
+        async with gate:
             cfg_dir = _prebuild_log_dir(base_dir, config)
             config_path = cfg_dir / "run_config.yaml"
             build_cli_command(config, binary, config_path, subcommand="build-cache-only")
@@ -169,16 +320,20 @@ async def prebuild_caches(
             missing = await _probe_missing(
                 probe_argv, report, cfg_dir, env, journal, "cache_probe_shared"
             )
-            if missing is None:
-                return False
             if missing == 0:
                 journal.update(
                     "ensure_cache",
                     StageState.SUCCEEDED,
                     resources=["profile-db:shared"],
                 )
-            else:
-                pending.append(config)
+            return missing
+
+    unique = _unique_by_cache_key(param_sets, registry)
+    async with _LAUNCHER_LEASES.profile_database(write=False):
+        results = await asyncio.gather(*(probe(config) for config in unique))
+    if any(missing is None for missing in results):
+        return False
+    pending = [config for config, missing in zip(unique, results) if missing]
     if not pending:
         return True
 

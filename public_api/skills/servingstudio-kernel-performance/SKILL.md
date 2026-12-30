@@ -25,6 +25,21 @@ curl -s "$API/health"
 If `/health` does not return `{"status": "ok", ...}`, ask the user for the base
 URL; do not guess another host. `$API/openapi.json` lists every route.
 
+Calling the API needs a tool that makes HTTP requests. A coding agent with a
+shell and network access, such as Claude Code or Codex, runs the `curl` lines
+here as written; if its sandbox has no network (`curl` cannot resolve the
+host), ask the user to allow network access for the command. A web search or
+browsing tool often cannot: it may open only links that already appear on a
+page or in the conversation, refuse an API URL outright, and it cannot send
+`POST`. If you cannot reach `/health` at all, do not report the service as
+down: tell the user that this environment cannot call the API and to ask
+again in an agent or work mode that can fetch URLs or run commands, or in a
+coding agent with network access.
+
+Every route this skill reads is a `GET`, so a URL fetcher can follow it once
+the links appear; each kernel kind's Markdown page,
+`https://servingstudio.cs.washington.edu/kernels/{kind}.md`, links its rows.
+
 ## 1. Find the kernel kind
 
 The catalog lists every kind with its `title`, `summary`, category, backends,
@@ -112,8 +127,7 @@ jq -r '.sections[] | .slots[] | [.kernel, (.backends | join(",")), .config, .nam
 A deployment runs on its preset's one `gpu`. Slots repeat per layer kind and
 rank, so the slot list is long; the first jq gives the kinds once. The tree's
 `missing` maps a kind to the rows the deployment needs and lacks; empty means
-every kernel it calls is measured (`/models` gives the same `missing` per
-member). `configs` maps each slot's `config` id to its kind, identity and
+every kernel it calls is measured. `configs` maps each slot's `config` id to its kind, identity and
 missing rows. `/kernels/{kind}/configs/{config}` serves one config's cells and
 how many each backend measured, so a slot leads to its measurements.
 

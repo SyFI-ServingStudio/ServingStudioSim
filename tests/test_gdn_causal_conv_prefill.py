@@ -64,6 +64,7 @@ def test_args_field_order_and_coercion() -> None:
         "kernel_size",
         "dtype",
         "state_dtype",
+        "weight_dtype",
     ]
     args = coerce_args(
         GdnCausalConvPrefillArgs,
@@ -675,6 +676,7 @@ def test_generated_facades_and_read_only_missing_query(tmp_path, monkeypatch) ->
         "kernel_size",
         "dtype",
         "state_dtype",
+        "weight_dtype",
     ]
 
 

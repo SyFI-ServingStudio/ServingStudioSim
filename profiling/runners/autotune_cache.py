@@ -37,6 +37,12 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-").lower() or "unknown"
 
 
+def tactic_version_slug(version: str) -> str:
+    """How a FlashInfer version appears in a tactic file's name (`.fi<slug>.json`)."""
+
+    return _slug(version)
+
+
 def autotune_cache_path(kernel: str) -> Path | None:
     """File holding the persisted tactics for ``kernel``, or ``None``.
 
@@ -51,10 +57,9 @@ def autotune_cache_path(kernel: str) -> Path | None:
     not a reason to fail a measurement.
     """
 
-    configured = os.environ.get(CACHE_DIR_ENV)
-    if configured is not None and not configured.strip():
+    base = tactic_cache_dir()
+    if base is None:
         return None
-    base = Path(configured) if configured else Path.home() / ".cache" / "vibesim-autotune"
 
     device, version = "unknown", "unknown"
     with contextlib.suppress(Exception):
@@ -69,7 +74,27 @@ def autotune_cache_path(kernel: str) -> Path | None:
         base.mkdir(parents=True, exist_ok=True)
     except OSError:
         return None
-    return base / f"{_slug(kernel)}.{_slug(device)}.fi{_slug(version)}.json"
+    return base / f"{tactic_file_stem(kernel, device)}.fi{_slug(version)}.json"
+
+
+def tactic_cache_dir(home: Path | None = None) -> Path | None:
+    """Where the tactic files live: ``$VIBESIM_AUTOTUNE_CACHE_DIR``, else under
+    ``home`` (default: this process's ``$HOME``); ``None`` when set empty."""
+
+    configured = os.environ.get(CACHE_DIR_ENV)
+    if configured is not None and not configured.strip():
+        return None
+    if configured:
+        return Path(configured)
+    return (home or Path.home()) / ".cache" / "vibesim-autotune"
+
+
+def tactic_file_stem(kernel: str, device: str) -> str:
+    """The file name of ``kernel``'s tactics on ``device`` (a CUDA device name,
+    as ``nvidia-smi`` and ``torch.cuda.get_device_name`` both spell it), up to
+    the FlashInfer version, which only the worker's interpreter knows."""
+
+    return f"{_slug(kernel)}.{_slug(device)}"
 
 
 # The ``kernel`` whose tactics the process-wide tuner currently holds.
@@ -77,7 +102,7 @@ _live_kernel: str | None = None
 
 
 @contextlib.contextmanager
-def autotune_cached(autotune: Any, kernel: str) -> Iterator[None]:
+def autotune_cached(autotune: Any, kernel: str, **overrides: Any) -> Iterator[None]:
     """``autotune()`` that starts from, and writes back to, the shared cache.
 
     ``autotune`` is passed in rather than imported here so the import stays
@@ -95,6 +120,9 @@ def autotune_cached(autotune: Any, kernel: str) -> Iterator[None]:
     Concurrent workers can still race -- one that loaded before another saved
     will overwrite it -- but the loser is a cache miss on the next run, not a
     wrong tactic, and the file converges as runs accumulate.
+
+    ``overrides`` go to ``autotune()`` unchanged (e.g. ``tuning_buckets`` and
+    ``round_up`` for :func:`vllm_tactic_scope`).
     """
 
     global _live_kernel
@@ -102,7 +130,35 @@ def autotune_cached(autotune: Any, kernel: str) -> Iterator[None]:
     if path is not None and kernel != _live_kernel:
         _forget_live_tactics(autotune)
     _live_kernel = kernel
-    with autotune() if path is None else autotune(cache=str(path)):
+    with autotune(**overrides) if path is None else autotune(cache=str(path), **overrides):
+        yield
+
+
+@contextlib.contextmanager
+def vllm_served_tactic(
+    autotune: Any, kernel: str, decision: Any, custom_op: str, tune: Any
+) -> Iterator[None]:
+    """Run the body under the tactic a vLLM server would serve (``decision``,
+    a ``vllm_tactic_policy.VllmTactic``).
+
+    A tuned bucket is tuned the way vLLM's warm-up tunes it -- ``tune()``
+    inside ``autotune(tuning_buckets=hybrid(budget), round_up=True)`` -- and
+    the body then runs outside any context, so FlashInfer finds it with the
+    op's own mapper, as in serving. A bucket the warm-up never tuned is a miss
+    in serving, which FlashInfer answers with ``runners[0]`` and tactic -1; the
+    body runs under ``skip_ops`` for the op, FlashInfer's own way to that
+    fallback, so a tactic this process tuned or loaded for another budget,
+    policy or label cannot leak in.
+    """
+
+    if decision.tuned:
+        with autotune_cached(
+            autotune, kernel, tuning_buckets=decision.tuning_buckets, round_up=True
+        ):
+            tune()
+        yield
+        return
+    with autotune(False, skip_ops={custom_op}):
         yield
 
 

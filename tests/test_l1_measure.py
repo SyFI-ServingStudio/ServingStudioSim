@@ -141,10 +141,10 @@ def test_align_telemetry_bins_runtimes_onto_samples():
     assert aligned[2]["runtime_mean_ms"] == 3.0
 
 
-def test_summarize_telemetry_shape_without_pynvml():
+def test_summarize_telemetry_shape_without_nvml():
     from profiling.profilers import telemetry
 
-    # No clock_throttle_reasons / pstate keys, so the pynvml-backed decode path is
+    # No clock_throttle_reasons / pstate keys, so the NVML-backed decode path is
     # never reached — this stays a pure CPU test.
     aligned = [
         {"time_s": t, "power_w": 300.0 + t, "sm_clock_mhz": 1800.0, "runtime_mean_ms": 2.0 + t}
@@ -202,6 +202,8 @@ def test_interval_union_capture_accepts_either_stream_starting_first():
     ]
 
     class _Profiler:
+        other_kernels_left_out = None
+
         def capture_once(self, fn, **_):
             return records
 
@@ -212,10 +214,11 @@ def test_interval_union_capture_accepts_either_stream_starting_first():
         kernel_name_contains=None,
         launch_pattern=pattern,
     )
-    per_launch, _, _ = cupti._capture_launch_unit(
-        _Profiler(), lambda: None, interval_union=True, **kwargs
-    )
-    assert per_launch == [90 / 1e6, 92 / 1e6]
+    unit = cupti._capture_launch_unit(_Profiler(), lambda: None, interval_union=True, **kwargs)
+    assert unit.per_launch_ms == [90 / 1e6, 92 / 1e6]
+    assert unit.spans_ns == [(0, 90), (300, 392)]
+    assert unit.busy_share == (90 + 10 + 92) / 392
+    assert unit.idle_us_per_kernel == (392 - 90 - 10 - 92) / 1e3 / 5
     with pytest.raises(RuntimeError, match="pattern changed"):
         cupti._capture_launch_unit(_Profiler(), lambda: None, **kwargs)
 
@@ -540,7 +543,7 @@ def test_measure_worker_uses_container_and_mounts_output(tmp_path, monkeypatch):
 
     monkeypatch.setattr("profiling.measure._container_worker_command", fake_container_command)
     monkeypatch.setattr("profiling.measure.subprocess.run", fake_subprocess_run)
-    profiler_env = ContainerProfileEnv("vllm_env", "profiler:test")
+    profiler_env = ContainerProfileEnv("vllm_env", "profiler:test", "/usr/bin/python3")
 
     response = _run_worker(
         kernel_kind="single_gemm",

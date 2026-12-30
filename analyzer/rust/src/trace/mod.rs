@@ -17,7 +17,7 @@
 pub mod manifest;
 mod place;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -123,8 +123,7 @@ struct NetRow {
     /// count`; annotated on the slice as raw counts and per-link GB/s.
     send_count: u16,
     recv_count: u16,
-    /// When the sender's link frees (`net_start + transfer_time`). ≤ `net_end`;
-    /// strictly less for a gather (the latency-stripped early release we visualize).
+    /// When the last byte left the sender: `net_end` less the link latency.
     send_end_ms: f64,
 }
 
@@ -141,6 +140,34 @@ impl NetRow {
     }
 }
 
+/// First-fit lanes for one side of the transfers: each row gets the lowest lane
+/// of its worker that is free from its start on, so transfers sharing a link
+/// are drawn beside each other, not moved. Returns each row's lane and the
+/// number of lanes per worker. `span` gives a row's worker, start and end.
+fn assign_lanes(
+    rows: &[NetRow],
+    span: impl Fn(&NetRow) -> ((String, u16), f64, f64),
+) -> (Vec<usize>, BTreeMap<(String, u16), usize>) {
+    let mut spans: Vec<_> = rows.iter().map(span).enumerate().collect();
+    spans.sort_by(|(_, a), (_, b)| a.1.total_cmp(&b.1));
+    let mut ends: BTreeMap<(String, u16), Vec<f64>> = BTreeMap::new();
+    let mut lanes = vec![0; rows.len()];
+    for (row, (worker, start, end)) in spans {
+        let ends = ends.entry(worker).or_default();
+        let lane = match ends.iter().position(|&free| free <= start) {
+            Some(lane) => lane,
+            None => {
+                ends.push(end);
+                ends.len() - 1
+            }
+        };
+        ends[lane] = end;
+        lanes[row] = lane;
+    }
+    let counts = ends.into_iter().map(|(w, ends)| (w, ends.len())).collect();
+    (lanes, counts)
+}
+
 pub async fn run(
     ctx: &SessionContext,
     log_dir: &Path,
@@ -149,14 +176,18 @@ pub async fn run(
     max_slices: usize,
     expanded: bool,
 ) -> Result<()> {
-    let manifests = crate::io::read_cost_manifests(log_dir)?;
-
+    let coverage = crate::io::read_cost_log_coverage(log_dir);
+    if let Some(note) = coverage.sampling_note() {
+        eprintln!("[analyze] {}", note["caveat"].as_str().unwrap_or_default());
+    }
     // Cost log is one parquet per worker under `raw/cost_log/` (a single shared
     // file would race when 32+ decode workers all open it). DataFusion takes
     // the directory and unions every `*.parquet` inside.
     if !register_cost_log(ctx, log_dir).await? {
-        bail!("cost_log/ dir not found under {}", log_dir.display());
+        bail!("{} under {}", coverage.absent_reason(), log_dir.display());
     }
+
+    let manifests = crate::io::read_cost_manifests(log_dir)?;
     require_columns(ctx, COST_LOG_TABLE, COLUMNS).await?;
 
     // Global time span via a cheap aggregate — the anchors below need it, but
@@ -317,32 +348,40 @@ pub async fn run(
     let mut worker_keys: Vec<(String, u16)> = manifests.keys().cloned().collect();
     worker_keys.sort_unstable();
     worker_keys.dedup();
-    // Which workers RECEIVE / SEND a transfer — only these get the matching lane,
-    // so a worker (or a run) with no transfers on a side sprouts no empty lane.
-    let dst_keys: BTreeSet<(String, u16)> = net_rows.iter().map(NetRow::dst_key).collect();
-    let src_keys: BTreeSet<(String, u16)> = net_rows.iter().map(NetRow::src_key).collect();
+    // Only a worker that receives / sends a transfer gets that kind of lane, as
+    // many as it has transfers at once.
+    let (comm_lanes, comm_counts) =
+        assign_lanes(&net_rows, |n| (n.dst_key(), n.net_start_ms, n.net_end_ms));
+    let (send_lanes, send_counts) =
+        assign_lanes(&net_rows, |n| (n.src_key(), n.net_start_ms, n.send_end_ms));
     let mut worker_tracks: BTreeMap<(String, u16), u64> = BTreeMap::new();
-    let mut comm_tracks: BTreeMap<(String, u16), u64> = BTreeMap::new();
-    let mut send_tracks: BTreeMap<(String, u16), u64> = BTreeMap::new();
+    let mut comm_tracks: BTreeMap<(String, u16), Vec<u64>> = BTreeMap::new();
+    let mut send_tracks: BTreeMap<(String, u16), Vec<u64>> = BTreeMap::new();
     for (idx, key) in worker_keys.iter().enumerate() {
         let pid = idx as i32;
         let label = worker_label(key);
         let proc = w.process_track(pid, &label);
         let thr = w.thread_track(proc, pid, 0, &label);
         worker_tracks.insert(key.clone(), thr);
-        // Comm lane: a second thread track (`tid=1`) under the SAME process, so a
-        // received transfer's full on-wire window renders directly beneath the
-        // worker's compute lane — the "same worker row, separate lane" overlay.
-        if dst_keys.contains(key) {
-            let comm = w.thread_track(proc, pid, 1, &format!("{label} · comm"));
-            comm_tracks.insert(key.clone(), comm);
-        }
-        // Send lane (`tid=2`): the sender's transmission slice `[net_start,
-        // send_end]`, ending before the full window when the sender frees early.
-        if src_keys.contains(key) {
-            let send = w.thread_track(proc, pid, 2, &format!("{label} · send"));
-            send_tracks.insert(key.clone(), send);
-        }
+        // Comm lanes, then send lanes: further thread tracks under the SAME
+        // process, so transfers render directly beneath the worker's compute
+        // lane. Comm: a received transfer's full window. Send: the sender's
+        // slice `[net_start, send_end]`.
+        let mut tid = 0;
+        let mut lanes = |w: &mut TraceWriter, count: Option<&usize>, side: &str| -> Vec<u64> {
+            (0..count.copied().unwrap_or(0))
+                .map(|lane| {
+                    tid += 1;
+                    let name = match lane {
+                        0 => format!("{label} · {side}"),
+                        _ => format!("{label} · {side} {}", lane + 1),
+                    };
+                    w.thread_track(proc, pid, tid, &name)
+                })
+                .collect()
+        };
+        comm_tracks.insert(key.clone(), lanes(&mut w, comm_counts.get(key), "comm"));
+        send_tracks.insert(key.clone(), lanes(&mut w, send_counts.get(key), "send"));
     }
 
     let mut placed_pairs = 0usize;
@@ -350,11 +389,9 @@ pub async fn run(
     let mut eligible_iters = 0usize;
     let mut placed_net = 0usize;
     let mut truncated = false;
-    // Comm-lane high-water end_ns, mirroring `track_cursor`. Transfers into one
-    // recv group serialize (the cluster advances `recv_free`), but a worker with
-    // several recv groups can have genuinely overlapping pulls; snap each `begin`
-    // forward to the lane's last `end` so slices stay flush siblings rather than
-    // nesting (a rare, sub-slice visual nudge).
+    // Comm-lane high-water end_ns, mirroring `track_cursor`: snaps a `begin`
+    // that rounding, or a transfer running past its sample window, puts before
+    // the lane's last `end`.
     let mut net_track_cursor: BTreeMap<u64, i64> = BTreeMap::new();
     // Same high-water bookkeeping for the per-sender send lanes.
     let mut send_track_cursor: BTreeMap<u64, i64> = BTreeMap::new();
@@ -473,11 +510,13 @@ pub async fn run(
         // using the SAME `shift_ms` as compute so they share the compressed axis.
         // Not capped by `max_slices` (that budgets the compute slice tree);
         // transfers are far fewer, one per handoff.
-        for nr in net_rows
+        for (row, nr) in net_rows
             .iter()
-            .filter(|n| n.net_start_ms >= lo && n.net_start_ms < hi)
+            .enumerate()
+            .filter(|(_, n)| n.net_start_ms >= lo && n.net_start_ms < hi)
         {
-            let Some(&track) = comm_tracks.get(&nr.dst_key()) else {
+            let comm = comm_tracks.get(&nr.dst_key());
+            let Some(&track) = comm.map(|lanes| &lanes[comm_lanes[row]]) else {
                 // Receiver has no compute track (should not happen — every dst is a
                 // cost_log worker). Skip rather than invent a lane.
                 continue;
@@ -523,8 +562,9 @@ pub async fn run(
 
             // Send slice: the sender's transmission window `[net_start, send_end]`
             // on its send lane, joined to the recv slice by `flow`. Ends before the
-            // recv window when the sender frees early (the gather α/β overlap).
-            if let Some(&send_track) = send_tracks.get(&nr.src_key()) {
+            // recv window by the link latency.
+            let send = send_tracks.get(&nr.src_key());
+            if let Some(&send_track) = send.map(|lanes| &lanes[send_lanes[row]]) {
                 let s_begin = ((nr.net_start_ms + shift_ms) * 1e6).round() as i64;
                 let s_begin = s_begin.max(
                     send_track_cursor
@@ -594,7 +634,42 @@ pub async fn run(
 
 #[cfg(test)]
 mod proto_smoke {
+    use super::{assign_lanes, NetRow};
     use crate::perfetto::{Annotation, TraceWriter};
+
+    #[test]
+    fn overlapping_transfers_get_lanes_of_their_own() {
+        let row = |worker: u16, start: f64, end: f64| NetRow {
+            net_start_ms: start,
+            net_end_ms: end,
+            src_pool_tag: "prefill".into(),
+            src_worker_id: 0,
+            dst_pool_tag: "decode".into(),
+            dst_worker_id: worker,
+            send_gid: 0,
+            recv_gid: 1,
+            bytes: 1,
+            kind: "pd_kv_pull".into(),
+            send_count: 1,
+            recv_count: 1,
+            send_end_ms: end,
+        };
+        // Worker 1: the second overlaps the first; the third starts as the
+        // first ends and takes its lane. Worker 2 has its own lanes.
+        let rows = [
+            row(1, 0.0, 2.0),
+            row(1, 1.0, 5.0),
+            row(1, 2.0, 3.0),
+            row(2, 1.0, 2.0),
+        ];
+        let (lanes, counts) = assign_lanes(&rows, |n| (n.dst_key(), n.net_start_ms, n.net_end_ms));
+        assert_eq!(lanes, [0, 1, 0, 0]);
+        assert_eq!(counts.values().copied().collect::<Vec<_>>(), [2, 1]);
+        // All leave one sender: lanes follow start times, not row order.
+        let (lanes, counts) = assign_lanes(&rows, |n| (n.src_key(), n.net_start_ms, n.send_end_ms));
+        assert_eq!(lanes, [0, 1, 0, 2]);
+        assert_eq!(counts.values().copied().collect::<Vec<_>>(), [3]);
+    }
 
     /// Build a tiny nested-slice trace and confirm it gzips to non-empty bytes.
     #[test]

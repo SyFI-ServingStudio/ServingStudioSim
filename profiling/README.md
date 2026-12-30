@@ -40,7 +40,7 @@ The `get_<kind>_times` / `count_missing_<kind>` names are **generated** — one
 pair per registered kernel kind (see "Adding a kernel"). Callers do not hand-write
 wrappers.
 
-**The Rust simulator** is the primary caller. `simulator/src/timing/bridge`
+**The Rust simulator** is the primary caller. `simulator/kernel/bridge`
 imports `profiling.perf_api` over PyO3 and calls `get_{kind}_times(specs,
 backend=, gpu_name=)`, deriving the function name with `format!("get_{kind}_times")`.
 This is why `KernelKind` strings must match exactly across the boundary (below).
@@ -57,6 +57,11 @@ This is why `KernelKind` strings must match exactly across the boundary (below).
   card. Passing the index across silently profiles GPU 0 instead: concurrent
   workers pile onto one card, and the idle check that cleared the allocated card
   never sees it. Resolution raises rather than falling back to the index.
+  The same UUIDs also go into the container's `CUDA_VISIBLE_DEVICES`, because a
+  rootless Podman inside a Slurm job ignores `--gpus` and exposes every job GPU.
+  Each worker reports the UUIDs it saw (`gpu_uuids` in its output), and a chunk
+  whose worker saw anything but the reserved cards fails and stores nothing
+  (`exec/local.py:worker_gpu_mismatch`).
 - The **backend's runtime libraries** — torch, FlashInfer, Triton, NCCL/NVSHMEM —
   available in the selected subprocess interpreter. These are imported **lazily
   inside the worker subprocess**, never in the simulator/main process.
@@ -76,11 +81,16 @@ registry entry names instead, for debugging against a local build. Those rows
 carry the same DB key as the image's, so compare them against the image before
 keeping them. The host setups follow.
 
-`vllm_env` on the host is the alignment checkout `alignment/profiler/vllm` (or
+`vllm_env` on the host is the materialized vLLM reference engine
+`reference_engines/vllm/src` (`just ref materialize vllm`, or
 `$VIBESIM_VLLM_FORK_ROOT`) and its own `.venv`, built as
 `alignment/profiler/README.md` describes. The worker drops inherited
 site-packages from `PYTHONPATH`, so the project Torch cannot shadow the venv's
 own build.
+
+`deepinfer_env` has no host setup: DeepInfer publishes no image and nothing installs it on
+a host, so it runs only in its reference-engine image (`just ref build-image deepinfer`),
+under the default container runtime or `VIBESIM_PROFILE_RUNTIME=in-image`.
 
 `flashinfer_kda_env` on the host is a venv at `~/profile_envs/flashinfer_kda` (or a
 symlink to it) for the `kda_chunk_prefill` `flashinfer_*` backends. FlashInfer's
@@ -110,8 +120,9 @@ Rows record `causal-conv1d <version>` as `backend_version`.
 first records 10 real callable launches, computes
 `ceil(min_duration_ms / estimate_mean_ms)`, then records exactly that many
 launches in one uninterrupted CUPTI activity window. The default budget is
-2000 ms; `min_rep` floors the formal launch count and `max_rep` caps it when the
-active-time estimate requests more launches. The default cap is 50,000 launches.
+300 ms, and 2000 ms more when the kernel ran into the power cap or the GPU was too
+idle to tell; 10,000 launches at most. `cycle` rounds the count up to whole rounds of
+a callable that goes round several inputs.
 By default, both passes run a
 read-only reduction over a 64 MiB (or
 `2 × reported L2`, whichever is larger) FP32 tensor before every logical
@@ -186,7 +197,7 @@ db/                L1b core: cache, registry, schema, scheduling.
 
 kernels/           One file per kernel kind. Each declares KIND + <Kind>Args and
                    calls register(...) at import. __init__ is the barrel that
-                   imports them all. Mirrors simulator/src/timing/kernels/ for
+                   imports them all. Mirrors simulator/kernel/kernels/ for
                    every kind the simulator consumes; a kind may exist here
                    alone while it is still only being measured.
 
@@ -235,9 +246,9 @@ Everything flows through `perf_api`. There are exactly two internal paths.
 1. Resolve `gpu_name` (explicit arg, else auto-detect via torch).
 2. `find_kernel_profiler_spec(kind, backend)` → `Table(spec, DB_PATH).query(...)`.
 
-Set `VIBESIM_PROFILE_DB` to an absolute path to isolate a simulation or
-timing-predict run's profile database, including its demand-driven JIT writes.
-The default remains `profiling/profile.db`; an explicit kernel-profile `--db`
+Set `VIBESIM_PROFILE_DB` to an absolute directory path to isolate a simulation
+or timing-predict run's profile database, including its demand-driven JIT writes.
+The default remains `profiling/profile_db/`; an explicit kernel-profile `--db`
 overrides the environment selection. Preserve source databases when reproducing
 historical results and record the selected database with the experiment.
 3. Hits return `Metrics`; misses return `MissingEntry`.
@@ -265,6 +276,19 @@ historical results and record the selected database with the experiment.
    shape-dependent ones.
    Otherwise it lazy-loads the registered runner via `RunnerRef`, executes each
    spec, and writes JSON results back.
+   Each worker gets `floor + specs × per_spec` seconds of wall clock
+   (`VIBESIM_PROFILE_CHUNK_TIMEOUT_FLOOR_S`, default 900, covers container start,
+   rank init and JIT; `VIBESIM_PROFILE_SPEC_TIMEOUT_S`, default 5). The per-spec
+   bound is 10× the slowest measured: mega MoE fills of 40 chunks × 68 specs
+   (Slurm 22917) and 17 chunks × 431–494 specs (22920) took at most 0.50 s of
+   chunk wall clock per spec, start-up included (about 20 s per chunk). A
+   500-spec chunk thus gets 57 min, inside a 2 h job. Raise either variable for
+   a kernel whose specs are slower. Past it the worker is killed (a container by its name),
+   every spec of the chunk fails with an error naming the chunk's first and last
+   spec and the elapsed time, and the batch goes on with the other chunks.
+   Multi-GPU runners hand rank 0's result back over a pipe; the launcher reads it
+   while the ranks run (`runners/comm/_launcher.py` `_spawn_and_collect`), so a
+   result of any size cannot block the join.
 5. Require every successful worker result to report its observed physical GPU,
    validate all observations against the requested cache key, then persist the
    rows through `Table.insert`. Failed specs retain their worker error in one
@@ -314,10 +338,21 @@ Metric columns are a table-level contract chosen by `metric_family`:
   (`message_size_bytes` is an **args/cache-key** column, not a measured result —
   the simulator derives moved bytes from `busbw × time`.)
 
-profile.db is tracked in git, so it stores each repeated value once (schema v3,
+The profile DB is the directory `profiling/profile_db/`, one SQLite file per kind
+(`<kind>.db`, `profiling/db/layout.py`): the kind's table, the `_profile_run` rows
+its rows reference, and its own `_db_metadata`. Every query reads one kind table
+(joined with `_profile_run`), so no query spans files, and a run's `run_key` is a
+hash of its contents, so the same run copied into several files is one row. One
+file per kind keeps every tracked file far under GitHub's 100 MB limit, and a
+commit stores new versions of only the kinds whose rows changed. A kind measured
+for the first time creates its file, which `git add` must pick up.
+
+The files are tracked in git, so each stores each repeated value once (schema v3,
 `profiling/db/storage.py`). A row's provenance — profiler git hash, CUDA, driver
 and backend versions — is a `run_key` into `_profile_run`; `profiler_run_at` and
-`created_at` are epoch seconds. Readers still get the v2 columns: `Table.rows_for`
+`created_at` are epoch seconds. The backend version ends in the image that
+measured the row (`image vllm:<inputs hash>`), whose hash covers the engine's base
+and patches; a derived image adds its own suffix. Readers still get the v2 columns: `Table.rows_for`
 and `storage.logical_select(conn, table)` join the run and render the timestamps.
 Ad-hoc SQL does the same:
 
@@ -363,10 +398,18 @@ python -m launcher kernel-profile query         <table> --backend <b> [--spec '{
 python -m launcher kernel-profile count-missing <table> --backend <b> ...
 python -m launcher kernel-profile run           <table> --backend <b> [--force | --fresh] ...
 python -m launcher kernel-profile measure       <table> --backend <b> --spec '{...}' [--output-dir DIR] [--duration-s 10] [--telemetry-hz 20] [--no-clear-l2] [--cuda-graph]
-python -m launcher kernel-profile merge-db LEFT.db RIGHT.db --output MERGED.db [--report REPORT.json]
-python -m launcher kernel-profile migrate-db profile.db
-python -m launcher kernel-profile audit-provenance [--db profile.db] [--json]
+python -m launcher kernel-profile merge-db LEFT RIGHT --output MERGED [--report REPORT.json] [--replace KIND/BACKEND]... [--drop-specs FILE]
+python -m launcher kernel-profile migrate-db DIR
+python -m launcher kernel-profile split-db LEGACY.db --output DIR [--json]
+python -m launcher kernel-profile audit-provenance [--db DIR] [--json]
 ```
+
+`merge-db` merges two profile DB directories kind file by kind file and
+publishes the output only when no row conflicts. Either input may also be a
+legacy single-file `profile.db` (from before the per-kind split), which is split
+first; `split-db` converts one into a directory on its own, keeping every row
+(rows whose `run_key` has no run are kept and listed) and skipping empty tables.
+Every other command refuses a legacy single file.
 
 `run` enables JIT for the call (or uses `force=True`), so it is the one CLI verb
 that can launch real GPU work; `query`/`count-missing` are read-only.
@@ -399,6 +442,21 @@ is published: the command returns `1` and writes both versions to
 insertion-only `created_at` do not create conflicts. Existing outputs are never
 overwritten, and there is deliberately no broad `--force` policy.
 
+`--replace KIND/BACKEND` is for a backend measured again, after its image or
+library changed: on every GPU RIGHT has rows of it for, RIGHT's rows take the
+place of all of LEFT's; other GPUs and backends merge as above. The merge is
+refused (nothing published, exit `1`) when RIGHT's rows of the group carry more
+than one version, or when RIGHT lacks a spec LEFT has. A version is the row's
+`backend_version` without a runner's `anchor=` note, plus `cuda_version`; rows
+that record no `backend_version` count as one version, so check those yourself.
+To give up a spec the new version cannot run, name it: `--drop-specs FILE` takes
+a JSON list in the form of the report's `missing_specs`, and an entry that is
+not missing is an error.
+
+The report's `mixed_versions` lists every group (kind, backend, GPU) of the
+result that holds more than one version, with row counts; `mixed_by_merge` marks
+those this merge added one to, which the command also prints.
+
 New measurements stamp a bare profiler commit only when `profiling/` is clean;
 staged, unstaged, or untracked profiler code produces `<sha>-dirty` instead.
 `audit-provenance` conservatively checks historical rows against the kernel
@@ -416,9 +474,24 @@ to the resource metadata/legacy payload; it never guesses a profiling resource
 from `curve.json`, `summary.json`, or managed-job metadata.
 
 `single_gemm` uses a GEMM-local extension of the shared token axis: measured
-points `m=1,2,4,8,16` precede the common `m=32..65536` grid. Dense decode must
+points `m=1,2,4,8,16` precede the common `m=32..1048576` grid. Dense decode must
 therefore use direct/interior small-batch samples rather than extrapolating the
 first `[32,64]` segment. Other token-shaped kernels retain the shared axis.
+
+**Rows at the power limit depend on the card.** A kernel that would draw more than
+the card's limit runs at the clock the limit leaves, and that clock differs from
+card to card. Measured on two B200s, four runs each about a minute apart, 2026-12-29:
+
+| kernel | one card, largest run / smallest | one card / the other |
+| --- | --- | --- |
+| fused MoE, paged attention prefill, GEMM (6 shapes, 440 to 2,970 us) | up to 1.0% | up to 0.6% |
+| DeepGEMM paged MQA logits (2 shapes, 1.5 and 3.2 ms) | up to 1.2% | 2.5 and 2.7% |
+
+A difference of this size between two rows of such a kernel can be the card alone.
+One earlier pair of single runs of the 3.2 ms shape was 7% apart (3,156 and
+3,396 us); eleven later runs on four cards read 3,185 to 3,335 us, and the cause of
+the 7% is not known. Temperature does not explain the difference between cards: in
+the test above the slower card was the cooler one.
 
 `measure` is a **cache-free diagnostic** (it never touches `profile.db`). For one
 CUPTI-timed compute spec it runs a sustained ~`duration_s` capture in a single

@@ -9,7 +9,8 @@ Q-absorption and V-up layout construction mirror vLLM v0.23.0 commit
 construction for an MLA layout with qk_nope 256 and no RoPE part, v_head 256,
 kv_lora 512, and an unpadded attention output (the alignment fork's
 ``mla_attention.py:1170-1252,993-1008,1300-1332``; ``FlashInferMLASparseImpl``
-sets no ``q_pad_num_heads``).
+sets no ``q_pad_num_heads``). Its Q-absorption output is the transposed view of
+a token-major ``(B, N, L)`` buffer, as the fork's ``out=`` launch writes it.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -50,6 +52,16 @@ _NO_ROPE_UNPADDED_LAYOUT = _MlaLayout(
     q_head_width=256,
     qk_nope_head_dim=256,
     v_head_dim=256,
+    kv_lora_rank=512,
+    padded_heads=None,
+)
+
+# Kimi-K3.1 MLA: qk_nope 128 plus a 64-wide RoPE part (q head 192), v_head 128,
+# kv_lora 512, on the same unpadded FlashInfer sparse-MLA attention output.
+_ROPE64_UNPADDED_LAYOUT = _MlaLayout(
+    q_head_width=192,
+    qk_nope_head_dim=128,
+    v_head_dim=128,
     kv_lora_rank=512,
     padded_heads=None,
 )
@@ -272,7 +284,8 @@ def profile_mla_q_absorb(
 
         # NvJet names vary by shape, so the callable is intentionally
         # unfiltered. On the Torch 2.10/H200 stack it was observed to launch one BMM.
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -327,7 +340,8 @@ def profile_mla_v_up(
 
         # The upstream head-padding copy and all metadata views are outside this
         # callable. NvJet names vary; the Torch/H200 path was observed to launch one BMM.
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -361,7 +375,12 @@ def _build_layout_q_absorb_operands(
     packed_view = packed_weight.T.view(layout.kv_lora_rank, num_batches, packed_width)
     w_uk, _w_uv = packed_view.split([layout.qk_nope_head_dim, layout.v_head_dim], dim=-1)
     rhs = w_uk.permute(1, 2, 0)
-    out = torch.empty((num_batches, m, layout.kv_lora_rank), dtype=torch_dtype, device=device)
+    # The fork writes into a token-major (B, N, L) buffer through its
+    # transposed view (``torch.bmm(..., out=mqa_ql_nope.transpose(0, 1))``),
+    # so the GEMM stores strided rows; the result feeds the FP8 quant as-is.
+    out = torch.empty(
+        (m, num_batches, layout.kv_lora_rank), dtype=torch_dtype, device=device
+    ).transpose(0, 1)
     return _QAbsorbOperands(q_base=q_base, lhs=lhs, packed_weight=packed_weight, rhs=rhs, out=out)
 
 
@@ -444,7 +463,8 @@ def _profile_layout_bmm(
         expected = torch.bmm(operands.lhs.float(), operands.rhs.float())
         torch.testing.assert_close(operands.out.float(), expected, rtol=2e-2, atol=2e-1)
 
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         flops = 2 * num_batches * m * n * k
         tflops = (flops / (time_ms / 1000.0)) / 1e12 if time_ms > 0.0 else 0.0
@@ -490,3 +510,95 @@ def profile_mla_v_up_unpadded(
         backend, (layout.kv_lora_rank, layout.v_head_dim), num_batches, m, n, k, dtype
     )
     return _profile_layout_bmm(backend, _build_layout_v_up_operands, layout, *args)
+
+
+def profile_mla_q_absorb_nope128_rope64(
+    num_batches: int,
+    m: int,
+    n: int,
+    k: int,
+    dtype: DType | str,
+) -> ComputeMetrics:
+    """Profile MLA Q absorption of the nope part of a 192-wide head ([N,B,128] x [N,128,512])."""
+    backend = "torch_mla_q_absorb_nope128_rope64"
+    layout = _ROPE64_UNPADDED_LAYOUT
+    args = _validate_layout_args(
+        backend, (layout.qk_nope_head_dim, layout.kv_lora_rank), num_batches, m, n, k, dtype
+    )
+    return _profile_layout_bmm(backend, _build_layout_q_absorb_operands, layout, *args)
+
+
+def profile_mla_v_up_v128_unpadded(
+    num_batches: int,
+    m: int,
+    n: int,
+    k: int,
+    dtype: DType | str,
+) -> ComputeMetrics:
+    """Profile MLA V-up into an unpadded head axis ([N,B,512] x [N,512,128])."""
+    backend = "torch_mla_v_up_v128_unpadded"
+    layout = _ROPE64_UNPADDED_LAYOUT
+    args = _validate_layout_args(
+        backend, (layout.kv_lora_rank, layout.v_head_dim), num_batches, m, n, k, dtype
+    )
+    return _profile_layout_bmm(backend, _build_layout_v_up_operands, layout, *args)
+
+
+def profile_bmm_packed_lhs(
+    num_batches: int,
+    m: int,
+    n: int,
+    k: int,
+    dtype: DType | str,
+) -> ComputeMetrics:
+    """Profile ``num_batches`` same-shape linears as one strided Torch BMM.
+
+    The LHS of batch ``b`` is columns ``[b*k, (b+1)*k)`` of one packed
+    ``(m, num_batches*k)`` activation, a strided view with no copy. The weights
+    are ``num_batches`` linear weights in ``(n, k)`` layout stacked into one
+    ``(num_batches, n, k)`` tensor; the output is ``(num_batches, m, n)``.
+    """
+    num_batches, m, n, k = (int(v) for v in (num_batches, m, n, k))
+    dtype = DType.from_value(dtype)
+    if num_batches <= 0 or m <= 0 or n <= 0 or k <= 0:
+        raise ValueError(
+            "num_batches, m, n, and k must be > 0, got "
+            f"num_batches={num_batches}, m={m}, n={n}, k={k}"
+        )
+    if dtype is not _SUPPORTED_DTYPE:
+        raise ValueError(f"torch_bmm_packed_lhs supports only bf16, got {dtype.value}")
+    try:
+        import torch
+    except ImportError as exc:
+        raise ProfilerNotImplemented(
+            "torch is required for the torch_bmm_packed_lhs backend"
+        ) from exc
+
+    try:
+        torch_dtype = dtype.torch()
+        packed = torch.randn((m, num_batches * k), dtype=torch_dtype, device="cuda")
+        lhs = packed.view(m, num_batches, k).transpose(0, 1)
+        weight = torch.randn((num_batches, n, k), dtype=torch_dtype, device="cuda")
+        rhs = weight.transpose(1, 2)
+        out = torch.empty((num_batches, m, n), dtype=torch_dtype, device="cuda")
+
+        def kernel() -> None:
+            torch.bmm(lhs, rhs, out=out)
+
+        # Same effective-duration boundary as single_gemm's torch_linear rows,
+        # so a split-K assembly is timed the same way on both sides.
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, interval_union=True, copies=COUNT_COPIES)
+        energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
+        flops = 2 * num_batches * m * n * k
+        tflops = (flops / (time_ms / 1000.0)) / 1e12 if time_ms > 0.0 else 0.0
+        bytes_accessed = int(_logical_elements(num_batches, m, n, k) * dtype.size_bytes())
+        bandwidth_gbps = (bytes_accessed / (time_ms / 1000.0)) / 1e9 if time_ms > 0.0 else 0.0
+        return ComputeMetrics(
+            time_ms=float(time_ms),
+            tflops=float(tflops),
+            memory_bandwidth_gbps=float(bandwidth_gbps),
+            energy_j=float(energy_j),
+        )
+    except RuntimeError as exc:
+        raise KernelLaunchFailed(str(exc)) from exc

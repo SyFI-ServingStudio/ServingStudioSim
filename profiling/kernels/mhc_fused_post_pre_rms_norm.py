@@ -33,7 +33,12 @@ DOC = KernelDoc(
         "next block. The deepgemm_mega_nonshifted backend is the same DeepGEMM "
         "launch without the shift: it collapses the streams with this call's own "
         "pre mix, as vllm_tilelang does, so it has to read the updated streams "
-        "back once the mixes are known."
+        "back once the mixes are known. The cuda_one_launch backend is an "
+        "in-repo CUDA kernel with the same non-shifted math in one launch of "
+        "16-CTA clusters: each CTA owns 256 hidden columns, and two cluster "
+        "barriers per token tile separate the column-split GEMM, the gates "
+        "(the partial mixes gathered over distributed shared memory) and the "
+        "collapse."
     ),
     category="Normalization",
     subcategory="Hyper-connections",
@@ -56,7 +61,15 @@ DOC = KernelDoc(
         "deepgemm_mega_nonshifted also picks its K-split count from num_tokens "
         "and steps at each switch and wave. Its GB/s counts one pass over the "
         "call's tensors plus the second read of the updated streams; the K-split "
-        "partials are left out. No vLLM model dispatches it yet.",
+        "partials are left out. SSEngine runs it and vLLM does not, so it is measured "
+        "at the DeepGEMM revision SSEngine pins (e1f418c2a4f2), not at vLLM's.",
+        "cuda_one_launch is built for hidden 4096 and hc_mult 4. It runs as many "
+        "clusters as fit (at most ceil(num_tokens / TM)), with token tiles of TM = "
+        "ceil(num_tokens / clusters) capped at 16 up to 96 tokens and at 32 above "
+        "(two builds), so the time steps where TM or the cluster count changes. Its "
+        "pre GEMM multiplies the bf16 updated streams by fn split into bf16 hi and "
+        "lo parts (about 16 mantissa bits of fn). Launched without programmatic "
+        "dependent launch. No vLLM model dispatches it.",
         "The previous post and comb weights come from the pre step on the same random streams.",
         "TFLOPS is not computed. vllm_tilelang GB/s counts the HBM traffic of the "
         "launches the call issues: the layer output, streams, previous mixes and "
@@ -139,14 +152,47 @@ register(
             compute=frozenset({DType.BF16}),
             sm_targets=frozenset({"sm_100f"}),
         ),
-        subprocess_env="vllm_env",
+        subprocess_env="vllm_deepgemm_e1f418c2_env",
         doc=BackendDoc(
             summary=(
                 "One DeepGEMM mega_mhc launch without the shifted collapse (post, "
                 "TF32 pre GEMM, Sinkhorn mixes, collapse with this call's pre mix "
-                "and RMSNorm), the same math as vllm_tilelang."
+                "and RMSNorm), the same math as vllm_tilelang. Eight stored B200 rows "
+                "timed again in this image agree within 1.1% from 1729 tokens up and "
+                "read 3-5% (under 1 us) higher at 576 tokens and fewer."
             ),
             url="https://github.com/deepseek-ai/DeepGEMM",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="cuda_one_launch",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.mhc.mhc_one_launch_cuda",
+            function_name="profile_mhc_fused_post_pre_rms_norm_cuda_one_launch",
+        ),
+        table_name=KIND,
+        args_schema=MhcRmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        # Thread-block clusters of 16 (non-portable size), DSMEM and mma.sync
+        # BF16, built for sm_100a (csrc/mhc_one_launch_{small,large}.cu).
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "One CUDA launch of 16-CTA clusters (csrc/mhc_one_launch_*.cu): post "
+                "mix and the pre GEMM (BF16 tensor "
+                "cores, fn as bf16 hi + lo) on each CTA's 256 columns, partial mixes "
+                "gathered over DSMEM, gates and Sinkhorn overlapped with the collapse, "
+                "then RMSNorm; the math of vllm_tilelang."
+            ),
         ),
     )
 )

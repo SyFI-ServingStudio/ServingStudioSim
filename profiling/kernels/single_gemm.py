@@ -5,20 +5,27 @@ string ``KIND``, the ``SingleGemmArgs`` schema, and the ``register(...)`` call
 that wires this kernel into ``profiling.db.registry``.
 
 Wire string: ``"single_gemm"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/single_gemm.rs`` and the Python facade stem used
+``simulator/kernel/kernels/single_gemm.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_single_gemm_times`` /
 ``count_missing_single_gemm``.
 
-Nine backends share this kind/table/schema: ``torch`` (contiguous-RHS
+Fourteen backends share this kind/table/schema: ``torch`` (contiguous-RHS
 ``torch.mm``), ``torch_linear`` (model-weight-layout ``F.linear`` in the main
 environment), ``torch_linear_vllm`` (the same expression in vLLM's pinned
 environment), ``sglang_bf16_auto`` and ``sglang_fused_a_auto`` (SGLang's
 production BF16 dispatches, SM100 only), ``deepgemm`` (FP8 dense GEMM,
 ``dtype = fp8_e4m3``), ``flashinfer_fp8_tensor`` (vLLM's static per-tensor FP8
-linear on SM10x, ``dtype = fp8_e4m3``), ``flashinfer_cutedsl`` (vLLM's default NVFP4 W4A4
+linear on SM10x, ``dtype = fp8_e4m3``), ``vllm_cutlass_fp8_tensor`` (the same
+linear on SM90), ``vllm_marlin_nvfp4`` (vLLM's weight-only NVFP4 linear on SM90,
+``dtype = nvfp4_e2m1``), ``flashinfer_cutedsl`` (vLLM's default NVFP4 W4A4
 linear on SM10x, ``dtype = nvfp4_e2m1``), and ``flashinfer_mxfp8`` (MXFP8 dense
 linear: activation quant + FlashInfer CuTe-DSL block-scaled GEMM,
-``dtype = mxfp8_e4m3``).
+``dtype = mxfp8_e4m3``), ``flashinfer_mxfp8_prequantized`` (the same linear
+fed an already-quantized MXFP8 activation: the GEMM alone),
+``flashinfer_cutedsl_bf16`` (vLLM's BF16 linear under
+``--linear-backend=flashinfer_cutedsl``: tuned ``mm_bf16``, SM10x), and
+``deepgemm_mxfp8`` (DeepInfer's FP8 linear: DeepGEMM ``fp8_fp4_gemm_nt`` on an
+already-cast activation, UE8M0 per 32, ``dtype = mxfp8_e4m3``).
 BF16/FP16 model defaults offer both generic Torch variants and the timing cache
 selects the faster one per shape.
 
@@ -42,6 +49,7 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.runners import tactic_labels
 
 KIND: str = "single_gemm"
 
@@ -73,6 +81,8 @@ DOC = KernelDoc(
         "GB/s = (m·k + k·n + m·n) · bytes per element / time",
         "deepgemm, flashinfer_fp8_tensor (fp8 in, bf16 out): GB/s = (m·k + k·n + 2·m·n) / time",
         "flashinfer_cutedsl (nvfp4 in, bf16 out): GB/s = ((m·k + k·n)·(1/2 + 1/16) + 2·m·n) / time",
+        "flashinfer_mxfp8_prequantized, deepgemm_mxfp8 (mxfp8 in, bf16 out): "
+        "GB/s = ((m·k + k·n)·(1 + 1/32) + 2·m·n) / time",
     ),
     default_metric="tflops",
     caveats=(
@@ -84,7 +94,24 @@ DOC = KernelDoc(
         "because the weight layout changes which cuBLAS kernel runs.",
         "flashinfer_mxfp8 takes bf16 activations and includes their MXFP8 "
         "quantization in the time; its GB/s adds the bf16 read and the "
-        "quantized write of the activation.",
+        "quantized write of the activation. flashinfer_mxfp8_prequantized is "
+        "the same call on an activation its producer already quantized, so it "
+        "times the GEMM alone. deepgemm_mxfp8 is the same operand format "
+        "through DeepGEMM's fp8_fp4_gemm_nt on a prequantized activation, the "
+        "GEMM alone.",
+        "A time holds for a GPU below its power limit: L2 is cleared between two calls, and the "
+        "GPU rests meanwhile. On one B200, flashinfer_fp8_tensor run back to back without the "
+        "clears took 15 to 26% longer at 512 to 4,608 tokens, 11% at 6,784 tokens, and 4 to 11% "
+        "with a 16,384 x 5,120 weight, from a sample of 18 shapes. The other backends were not "
+        "compared this way.",
+        "68 B200 rows of flashinfer_fp8_tensor keep an earlier time and are not checked, all at "
+        "256 to 3,200 tokens with a weight of 14,336 x 5,120, 16,384 x 5,120 or 5,120 x 6,144: "
+        "back to back they would draw more than 1,000 W and run slower than the time read, so the "
+        "timer refuses them. Rows it took at the same token counts moved by up to 22%.",
+        "38 B200 rows of flashinfer_cutedsl of 20 us and more that deployments read keep the "
+        "times of an earlier timer. 162 pairs of an old and a new time in the same ranges of "
+        "duration differ by at most 2.9% in a range's median; the largest single difference is "
+        "21%.",
     ),
     method=(
         f"{CUPTI_METHOD} The torch and SGLang backends count overlapping launches "
@@ -92,7 +119,9 @@ DOC = KernelDoc(
         "GEMM into several; deepgemm, flashinfer_fp8_tensor, flashinfer_cutedsl and "
         "flashinfer_mxfp8 sum their launches. flashinfer_cutedsl times only the GEMM: "
         "the activation quantization before it is the nvfp4_quant kind. flashinfer_mxfp8 includes "
-        "its activation quantization and autotunes the call once before timing. "
+        "its activation quantization and autotunes the call once before timing; "
+        "flashinfer_mxfp8_prequantized passes a QuantizedActivation and times the GEMM only; "
+        "deepgemm_mxfp8 times DeepInfer's apply_weight_fp8 on an (e4m3, sf) pair, the GEMM only. "
         "flashinfer_fp8_tensor times only the GEMM on already-quantized fp8 input, "
         "after autotuning FlashInfer's hybrid token buckets as vLLM's warmup does."
     ),
@@ -269,6 +298,7 @@ register(
             module_name="profiling.runners.gemm.flashinfer_fp8_tensor",
             function_name="profile_single_gemm_flashinfer_fp8_tensor",
         ),
+        tactic_label=tactic_labels.flashinfer_fp8_tensor,
         table_name=KIND,
         args_schema=SingleGemmArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -279,9 +309,74 @@ register(
                 "vLLM's FlashInferFP8ScaledMMLinearKernel after its activation "
                 "quantization: flashinfer bmm_fp8(backend='auto') on fp8 A and the "
                 "column-major fp8 weight, one FP32 scale each, bf16 output, tactic "
-                "autotuned per hybrid token bucket. SM10x only."
+                "autotuned per hybrid token bucket. Timed as replays of a CUDA graph, "
+                "because the cuDNN kernels the tuner picks for some buckets need about "
+                "80 us of host work a call. SM10x only."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/scaled_mm/flashinfer.py",
+        ),
+    )
+)
+
+# vLLM's static per-tensor FP8 linear (ModelOpt FP8) on SM90, where the FlashInfer
+# kernel above does not run: ops.cutlass_scaled_mm, which launches
+# cutlass_3x_gemm_sm90_fp8.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_cutlass_fp8_tensor",
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            sm_targets=frozenset({"sm_90a"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.vllm_cutlass_fp8_tensor",
+            function_name="profile_single_gemm_vllm_cutlass_fp8_tensor",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's CutlassFP8ScaledMMLinearKernel after its activation quantization: "
+                "ops.cutlass_scaled_mm on fp8 A and the column-major fp8 weight, one FP32 "
+                "scale each, bf16 output. Hopper path."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/scaled_mm/cutlass.py",
+        ),
+    )
+)
+
+# vLLM's NVFP4 (ModelOpt) dense linear on GPUs without FP4 tensor cores:
+# MarlinNvFp4LinearKernel, weight-only W4A16. The bf16 activation is not quantized;
+# Marlin dequantizes the packed E2M1 weight in-register.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_marlin_nvfp4",
+        supports=BackendSupport(
+            compute=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_90a"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.vllm_marlin_nvfp4",
+            function_name="profile_single_gemm_vllm_marlin_nvfp4",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's MarlinNvFp4LinearKernel: apply_fp4_marlin_linear on the bf16 "
+                "activation and the Marlin-repacked E2M1 weight (per-16 E4M3 scales, "
+                "FP32 global scale), bf16 output; no activation quantization (W4A16). "
+                "Hopper path for NVFP4 checkpoints."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/nvfp4/marlin.py",
         ),
     )
 )
@@ -319,21 +414,22 @@ register(
     )
 )
 
-# vLLM's static per-tensor FP8 linear (ModelOpt FP8) on SM90: CutlassFP8ScaledMMLinearKernel
-# (the FlashInfer kernel above is SM10x-only); ops.cutlass_scaled_mm, seen as
-# cutlass_3x_gemm_sm90_fp8 in the Hopper alignment captures (2026-11-03).
+# vLLM's BF16 linear under --linear-backend=flashinfer_cutedsl on SM10x:
+# dispatch_unquantized_gemm -> cuda_flashinfer_bf16_gemm -> flashinfer_bf16_mm
+# (mm_bf16 backend "cute-dsl"), autotuned per hybrid token bucket at warmup.
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
-        backend="vllm_cutlass_fp8_tensor",
+        backend="flashinfer_cutedsl_bf16",
         supports=BackendSupport(
-            compute=frozenset({DType.FP8_E4M3}),
-            sm_targets=frozenset({"sm_90a"}),
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
         ),
         runner_ref=RunnerRef(
-            module_name="profiling.runners.gemm.vllm_cutlass_fp8_tensor",
-            function_name="profile_single_gemm_vllm_cutlass_fp8_tensor",
+            module_name="profiling.runners.gemm.flashinfer_bf16",
+            function_name="profile_single_gemm_flashinfer_cutedsl_bf16",
         ),
+        tactic_label=tactic_labels.flashinfer_cutedsl_bf16,
         table_name=KIND,
         args_schema=SingleGemmArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -341,45 +437,13 @@ register(
         subprocess_env="vllm_env",
         doc=BackendDoc(
             summary=(
-                "vLLM's CutlassFP8ScaledMMLinearKernel after its activation quantization: "
-                "ops.cutlass_scaled_mm on fp8 A and the column-major fp8 weight, one FP32 "
-                "scale each, bf16 output. Hopper path."
+                "vLLM's unquantized BF16 linear with --linear-backend=flashinfer_cutedsl: "
+                "flashinfer mm_bf16(backend='cute-dsl') on the [n, k] weight, tactic "
+                "autotuned once per hybrid token bucket and loaded from the persisted "
+                "tactic file (single_gemm.flashinfer_cutedsl_bf16). SM10x only; m must be "
+                "at most 32 and k a multiple of 128, otherwise vLLM runs F.linear."
             ),
-            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/scaled_mm/cutlass.py",
-        ),
-    )
-)
-
-# vLLM's NVFP4 (ModelOpt) dense linear on GPUs without FP4 tensor cores (Hopper):
-# MarlinNvFp4LinearKernel, weight-only W4A16 -- the bf16 activation is not quantized,
-# Marlin dequantizes the packed E2M1 weight in-register. is_fp4_marlin_supported()
-# needs compute capability 75+; the Hopper alignment captures (2026-11-03, the
-# ServingStudio vLLM fork on H100/H200) select it for every NVFP4 linear.
-register(
-    KernelProfilerSpec(
-        kernel_kind=KIND,
-        backend="vllm_marlin_nvfp4",
-        supports=BackendSupport(
-            compute=frozenset({DType.NVFP4_E2M1}),
-            sm_targets=frozenset({"sm_90a"}),
-        ),
-        runner_ref=RunnerRef(
-            module_name="profiling.runners.gemm.vllm_marlin_nvfp4",
-            function_name="profile_single_gemm_vllm_marlin_nvfp4",
-        ),
-        table_name=KIND,
-        args_schema=SingleGemmArgs,
-        metric_family=MetricFamily.COMPUTE,
-        batch_outlier_policy=BatchOutlierPolicy(),
-        subprocess_env="vllm_env",
-        doc=BackendDoc(
-            summary=(
-                "vLLM's MarlinNvFp4LinearKernel: apply_fp4_marlin_linear on the bf16 "
-                "activation and the Marlin-repacked E2M1 weight (per-16 E4M3 scales, "
-                "FP32 global scale), bf16 output; no activation quantization (W4A16). "
-                "Hopper path for NVFP4 checkpoints."
-            ),
-            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/nvfp4/marlin.py",
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/utils.py",
         ),
     )
 )
@@ -401,6 +465,7 @@ register(
             module_name="profiling.runners.gemm.flashinfer_mxfp8",
             function_name="profile_single_gemm_flashinfer_mxfp8",
         ),
+        tactic_label=tactic_labels.flashinfer_mxfp8,
         table_name=KIND,
         args_schema=SingleGemmArgs,
         metric_family=MetricFamily.COMPUTE,
@@ -413,6 +478,75 @@ register(
                 "the CuTe-DSL block-scaled GEMM mm_mxfp8, bf16 output."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/mxfp8/flashinfer.py",
+        ),
+    )
+)
+
+# The same linear fed a QuantizedActivation (e4m3 + F8_128x4 ue8m0 scales) that
+# its producer wrote, so apply_weights skips the quant and one slot = the GEMM.
+# A separate backend, like flashinfer_cutedsl beside nvfp4_quant: the args are
+# the GEMM shape either way, and which call runs is the backend's identity.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mxfp8_prequantized",
+        supports=BackendSupport(
+            compute=frozenset({DType.MXFP8_E4M3}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.flashinfer_mxfp8",
+            function_name="profile_single_gemm_flashinfer_mxfp8_prequantized",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's FlashInferCutedslMxfp8LinearKernel on an already-quantized "
+                "MXFP8 activation (QuantizedActivation): the CuTe-DSL block-scaled "
+                "GEMM mm_mxfp8 alone, bf16 output."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/mxfp8/flashinfer.py",
+        ),
+    )
+)
+
+# DeepInfer's FP8 dense linear: ReplicatedLinear.apply_weight_fp8 on an
+# activation its producer already cast (e4m3 + packed UE8M0 per 32), one
+# DeepGEMM fp8_fp4_gemm_nt(recipe=(1, 1, 32)) launch, bf16 out. mxfp8_e4m3 is
+# that operand format (e4m3, UE8M0 per 32 along K); the backend is the GEMM
+# alone, like flashinfer_mxfp8_prequantized.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_mxfp8",
+        # DeepGEMM's fp8_fp4_gemm_nt dispatches packed-int UE8M0 scales only on
+        # arch_major == 10 (sm100_fp8_fp4_gemm_1d1d, csrc/apis/gemm.hpp); its
+        # SM90 path takes fp32 scales and no per-32 recipe.
+        supports=BackendSupport(
+            compute=frozenset({DType.MXFP8_E4M3}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.deepgemm_mxfp8",
+            function_name="profile_single_gemm_deepgemm_mxfp8",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="deepinfer_env",
+        doc=BackendDoc(
+            summary=(
+                "DeepInfer's ReplicatedLinear.apply_weight_fp8 on an already-cast "
+                "activation: DeepGEMM fp8_fp4_gemm_nt with e4m3 A and B, UE8M0 scales "
+                "per 32 along K (packed, TMA-aligned), recipe (1, 1, 32), bf16 output. "
+                "One sm100_fp8_fp4_gemm_1d1d launch. SM10x only."
+            ),
+            url="https://github.com/deepseek-ai/DeepGEMM",
         ),
     )
 )

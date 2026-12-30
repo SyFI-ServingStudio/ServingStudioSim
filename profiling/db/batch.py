@@ -159,15 +159,19 @@ def execute_profile_batch(
     else:
         selected_pool = pool
 
-    # Same backend shares one profiler spec/env; same GPU count shares one
-    # acquired chunk shape.
-    classified_by_backend_gpu_count: dict[tuple[str, int], list[_PreparedProfileSpec]] = (
-        defaultdict(list)
-    )
+    # Same backend shares one profiler spec; same GPU count shares one acquired
+    # chunk shape; same env one image (a backend's batch_env may send some of
+    # its specs to another image).
+    classified_by_backend_gpu_count: dict[
+        tuple[str, int, str | None], list[_PreparedProfileSpec]
+    ] = defaultdict(list)
     for prepared_spec in prepared_specs:
-        classified_by_backend_gpu_count[(prepared_spec.backend, prepared_spec.gpu_count)].append(
-            prepared_spec
+        env = find_kernel_profiler_spec(kernel_kind, prepared_spec.backend).env_for_specs(
+            [prepared_spec.chunk_spec]
         )
+        classified_by_backend_gpu_count[
+            (prepared_spec.backend, prepared_spec.gpu_count, env)
+        ].append(prepared_spec)
 
     results: list[Metrics | None] = [None] * len(specs)
     observed_names: list[str] = []
@@ -180,7 +184,7 @@ def execute_profile_batch(
 
     # Run every group first, collecting rows plus every successful worker observation.
     # Identity validation happens once after all chunks finish, before any insert.
-    for (backend, gpu_count), classified_specs in classified_by_backend_gpu_count.items():
+    for (backend, gpu_count, _env), classified_specs in classified_by_backend_gpu_count.items():
         profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
         with span("pool.acquire", kind=kernel_kind, backend=backend):
             reserved_chunks = list(
@@ -210,6 +214,15 @@ def execute_profile_batch(
                 raise RuntimeError(
                     "successful profiling execution did not report observed_gpu_name"
                 )
+            if chunk_result.doubt:
+                logger.warning(
+                    "%s:%s low confidence after %d retries, stored: %s; %s",
+                    kernel_kind,
+                    backend,
+                    chunk_result.retries,
+                    chunk_result.doubt,
+                    prepared_spec.kernel_args,
+                )
             if observed not in observed_names:
                 observed_names.append(observed)
             successful_profiles.append((prepared_spec, chunk_result))
@@ -233,6 +246,8 @@ def execute_profile_batch(
                         backend=prepared_spec.backend,
                         cuda_version=chunk_result.cuda_version,
                         backend_version=chunk_result.backend_version,
+                        doubt=chunk_result.doubt,
+                        retries=chunk_result.retries,
                     )
                     for prepared_spec, chunk_result in successful_profiles
                     if chunk_result.metrics is not None
@@ -456,7 +471,7 @@ def args_to_spec(args: KernelArgs) -> dict[str, Any]:
     for field in fields(args):
         value = getattr(args, field.name)
         if value is None and field.name in optional:
-            continue  # absent: the runner takes its `same_as` field
+            continue  # absent: the runner takes its `same_as` field (or `absent` value)
         values[field.name] = value.value if hasattr(value, "value") else value
     return values
 

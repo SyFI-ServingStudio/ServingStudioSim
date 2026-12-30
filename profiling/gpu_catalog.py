@@ -11,9 +11,10 @@ requested DB cache key and the worker-observed physical GPU resolve to the same
 canonical SKU — the job fails otherwise — and (b) stamp the resolved canonical
 name into resource metadata. Backend-capability validation
 (``profiling.db.registry.BackendSupport``) also reads a GPU's CUDA compute
-capability from it. Of the catalog, only ``compute_capability`` reaches the
-timing path: the simulator reads it too (``simulator/src/common/gpu.rs``), for
-capability-keyed rules such as vLLM's FlashInfer all-reduce workspace budget.
+capability from it. Of the catalog, only ``compute_capability`` and ``sm_count``
+reach the timing path: the simulator reads them too (``simulator/common/gpu.rs``),
+for capability-keyed rules such as vLLM's FlashInfer all-reduce workspace budget
+and for kernels that run one CTA per row in waves of SM-count rows.
 Kernel times themselves come from ``profile.db`` rows keyed by the requested
 ``gpu_name`` string; the simulator never reads peak TFLOPs.
 """
@@ -56,6 +57,8 @@ class GpuSpecResolution:
     matched_alias: str
     provenance: str = "catalog"
     mem_bandwidth_gbps: float | None = None
+    # torch.cuda.get_device_properties(0).L2_cache_size, read on that GPU.
+    l2_cache_mib: float | None = None
     fp16_tflops: float | None = None
     bf16_tflops: float | None = None
     fp8_tflops: float | None = None
@@ -135,6 +138,7 @@ def resolve_gpu_spec(name: str, root: Path | None = None) -> GpuSpecResolution |
             canonical_name=canonical,
             matched_alias=matched_alias,
             mem_bandwidth_gbps=_number(gpu, "mem_bandwidth_gbps"),
+            l2_cache_mib=_number(gpu, "l2_cache_mib"),
             fp16_tflops=_number(gpu, "fp16_tflops"),
             bf16_tflops=_number(gpu, "bf16_tflops"),
             fp8_tflops=_number(gpu, "fp8_tflops"),

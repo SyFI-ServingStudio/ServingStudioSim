@@ -37,6 +37,7 @@ def test_args_field_order_and_coercion() -> None:
         "dtype",
         "state_dtype",
         "num_tokens",
+        "weight_dtype",
     ]
     args = coerce_args(
         GdnCausalConvDecodeArgs,
@@ -246,7 +247,7 @@ def test_vllm_runner_rejects_unsupported_width_before_cuda(kernel_size: int) -> 
 
 @pytest.mark.parametrize(
     ("dtype", "state_dtype"),
-    [("fp16", "bf16"), ("fp32", "bf16"), ("bf16", "fp16"), ("bf16", "fp32")],
+    [("fp16", "bf16"), ("fp32", "bf16"), ("bf16", "fp16")],
 )
 def test_vllm_runner_rejects_unsupported_dtypes_before_cuda(
     dtype: str,
@@ -507,6 +508,7 @@ def test_generated_facades_and_read_only_missing_query(tmp_path, monkeypatch) ->
         "dtype",
         "state_dtype",
         "num_tokens",
+        "weight_dtype",
     ]
 
 

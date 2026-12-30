@@ -104,11 +104,11 @@ VIEWED = [kind for kind in DOCUMENTED_NOW if kernel_doc(kind).view is not None]
 
 
 @pytest.fixture(scope="module")
-def rust_kernels(sim_bin) -> list[dict]:
+def rust_kernels(debug_sim_bin) -> list[dict]:
     """``simulator kernel-list``: every Rust kernel kind with its config fields."""
 
     result = subprocess.run(
-        [str(sim_bin), "kernel-list"],
+        [str(debug_sim_bin), "kernel-list"],
         capture_output=True,
         text=True,
         env=_build_subprocess_env(),
@@ -121,7 +121,6 @@ def test_some_kind_declares_a_view() -> None:
     assert VIEWED
 
 
-@pytest.mark.needs_binary
 @pytest.mark.parametrize("kind", VIEWED)
 def test_view_fields_are_rust_config_fields(kind: str, rust_kernels: list[dict]) -> None:
     # A view is drawn by config values the registry records, so each field it
@@ -143,4 +142,9 @@ def test_kind_vocabulary_names_every_kind_by_its_doc() -> None:
     assert sorted(vocabulary["kinds"]) == sorted(KINDS)
     for kind, entry in vocabulary["kinds"].items():
         doc = kernel_doc(kind)
-        assert entry == {"title": doc.title, "category": doc.category}
+        assert entry == {
+            "title": doc.title,
+            "category": doc.category,
+            "fuses_communication": doc.fuses_communication,
+            "routed_experts": doc.routed_experts,
+        }

@@ -225,6 +225,38 @@ enrichment resolves the catalog by exact case-insensitive name/aliases and never
 fabricates a line for a missing dtype/GPU. Legacy snapshots are discovered as
 `kp_legacy_<hash>` / `km_legacy_<hash>` with no hardware limits.
 
+## Viewing results without the full stack
+
+`python -m launcher analyzer view <dir> [<dir> ...]` (`launcher/analyzer_view.py`)
+serves one or more finished results in the ServingStudio UI with nothing else
+running:
+
+- it starts `target/release/analyze serve --logs-root <experiment root>` on
+  `HOST:PORT+1` (the experiment root is the directory directly under `logs/`
+  holding `<dir>`; when the way down crosses a symlinked directory, which
+  discovery does not follow, the symlink target is served instead);
+- a small Python server on `HOST:PORT` serves the built UI bundle, proxies
+  `/api/analyzer/v1/` and `/api/dev/` to the Analyzer, and answers
+  `/api/agent/v1/` with a JSON 404, so the UI shows no conversations or
+  workspace files while every result view works;
+- it finds `<dir>` in the catalog by `display_name` (the path relative to the
+  root), preferring a sweep, then prediction, alignment, run, kernel profile and
+  kernel measurement (a one-run "sweep" yields to its run), and prints the deep
+  link `http://<host>:PORT/#/result/<kind-slug>/<percent-encoded id>?w=<workspace>`
+  (the grammar of `ServingStudioUI/app/src/location/format.ts`). An unmatched
+  path links the result list of its root.
+
+Defaults: bind `127.0.0.1` (`--host` overrides; the printed `ssh -N -L` line is
+the tunnel to run on a laptop), UI port = first free pair from
+`VIBESIM_PORT_BASE + 10` (`--port` overrides; the full stack owns the three ports
+at the base). The UI bundle is `ServingStudioUI/app/dist`, or `--ui-dir` /
+`SERVINGSTUDIO_VIEW_UI_DIR`; when that dist is missing or older than the UI
+repository's HEAD commit, HEAD is exported to `$TMPDIR/analyzer-view-ui/<sha>/`
+and built there with Vite (seconds; the UI checkout, including uncommitted
+work, is not touched). Ctrl-C stops both servers; `--background` detaches them
+and records pids in `$TMPDIR/analyzer-view-<uid>/<port>.json`, `--list` shows
+them, and `analyzer view --stop [--port N]` stops them.
+
 ## Subjects (the unit of analysis)
 
 A **subject** is one analysis that emits a `(report, payload)` pair. A
@@ -248,6 +280,7 @@ Current catalog:
 | `kernel-input-distribution` | backend | sampled `cost_log` `slot_input` + `slot_backend` + matching CostTree manifest `backends` lists | per-position selected-backend counts/ratios + PCA/feature projection / one scatter per position (`kernel_input_distribution_scatter`), rendered to `plots/kernel_input_dist/<position>.png`; unavailable on runs without per-slot backend + input logging |
 | `kernel-time-share` | breakdown | `cost_log` slot times + matching CostTree manifests | root kernel-time share by leaf position at overall / pool / worker levels; exact on small runs and bounded worker-stratified sampling on large runs |
 | `optimality` | optimality | `cost_log` (exact R0/R1 + 1/stride-sampled fold) + CostTree manifests + `run_meta` `gpu_ids` counts + `gpu/spec.json` hardware ceilings + `raw/kernel_grid_peaks.json` sidecar + `model.work` necessary-work labeler | sub-optimality waterfall in GPU·s — telescoping buckets at cluster / pool / worker / iteration / per-kernel levels; analyzer-owned worker/pool/cluster kernel ladders extend R0→R5 with location-attributed segmented R6 and scope-fused R7, using saturated-work recomputation when unlocked and fixed-iteration addition when locked / `optimality_waterfall` |
+| `kernel-limits` | optimality | `cost_log` rows (≤ 1024, so timing predictions) + CostTree manifests + `gpu/spec.json` + `raw/kernel_grid_peaks.json` + `raw/achievable_peaks.json` | per row and manifest slot: predicted ms, FLOPs, local / network bytes, and in both batch policies the bound class (compute / memory / network) and the sustained / burst / hardware limit ms, from the same per-leaf substitution the optimality ladder folds (`fold::leaf_limits`) / `kernel_limits_leaves` |
 | `concurrency` | concurrency | `request_slo.parquet` arrival + terminal timestamps | exact request count/peak/mean / <=512-bin time-weighted active-request series |
 | `request-state` | concurrency | `request_slo.parquet` stage-transition lists + `run_meta.json` stage vocab/worker roster | exact category/pending peaks and means / 200-bin cluster and request-owner-worker open-category stacks plus owner-pool aggregate/average/worker pending series; execution-only pools (AFD FFN) are omitted; unavailable when stage logging is off |
 | `workload-conservation` | conservation | `cost_log` actuals + `request_slo.parquet` immutable fresh/declared input and runtime hit/computed/output observations | run-wide prefix token balance, cache-aware causal-prefill/cold-equivalent/decode-KV, and prefill/decode/FFN accounting, pass/fail / `workload_conservation_checks` |
@@ -259,6 +292,25 @@ Current catalog:
 
 `alignment-timeline` runs with `alignment-iteration` in the kernel-align phase; it
 reads exactly what its sibling reads, so it needs no new artifact.
+
+**Sampled or absent `cost_log`.** A run's `io.cost_log_mode`
+(`run_meta.json` `cost_log`, read by `io::read_cost_log_coverage`) decides what
+the `cost_log` subjects can say:
+
+- `full` (and every run without the field): as above.
+- `stride` (1 in `N` iterations logged): `utilization`, `batch`,
+  `kernel-throughput`, `kernel-input-distribution`, `kernel-time-share` and
+  `optimality` run on the logged iterations, weight run-wide sums (busy time,
+  kernel time, invocation counts, necessary work, locked-shape occurrences) by
+  `N`, align their own `iter_id % stride` samples to multiples of `N`, and carry
+  `cost_log_sampling` (`mode`, `stride_iterations`, `caveat`) in the report and
+  the payload `meta`. Shares and ratios are estimates with sampling error.
+  `workload-conservation` and `alignment-workload` need every iteration and are
+  unavailable with that reason. `trace` and `gen-iter-breakdown` print the
+  caveat and show logged iterations only.
+- `off`: every `cost_log` subject is unavailable with reason "cost_log not
+  written: the run set io.cost_log_mode: off"; request, throughput,
+  concurrency and KV subjects are unaffected.
 
 Both of them shard. A real 2,040-iteration capture holds hundreds of megabytes of
 per-kernel detail — past what a browser can parse as one string, for views that

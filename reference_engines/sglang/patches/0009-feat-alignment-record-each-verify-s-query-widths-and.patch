@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kan Zhu <kanzhu@cs.washington.edu>
+Date: Wed, 30 Dec 2026 08:02:07 -0800
+Subject: [PATCH] feat(alignment): record each verify's query widths and true
+ context lengths
+
+The iteration record gave a speculative decode step one token per request, so
+a reader could not tell how many rows the target verified. Schema 3 adds
+decode_query_lens and counts decode_tokens_scheduled by it. The widths come
+from the target's verify forward: the algorithm's uniform width, or the ragged
+layout's per request.
+
+The same forward gives the context lengths. run_batch snapshots seq_lens before
+an overlap-scheduled speculative step has resolved it, so those records were one
+step late (a 364-token prompt's first two verifies both read 364). The lengths
+are copied to the host behind the forward and read when the result is processed,
+so recording them adds no wait.
+
+RequestTiming now counts the tokens up to the stop. A verify can accept past it,
+and len(output_ids) counted tokens the client never gets.
+
+Co-authored-by: Yile Gu <yilegu@cs.washington.edu>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../srt/batch_overlap/two_batch_overlap.py    |  2 +
+ python/sglang/srt/managers/scheduler.py       |  1 +
+ .../batch_result_processor.py                 |  3 +-
+ python/sglang/srt/managers/tp_worker.py       |  4 ++
+ .../srt/model_executor/forward_batch_info.py  |  4 ++
+ .../srt/observability/vibesim_alignment.py    | 56 +++++++++++++--
+ .../observability/test_vibesim_alignment.py   | 70 ++++++++++++++++++-
+ 7 files changed, 131 insertions(+), 9 deletions(-)
+
+diff --git a/python/sglang/srt/batch_overlap/two_batch_overlap.py b/python/sglang/srt/batch_overlap/two_batch_overlap.py
+index e6b2dd3931cea22c2e6540d16a1314de1286dbdf..4a3a6f137fc9341f41647ec179dd3e2567b402f4 100644
+--- a/python/sglang/srt/batch_overlap/two_batch_overlap.py
++++ b/python/sglang/srt/batch_overlap/two_batch_overlap.py
+@@ -857,6 +857,8 @@ class TboForwardBatchPreparer:
+                 aux_hidden_states_buffer=None,
+                 # A one-request batch's bound; a split batch has none to give.
+                 attention_kv_len_lower_bound=None,
++                # The parent's verify already took the record's rows.
++                vibesim_geometry=None,
+                 return_hidden_states_before_norm=False,
+                 # TBO children start unplanned — planned by the TBO-aware init
+                 # flow; a stale parent "ready" would wrongly skip that.
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index eb117d3311eeb8dcb03563ea46c3f78ac87dbdef..cf09d8853105a75b2be6ef010bb4ac1470aa9e6b 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5053,6 +5053,7 @@ class Scheduler(
+                 prefix_lens=batch.prefix_lens,
+                 extend_lens=batch.extend_lens,
+                 seq_lens=batch.seq_lens,
++                speculative=not batch.spec_algorithm.is_none(),
+             )
+         if vibesim_alignment.should_trace_token_iteration(batch.forward_iter):
+             # One scheduled token per request on the decode path; the extend
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index 7279b5f022eb0ce6ae27771b740dc26346d82ead..709af7a2bedbebeb2e45b17f1b8badd792354771 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -146,7 +146,8 @@ def _emit_vibesim_request_timing(req: Req) -> None:
+         scheduled_monotonic=stats.forward_entry_time,
+         first_token_monotonic=stats.prefill_finished_time,
+         last_token_monotonic=stats.completion_time,
+-        num_output_tokens=len(req.output_ids),
++        # A speculative step can run past the stop; the client gets none of that.
++        num_output_tokens=len(req.output_ids_through_stop),
+     )
+ 
+ 
+diff --git a/python/sglang/srt/managers/tp_worker.py b/python/sglang/srt/managers/tp_worker.py
+index 0d9d925de9b8eb167dd56bfa9b5f0bd413bc814a..fde79fe8644759090afd9d7b1ed3654a5e4c63fd 100644
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -54,6 +54,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
+     merge_graph_time_usage,
+ )
+ from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
++from sglang.srt.observability import vibesim_alignment
+ from sglang.srt.runtime_context import (
+     get_device,
+     get_exec,
+@@ -676,6 +677,9 @@ class TpModelWorker(BaseTpWorker):
+         if self.is_dllm():
+             return self._forward_batch_generation_dllm(forward_batch, batch)
+ 
++        if is_verify:
++            vibesim_alignment.note_verify_forward(forward_batch)
++
+         if self.pp_group.is_last_rank:
+             out = self.model_runner.forward(
+                 forward_batch,
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index e3c6d9a37fc309fb437f56b1ef2a4cf07d51c72d..dcdcdfe6515fae2a81c5563a702c73d71412b73c 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -83,6 +83,7 @@ if TYPE_CHECKING:
+     from sglang.srt.managers.schedule_batch import ScheduleBatch
+     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
+     from sglang.srt.model_executor.model_runner import ModelRunner
++    from sglang.srt.observability.vibesim_alignment import IterationGeometry
+     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+@@ -545,6 +546,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+     spec_info: Optional[SpecInput] = None
+     # Per-request target-verify geometry.
+     ragged_verify_layout: Optional[RaggedVerifyLayout] = None
++    # The batch's VibeSim alignment record, which a verify forward completes.
++    vibesim_geometry: Optional[IterationGeometry] = None
+ 
+     # === Derived from ScheduleBatch.reqs ===
+     # True for synthetic capture batches; init_new snapshots real request ranges.
+@@ -1062,6 +1065,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+             sampling_info=batch.sampling_info,
+             spec_info=batch.spec_info,
+             ragged_verify_layout=ragged_verify_layout,
++            vibesim_geometry=batch.vibesim_geometry,
+         )
+ 
+         # ScheduleBatch and req_to_token keep allocator-global slot identities,
+diff --git a/python/sglang/srt/observability/vibesim_alignment.py b/python/sglang/srt/observability/vibesim_alignment.py
+index 03aa4b1f0ece3202065acda12bbf07c8b1782182..c3aa215f31ee411ac59d84b416de1aa43b101c73 100644
+--- a/python/sglang/srt/observability/vibesim_alignment.py
++++ b/python/sglang/srt/observability/vibesim_alignment.py
+@@ -17,7 +17,7 @@ The alignment report compares a measured serving run against a VibeSim
+ simulation of the same workload. It reads four record kinds, each one JSON
+ object on a `VibeSimAlignment<Kind> {...}` log line:
+ 
+-* `Iteration` (v2) -- per forward pass: the batch geometry the simulator has to
++* `Iteration` (v3) -- per forward pass: the batch geometry the simulator has to
+   reproduce, plus a scheduler-side cadence that does not depend on any profiler
+   being attached.
+ * `RequestTiming` (v2) -- per finished request, scheduler-side: TTFT split into
+@@ -62,6 +62,7 @@ from typing import Any, Optional, Sequence
+ import msgspec
+ 
+ from sglang.srt.environ import envs
++from sglang.srt.utils.device import async_d2h
+ from sglang.srt.utils.nvtx_utils import (
+     NVTX_SCHEDULER_ENABLED,
+     _nvtx_module,
+@@ -91,6 +92,11 @@ class IterationGeometry(msgspec.Struct, omit_defaults=True):
+     launch_monotonic_ns: int = 0
+     prefill_chunk_pairs: list[list[int]] = []
+     decode_kv_lens: list[int] = []
++    # Query tokens each decode request feeds the target. A plain decode's are
++    # known at dispatch; a speculative step's only at its verify forward.
++    decode_query_lens: list[int] = []
++    # Host copies of one verify forward's (seq_lens, query lens), in flight.
++    verify_rows: Optional[tuple] = None
+     nvtx_range_id: Optional[tuple] = None
+ 
+ 
+@@ -101,6 +107,7 @@ def capture_iteration_geometry(
+     prefix_lens: Optional[Sequence[int]],
+     extend_lens: Optional[Sequence[int]],
+     seq_lens: Optional[Sequence[int]],
++    speculative: bool,
+ ) -> IterationGeometry:
+     """Snapshot the axes attention cost depends on, for one batch.
+ 
+@@ -110,6 +117,11 @@ def capture_iteration_geometry(
+     vLLM, where a single step can carry both and the record has to hold both
+     lists at once. The record shape is vLLM's either way, so a reader does not
+     need to know which engine produced it.
++
++    A speculative decode batch gets its rows from `note_verify_forward` instead:
++    how many tokens a request verifies is decided after its draft, and under
++    overlap scheduling `seq_lens` still lacks the previous step's accepted tokens
++    here. Until then it only knows how many requests it holds.
+     """
+     if is_extend:
+         if prefix_lens is None or extend_lens is None:
+@@ -128,7 +140,28 @@ def capture_iteration_geometry(
+     return IterationGeometry(
+         launch_monotonic_ns=launch_monotonic_ns,
+         decode_kv_lens=[int(length) for length in seq_lens],
++        decode_query_lens=[] if speculative else [1] * len(seq_lens),
++    )
++
++
++def note_verify_forward(forward_batch: Any) -> None:
++    """Take a speculative step's decode rows from its target verify forward.
++
++    Read before the forward pads its rows to a graph's. The copies are not
++    waited for: they are ordered before the step's results, which
++    `emit_iteration_from_geometry` reads behind.
++    """
++    geometry = forward_batch.vibesim_geometry
++    if geometry is None:
++        return
++    rows = len(geometry.decode_kv_lens)
++    layout = forward_batch.ragged_verify_layout
++    query_lens = (
++        [int(forward_batch.spec_info.num_tokens_per_req)] * rows
++        if layout is None
++        else async_d2h(layout.verify_lens[:rows])
+     )
++    geometry.verify_rows = (async_d2h(forward_batch.seq_lens[:rows]), query_lens)
+ 
+ 
+ #: Names the engine that produced a row. The analyzer keys per-engine quirks off
+@@ -136,7 +169,7 @@ def capture_iteration_geometry(
+ INPUT_ADAPTER = "sglang_text"
+ 
+ WORKER_SCHEMA_VERSION = 1
+-ITERATION_SCHEMA_VERSION = 2
++ITERATION_SCHEMA_VERSION = 3
+ REQUEST_TIMING_SCHEMA_VERSION = 2
+ EXPERT_LOAD_SCHEMA_VERSION = 2
+ API_REQUEST_TIMING_SCHEMA_VERSION = 3
+@@ -211,6 +244,7 @@ def build_iteration_record(
+     observed_end_monotonic_ns: int,
+     prefill_chunk_pairs: Sequence[Sequence[int]],
+     decode_kv_lens: Sequence[int],
++    decode_query_lens: Sequence[int],
+ ) -> dict[str, Any]:
+     """Describe one forward pass by the geometry a simulator has to reproduce.
+ 
+@@ -220,13 +254,17 @@ def build_iteration_record(
+     rather than the sum because attention cost depends on both the query length
+     and the context it attends over.
+ 
+-    `decode_kv_lens` is the context length of each single-token request, which
+-    is the other axis of that same attention cost.
++    `decode_kv_lens` is the context length of each decode request, the other axis
++    of that same attention cost, and `decode_query_lens` the tokens it feeds the
++    target: 1 for a plain decode, the anchor plus its drafts for a verify. A
++    verify's context length leaves those tokens out; a plain decode's counts its
++    one.
+     """
+     prefill_pairs = [
+         [int(prefix), int(extend)] for prefix, extend in prefill_chunk_pairs
+     ]
+     decode_lens = [int(length) for length in decode_kv_lens]
++    query_lens = [int(length) for length in decode_query_lens]
+     elapsed_ms = (observed_end_monotonic_ns - observed_start_monotonic_ns) / 1e6
+     return {
+         "schema_version": ITERATION_SCHEMA_VERSION,
+@@ -237,11 +275,10 @@ def build_iteration_record(
+         "observed_elapsed_ms": elapsed_ms,
+         "prefill_tokens": sum(pair[1] for pair in prefill_pairs),
+         "decode_requests": len(decode_lens),
+-        # One scheduled token per decode request; speculative drafts are counted
+-        # by the verify step that admits them, not here.
+-        "decode_tokens_scheduled": len(decode_lens),
++        "decode_tokens_scheduled": sum(query_lens),
+         "prefill_chunk_pairs": prefill_pairs,
+         "decode_kv_lens": decode_lens,
++        "decode_query_lens": query_lens,
+     }
+ 
+ 
+@@ -314,12 +351,17 @@ def emit_iteration_from_geometry(
+     """
+     if geometry is None:
+         return
++    if geometry.verify_rows is not None:
++        seq_lens, query_lens = geometry.verify_rows
++        geometry.decode_kv_lens = [int(length) for length in seq_lens]
++        geometry.decode_query_lens = [int(length) for length in query_lens]
+     emit_iteration_record(
+         iteration_index=iteration_index,
+         observed_start_monotonic_ns=geometry.launch_monotonic_ns,
+         observed_end_monotonic_ns=observed_end_monotonic_ns,
+         prefill_chunk_pairs=geometry.prefill_chunk_pairs,
+         decode_kv_lens=geometry.decode_kv_lens,
++        decode_query_lens=geometry.decode_query_lens,
+     )
+ 
+ 
+diff --git a/test/registered/unit/observability/test_vibesim_alignment.py b/test/registered/unit/observability/test_vibesim_alignment.py
+index a84f91290560dce9de4c63b92bdf2100b13af03f..6ad004992caf87c88bbe09c6b175b29160bd7950 100644
+--- a/test/registered/unit/observability/test_vibesim_alignment.py
++++ b/test/registered/unit/observability/test_vibesim_alignment.py
+@@ -5,7 +5,11 @@ same one from the vLLM fork, so the field names and the guard behaviour are
+ pinned here rather than left to a live run to discover.
+ """
+ 
++import json
+ import unittest
++from types import SimpleNamespace
++
++import torch
+ 
+ from sglang.srt.observability.vibesim_alignment import (
+     API_REQUEST_TIMING_SCHEMA_VERSION,
+@@ -18,7 +22,9 @@ from sglang.srt.observability.vibesim_alignment import (
+     build_request_timing_record,
+     build_token_input_row,
+     capture_iteration_geometry,
++    emit_iteration_from_geometry,
+     grouped_gemm_block_stats,
++    note_verify_forward,
+     parse_iterations,
+ )
+ from sglang.test.ci.ci_register import register_cpu_ci
+@@ -35,6 +41,7 @@ class TestIterationRecord(unittest.TestCase):
+             prefix_lens=[0, 4096],
+             extend_lens=[512, 128],
+             seq_lens=[512, 4224],
++            speculative=False,
+         )
+ 
+         # The pair is what attention cost depends on; the sum would lose the
+@@ -51,6 +58,7 @@ class TestIterationRecord(unittest.TestCase):
+             prefix_lens=[0, 100, 200],
+             extend_lens=[16, 0, 32],
+             seq_lens=None,
++            speculative=False,
+         )
+ 
+         self.assertEqual(geometry.prefill_chunk_pairs, [[0, 16], [200, 32]])
+@@ -62,10 +70,12 @@ class TestIterationRecord(unittest.TestCase):
+             prefix_lens=None,
+             extend_lens=None,
+             seq_lens=[128, 4096],
++            speculative=False,
+         )
+ 
+         self.assertEqual(geometry.prefill_chunk_pairs, [])
+         self.assertEqual(geometry.decode_kv_lens, [128, 4096])
++        self.assertEqual(geometry.decode_query_lens, [1, 1])
+ 
+     def test_record_totals_are_derived_not_passed_in(self):
+         record = build_iteration_record(
+@@ -74,6 +84,7 @@ class TestIterationRecord(unittest.TestCase):
+             observed_end_monotonic_ns=4_000_000,
+             prefill_chunk_pairs=[[0, 512], [4096, 128]],
+             decode_kv_lens=[7, 9, 11],
++            decode_query_lens=[1, 6, 3],
+         )
+ 
+         self.assertEqual(record["schema_version"], ITERATION_SCHEMA_VERSION)
+@@ -81,9 +92,66 @@ class TestIterationRecord(unittest.TestCase):
+         self.assertEqual(record["iteration_index"], 42)
+         self.assertEqual(record["prefill_tokens"], 640)
+         self.assertEqual(record["decode_requests"], 3)
+-        self.assertEqual(record["decode_tokens_scheduled"], 3)
++        self.assertEqual(record["decode_query_lens"], [1, 6, 3])
++        self.assertEqual(record["decode_tokens_scheduled"], 10)
+         self.assertAlmostEqual(record["observed_elapsed_ms"], 3.0)
+ 
++    def _speculative_record(self, verify=None):
++        # Under overlap scheduling the dispatch still sees last step's lengths.
++        geometry = capture_iteration_geometry(
++            launch_monotonic_ns=1,
++            is_extend=False,
++            prefix_lens=None,
++            extend_lens=None,
++            seq_lens=[364, 90],
++            speculative=True,
++        )
++        if verify is not None:
++            note_verify_forward(SimpleNamespace(vibesim_geometry=geometry, **verify))
++        with self.assertLogs("sglang.srt.observability.vibesim_alignment") as logs:
++            emit_iteration_from_geometry(
++                iteration_index=7, geometry=geometry, observed_end_monotonic_ns=2
++            )
++        return json.loads(logs.records[0].getMessage().split(" ", 1)[1])
++
++    def test_uniform_verify_records_its_own_lengths_and_width(self):
++        record = self._speculative_record(
++            dict(
++                seq_lens=torch.tensor([367, 95]),
++                ragged_verify_layout=None,
++                spec_info=SimpleNamespace(num_tokens_per_req=6),
++            )
++        )
++
++        self.assertEqual(record["decode_kv_lens"], [367, 95])
++        self.assertEqual(record["decode_query_lens"], [6, 6])
++        self.assertEqual(record["decode_tokens_scheduled"], 12)
++
++    def test_ragged_verify_records_each_requests_width_without_padding(self):
++        record = self._speculative_record(
++            dict(
++                # One padding row past the two requests.
++                seq_lens=torch.tensor([367, 95, 1]),
++                ragged_verify_layout=SimpleNamespace(
++                    verify_lens=torch.tensor([6, 2, 1])
++                ),
++                spec_info=SimpleNamespace(num_tokens_per_req=6),
++            )
++        )
++
++        self.assertEqual(record["decode_kv_lens"], [367, 95])
++        self.assertEqual(record["decode_query_lens"], [6, 2])
++
++    def test_a_verify_that_was_never_seen_leaves_its_widths_out(self):
++        # The extractor rejects a record short of widths; a guess would pass it.
++        record = self._speculative_record()
++
++        self.assertEqual(record["decode_requests"], 2)
++        self.assertEqual(record["decode_query_lens"], [])
++
++    def test_verify_of_a_batch_without_a_record_is_ignored(self):
++        note_verify_forward(SimpleNamespace(vibesim_geometry=None))
++
+ 
+ class TestRequestTimingRecord(unittest.TestCase):
+     def _record(self, **overrides):

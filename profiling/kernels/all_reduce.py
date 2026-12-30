@@ -2,10 +2,11 @@
 
 All Python-side per-kernel knowledge for ``all_reduce`` lives here: the wire
 string ``KIND``, the ``AllReduceArgs`` schema, and the ``register(...)`` calls
-that wire the ``nccl`` and ``nvshmem`` backends into ``profiling.db.registry``.
+that wire the ``nccl``, ``nvshmem`` and ``vllm_communicator`` backends into
+``profiling.db.registry``.
 
 Wire string: ``"all_reduce"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/all_reduce.rs`` and the Python facade stem used
+``simulator/kernel/kernels/all_reduce.rs`` and the Python facade stem used
 by ``profiling.facade`` to generate ``get_all_reduce_times`` /
 ``count_missing_all_reduce``.
 
@@ -30,6 +31,8 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
+from profiling.runners.comm._multinode import local_rank_count
 
 KIND: str = "all_reduce"
 
@@ -77,12 +80,7 @@ DOC = KernelDoc(
         "Cost is keyed by bytes, not dtype: rows are measured at bf16, and the "
         "simulator reads an fp8 payload as fewer bytes on the same curve.",
     ),
-    method=(
-        "Wall time between two CUDA events around repeated calls. Each size runs 50 "
-        "warm-up all-reduces, a barrier, then 100 timed calls back to back in the "
-        "same live process group; the time is rank 0's mean per call. Energy is not "
-        "measured for collectives."
-    ),
+    method=COLLECTIVE_METHOD,
     reference=None,
 )
 
@@ -97,6 +95,16 @@ _BACKEND_DOCS = {
             "buffers, so every GPU receives the sum."
         ),
         url="https://github.com/NVIDIA/nvshmem",
+    ),
+    "vllm_communicator": BackendDoc(
+        summary=(
+            "CudaCommunicator.all_reduce of a vLLM tensor-parallel group with the engine's "
+            "defaults, on [rows, 2048] tensors. vLLM picks the implementation by size: "
+            "FlashInfer's all-reduce, its custom all-reduce, a copy through NVLink symmetric "
+            "memory, then PyNCCL. The time jumps where the choice changes. Groups other than "
+            "the tensor-parallel one always get PyNCCL."
+        ),
+        url="https://github.com/vllm-project/vllm/blob/main/vllm/distributed/device_communicators/cuda_communicator.py",
     ),
 }
 
@@ -114,8 +122,18 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
         table_name=KIND,
         args_schema=AllReduceArgs,
         metric_family=MetricFamily.COMM,
+        subprocess_env="vllm_env" if backend == "vllm_communicator" else None,
         batch_outlier_policy=BatchOutlierPolicy(),
-        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        # NCCL spreads a group larger than a node over the job's nodes.
+        gpu_count_fn=(
+            (
+                lambda spec: local_rank_count(
+                    int(spec["num_gpus"]), str(spec.get("fabric", "nvlink"))
+                )
+            )
+            if backend == "nccl"
+            else (lambda spec: int(spec["num_gpus"]))
+        ),
         list_native=True,
         doc=_BACKEND_DOCS[backend],
     )
@@ -123,3 +141,4 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
 
 register(_spec("nccl", "profiling.runners.comm.nccl"))
 register(_spec("nvshmem", "profiling.runners.comm.nvshmem"))
+register(_spec("vllm_communicator", "profiling.runners.comm.vllm_communicator"))

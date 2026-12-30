@@ -1,6 +1,6 @@
 """PLE similarity gate (one fused Triton launch).
 
-Source: alignment fork, ``vllm/models/qwen4_exp/nvidia/ops/ple.py``
+Source: alignment fork, ``vllm/models/qwen4_exp/common/ops/ple.py``
 ``ple_gate`` -> ``torch.ops.vllm.qwen4_exp_ple_gate`` -> ``_ple_gate_kernel``,
 grid ``(num_tokens, hc_mult)`` (``ple_layer.py`` ``Qwen4ExpPLELayer.forward``).
 Per token and residual stream ``s``: grouped Gemma-style RMSNorm of the key

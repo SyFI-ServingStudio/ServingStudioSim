@@ -75,9 +75,25 @@ def build(raw_config: dict) -> Model:
     layer_types = _layer_types(text)
     num_linear = layer_types.count("linear_attention")
     num_full = layer_types.count("full_attention")
+
+    def layers_of(kind: str) -> tuple[int, ...]:
+        return tuple(layer for layer, layer_kind in enumerate(layer_types) if layer_kind == kind)
+
     layers = [
-        LayerStack(attn=linear_attn, ffn=ffn, count=num_linear, tag="linear"),
-        LayerStack(attn=full_attn, ffn=ffn, count=num_full, tag="full"),
+        LayerStack(
+            attn=linear_attn,
+            ffn=ffn,
+            count=num_linear,
+            tag="linear",
+            layers=layers_of("linear_attention"),
+        ),
+        LayerStack(
+            attn=full_attn,
+            ffn=ffn,
+            count=num_full,
+            tag="full",
+            layers=layers_of("full_attention"),
+        ),
     ]
     head_dim = text["head_dim"]
     norm_weights = [

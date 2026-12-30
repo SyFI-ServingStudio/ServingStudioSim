@@ -2,7 +2,7 @@
 name: top-align-with-framework
 description: >-
   Align ServingStudio Sim to a real framework across kernel timing, GPU duty cycle, and TTFT/TPOT.
-  Routes execution and fixes; does not run phases or edit code.
+  Routes execution and fixes; does not run pipeline steps or edit code.
 ---
 
 # Top Align With Framework
@@ -11,7 +11,7 @@ Top-level skill for **judging** whether ServingStudio Sim is well aligned to a r
 framework (vLLM or SGLang), from one measured alignment run. `operate-run-alignment`
 *produces* the comparison; this skill *interprets* it — what to compare, what a
 healthy gap looks like, and how to diagnose a bad one. You route and judge here;
-you do not run phases or edit cost code from this skill.
+you do not run pipeline steps or edit cost code from this skill.
 
 ## The through-line: evaluate tightest → loosest
 
@@ -34,9 +34,9 @@ async), not the cost model.
 
 ## Two ways you get called
 
-Usually you are the check on an existing arch: something looks off, and you find
+Usually you are the check on an existing model: something looks off, and you find
 out what. But you are also the closing step of `top-add-new-arch`, which captures
-a real run *before* writing any code (its Phase 0) and builds the arch's kernels
+a real run *before* writing any code (its step 1) and builds the model's kernels
 in measured-duration order. In that case the same capture comes back to you, and
 Check 1's per-kernel deviation ranking decides what happens next: the largest
 remaining gap names the `elementwise` placeholder that should be promoted to a
@@ -49,7 +49,26 @@ unmapped measured kernel usually means the split **missed an op** outright. Both
 route back to `top-split-model-into-kernels` to re-decide that op's home — after
 you have confirmed the labeling is right, per the guilty-until-proven rule below.
 
+## Alignment Phase 1 and alignment Phase 2
+
+An **alignment** is one model checkpoint on one deployment. DeepSeek-V4.1 at
+TP4/EP4 and at DP4/EP4 are two alignments.
+
+- **alignment Phase 1**: for each alignment, capture `trace/diverse_100.csv` at
+  its recorded arrival times and run Checks 1, 2 and 3 below on it. In a pack it
+  is the case marked `phase: 1`. A model PR merges on alignment Phase 1.
+- **alignment Phase 2**: every case in the pack's matrix
+  (`presets/alignment/<pack>/campaign.yaml`), Phase 1 cases included. It covers
+  the deployment knobs and may run after the merge, by someone else.
+
+Judge both the same way. When you report a result, say which alignment phase it
+covers; an alignment Phase 1 pass says nothing about the matrix's other
+operating points.
+
 ## Step 0 — Run the alignment
+
+The GPU passes (capture, missing-kernel fill) may run on a remote GPU host:
+`operate-run-remote-profile`.
 
 Route to the **Align ServingStudio Sim to framework** side of `operate-run-alignment`. It produces the artifacts every
 check below reads: the per-iteration labeled kernel breakdown (measured duration
@@ -71,7 +90,9 @@ full-run popularity aggregation, route the focused diagnosis through
 `operate-align-moe-kernel`. Keep that evidence separate from whole-model MoE
 attribution.
 
-**First, coverage — is a large chunk missing?** Before scoring deviations, scan
+**First, coverage — is a large chunk missing?** `python -m alignment.kernel_order`
+(`operate-run-alignment`) lists the kernels that one captured step and the model program
+launch a different number of times, without labels. Before scoring deviations, scan
 for a big **measured** kernel with no simulated counterpart (an unmapped measured
 kernel), or a large **simulated** slot with no measured kernel. A genuinely
 missing large-chunk kernel is a structural hole in the model, not a mistimed
@@ -195,8 +216,9 @@ conclusion but do not prove a throughput cause.
 ## Judging a result and choosing a fix
 
 - **Coverage first.** A result counts only for the deployment settings its
-  cases ran. If the pack covers one chunk size or one concurrency regime, report
-  the rest as unvalidated. `operate-run-alignment` lists what a pack must span.
+  cases ran. An alignment Phase 1 result covers diverse_100 only. If the pack
+  covers one chunk size or one concurrency regime, report the rest as
+  unvalidated. `operate-run-alignment` lists what a pack must span.
 - **Prefer the simplest fix.** Before proposing a new mechanism, measure its
   effect in the regime where it applies. If the effect is within
   repeat-measurement noise, do not propose it.
@@ -221,7 +243,7 @@ TTFT/TPOT/throughput. Then route the fix:
 - a wrong-shape or missing kernel cost → `impl-validate-kernel-cache` /
   `top-add-kernel`;
 - a mis-mapped or missing simulated slot → `operate-run-alignment`'s labeling;
-- an op the arch never modeled, or folded into a kernel that does not fuse it →
+- an op the model program does not have, or folded into a kernel that does not fuse it →
   `top-split-model-into-kernels` to re-decide its home, then `top-add-new-arch`'s
   L1 step to build it.
 

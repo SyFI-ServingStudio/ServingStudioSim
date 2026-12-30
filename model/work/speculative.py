@@ -9,6 +9,9 @@ mechanism, chosen by the stages the model declares:
 - **DFlash2** runs once, with no recurrence: it projects the context K/V of the
   target's rows, forwards one non-causal block of ``k + 1`` query rows per
   request against its context, and scores the ``k`` drafted positions.
+- **DSpark** also runs once: it projects the context of the target's rows,
+  forwards one non-causal block of ``k`` rows per request (anchor first), and
+  fixes the ``k`` drafts by a sequential rank-limited Markov bias.
 """
 
 import json
@@ -17,7 +20,7 @@ from collections import defaultdict
 from dataclasses import replace
 
 from .core import AttnInteraction, Workload
-from .models import dflash2
+from .models import dflash2, dspark
 
 #: :attr:`Workload.stages` key for the proposer's first draft pass. It forwards
 #: the target's whole scheduled batch, because it is the pass that fills the MTP
@@ -31,6 +34,7 @@ DRAFT_RECURRENT_STAGE = "mtp_recurrent"
 PROPOSER_STAGES = {
     "mtp": frozenset({DRAFT_FIRST_STAGE, DRAFT_RECURRENT_STAGE}),
     "dflash2": frozenset(dflash2.STAGES),
+    "dspark": frozenset(dspark.STAGES),
 }
 
 
@@ -49,13 +53,17 @@ def _integer(value, name, minimum=0):
     return value
 
 
-def aggregate_workload(totals: dict, proposer: str = "mtp") -> Workload:
-    if proposer not in PROPOSER_STAGES:
+def aggregate_workload(totals: dict, proposer: str | None = "mtp") -> Workload:
+    """The target's verify workload from per-stage geometry, plus the stage
+    workloads ``proposer``'s draft stacks run. ``None`` builds the target only:
+    a work model that leaves its draft unmodeled has no stage to feed."""
+    if proposer is not None and proposer not in PROPOSER_STAGES:
         raise ValueError(f"unknown speculative proposer {proposer!r}")
     geometries = totals.get("speculative_geometry")
     if not geometries:
         raise ValueError("speculative floors require per-stage workload geometry")
     target = defaultdict(float)
+    # MTP only: the passes after the first, one row per request.
     recurrent = defaultdict(float)
     # DFlash2: one block per request, keyed by the context it drafts against.
     endpoints = defaultdict(float)
@@ -95,9 +103,10 @@ def aggregate_workload(totals: dict, proposer: str = "mtp") -> Workload:
                     raise ValueError("request context exceeds max_model_len")
                 target[(phase, q, cached)] += count
                 endpoints[final] += count
-                for advance in range(1, k):
-                    endpoint = min(final + advance, maximum)
-                    recurrent[("decode", 1, endpoint - 1)] += count
+                if proposer == "mtp":
+                    for advance in range(1, k):
+                        endpoint = min(final + advance, maximum)
+                        recurrent[("decode", 1, endpoint - 1)] += count
 
     def workload(histogram, *, endpoint_head=False):
         interactions = [
@@ -139,8 +148,12 @@ def aggregate_workload(totals: dict, proposer: str = "mtp") -> Workload:
             actual, expected, rel_tol=1e-10, abs_tol=1e-8
         ):
             raise ValueError(f"speculative geometry disagrees with {name}: {actual} != {expected}")
+    if proposer is None:
+        return result
     if proposer == "dflash2":
         stages = _dflash2_stages(result, endpoints, depth)
+    elif proposer == "dspark":
+        stages = dspark.stage_workloads(result, endpoints, depth)
     else:
         stages = {DRAFT_FIRST_STAGE: workload(target, endpoint_head=True)}
         if depth > 1:

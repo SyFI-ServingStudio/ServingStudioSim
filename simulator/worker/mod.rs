@@ -1,0 +1,57 @@
+//! `worker` (L5) — per-worker FSM that turns admitted requests into iter cost
+//! queries and drives request lifecycle. See doc/detailed_design/L5.md.
+//!
+//! Production workers are statically composed under `workers/<cadence-family>/`:
+//! whole-iteration (whole-prompt, chunked, speculative and their PD decodes), pipelined, slot-pipelined
+//! AFD attention, and double-buffered AFD FFN. L6 sees their existing typed
+//! message/event traits; it does not see the components.
+
+pub(crate) mod admission;
+pub mod config;
+pub mod cost_buffers;
+pub(crate) mod execution;
+pub mod gpu_cluster;
+pub mod iter_worker;
+pub(crate) mod kv;
+pub(crate) mod shared;
+pub mod types;
+pub(crate) mod workers;
+
+pub use admission::{
+    AdmissionCandidate, FifoOrder, LoadBalance, LongestPrefixMatch, PendingOrder, PendingOrderKind,
+    PendingOrderPolicy, SessionStartOrder, ShortestJobFirst,
+};
+pub(crate) use config::resolve_prefix_cache_config;
+pub use config::{
+    AttnWorkerSel, BatchPolicy, DecodeRetractionPolicy, DpPlacement, FfnWorkerSel, IterWorkerSel,
+    KvAdmissionConfig, KvAdmissionPolicy, PrefillChunkAlignment,
+};
+pub use cost_buffers::CostBuffers;
+pub use gpu_cluster::{
+    ClusterNetwork, CostSource, GpuCluster, GpuInfo, KvSource, NvlPlacement, PdTransfer,
+    SharedGpuCluster, TransferCost, TransferId,
+};
+pub use iter_worker::{AfdAttnWorker, IterWorker};
+pub use kv::{PrefixCacheConfig, PrefixCacheMode, PrefixCachePolicy};
+pub use types::{
+    AttnWorkerEvent, AttnWorkerMsg, DecodeWriteback, FfnPullSource, FfnTask, FfnTaskKind,
+    FfnWorkerEvent, FfnWorkerMsg, IterEndState, PdDecodeEvent, PdDecodeMsg, PipelineHeadEvent,
+    PipelineHeadMsg, PipelineMicrobatch, PipelineStageEvent, PipelineStageMsg, WorkerConfig,
+    WorkerEventCommon, WorkerMsgCommon, WorkerStatus,
+};
+pub(crate) use workers::afd_attention::build_afd_attention_worker;
+pub use workers::afd_attention::SlotAttentionWorker;
+pub(crate) use workers::afd_ffn::build_afd_ffn_worker;
+pub use workers::afd_ffn::BufferedFfnWorker;
+pub(crate) use workers::iter::{
+    build_chunked_prefill_worker, build_pd_decode_worker, build_pd_speculative_decode_worker,
+    build_whole_prompt_worker, build_speculative_worker,
+};
+pub use workers::iter::{
+    ChunkedPrefillWorker, PdDecodeWorker, WholePromptWorker, PdSpeculativeDecodeWorker,
+    SpeculativeWorker,
+};
+pub(crate) use workers::pipeline::{build_pipeline_head_worker, build_pipeline_stage_worker};
+pub use workers::pipeline::{
+    PipelineHeadWorker, PipelineLayout, PipelineSendGroup, PipelineStageWorker,
+};

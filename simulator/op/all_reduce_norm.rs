@@ -1,0 +1,97 @@
+//! Fused all-reduce + residual add + RMSNorm → L1 `all_reduce_residual_rms_norm` (allreduce_fusion in FlashInfer / TRT-LLM). Above its row
+//! limit ([`fused_all_reduce_norm_max_rows`]) the engine launches all-reduce and norm separately; models write that with `dsl::when`.
+
+use kernel::bridge::DType;
+use kernel::kernels::{AllReduceResidualRmsNormKernelConfig, AllReduceResidualRmsNormKernelInput, AllReduceResidualRmsNormSpec};
+use kernel::Dim;
+use language::batch::{BatchPredicate, IterationBatch, RowCountSource};
+use language::dsl::{self, NewOutput, Tensor};
+use crate::{CommunicationGroup, FusedAllReduceLimit, SingleKernelOp};
+
+fn config(hidden: &Dim, dtype: DType, group: CommunicationGroup, limit: FusedAllReduceLimit) -> AllReduceResidualRmsNormKernelConfig {
+    let gpu_name = dsl::gpu_name();
+    let fused_token_limit = limit.rows(&gpu_name, group.rank_count, hidden.get(), dtype);
+    AllReduceResidualRmsNormKernelConfig {
+        backends: Vec::new(),
+        gpu_name,
+        num_gpus: group.rank_count,
+        hidden_dim: hidden.get(),
+        dtype,
+        fabric: group.fabric,
+        strategy: "auto".to_string(),
+        launch_with_pdl: true,
+        fp32_acc: true,
+        fused_token_limit,
+    }
+}
+
+/// The most rows the engine puts through one fused launch.
+pub fn fused_all_reduce_norm_max_rows(hidden: &Dim, dtype: DType, group: CommunicationGroup, limit: FusedAllReduceLimit) -> u32 {
+    limit.rows(&dsl::gpu_name(), group.rank_count, hidden.get(), dtype)
+}
+
+/// Sums the ranks' partial [rows, hidden] into the residual stream, then applies the next sublayer's norm. Returns (residual, normalized).
+pub fn all_reduce_residual_rms_norm(name: &str, partial: Tensor, residual: Tensor, norm_weight: Tensor, group: CommunicationGroup, limit: FusedAllReduceLimit)
+    -> (Tensor, Tensor) {
+    let partial_info = dsl::tensor_info(partial);
+    let hidden = partial_info.last_fixed_dimension();
+    let op_description = AllReduceResidualRmsNorm {
+        config: config(hidden, partial_info.dtype, group, limit),
+        row_count_source: partial_info.row_count_source(),
+    };
+    let output = |part: &str| NewOutput { name: format!("{name}.{part}"), shape: partial_info.shape.clone(), dtype: partial_info.dtype };
+    let outputs = dsl::record_op(name, Box::new(op_description), vec![partial, residual, norm_weight], vec![output("residual"), output("normed")], vec![]);
+    (outputs[0], outputs[1])
+}
+
+/// Names of the communication calls in [`all_reduce_then_norm`].
+pub struct AllReduceNormNames<'a> {
+    pub all_reduce: &'a str,
+    /// None: this deployment has no fused kernel and always splits.
+    pub fused: Option<&'a str>,
+}
+
+/// One "sum, add residual, norm" boundary. Up to the fused kernel's row limit names.fused launches; above it names.all_reduce launches,
+/// then separate_norm launches the norm on the summed tensor (or returns it as is when the engine counts no norm there) and decides whether
+/// to price the residual add. A one-rank group has only separate_norm; an empty batch launches nothing. Returns (residual, normalized).
+pub fn all_reduce_then_norm(names: &AllReduceNormNames, partial: Tensor, residual: Tensor, norm_weight: Tensor, group: CommunicationGroup, limit: FusedAllReduceLimit,
+    separate_norm: impl Fn(Tensor) -> Tensor) -> (Tensor, Tensor) {
+    let partial_info = dsl::tensor_info(partial);
+    let rows = partial_info.row_count_source();
+    let has_rows = BatchPredicate::row_count_at_most(rows, 0).negated();
+    if group.rank_count == 1 {
+        return (partial, dsl::when(&has_rows, || separate_norm(partial)));
+    }
+    let Some(fused) = names.fused else {
+        let summed = crate::all_reduce(names.all_reduce, partial, group);
+        return (summed, dsl::when(&has_rows, || separate_norm(summed)));
+    };
+    let fused_max_rows = fused_all_reduce_norm_max_rows(partial_info.last_fixed_dimension(), partial_info.dtype, group, limit);
+    let runs_fused = BatchPredicate::row_count_at_most(rows, fused_max_rows);
+    let separate = &runs_fused.negated();
+    let summed = dsl::when(separate, || crate::all_reduce(names.all_reduce, partial, group));
+    let (fused_residual, fused_normed) = dsl::when(&runs_fused, || dsl::when(&has_rows, || {
+        all_reduce_residual_rms_norm(fused, partial, residual, norm_weight, group, limit)
+    }));
+    let normed = dsl::when(separate, || separate_norm(summed));
+    (dsl::select(&runs_fused, fused_residual, summed, &format!("{fused}.selected_residual")),
+        dsl::select(&runs_fused, fused_normed, normed, &format!("{fused}.selected_normed")))
+}
+
+#[derive(Clone, Debug)]
+struct AllReduceResidualRmsNorm {
+    config: AllReduceResidualRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for AllReduceResidualRmsNorm {
+    type Spec = AllReduceResidualRmsNormSpec;
+
+    fn config(&self) -> &AllReduceResidualRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> AllReduceResidualRmsNormKernelInput {
+        AllReduceResidualRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+}
+

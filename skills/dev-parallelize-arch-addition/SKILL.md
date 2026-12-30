@@ -1,10 +1,8 @@
 ---
 name: dev-parallelize-arch-addition
 description: >-
-  Use in single-agent mode when one session runs a `top-add-new-arch` build by
-  launching its own parallel subagents: how to cut the work into lanes and when the
-  serial steps run. Not for the orchestrator–implementer loop, and not for one
-  writing agent's worktree (that is dev-orchestrate-parallel-subagents).
+  Run a `top-add-new-arch` build with parallel subagents of one session: the lanes, and
+  when the serial steps run. Not for the orchestrator–implementer loop.
 ---
 
 # Parallelize an Arch Addition
@@ -16,12 +14,12 @@ orchestrator must delegate to the implementer and never launches subagents;
 there, `top-add-kernel`'s one-kernel-per-task delegation is the unit.
 
 In this skill you are the coordinator. You write the design, brief the lanes,
-merge their branches, and decide what runs next. You do not write kernels, worklets, or the
-arch yourself. Every lane is one subagent in its own worktree, per
+merge their branches, and decide what runs next. You do not write kernels, ops, or the
+model program yourself. Every lane is one subagent in its own worktree, per
 `dev-orchestrate-parallel-subagents`.
 
 The capture drives the plan. The measured kernel sequence and each kernel's
-share of iteration time decide the lanes, their order, and how each worklet's
+share of iteration time decide the lanes, their order, and how each block's
 paths are checked. The capture starts first and runs in the background while
 everything else is built.
 
@@ -29,15 +27,15 @@ everything else is built.
 
 | Stage | Lanes | Runs in parallel with | Done when |
 |---|---|---|---|
-| 0. Start | **capture**: `operate-run-alignment` profile phase for diverse_100 (nsys, workload, and `token_corpus` for MoE), then the pack's case passes. **source map**: read the framework's model code and write which kernel each module launches. | each other | diverse_100 capture parsed; source map written |
+| 0. Start | **capture**: `operate-run-alignment` profile phase for the alignment Phase 1 diverse_100 case (`--alignment-phase 1`; nsys, workload, and `token_corpus` for MoE), then the pack's alignment Phase 2 case passes if the user wants them now. **source map**: read the framework's model code and write which kernel each module launches. | each other | diverse_100 capture parsed; source map written |
 | 1. Design | you: rank kernel families by measured share, write the design (below) | capture case passes | user agreed to the design decisions |
 | 2. L1 kernels | one lane per kernel family (for example GDN, PLE, HC, MoE, QSA, glue), each running `top-add-kernel` | capture | rows in `profile.db`, cache fidelity checked, `just test-cpu` green |
-| 3. L3 worklets | one lane per mechanism, branched from the merged kernel branch, each running `impl-compose-worklet` | `model.work` label lane (`impl-add-model-work-label`) | worklet unit tests green |
-| 4. L4 arch | **one** lane: `impl-compose-arch` + `impl-wire-new-arch`, then a timing-predict dry run | nothing that edits its files | arch builds, tests green, dry run lists every missing row |
-| 5. Fill and label | one batched profiling pass for all missing rows; location map; pack labels and `ARCH_TYPE` | each other | Check 1 runs on diverse_100 |
+| 3. Ops and blocks | one lane per mechanism (attention, MoE, draft), branched from the merged kernel branch: its ops with `impl-compose-op`, and its block of the model in a file of its own with `impl-compose-arch` | `model.work` label lane (`impl-add-model-work-label`) | the lane's unit tests green |
+| 4. Program and wiring | **one** lane: the forward, batch rule and layouts with `impl-compose-arch`, then `impl-wire-new-arch` up to the timing-predict dry run | nothing that edits its files | model builds, tests green, export matches the decision table, dry run lists every missing row |
+| 5. Fill and label | one batched profiling pass for all missing rows, then the goldens; location map; pack labels | each other | goldens recorded; Check 1 runs on diverse_100 |
 
 Stages 2–3 are where the parallelism pays. Stage 4 stays serial: one agent
-owns the arch, the dispatch files, and the README tables.
+owns the forward, the selector and deployment files, and the README tables.
 
 ## The design document
 
@@ -68,17 +66,17 @@ names its row in the task table, the brief, and its worktree.
 - **A lane that finds the design wrong reports it with source or capture
   evidence.** It does not silently change another lane's scope. You decide, and
   ask the user when the change is a modeling decision.
-- **Collect interface notes for the arch lane.** When a worklet lane reports,
-  copy every fact the arch must respect into `logs/<date>_arch_design/arch_notes.md`:
-  which leaf owns which norm or copy, input field meanings, backend names,
-  deviations from the design. The arch lane reads this file first. Send it any
+- **Collect interface notes for the program lane.** When a block lane reports,
+  copy every fact the program must respect into `logs/<date>_arch_design/arch_notes.md`:
+  which op owns which norm or copy, row counts it needs, backend names,
+  deviations from the design. The program lane reads this file first. Send it any
   note that arrives after it started.
 - **Check reports against each other.** Two lanes can describe the same pass
   differently (for example one assumes a cache is shared across draft passes,
   another found it is not). Resolve it from the framework source and send the
   fix to the lane that was wrong.
 - **Batch the missing rows.** Do not profile a gap as soon as you suspect it.
-  The arch dry run lists every missing row at once; profile them in one Slurm
+  The timing-predict dry run lists every missing row at once; profile them in one Slurm
   submission.
 - **Stop finished agents.** After a lane reports and you merged its branch,
   check it has no Slurm job or tmux session left, then stop it.
@@ -89,13 +87,13 @@ Merge each lane into the feature branch as it finishes, in any order:
 
 1. `git merge --no-ff <lane branch>`. Resolve the module-list conflict by
    keeping both sides' lines.
-2. Fold the lane's `profile.db` into the feature tree's with
+2. Fold the lane's `profiling/profile_db/` into the feature tree's with
    `launcher kernel-profile merge-db` (never pick one side), and commit the
    database as its own commit. `dev-finalize-model-addition` step 5 has the
    commands. Check the report shows 0 conflicts.
 3. Build (`cargo check`) after each merge. Run `just test-cpu` once all lanes
    of a stage are in.
-4. Do not merge into the tree while the arch lane is editing it; wait for its
+4. Do not merge into the tree while the program lane is editing it; wait for its
    commit.
 
 Record every lane in the root `worktree.md` and archive each finished lane
@@ -103,6 +101,6 @@ worktree under `old-wt/`.
 
 ## When it is done
 
-The plan is done when Check 1 runs on diverse_100 with the arch, every missing
+The plan is done when Check 1 runs on diverse_100 with the model, every missing
 row is filled, and the `model.work` location map exists. Continue with
 `top-align-with-framework`, then `dev-finalize-model-addition`.

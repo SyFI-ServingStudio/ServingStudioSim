@@ -11,7 +11,7 @@ Use timing-predict to cost explicit batch shapes without running the
 discrete-event simulator. It builds the selected model CostTree and evaluates
 each case once. There is no request trace, scheduler, simulation clock, or SLO.
 
-Read `launcher/timing_predict.py` and `simulator/src/timing_predict.rs` when the
+Read `launcher/timing_predict.py` and `simulator/commands/timing_predict.rs` when the
 config or cases grammar is unclear.
 
 ## 1. Choose the selector
@@ -46,9 +46,18 @@ The cases file is a top-level JSON array:
 - `iter` and `attn`: each case contains `groups`, one per expected attention-DP
   group. A group may contain `prefill_chunk_pairs` and either exact
   `decode_kv_lens` or `decode_count` plus `average_decode_length`.
+- `speculative_iter`: like `iter`, but decodes are exact `decode_requests`
+  `[kv_len, query_len]` pairs or `decode_count` plus `average_decode_length`
+  (each request `[average_decode_length, draft_tokens + 1]`). `committed_rows`
+  gives the rows each of those requests accepts, one entry per request; without
+  it every draft is accepted. The cost log does not record accepted rows, so a
+  case rebuilt from one lacks them. They move the price only of a model that
+  folds accepted rows into recurrent state (KDA).
 - `ffn`: each case contains `tokens_per_group`, one value per expected DP group.
 
-Do not mix exact decode lengths with the average-length shorthand. The number of
+Every field is used or refused with its name in the error. Do not mix exact
+decode lengths with the average-length shorthand. A group holds
+at most 65536 decode requests in either form (`MAX_DECODE_REQUESTS`). The number of
 groups must match the selected architecture; use the validation error rather
 than guessing the parallel degree.
 
@@ -71,20 +80,30 @@ iteration breakdown and `kernel-time-share`, in milliseconds instead of about a
 second; `--no-analyze` runs neither. `--no-plot` keeps the full analysis but
 draws no PNGs.
 
+To see which kernels one case launches, with their inputs and candidate backends, pass a
+preset and the case to `launcher export` (no `profile.db`, no GPU; `launcher/README.md`):
+
+```bash
+uv run python -m launcher export presets/unified_aime.yaml \
+  --batch '{"groups": [{"prefill_chunk_pairs": [[0, 4096]], "decode_kv_lens": [900]}]}'
+```
+
 Run `--dry-run` first on a new config. It builds the model, checks every case
 against it, and prints one line per kernel with the `profile.db` specs a real
-run would JIT-profile. It writes nothing and needs no GPU. `total: 0 / N specs
+run would have to measure. It writes nothing and needs no GPU. `total: 0 / N specs
 missing` means the real run needs no GPU either. A rejected case fails the dry
 run with the same error the real run would give.
 
 Pass `--no-gpu` when the run must not touch a GPU: the user asks, or the host's
-GPUs are not yours to use. A missing row then fails with `GpuDisabledError`,
-naming the kernel, instead of being profiled. Report that error; do not drop
+GPUs are not yours to use. A missing row then fails with `GpuDisabledError`
+(`measuring N missing profile.db spec(s) needs a GPU`) instead of being
+profiled; the `cache build plan` lines printed just before it name the kernels. Report that error; do not drop
 `--no-gpu` to get past it without asking.
 
-Do not pin GPUs by default. A warm `profiling/profile.db` needs no GPU. On a cold
-cache, timing-predict asks the profiling layer to JIT-fill the rows it actually
-uses, and that layer selects idle GPUs. Do not precompute a guessed row list or
+Do not pin GPUs by default. A warm `profiling/profile_db/` needs no GPU. On a cold
+cache, timing-predict first walks the model to collect every row it uses that
+is missing, then has the profiling layer measure them all in one batch across
+the idle GPUs it selects, and only then costs the cases. Do not precompute a guessed row list or
 restrict `CUDA_VISIBLE_DEVICES` unless the user or machine policy requires it.
 
 `--remote NAME` runs the same command on a machine from the untracked
@@ -98,7 +117,7 @@ goes remote. Do not create or edit `remote.yaml` or ssh setup unless asked; if
 the remote fails to connect, stop and report it. Details: `launcher/README.md`,
 "Remote execution".
 
-If prediction or JIT profiling fails, preserve the exact error and stop. Do not
+If prediction or the cache fill fails, preserve the exact error and stop. Do not
 report totals from an incomplete run. Use `operate-profile-existing-kernel` only
 when diagnosing a specific registered kernel row.
 

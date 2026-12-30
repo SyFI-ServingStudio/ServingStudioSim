@@ -93,7 +93,7 @@ def profile_moe_sum_vllm_cuda(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     flops = num_tokens * hidden_dim * (top_k - 1)

@@ -19,6 +19,9 @@ PRESETS = sim_preset.sim_preset_paths()
 # The checks run one simulator process per member; use the host's cores.
 JOBS = min(64, os.cpu_count() or 8)
 
+# These tests share a fixture that builds every member; each xdist worker would build its own.
+ONE_WORKER = pytest.mark.xdist_group("sims")
+
 
 def _ids(paths):
     return [f"{path.parent.name}/{path.stem}" for path in paths]
@@ -76,6 +79,7 @@ def sims(bound) -> sim_preset.SimIndex:
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_an_moe_member_replays_its_captures_never_a_synthetic_routing(sims):
     """A member's captures are its arch preset's capture rows (a dense arch,
@@ -89,6 +93,7 @@ def test_an_moe_member_replays_its_captures_never_a_synthetic_routing(sims):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_sim_member_builds_and_is_measured(sims):
@@ -107,19 +112,46 @@ def test_every_sim_member_builds_and_is_measured(sims):
     assert not unavailable
 
 
+def test_each_gpu_of_qwen38_27b_runs_with_its_own_servers_settings():
+    """The KV pool comes from each GPU's server log, the H100's sequence limit from its command
+    line. Only B200 has a calibrated GPU time multiplier."""
+    [path] = [p for p in sim_preset.sim_preset_paths() if p.parent.name == "Qwen3.8-27B-NVFP4"]
+    shared = {"type": "chunked_prefill", "max_batch_tokens": 2048, "batch_policy": "mix"}
+    expected = {
+        "NVIDIA B200": {"attn_gpu_memory_gb": 134.7761, "gpu_time_multiplier": 1.0483},
+        "NVIDIA H200": {"attn_gpu_memory_gb": 102.585294, "gpu_time_multiplier": 1.0},
+        "NVIDIA H100 80GB HBM3": {
+            "attn_gpu_memory_gb": 39.610336,
+            "gpu_time_multiplier": 1.0,
+            "max_num_seqs": 256,
+        },
+    }
+    found = {}
+    for member in sim_preset.members(sim_preset.load(path)):
+        [pool] = member["pools"].values()
+        gpu = member["labels"]["gpu"]
+        assert pool["arch_params"] == {"gpu": gpu}
+        assert pool["replicas"] == member["labels"]["replicas"]
+        found.setdefault(gpu, []).append(pool["worker"])
+    assert found == {gpu: [{**shared, **own}] * 2 for gpu, own in expected.items()}
+
+
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 @pytest.mark.needs_db
 def test_every_sim_pool_reports_its_kv_cache(sims):
-    """Each pool of a member carries its build's KV report, which the Simulate
-    page shows: on the pool's GPU, at the pool's longest request."""
+    """Each pool of a configuration carries its build's KV report, which the
+    Simulate page shows: on the pool's GPU, at the pool's longest request.
+    Pools that differ only in replicas share one report."""
     for preset in sims.presets.values():
         for member in preset.members:
-            for role, pool in member.summary(sims.index)["pools"].items():
+            answer = sims.configuration(preset.id, member.params)
+            for role, pool in answer["pools"].items():
                 kv = pool["kv_cache"]
                 where = (preset.id, member.params, role)
                 assert kv is not None, where
-                assert kv["gpu_name"] == preset.pools[role]["gpu"], where
+                assert kv["gpu_name"] == pool["gpu"], where
                 assert kv["partitions"] >= 1, where
                 result = kv["result"]
                 assert result["max_model_len"] == pool["max_model_len"], where
@@ -127,6 +159,7 @@ def test_every_sim_pool_reports_its_kv_cache(sims):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_a_capture_longer_than_the_members_context_does_not_fit(bound):
     """A capture whose requests exceed a member's context is that capture's
@@ -165,16 +198,17 @@ def _plan_run(bound, tmp_path, preset: str, params: dict, rows: str, tags: list[
         "request_rate": 1.0,
         "run_to_end": True,
     }
-    tree = simulate.run_tree(sims.index, member, member.captures[0], block, tmp_path)
+    tree = simulate.run_tree(registry, sims.index, member, member.captures[0], block, tmp_path)
     return workloads.plan_run(simulate.concrete(tree, registry))
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_a_request_past_the_checkpoints_positions_is_refused(bound, tmp_path):
     """Llama 3.1 8B has no max_model_len param: its config's
     max_position_embeddings (131072) bounds every pool."""
-    llama = ("Llama-3.1-8B/llama3_dense_tp_barebone", {"tp_size": 1, "replicas": 1})
+    llama = ("Llama-3.1-8B/llama3_dense_tp_whole_prompt", {"tp_size": 1, "replicas": 1})
     header = "id,arrival_time,input_len,output_len\n"
     fits = _plan_run(bound, tmp_path, *llama, header + "a,0.0,130872,200\n", [])
     assert [row["request_id"] for row in fits] == ["a"]
@@ -188,6 +222,7 @@ def test_a_request_past_the_checkpoints_positions_is_refused(bound, tmp_path):
 
 
 @pytest.mark.presets
+@ONE_WORKER
 @pytest.mark.needs_binary
 def test_a_speculative_trace_fits_as_vllm_admits_it_and_matches_its_width(bound, tmp_path):
     """GLM-5.2 NVFP4 MTP at ctx8k drafts 5 tokens; a request may end at

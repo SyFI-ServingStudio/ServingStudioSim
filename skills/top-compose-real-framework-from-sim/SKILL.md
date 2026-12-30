@@ -251,6 +251,20 @@ simulation and its analyzer artifacts; a dry run, roofline, or offline
 calculation is not a throughput result. Cite the preset snapshot, launcher
 command, log directory, and reports used.
 
+Two tools show what the target launches (`launcher/README.md`,
+`profiling/program_exec/README.md`):
+
+```bash
+# every kernel of one iteration, with a static memory address for every tensor; no GPU
+uv run python -m launcher export PRESET --batch CASE --rank 0 --layout
+# the program's real kernels, timed beside the prediction; then at static addresses, checked bit for bit
+sbatch --time=00:10:00 profiling/program_exec/run.sbatch DIR
+uv run python -m profiling.program_exec.launch static DIR compare
+```
+
+`DIR` comes from `python -m profiling.program_exec.launch export`, which supports only
+GLM-5.3-Flash. The last two commands need a GPU; run `static` inside a Slurm job.
+
 When the simulator itself is wrong or incomplete, pause real-framework work,
 repair ServingStudio Sim through its owning top/orchestrator/impl skill, rerun the target,
 and only then resume.

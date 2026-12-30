@@ -93,7 +93,8 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "Only the lookup kernel's launches are counted. Each timed launch reads "
+        "Every launch of the call counts: the lookup kernel and, from 36,864 rows on, the "
+        "sort of the ids before it. Each timed launch reads "
         "another id set from a pool of at least about a million distinct rows, "
         "so repeats find no rows left in L2 or the TLBs by an earlier launch. "
         "Before timing, the output must equal a PyTorch gather and dequantize "
@@ -101,7 +102,7 @@ DOC = KernelDoc(
     ),
     caveats=(
         "The runner takes head_dim 256, quant_block_size 32 and FP8 tables, with "
-        "at most 24 local heads, 65,536 tokens and 200 million table rows.",
+        "at most 24 local heads, 65,536 tokens and 400 million table rows.",
         "Ids are uniform within each head's slice of the table; real n-gram "
         "hashes may hit some rows more often and cache better.",
         "TFLOPS is not computed.",

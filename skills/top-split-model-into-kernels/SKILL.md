@@ -1,17 +1,8 @@
 ---
 name: top-split-model-into-kernels
 description: >-
-  Use as the entry point when the user wants to break a Transformer model's
-  forward pass into the sequence of ServingStudio Sim kernels it costs as — the per-op
-  boundary decision. First calls top-explore-models to establish the
-  architecture, then for each op routes to dev-lookup-transformers-model (what
-  math) and dev-explore-kernel (whether a real fused kernel exists at what launch
-  granularity), then applies the boundary rules to assign each op a home: reuse
-  an existing kernel, a new dedicated kernel (hand to top-add-kernel), an
-  `elementwise` byte-placeholder, or fold into a neighbor. Never skips a
-  cost-bearing op. When a measured vLLM/SGLang capture is available it is the
-  primary evidence for launch granularity, and the table is ordered by each op's
-  measured share of iteration time. Produces a per-op decision table, not code.
+  Break a model's forward into the kernel launches it is priced as, from a measured
+  capture when there is one. Produces a decision table, not code.
 ---
 
 # Top Split Model Into Kernels
@@ -20,7 +11,7 @@ Top-level orchestrator. Turn a model's forward pass into the sequence of Serving
 kernels it costs as. You own the boundary judgment; you do not implement kernels
 and you do not run the ecosystem search yourself — you sequence the lower-level
 skills and decide from their findings. Your output is the input to
-`top-add-kernel` for any op that needs a new dedicated kernel.
+`top-add-kernel` for any op that needs a dedicated kernel.
 
 ## Step 1: establish the architecture
 
@@ -34,8 +25,10 @@ boundary decision.
 ## Step 2: diff against the nearest reference
 
 Do not judge every op from scratch. ServingStudio Sim already has canonical decompositions —
-the dense GQA transformer in `simulator/src/arch/llama3_dense.rs` plus its
-`worklet/` and `op/` leaves is the worked example. Find the closest existing
+the dense GQA transformer in `simulator/models/llama3/dense_tp.rs`, with
+its blocks in `simulator/models/shared/gqa_blocks.rs`, is the worked example. To see
+the launches of any existing model, run `python -m launcher export` on its preset
+(`impl-compose-arch`). Find the closest existing
 reference decomposition, reuse its verdicts wholesale, and only give the
 **delta** ops (what this model does differently) a fresh boundary decision. A GDN
 model reuses every dense projection/norm/MLP verdict and only re-decides
@@ -45,16 +38,16 @@ attention.
 
 If the model runs in vLLM or SGLang, a measured nsys capture settles launch
 granularity that source reading can only estimate. Your caller may already have
-one — `top-add-new-arch` takes it in its Phase 0 — and if not, one can be
-produced by the profile phase of `operate-run-alignment` alone, with no
-ServingStudio Sim arch in place. Ask for it before you start deciding.
+one — `top-add-new-arch` takes it in its first step — and if not, one can be
+produced by the profile step of `operate-run-alignment` alone, with no
+simulator model in place. Ask for it before you start deciding.
 
 The capture gives you the folded kernel sequence per engine phase: how many
 launches each region of the forward really issues, and each one's share of
 iteration time. It does not give you semantics — a demangled name and its
 `suggested_category` are hints, not proof, so keep reading the model source for
 what the math is. Splitting without a capture needs the user's explicit
-confirmation (see `top-add-new-arch` Phase 0). With it, everything below still
+confirmation (see `top-add-new-arch`, "Capture"). With it, everything below still
 works; record each granularity call as `inferred, unverified` so the reader
 knows which verdicts have not been checked against a real run.
 
@@ -81,7 +74,7 @@ issues, then give each op exactly one home:
 1. **Reuse an existing kernel** — maps onto `single_gemm`, `grouped_gemm`,
    `rms_norm`, `all_reduce`, `p2p_*` with its args schema. Covers QKV / O /
    gate / up / down projections, norms, the router GEMM, and collectives.
-2. **New dedicated kernel** — a real fused launch whose cost no existing kernel
+2. **Dedicated kernel** — a real fused launch whose cost no existing kernel
    captures (GQA / GDN / MLA attention, novel fused ops). Hand it to
    `top-add-kernel`.
 3. **`elementwise` byte-placeholder** — a small memory-bound op that runs as its

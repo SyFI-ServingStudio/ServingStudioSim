@@ -1,7 +1,7 @@
 """Profile the PLE similarity gate (``ple_gate``).
 
 ``vllm_triton`` times the fork's ``ple_gate`` custom op
-(``models/qwen4_exp/nvidia/ops/ple.py``) with key and value as the strided
+(``models/qwen4_exp/common/ops/ple.py``) with key and value as the strided
 halves of one ``[tokens, (hc_mult + 1) * H]`` projection output, exactly as
 ``Qwen4ExpPLELayer.forward`` splits ``kv_proj``'s result.
 
@@ -92,7 +92,7 @@ def profile_ple_gate_vllm_triton(
     validate_args(num_tokens, hidden_size, hc_mult, dtype)
     try:
         import torch
-        from vllm.models.qwen4_exp.nvidia.ops.ple import ple_gate
+        from vllm.models.qwen4_exp.common.ops.ple import ple_gate
     except ImportError as exc:
         raise ProfilerNotImplemented(f"{KIND}:vllm_triton requires the vLLM fork") from exc
     try:

@@ -94,7 +94,7 @@ pub async fn register_gpu_cluster(ctx: &SessionContext, log_dir: &std::path::Pat
 
 /// The `slot_backend` value of a leaf not executed that iteration, as the
 /// simulator publishes it: the column's `none` field metadata
-/// (`simulator/src/log/schemas.rs`), read from the footer of `cost_log` (one
+/// (`simulator/log/schemas.rs`), read from the footer of `cost_log` (one
 /// parquet file, or the first in a directory of them) because DataFusion's
 /// table schema drops field metadata. `None` when the file has no
 /// `slot_backend` column (a run that predates it).
@@ -297,7 +297,7 @@ pub struct GroupInput {
 
 /// One row of the `groups` `List<Struct>` column → that iteration's per-group
 /// inputs. Null row → empty vec. Struct field order is fixed by the sim writer
-/// (`simulator/src/log/rows.rs::build_groups_column`): 0 batch_tokens, 1
+/// (`simulator/log/rows.rs::build_groups_column`): 0 batch_tokens, 1
 /// prefill_tokens, 2 decode_request_count, 3 decode_kv_total, 4 prefill_prefix_lens
 /// (`List<UInt32>`), 5 prefill_append_lens (`List<UInt32>`), 6 decode_query_rows.
 /// These indices are positional, so the writer appends new columns after the last

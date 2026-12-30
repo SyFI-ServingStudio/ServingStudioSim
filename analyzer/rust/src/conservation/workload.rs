@@ -70,14 +70,17 @@
 //! HP) — one group today (unified dense asserts a single HP group).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{anyhow, ensure, Result};
 use arrow_array::{
-    Array, BooleanArray, ListArray, StringArray, StructArray, UInt16Array, UInt32Array,
+    Array, BooleanArray, ListArray, RecordBatch, StringArray, StructArray, UInt16Array, UInt32Array,
 };
 use datafusion::prelude::SessionContext;
+use rayon::prelude::*;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
 use crate::io::{read_deployment, resolve_artifact_path, SCHEMA_VERSION};
@@ -236,16 +239,26 @@ fn uses_speculative_worker(params: &Value) -> bool {
 pub async fn run_workload(ctx: &SessionContext, log_dir: &Path) -> Result<(Value, Value)> {
     let params_path = resolve_artifact_path(log_dir, "params.json");
     let params: Option<Value> = if params_path.is_file() {
-        Some(serde_json::from_reader(std::fs::File::open(params_path)?)?)
+        // Read whole: `from_reader` on an unbuffered `File` reads one byte per syscall.
+        Some(serde_json::from_slice(&std::fs::read(params_path)?)?)
     } else {
         None
     };
     let speculative = params.as_ref().is_some_and(uses_speculative_worker);
     if !register_cost_log(ctx, log_dir).await? {
-        let reason = "cost_log/ dir not found";
+        let reason = crate::io::read_cost_log_coverage(log_dir).absent_reason();
         return Ok((
             unavailable(log_dir, reason),
             unavailable_payload(log_dir, reason),
+        ));
+    }
+    // Conservation compares every logged iteration with every request's work, so a
+    // sampled log would read as missing work.
+    if let Some(reason) = crate::io::read_cost_log_coverage(log_dir).needs_every_iteration_reason()
+    {
+        return Ok((
+            unavailable(log_dir, &reason),
+            unavailable_payload(log_dir, &reason),
         ));
     }
     require_columns(ctx, COST_LOG_TABLE, COST_COLS).await?;
@@ -619,10 +632,37 @@ pub(crate) struct WorkloadTotals {
     /// Raw group geometries and multiplicities; no model-specific work formulas.
     pub(crate) speculative_geometry: BTreeMap<String, f64>,
     /// Exact per-request attention geometry and multiplicities, present only for
-    /// groups whose model logs `decode_kv_lens` (work not linear in the KV total):
-    /// `"prefill:<prefix>:<append>"` per prefill chunk and `"decode:<kv_len>"` per
-    /// decode request. Additive like the scalars, which it refines, not replaces.
-    pub(crate) request_geometry: BTreeMap<String, f64>,
+    /// groups whose model logs `decode_kv_lens` (work not linear in the KV total).
+    /// Additive like the scalars, which it refines, not replaces.
+    pub(crate) request_geometry: RequestCounts,
+}
+
+/// Hashing dominates counting requests, and the keys are the run's own lengths, so this
+/// uses ahash instead of the standard library's flooding-resistant hash.
+pub(crate) type RequestCounts = HashMap<RequestGeometry, f64, ahash::RandomState>;
+
+/// What one request attends in one iteration. The labeler reads it as
+/// `"prefill:<prefix>:<append>"` or `"decode:<kv_len>"`; a run aggregates hundreds of
+/// millions of them, so they stay numbers until the request is written.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum RequestGeometry {
+    Prefill { prefix: u32, append: u32 },
+    Decode { kv_len: u32 },
+}
+
+impl fmt::Display for RequestGeometry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prefill { prefix, append } => write!(formatter, "prefill:{prefix}:{append}"),
+            Self::Decode { kv_len } => write!(formatter, "decode:{kv_len}"),
+        }
+    }
+}
+
+impl Serialize for RequestGeometry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 /// One exact fixed-batch workload and the number of iterations with that shape.
@@ -646,7 +686,7 @@ struct WorkloadShape {
     prefill_requests: u64,
     prefill_stateful_requests: u64,
     speculative_geometry: BTreeMap<String, u64>,
-    request_geometry: BTreeMap<String, u64>,
+    request_geometry: BTreeMap<RequestGeometry, u64>,
 }
 
 impl WorkloadShape {
@@ -726,7 +766,7 @@ impl WorkloadTotals {
                 .or_default() += count;
         }
         for (geometry, count) in &other.request_geometry {
-            *self.request_geometry.entry(geometry.clone()).or_default() += count;
+            *self.request_geometry.entry(*geometry).or_default() += count;
         }
     }
 
@@ -752,11 +792,12 @@ impl WorkloadTotals {
     }
 }
 
-/// Aggregate `cost_log` `groups` per (pool_tag, worker_id) in one scan. Walks the list
-/// offsets so each flattened group maps back to its row's worker, accumulating into a
-/// per-worker running total that is flushed to the map whenever the worker changes (so
-/// a string key is allocated ~once per worker, not per row). Reuses the exact same
-/// `groups` parsing as the run-wide path — the two cannot drift.
+/// Threads that count a run's requests. Each keeps its own counts, which are then added
+/// up, so more threads cost more memory and more adding.
+const COUNTING_THREADS: usize = 16;
+
+/// Aggregate `cost_log` `groups` per (pool_tag, worker_id) in one scan. Every quantity is
+/// a sum of integers, so the batches are counted in parallel parts and the parts added.
 pub(crate) async fn collect_workload_by_worker(
     ctx: &SessionContext,
 ) -> Result<HashMap<(String, u16), WorkloadTotals>> {
@@ -765,8 +806,36 @@ pub(crate) async fn collect_workload_by_worker(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, groups FROM cost_log",
     )
     .await?;
-    let mut by_worker: HashMap<(String, u16), WorkloadTotals> = HashMap::new();
-    for batch in &batches {
+    let parts: Vec<HashMap<(String, u16), WorkloadTotals>> = batches
+        .par_chunks(batches.len().div_ceil(COUNTING_THREADS).max(1))
+        .map(sum_workload_by_worker)
+        .collect::<Result<_>>()?;
+    let mut parts_by_worker: HashMap<(String, u16), Vec<WorkloadTotals>> = HashMap::new();
+    for (worker, totals) in parts.into_iter().flatten() {
+        parts_by_worker.entry(worker).or_default().push(totals);
+    }
+    Ok(parts_by_worker
+        .into_par_iter()
+        .map(|(worker, parts)| {
+            let total = parts.into_iter().reduce(|mut total, part| {
+                total.add(&part);
+                total
+            });
+            (worker, total.unwrap_or_default())
+        })
+        .collect())
+}
+
+/// Walks the list offsets so each flattened group maps back to its row's worker, whose
+/// totals are looked up only when the worker changes (a string key is hashed ~once per run
+/// of rows, not per row). Reuses the exact same `groups` parsing as the run-wide path — the
+/// two cannot drift.
+fn sum_workload_by_worker(
+    batches: &[RecordBatch],
+) -> Result<HashMap<(String, u16), WorkloadTotals>> {
+    let mut index_by_worker: HashMap<(String, u16), usize> = HashMap::new();
+    let mut totals_by_index: Vec<WorkloadTotals> = Vec::new();
+    for batch in batches {
         let pool_tags = col(batch, "pool_tag")?
             .as_any()
             .downcast_ref::<StringArray>()
@@ -780,31 +849,29 @@ pub(crate) async fn collect_workload_by_worker(
         let offsets = groups.value_offsets();
         let workload_columns = WorkloadGroupColumns::new(gs)?;
 
-        // Running total for the current worker; flushed on change / at batch end. Rows
-        // of one worker are contiguous (one cost_log file per worker), but a worker may
-        // straddle a batch boundary — the flush merges into any existing map entry.
-        let mut current: Option<((String, u16), WorkloadTotals)> = None;
+        let mut current: Option<((&str, u16), usize)> = None;
         for row in 0..batch.num_rows() {
-            let pool = pool_tags.value(row);
-            let worker_id = worker_ids.value(row);
-            let same = current
-                .as_ref()
-                .is_some_and(|((p, w), _)| p.as_str() == pool && *w == worker_id);
-            if !same {
-                if let Some((key, totals)) = current.take() {
-                    by_worker.entry(key).or_default().add(&totals);
-                }
-                current = Some(((pool.to_string(), worker_id), WorkloadTotals::default()));
-            }
-            let totals = &mut current.as_mut().expect("current set above").1;
-            workload_columns
-                .add_range((offsets[row] as usize)..(offsets[row + 1] as usize), totals)?;
-        }
-        if let Some((key, totals)) = current.take() {
-            by_worker.entry(key).or_default().add(&totals);
+            let worker = (pool_tags.value(row), worker_ids.value(row));
+            let index = match current {
+                Some((current_worker, index)) if current_worker == worker => index,
+                _ => *index_by_worker
+                    .entry((worker.0.to_owned(), worker.1))
+                    .or_insert_with(|| {
+                        totals_by_index.push(WorkloadTotals::default());
+                        totals_by_index.len() - 1
+                    }),
+            };
+            current = Some((worker, index));
+            workload_columns.add_range(
+                (offsets[row] as usize)..(offsets[row + 1] as usize),
+                &mut totals_by_index[index],
+            )?;
         }
     }
-    Ok(by_worker)
+    Ok(index_by_worker
+        .into_iter()
+        .map(|(worker, index)| (worker, std::mem::take(&mut totals_by_index[index])))
+        .collect())
 }
 
 /// Exact fixed-batch workload for one worker iteration. Unlike
@@ -872,8 +939,13 @@ pub(crate) struct WorkerShapeSample {
 ///
 /// Each stratum's kept shapes are then reweighted so its weights sum to its exact
 /// iteration count, which leaves the caller nothing to anchor.
+///
+/// `logged_every` is the cost-log stride: the log holds iterations whose id is a
+/// multiple of it, and each one stands for that many, so the strata are counted
+/// and reweighted to the run's iteration total.
 pub(crate) async fn collect_workload_shapes_by_worker(
     ctx: &SessionContext,
+    logged_every: u64,
     target_sampled_decode_iterations: u64,
     target_sampled_prefill_iterations: u64,
 ) -> Result<HashMap<(String, u16), WorkerShapeSample>> {
@@ -882,12 +954,17 @@ pub(crate) async fn collect_workload_shapes_by_worker(
         "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, worker_id, iter_id, groups FROM cost_log",
     )
     .await?;
+    // Two passes: which stratum each iteration is in takes a few numbers per row, its
+    // whole workload (per-request geometry included) is built only when sampled. A long
+    // run logs millions of iterations and keeps tens of thousands.
+    //
     // Iterations are keyed on an interned pool index, not the tag itself: a run has a
     // handful of pools and ~1e6 iterations, so a `String` per row was allocating (and
     // hashing) the same few names a million times.
     let mut pool_tag_by_index: Vec<String> = Vec::new();
     let mut index_by_pool_tag: HashMap<String, u16> = HashMap::new();
-    let mut totals_by_iteration: HashMap<(u16, u16, u64), WorkloadTotals> = HashMap::new();
+    let mut iteration_key_by_row: Vec<Vec<(u16, u16, u64)>> = Vec::with_capacity(batches.len());
+    let mut prefill_by_iteration: HashMap<(u16, u16, u64), bool> = HashMap::new();
     for batch in &batches {
         let pool_tags = col(batch, "pool_tag")?
             .as_any()
@@ -901,6 +978,7 @@ pub(crate) async fn collect_workload_shapes_by_worker(
         let groups = groups_list(batch)?;
         let offsets = groups.value_offsets();
         let workload_columns = WorkloadGroupColumns::new(groups_struct(groups)?)?;
+        let mut iteration_keys = Vec::with_capacity(batch.num_rows());
         for row_index in 0..batch.num_rows() {
             let iteration_id = exact_count(value_f64(iteration_ids, row_index)?, "iter_id")?;
             let pool_tag = pool_tags.value(row_index);
@@ -913,34 +991,35 @@ pub(crate) async fn collect_workload_shapes_by_worker(
                     index
                 }
             };
-            let totals = totals_by_iteration
-                .entry((pool_index, worker_ids.value(row_index), iteration_id))
-                .or_default();
-            workload_columns.add_range(
-                (offsets[row_index] as usize)..(offsets[row_index + 1] as usize),
-                totals,
-            )?;
+            let iteration_key = (pool_index, worker_ids.value(row_index), iteration_id);
+            iteration_keys.push(iteration_key);
+            *prefill_by_iteration.entry(iteration_key).or_default() |= workload_columns
+                .range_carries_prefill(
+                    (offsets[row_index] as usize)..(offsets[row_index + 1] as usize),
+                );
         }
+        iteration_key_by_row.push(iteration_keys);
     }
 
     // Each stratum's size per worker, so each worker's sampling rate is sized from
     // its own strata rather than from whichever worker ran longest.
     let mut decode_iterations_by_worker: HashMap<(u16, u16), u64> = HashMap::new();
     let mut prefill_iterations_by_worker: HashMap<(u16, u16), u64> = HashMap::new();
-    for ((pool_index, worker_id, _iteration_id), totals) in &totals_by_iteration {
-        let stratum = if carries_prefill(totals) {
+    for ((pool_index, worker_id, _iteration_id), prefill) in &prefill_by_iteration {
+        let stratum = if *prefill {
             &mut prefill_iterations_by_worker
         } else {
             &mut decode_iterations_by_worker
         };
-        *stratum.entry((*pool_index, *worker_id)).or_default() += 1;
+        *stratum.entry((*pool_index, *worker_id)).or_default() += logged_every;
     }
     // Keep a prefill iteration when its hash falls under this cutoff.
     let prefill_cutoff_by_worker: HashMap<(u16, u16), u64> = prefill_iterations_by_worker
         .iter()
         .map(|(worker_key, prefill_iterations)| {
+            // Sized from the logged iterations, which are what the hash draws from.
             let keep = target_sampled_prefill_iterations.max(1) as f64
-                / (*prefill_iterations).max(1) as f64;
+                / (*prefill_iterations / logged_every).max(1) as f64;
             let cutoff = if keep >= 1.0 {
                 u64::MAX
             } else {
@@ -953,37 +1032,59 @@ pub(crate) async fn collect_workload_shapes_by_worker(
         .iter()
         .map(|(worker_key, decode_iterations)| {
             let stride = (decode_iterations / target_sampled_decode_iterations.max(1)).max(1);
-            (*worker_key, stride)
+            (
+                *worker_key,
+                stride.div_ceil(logged_every).max(1) * logged_every,
+            )
         })
         .collect();
 
-    let mut occurrence_by_shape: HashMap<((u16, u16), WorkloadShape), u64> = HashMap::new();
-    let mut prefill_shapes: HashSet<((u16, u16), WorkloadShape)> = HashSet::new();
     let mut iterations_by_worker: HashMap<(u16, u16), u64> = HashMap::new();
     let mut sampled_decode_by_worker: HashMap<(u16, u16), u64> = HashMap::new();
     let mut sampled_prefill_by_worker: HashMap<(u16, u16), u64> = HashMap::new();
-    for ((pool_index, worker_id, iteration_id), totals) in totals_by_iteration {
-        let worker_key = (pool_index, worker_id);
-        *iterations_by_worker.entry(worker_key).or_default() += 1;
-        let prefill = carries_prefill(&totals);
-        if prefill {
+    prefill_by_iteration.retain(|(pool_index, worker_id, iteration_id), prefill| {
+        let worker_key = (*pool_index, *worker_id);
+        *iterations_by_worker.entry(worker_key).or_default() += logged_every;
+        let (sampled, sampled_by_worker) = if *prefill {
             let cutoff = prefill_cutoff_by_worker
                 .get(&worker_key)
                 .copied()
                 .unwrap_or(u64::MAX);
-            if cutoff != u64::MAX && splitmix64(iteration_id) > cutoff {
-                continue;
-            }
-            *sampled_prefill_by_worker.entry(worker_key).or_default() += 1;
+            (
+                cutoff == u64::MAX || splitmix64(*iteration_id) <= cutoff,
+                &mut sampled_prefill_by_worker,
+            )
         } else {
             let stride = stride_by_worker.get(&worker_key).copied().unwrap_or(1);
-            if iteration_id % stride != 0 {
-                continue;
-            }
-            *sampled_decode_by_worker.entry(worker_key).or_default() += 1;
+            (*iteration_id % stride == 0, &mut sampled_decode_by_worker)
+        };
+        if sampled {
+            *sampled_by_worker.entry(worker_key).or_default() += 1;
         }
+        sampled
+    });
+    let mut totals_by_iteration: HashMap<(u16, u16, u64), WorkloadTotals> =
+        HashMap::with_capacity(prefill_by_iteration.len());
+    for (batch, iteration_keys) in batches.iter().zip(&iteration_key_by_row) {
+        let groups = groups_list(batch)?;
+        let offsets = groups.value_offsets();
+        let workload_columns = WorkloadGroupColumns::new(groups_struct(groups)?)?;
+        for (row_index, iteration_key) in iteration_keys.iter().enumerate() {
+            if prefill_by_iteration.contains_key(iteration_key) {
+                workload_columns.add_range(
+                    (offsets[row_index] as usize)..(offsets[row_index + 1] as usize),
+                    totals_by_iteration.entry(*iteration_key).or_default(),
+                )?;
+            }
+        }
+    }
+
+    let mut occurrence_by_shape: HashMap<((u16, u16), WorkloadShape), u64> = HashMap::new();
+    let mut prefill_shapes: HashSet<((u16, u16), WorkloadShape)> = HashSet::new();
+    for (iteration_key, totals) in totals_by_iteration {
+        let worker_key = (iteration_key.0, iteration_key.1);
         let shape = WorkloadShape::from_totals(totals)?;
-        if prefill {
+        if prefill_by_iteration[&iteration_key] {
             prefill_shapes.insert((worker_key, shape.clone()));
         }
         *occurrence_by_shape.entry((worker_key, shape)).or_default() += 1;
@@ -1063,12 +1164,6 @@ pub(crate) async fn collect_workload_shapes_by_worker(
     Ok(samples_by_worker)
 }
 
-/// Did this iteration run any prefill? Any one of the three prefill scalars being
-/// non-zero is enough — they are all zero exactly on a pure-decode step.
-fn carries_prefill(totals: &WorkloadTotals) -> bool {
-    totals.prefill_tokens > 0.0 || totals.prefill_pairs > 0.0 || totals.prefill_requests > 0.0
-}
-
 /// Sort shapes into the stable order the labeler request uses, carrying each
 /// shape's prefill flag along so the two stay index-aligned.
 fn sort_shapes_with_flags(shapes: &mut [WeightedWorkload], prefill_flags: &mut [bool]) {
@@ -1094,6 +1189,14 @@ fn sort_shapes_with_flags(shapes: &mut [WeightedWorkload], prefill_flags: &mut [
                 .map(|(key, count)| (key.clone(), count.to_bits()))
                 .collect::<Vec<_>>()
         };
+        let request_key = |geometry: &RequestCounts| {
+            let mut key: Vec<(String, u64)> = geometry
+                .iter()
+                .map(|(request, count)| (request.to_string(), count.to_bits()))
+                .collect();
+            key.sort();
+            key
+        };
         scalar_key(left)
             .cmp(&scalar_key(right))
             .then_with(|| {
@@ -1101,7 +1204,7 @@ fn sort_shapes_with_flags(shapes: &mut [WeightedWorkload], prefill_flags: &mut [
                     .cmp(&geometry_key(&right.speculative_geometry))
             })
             .then_with(|| {
-                geometry_key(&left.request_geometry).cmp(&geometry_key(&right.request_geometry))
+                request_key(&left.request_geometry).cmp(&request_key(&right.request_geometry))
             })
     });
     let sorted_shapes: Vec<WeightedWorkload> =
@@ -1205,6 +1308,21 @@ impl<'a> WorkloadGroupColumns<'a> {
         })
     }
 
+    /// Whether these groups ran any prefill: prefill tokens, or a chunk in the lists.
+    fn range_carries_prefill(&self, mut elements: Range<usize>) -> bool {
+        elements.any(|element| {
+            let chunks = |lists: &ListArray| {
+                if lists.is_null(element) {
+                    0
+                } else {
+                    lists.value_length(element)
+                }
+            };
+            self.prefill_tokens[element] > 0.0
+                || chunks(self.prefill_prefix_lists).min(chunks(self.prefill_append_lists)) > 0
+        })
+    }
+
     fn add_range(&self, elements: Range<usize>, totals: &mut WorkloadTotals) -> Result<()> {
         for element in elements {
             if let Some(geometry) = self.speculative_geometry {
@@ -1233,7 +1351,7 @@ impl<'a> WorkloadGroupColumns<'a> {
                 for kv_len in kv_lens.values() {
                     *totals
                         .request_geometry
-                        .entry(format!("decode:{kv_len}"))
+                        .entry(RequestGeometry::Decode { kv_len: *kv_len })
                         .or_default() += 1.0;
                 }
             }
@@ -1252,7 +1370,10 @@ impl<'a> WorkloadGroupColumns<'a> {
                 if request_geometry.is_some() {
                     *totals
                         .request_geometry
-                        .entry(format!("prefill:{prefix_length}:{append_length}"))
+                        .entry(RequestGeometry::Prefill {
+                            prefix: prefix_length,
+                            append: append_length,
+                        })
                         .or_default() += 1.0;
                 }
                 add_prefill_request(totals, prefix_length as f64, append_length as f64);
@@ -2043,10 +2164,16 @@ mod tests {
         assert_eq!(exact.prefill_pairs, 29.0 * 2019.0 + 29.0 * 30.0 / 2.0);
         assert_eq!(
             exact.request_geometry,
-            BTreeMap::from([
-                ("decode:10".to_string(), 1.0),
-                ("decode:3000".to_string(), 2.0),
-                ("prefill:2019:29".to_string(), 1.0),
+            RequestCounts::from_iter([
+                (RequestGeometry::Decode { kv_len: 10 }, 1.0),
+                (RequestGeometry::Decode { kv_len: 3000 }, 2.0),
+                (
+                    RequestGeometry::Prefill {
+                        prefix: 2019,
+                        append: 29,
+                    },
+                    1.0,
+                ),
             ])
         );
         let legacy = collect_iteration_workload(&ctx, "main", 0, 2)

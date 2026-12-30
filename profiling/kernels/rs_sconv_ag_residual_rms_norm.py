@@ -26,6 +26,8 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.db.work import KernelWork
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "rs_sconv_ag_residual_rms_norm"
 
@@ -81,10 +83,8 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "Host time of CUDA graph replays (vLLM runs the call inside a graph) of "
-        "30 back-to-back calls, divided by the call count, as the other "
-        "graph-captured PDL collectives are timed. After a reference check and 50 "
-        "direct calls, a host barrier aligns the GPUs; the slowest GPU is kept."
+        "Every shape is first checked against a Torch reference. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Every GPU arrives together, so the time excludes the cross-GPU skew "
@@ -92,14 +92,30 @@ DOC = KernelDoc(
         "before an MoE call).",
         "algbw and busbw divide the reduce-scatter input size by the whole call's "
         "time, so they include the conv, residual and norm work.",
-        "The 30 calls in a graph reuse the same buffers with no L2 clear between "
+        "The calls in a graph reuse the same buffers with no L2 clear between "
         "them, so the inputs and the conv-cache rows are L2-warm.",
         "Rows were measured on one conv-state layout that the args do not carry: "
         "8 KV heads of head_dim 128 (per-head width 2·128 + 2·hidden_dim/8, padded "
         "to a power of two), so num_gpus is at most 8.",
     ),
     reference="profiling.runners.comm.rs_sconv_ag_residual_rms_norm_reference",
+    fuses_communication=True,
 )
+
+
+def work(args: RsSconvAgResidualRmsNormArgs) -> KernelWork:
+    """The local HBM traffic of one GPU: its partials read once (two with the
+    MoE sink), its shard's conv taps, residual and conv-state write, and the
+    gathered rows normalized and written; the row's bus bandwidth gives the
+    network bytes. The conv and RMSNorm arithmetic is negligible."""
+
+    itemsize = args.dtype.size_bytes()
+    row = args.hidden_dim * itemsize
+    shard_rows = -(-args.num_tokens // args.num_gpus)
+    partials = args.num_tokens * row * (2 if args.has_shared else 1)
+    shard = shard_rows * row * (args.conv_kernel_size + 2)
+    gathered = args.num_tokens * row * 2
+    return KernelWork(flops=0.0, hbm_bytes=float(partials + shard + gathered))
 
 
 register(

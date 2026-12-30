@@ -24,6 +24,8 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
+from profiling.runners.comm._multinode import local_rank_count
 
 KIND: str = "all_reduce_fusion"
 
@@ -67,18 +69,12 @@ DOC = KernelDoc(
     ),
     default_metric="busbw_gbps",
     method=(
-        "Wall-clock time of CUDA graph replays, since vLLM runs this collective"
-        " inside a graph. After 50 direct calls and 50 more all-reduces in "
-        "graph replays, the timed replays run from a barrier to a device "
-        "synchronize, and the slowest rank's mean per all-reduce is kept. "
-        "flashinfer_trtllm puts one all-reduce in each graph and times 100; "
-        "flashinfer_mnnvl puts ten in each graph and times 1000, after checking"
-        " one output against the FP32 sum of every rank's input."
+        "flashinfer_mnnvl first checks one output against the FP32 sum of every rank's input. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "PDL is on, and completion is signaled at kernel end only above 16 "
         "tokens, as vLLM launches it.",
-        "Host time around graph replays includes the replay launch cost, not only kernel time.",
         "The fabric argument labels the row; the run uses whatever links "
         "connect the reserved GPUs.",
         "flashinfer_mnnvl is measured only where vLLM routes to it: fabric "
@@ -125,15 +121,15 @@ register(
 # One-shot vs two-shot is FlashInfer's AUTO rule inside the call, not an arg.
 # vLLM sizes the workspace, and bounds the tensors it sends here, by a budget
 # keyed by the exact compute capability (SM103 is not SM100); the runner
-# reproduces SM100's (``SM100_MAX_SIZE_MB``), so the backend is SM100 only
-# until it carries another capability's budget.
+# carries SM100's and SM103's (``MAX_SIZE_MB_BY_CAPABILITY``), so the backend
+# runs on exactly those two.
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
         backend="flashinfer_mnnvl",
         supports=BackendSupport(
             compute=frozenset({DType.BF16}),
-            sm_targets=frozenset({"sm_100a"}),
+            sm_targets=frozenset({"sm_100a", "sm_103a"}),
         ),
         runner_ref=RunnerRef(
             module_name="profiling.runners.comm.flashinfer_mnnvl",
@@ -146,12 +142,49 @@ register(
         subprocess_env="vllm_env",
         # The MNNVL workspace is fabric-handle memory.
         imex_channel=True,
-        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        gpu_count_fn=lambda spec: local_rank_count(
+            int(spec["num_gpus"]), str(spec.get("fabric", "nvlink"))
+        ),
         list_native=True,
         doc=BackendDoc(
             summary=(
                 "FlashInfer's allreduce_fusion over an NVLink-multicast workspace, "
                 "as vLLM calls it on B200; FlashInfer picks one-shot or two-shot by size."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/comm/trtllm_mnnvl_ar.py",
+        ),
+    )
+)
+
+# Same kernel and environment as ``flashinfer_mnnvl``, without vLLM's dispatch
+# budget: the workspace is sized to the largest requested tensor, so sizes vLLM
+# would route to another all-reduce still run here. Not production vLLM dispatch.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_mnnvl_unbudgeted_twoshot",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100a"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.comm.flashinfer_mnnvl",
+            function_name="profile_all_reduce_fusion_unbudgeted_twoshot_batch",
+        ),
+        table_name=KIND,
+        args_schema=AllReduceFusionArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        imex_channel=True,
+        gpu_count_fn=lambda spec: local_rank_count(
+            int(spec["num_gpus"]), str(spec.get("fabric", "nvlink"))
+        ),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer's MNNVL allreduce_fusion forced to two-shot, with the workspace "
+                "sized to the request instead of vLLM's per-TP byte budget."
             ),
             url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/comm/trtllm_mnnvl_ar.py",
         ),

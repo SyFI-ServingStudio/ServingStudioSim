@@ -1,0 +1,12 @@
+{
+  "generator": "trace/m4/decode/chain_fit.py",
+  "source": "agentx_full_k7.csv",
+  "source_sha256": "c9bca3f286c67c330ddd8640a1d86669cd00b62aeb88226e444ac4c42b69609d",
+  "k": 7,
+  "depth": 2,
+  "alpha": 0.9461826575166368,
+  "accept_rate": "[0.769440, 0.791294]",
+  "mean_acceptance_length": 2.37829325536,
+  "rows": 395308,
+  "sha256": "7b18bb1431278e976b96dda3add025abc7dea6adbe6b4466f4ac0b53a0bf994c"
+}

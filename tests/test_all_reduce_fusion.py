@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import pytest
+
 from profiling.db.args import DType
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.kernels.all_reduce_fusion import KIND, AllReduceFusionArgs
@@ -59,10 +61,20 @@ def test_mnnvl_registry_row_runs_in_production_flashinfer_env():
     assert spec.gpu_count_fn({"num_gpus": 4}) == 4
     assert spec.supports.allows(DType.BF16, gpu="NVIDIA B200")
     assert not spec.supports.allows(DType.FP16, gpu="NVIDIA B200")
-    # The runner carries only vLLM's SM100 budget, which vLLM keys by the exact
-    # capability: measuring B300 or H200 under it would size the wrong workspace.
-    assert not spec.supports.allows(DType.BF16, gpu="NVIDIA B300")
+    # The runner carries vLLM's SM100 and SM103 budgets, which vLLM keys by the
+    # exact capability: measuring H200 under either would size the wrong workspace.
+    assert spec.supports.allows(DType.BF16, gpu="NVIDIA B300")
     assert not spec.supports.allows(DType.BF16, gpu="NVIDIA H200")
+
+
+def test_mnnvl_budget_follows_the_device_capability():
+    from profiling.runners.comm.flashinfer_mnnvl import max_workspace_bytes
+
+    # vLLM FI_ALLREDUCE_FUSION_MAX_SIZE_MB: TP8 is 1 MiB on SM100, 4 MiB on SM103.
+    assert max_workspace_bytes(8, (10, 0)) == 1 << 20
+    assert max_workspace_bytes(8, (10, 3)) == 4 << 20
+    with pytest.raises(Exception, match="capability"):
+        max_workspace_bytes(8, (9, 0))
 
 
 def test_mnnvl_oneshot_rule_matches_flashinfer_threshold():
@@ -115,3 +127,23 @@ def test_mnnvl_batch_rejects_non_production_specs_and_forwards_the_rest(monkeypa
     assert "budget" in results[1].error
     assert results[2].metrics.time_ms == 4096.0
     assert "NVLink" in results[3].error
+
+
+def test_unbudgeted_backend_lifts_only_the_byte_budget():
+    # The unbudgeted row exists to measure past vLLM's budget; it must still
+    # refuse what the MNNVL kernel itself cannot run.
+    from profiling.runners.comm.flashinfer_mnnvl import spec_error, unbudgeted_spec_error
+
+    over_budget = {
+        "num_gpus": 8,
+        "num_tokens": 2048,
+        "hidden_dim": 4096,
+        "dtype": "bf16",
+        "fabric": "nvlink",
+    }
+    assert "budget" in spec_error(over_budget)
+    assert unbudgeted_spec_error(over_budget) is None
+    assert "NVLink" in unbudgeted_spec_error({**over_budget, "fabric": "pcie"})
+    # vLLM's SM100 table stops at TP16 (multi-node MNNVL over GB200 trays).
+    assert unbudgeted_spec_error({**over_budget, "num_gpus": 16}) is None
+    assert "TP" in unbudgeted_spec_error({**over_budget, "num_gpus": 32})

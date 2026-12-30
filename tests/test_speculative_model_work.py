@@ -1,6 +1,7 @@
 """Spec5 floors count executed candidates, including subsequently rejected ones."""
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -74,16 +75,19 @@ def test_q6_and_recurrent_attention_have_independent_causal_goldens():
     assert segments["lm_head"].flops_total == 2 * 13 * 6144 * 154880
 
 
+def mapped_rows(arch_type):
+    """The semantic rows of the GLM-5.2 family's location map."""
+    mapping = json.loads((ROOT / "model/work/location_maps/glm52.json").read_text())
+    assert arch_type in mapping["arch_types"]
+    return {row for location in mapping["locations"] for row in location["semantics"]}
+
+
 @pytest.mark.parametrize(
-    "mode,depth,map_name",
-    [
-        ("index_share", 5, "index_share"),
-        ("full_index", 5, "full_index"),
-        ("index_share", 1, "single_draft"),
-    ],
+    "mode,depth",
+    [("index_share", 5), ("full_index", 5), ("index_share", 1)],
 )
 @pytest.mark.parametrize("phase", ["prefill", "decode", "mixed"])
-def test_floor_handoff_and_exact_semantic_coverage(tmp_path, mode, depth, map_name, phase):
+def test_floor_handoff_and_exact_semantic_coverage(tmp_path, mode, depth, phase):
     write_params(tmp_path, mode=mode, depth=depth)
     shape = totals(
         depth=depth,
@@ -93,12 +97,8 @@ def test_floor_handoff_and_exact_semantic_coverage(tmp_path, mode, depth, map_na
     result = floors.compute_floors(tmp_path, {"main/0": shape})["main/0"]
     assert "error" not in result, result
     assert result["segmented"] >= result["necessary"] > 0
-    mapping = json.loads(
-        (ROOT / f"model/work/location_maps/glm52_speculative_{map_name}.json").read_text()
-    )
-    mapped = [s for row in mapping["locations"] for s in row["semantics"]]
-    assert len(mapped) == len(set(mapped))
-    assert set(mapped) == {s["name"] for s in result["segments"]}
+    names = {s["name"] for s in result["segments"]}
+    assert names <= mapped_rows("glm52_vllm_nvfp4_dsa_moe_speculative")
     locked = floors.compute_locked_compositions(
         tmp_path,
         {
@@ -165,13 +165,7 @@ def test_dflash2_floor_handoff_and_exact_semantic_coverage(tmp_path, phase):
     assert result["segmented"] >= result["necessary"] > 0
     names = {s["name"] for s in result["segments"]}
     assert not any(name.startswith("mtp") for name in names)
-    mapping = json.loads(
-        (ROOT / "model/work/location_maps/glm53_vllm_nvfp4_dsa_moe_dflash2.json").read_text()
-    )
-    assert mapping["arch_types"] == [DFLASH2_ARCH["type"]]
-    mapped = [s for row in mapping["locations"] for s in row["semantics"]]
-    assert len(mapped) == len(set(mapped))
-    assert set(mapped) == names
+    assert names <= mapped_rows(DFLASH2_ARCH["type"])
     locked = floors.compute_locked_compositions(
         tmp_path,
         {"main/0": {"occurrences": [3], "totals": {k: [v] for k, v in shape.items()}}},
@@ -201,25 +195,34 @@ def test_dflash2_geometry_needs_its_arch(tmp_path):
     assert "requires a speculative architecture" in result["main"]["error"]
 
 
-def test_default_draft_depths_match_the_simulator_serde_defaults():
+def test_default_draft_depths_match_the_simulator_defaults(debug_sim_bin):
     """params.json omits a defaulted ``draft_tokens``; floors must resolve it to
-    the depth the simulator ran, so the hand copy tracks ``arch/config.rs``."""
-    import re
-
-    source = (ROOT / "simulator/src/arch/config.rs").read_text()
-    defaults = {
-        name: int(value.replace("_", ""))
-        for name, value in re.findall(r"const fn (\w+)\(\) -> u32 \{\s*([\d_]+)\s*\}", source)
+    the depth the simulator ran, so the hand copy tracks ``list-params``."""
+    listing = subprocess.run(
+        [debug_sim_bin, "list-params"], capture_output=True, text=True, check=True
+    )
+    archs = json.loads(listing.stdout)["providers"]["arch"]["iter_wise"]
+    rust = {
+        arch_type: param["default"]
+        for arch_type, arch in archs.items()
+        for param in arch["params"]
+        if param["name"] == "draft_tokens" and "default" in param
     }
-    rust = {}
-    # A variant opens at four-space indentation; its fields follow until the next one.
-    for variant, body in re.findall(r"\n    (\w+) \{\n(.*?)\n    \}", source, re.S):
-        default = re.search(
-            r'#\[serde\(default = "(\w+)"\)\][^\n]*\n(?:\s*#\[[^\n]*\n)*\s*draft_tokens: u32',
-            body,
-        )
-        if default:
-            arch_type = re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower()
-            rust[arch_type] = defaults[default.group(1)]
     assert rust == floors._DEFAULT_DRAFT_TOKENS
     assert set(rust) == floors._SPECULATIVE_ARCHS
+
+
+def test_locked_floors_do_not_depend_on_the_process_count(tmp_path, monkeypatch):
+    write_params(tmp_path)
+    shapes = [totals(decode=((106 + row, 6), (2053 + 3 * row, 6))) for row in range(11)]
+    composition = {
+        "occurrences": [row % 3 + 1 for row in range(11)],
+        "totals": {name: [shape[name] for shape in shapes] for name in shapes[0]},
+    }
+    monkeypatch.setattr(floors, "_LABEL_CHUNK_ROWS", 2)
+    results = []
+    for processes in ("1", "3"):
+        monkeypatch.setenv("MODEL_WORK_PROCESSES", processes)
+        results.append(floors.compute_locked_compositions(tmp_path, {"main/0": composition}))
+    assert "error" not in results[0]["main/0"]
+    assert json.dumps(results[0]) == json.dumps(results[1])

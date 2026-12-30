@@ -1,0 +1,16 @@
+arch:
+  iter:
+    type: qwen3_moe_dp_attn_ep_ffn
+    model_config: model/config/qwen3_235b.json
+    attn_tp_size: 4
+    ep_size: 8
+    hp_size: 1
+    nvl_num_gpu: 8
+    fp8: false
+    # Routing is borrowed: the capture ran Qwen3-235B-A22B-Thinking-2507-FP8, and no
+    # capture of this checkpoint exists.
+    routing: popularity
+    expert_popularity_file: hf://datasets/UW-SyFI/servingstudio-workload@c3f5ecaab0bbff757c64864bf2ec24f5e1f76b5c/qwen3_235b_thinking_fp8/vllm/ctx8k_out1k/capture/20260803/popularity.json
+gpu: NVIDIA H200
+log_dir: logs/20260707_0_predict_pd_iter
+cases_file: predict_qwen3_235b_iter_cases.json

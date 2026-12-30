@@ -106,7 +106,7 @@
    "role": "layer-0 mHC pre-norm GEMM",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.entry.mhc_hc_prenorm"
+    "attn.entry.hc_prenorm"
    ],
    "note": "Layer-0 pre-norm follows the stream-expansion copy.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -120,7 +120,7 @@
    "role": "layer-0 mHC pre fuse with RMSNorm",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.entry.mhc_pre_big_fuse"
+    "attn.entry.pre_big_fuse"
    ],
    "note": "Layer-0 mHC pre follows its pre-norm.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -230,7 +230,7 @@
    "role": "mHC pre-norm GEMM after Engram",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "engram.mhc_hc_prenorm"
+    "engram.hc_prenorm"
    ],
    "note": "Pre-norm after the Engram post-wkv.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -244,7 +244,7 @@
    "role": "mHC pre fuse with RMSNorm after Engram",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "engram.mhc_pre_big_fuse"
+    "engram.pre_big_fuse"
    ],
    "note": "mHC pre after the Engram pre-norm.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -257,7 +257,8 @@
    "role": "Engram hashed-row lookup from pinned host memory (prefetch stream)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "engram_lookup"
+    "engram.lookup.layer1",
+    "engram.lookup.layer14"
    ],
    "note": "Engram UVA lookup; both prefetch lookups share one operation over the two prefetch slots.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -327,7 +328,7 @@
    "role": "fused mHC post(prev)+pre+RMSNorm before attention",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.entry.mega_mhc_post_pre"
+    "attn.entry.mhc_fused"
    ],
    "note": "mHC after the FFN all-reduce of the previous layer.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -341,7 +342,7 @@
    "role": "fused mHC post+pre+RMSNorm before the FFN",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.entry.mega_mhc_post_pre"
+    "ffn.entry.mhc_fused"
    ],
    "note": "mHC after the attention all-reduce.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -355,7 +356,7 @@
    "role": "fused mHC post(prev)+pre+RMSNorm before attention",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.entry.mega_mhc_post_pre"
+    "attn.entry.mhc_fused"
    ],
    "note": "mHC followed by the fused_wqa_wkv quant.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -369,7 +370,7 @@
    "role": "fused mHC post(prev)+pre+RMSNorm before attention",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.entry.mega_mhc_post_pre"
+    "attn.entry.mhc_fused"
    ],
    "note": "mHC followed by the compressor projection.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -383,7 +384,7 @@
    "role": "fused mHC post(prev)+pre+RMSNorm before attention",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.entry.mega_mhc_post_pre"
+    "attn.entry.mhc_fused"
    ],
    "note": "mHC followed by the indexer weights_proj.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -397,7 +398,7 @@
    "role": "fused mHC post+pre+RMSNorm before the FFN",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.entry.mega_mhc_post_pre"
+    "ffn.entry.mhc_fused"
    ],
    "note": "mHC followed by the router gate.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -411,7 +412,7 @@
    "role": "fused mHC post+pre+RMSNorm before the FFN",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.entry.mega_mhc_post_pre"
+    "ffn.entry.mhc_fused"
    ],
    "note": "mHC followed by the shared-expert gate_up quant.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -425,7 +426,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "K=5120 swizzled quant after the attention-entry mHC.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -439,7 +440,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "K=5120 swizzled quant after the layer-0 mHC pre.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -453,7 +454,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "K=5120 swizzled quant after the Engram mHC pre (layers 1, 14).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -467,7 +468,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "Quant whose GEMM is fused_wqa_wkv.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -481,7 +482,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "GEMM after the fused_wqa_wkv quant.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -496,7 +497,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "K=5120 GEMM followed by the QK RMSNorm.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -511,7 +512,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "K=5120 GEMM followed by the compressor projection (stage A serial, large T).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -526,7 +527,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "K=5120 GEMM followed by the indexer weights_proj (stage A serial, non-KV-source index layers).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -542,7 +543,7 @@
    "role": "MXFP8 fused q_a/kv projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.input.fused_wqa_wkv"
+    "attn.fused_wqa_wkv"
    ],
    "note": "Stage-A side-branch GEMM: a K=5120 quant+GEMM pair alone on its stream is fused_wqa_wkv; the shared-expert gate_up branch always continues into act_and_mul.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -557,7 +558,7 @@
    "role": "fused q_a / kv RMSNorm",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.main.qk_rmsnorm"
+    "attn.qk_rmsnorm"
    ],
    "note": "Anonymous FusedQKRMSNorm launch, followed by the wq_b quant.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -572,7 +573,7 @@
    "role": "MXFP8 query up projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.main.wq_b"
+    "attn.wq_b"
    ],
    "note": "K=1280 GEMM followed by the KV insert.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -586,7 +587,7 @@
    "role": "MXFP8 query up projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.main.wq_b"
+    "attn.wq_b"
    ],
    "note": "Quant whose GEMM is wq_b.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -600,7 +601,7 @@
    "role": "MXFP8 query up projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.main.wq_b"
+    "attn.wq_b"
    ],
    "note": "K=1280 quant after the QK RMSNorm.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -613,7 +614,7 @@
    "role": "q norm + RoPE + MXFP8 SWA KV insert",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.main.kv_insert"
+    "attn.kv_insert"
    ],
    "note": "Fused q norm / RoPE / MXFP8 SWA insert (both grid variants).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -655,7 +656,7 @@
    "role": "indexer query RoPE + FP8 quant",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.q_rope_quant"
+    "attn.indexer.q_rope"
    ],
    "note": "CuTe fused_indexer_q_rope_quant.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -668,7 +669,7 @@
    "role": "grouped FP8xFP4 wo_a einsum",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.output.wo_a_einsum"
+    "attn.wo_a"
    ],
    "note": "deep_gemm fp8 einsum (all tile variants).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -681,7 +682,7 @@
    "role": "MXFP8 output projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.output.wo_b"
+    "attn.wo_b"
    ],
    "note": "K=2048 quant is the wo_b input.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -695,7 +696,7 @@
    "role": "MXFP8 output projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.output.wo_b"
+    "attn.wo_b"
    ],
    "note": "GEMM after the K=2048 quant.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -709,7 +710,7 @@
    "role": "MXFP8 output projection (quant + GEMM)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.output.wo_b"
+    "attn.wo_b"
    ],
    "note": "Branch-head GEMM feeding the attention all-reduce (its quant ended the previous repeat body).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -883,8 +884,8 @@
    "role": "compressor state save + norm",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.compressor.save_compress_norm",
-    "attn.compressor.save_compress_norm.serial"
+    "attn.compressor.norm",
+    "attn.compressor.norm.serial"
    ],
    "note": "Compressor save + norm.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -897,8 +898,8 @@
    "role": "compressor RoPE + NVFP4 quant + compressed-cache insert",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.compressor.nvfp4_insert",
-    "attn.compressor.nvfp4_insert.serial"
+    "attn.compressor.insert",
+    "attn.compressor.insert.serial"
    ],
    "note": "Compressor NVFP4 insert.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -911,7 +912,7 @@
    "role": "indexer prefill key-cache gather",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.prefill_k_gather"
+    "attn.indexer.prefill_k_gather"
    ],
    "note": "Prefill key-cache gather.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -924,7 +925,7 @@
    "role": "indexer prefill MQA logits",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.prefill_logits"
+    "attn.indexer.prefill_logits"
    ],
    "note": "Prefill MQA logits.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -937,7 +938,7 @@
    "role": "indexer prefill top-512",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.prefill_topk"
+    "attn.indexer.prefill_topk"
    ],
    "note": "Prefill top-512.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -950,7 +951,7 @@
    "role": "indexer decode paged MQA logits",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.decode_logits"
+    "attn.indexer.decode_logits"
    ],
    "note": "Decode paged logits (BLOCK_KV 64 and 128); the sched metadata kernel is in preprocess.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -963,7 +964,7 @@
    "role": "indexer decode top-512",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.decode_topk"
+    "attn.indexer.decode_topk"
    ],
    "note": "Decode top-512 (all cluster sizes).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -976,7 +977,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "candidate block scores in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -989,7 +990,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "candidate store in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1002,7 +1003,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "consumer candidate flags in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1015,7 +1016,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "consumer candidate mask in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1028,7 +1029,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "torch.topk(2048) multi-block radix select in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1041,7 +1042,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "torch.topk gather in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1054,7 +1055,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "torch.topk sorted output in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1067,7 +1068,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "torch.topk sorted output in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1080,7 +1081,7 @@
    "role": "layer-20 candidate-block selection and the consumers' candidate masks",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.indexer.score.candidates"
+    "attn.indexer.candidates"
    ],
    "note": "torch.topk scan-by-key in the layer-20 candidate chain (candidate_blocks.py); only that chain launches it in forward.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1093,7 +1094,7 @@
    "role": "FlashMLA mega attention, prefill mode, with its K dequant/gather, SWA gather and index combine",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.prefill"
+    "attn.prefill"
    ],
    "note": "FlashMLA mega attention, prefill mode.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1106,22 +1107,22 @@
    "role": "FlashMLA mega attention, decode mode, with the global top-k remap folded in",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.decode"
+    "attn.decode"
    ],
    "note": "FlashMLA mega attention, decode mode.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
   },
   {
-   "operation": "attn.mega_attn.decode",
+   "operation": "attn.global_topk_remap",
    "name": "_compute_global_topk_indices_and_lens_kernel",
    "phase": "forward",
    "type": "attention",
-   "role": "FlashMLA mega attention, decode mode, with the global top-k remap folded in",
+   "role": "decode top-k local->global slot remap before the compressed-layer decode attention",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.decode"
+    "attn.global_topk_remap"
    ],
-   "note": "Global top-k remap, folded into the decode attention leaf by the arch.",
+   "note": "Triton launch per compressed layer and decode step; elementwise placeholder leaf in the arch.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
   },
   {
@@ -1132,7 +1133,7 @@
    "role": "FlashMLA mega attention, prefill mode, with its K dequant/gather, SWA gather and index combine",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.prefill"
+    "attn.prefill"
    ],
    "note": "Compressed-cache dequant/gather inside the prefill mega-attention slot.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1145,7 +1146,7 @@
    "role": "FlashMLA mega attention, prefill mode, with its K dequant/gather, SWA gather and index combine",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.prefill"
+    "attn.prefill"
    ],
    "note": "CuTe MXFP8 SWA gather inside the prefill mega-attention slot.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1160,7 +1161,7 @@
    "role": "FlashMLA mega attention, prefill mode, with its K dequant/gather, SWA gather and index combine",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.prefill"
+    "attn.prefill"
    ],
    "note": "combine_topk_swa_indices (anonymous Triton launch) right before prefill attention.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1174,7 +1175,7 @@
    "role": "FlashMLA mega attention, prefill mode, with its K dequant/gather, SWA gather and index combine",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.prefill"
+    "attn.prefill"
    ],
    "note": "seq_lens // ratio right after the position cast, part of the prefill slot.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1188,7 +1189,7 @@
    "role": "FlashMLA mega attention, prefill mode, with its K dequant/gather, SWA gather and index combine",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "attn.attention.mega_attn.prefill"
+    "attn.prefill"
    ],
    "note": "seq_lens // ratio before the compressed-cache gather, part of the prefill slot.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1202,7 +1203,7 @@
    "role": "router gate, fp32 logits (GEMM + split-K reduce)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.router_gate"
+    "ffn.routed.gate"
    ],
    "note": "fp32 split-K reduce feeding the router top-k.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1216,7 +1217,7 @@
    "role": "router gate, fp32 logits (GEMM + split-K reduce)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.router_gate"
+    "ffn.routed.gate"
    ],
    "note": "fp32 tile whose split-K reduce is the router.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1230,7 +1231,7 @@
    "role": "router gate, fp32 logits (GEMM + split-K reduce)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.router_gate"
+    "ffn.routed.gate"
    ],
    "note": "fp32 tile followed by the shared-expert quant: the router of a serial large-T FFN.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1244,7 +1245,7 @@
    "role": "router gate, fp32 logits (GEMM + split-K reduce)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.router_gate"
+    "ffn.routed.gate"
    ],
    "note": "fp32 tile after the FFN-entry mHC is the router gate.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1258,7 +1259,7 @@
    "role": "router gate, fp32 logits (GEMM + split-K reduce)",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.router_gate"
+    "ffn.routed.gate"
    ],
    "note": "cute-dsl bf16 dot-product router gate, feeding the router top-k (first eager iteration).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1297,7 +1298,7 @@
    "role": "trtllm MXFP8xMXFP4 fused MoE: routing, fc1, fc2, finalize",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.fused_moe"
+    "ffn.routed.experts"
    ],
    "note": "One flashinfer trtllm_fp4_block_scale_routed_moe call: routing, fc1, fc2, finalize.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1310,7 +1311,7 @@
    "role": "trtllm MXFP8xMXFP4 fused MoE: routing, fc1, fc2, finalize",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.fused_moe"
+    "ffn.routed.experts"
    ],
    "note": "One flashinfer trtllm_fp4_block_scale_routed_moe call: routing, fc1, fc2, finalize.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1323,7 +1324,7 @@
    "role": "trtllm MXFP8xMXFP4 fused MoE: routing, fc1, fc2, finalize",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.fused_moe"
+    "ffn.routed.experts"
    ],
    "note": "One flashinfer trtllm_fp4_block_scale_routed_moe call: routing, fc1, fc2, finalize.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1336,7 +1337,7 @@
    "role": "trtllm MXFP8xMXFP4 fused MoE: routing, fc1, fc2, finalize",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.routed.fused_moe"
+    "ffn.routed.experts"
    ],
    "note": "One flashinfer trtllm_fp4_block_scale_routed_moe call: routing, fc1, fc2, finalize.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1425,8 +1426,8 @@
    "role": "shared-expert clamped SwiGLU",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "ffn.shared.act_and_mul",
-    "ffn.shared.act_and_mul.serial"
+    "ffn.shared.act",
+    "ffn.shared.act.serial"
    ],
    "note": "Shared-expert SwiGLU.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1495,7 +1496,7 @@
    "role": "hyper-connection head reduce",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "head.hc_head_collapse"
+    "head.hc_collapse"
    ],
    "note": "Hyper-connection head reduce.",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"
@@ -1508,7 +1509,7 @@
    "role": "final RMSNorm",
    "cross_rank": "independent",
    "slot_suffixes": [
-    "head.final_rms_norm"
+    "head.final_norm"
    ],
    "note": "Final RMSNorm (the only rms_norm launch in forward).",
    "source_experiment": "20260924_0_dsv41_flash_capture/profile_nsys_cg2048"

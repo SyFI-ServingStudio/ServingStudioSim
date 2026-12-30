@@ -23,16 +23,24 @@ The timed boundary is the same CUDA-graph replay throughput as the TRT-LLM
 backend, reduced to the slowest rank. Before timing, the output is checked against an
 fp32 reference: the rank sum (standalone), or the rank sum plus residual and its
 RMSNorm (fused).
+
+``flashinfer_mnnvl_unbudgeted_twoshot`` is the standalone call outside vLLM's
+dispatch: the workspace is sized to the chunk's largest request instead of the
+byte budget and the call forces two-shot, so a tensor vLLM would send to another
+all-reduce still runs on the MNNVL kernel.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import partial
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
-from profiling.runners.comm.flashinfer_trtllm import _comm_payload, _time_cuda_graph
+from profiling.runners.comm._multinode import MultiNodeTorchLauncher, spans_nodes
+from profiling.runners.comm.flashinfer_trtllm import _comm_payload
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
@@ -43,11 +51,18 @@ from profiling.runners.metrics import RunnerResult
 # workspace and bounds the tensors vLLM dispatches to FlashInfer; larger
 # tensors fall through to another all-reduce backend. The one statement of the
 # budget on the Python side: the kernel DOC and the backend's ``sm_100a`` gate
-# refer to it rather than repeat it. vLLM's TP16 row is multi-node MNNVL, which
-# this one-node launcher cannot run, so the keys are the TPs the runner measures.
-# A Rust test (simulator/src/timing/kernels/all_reduce_fusion.rs) checks these
-# rows against the simulator's copy of vLLM's table.
-SM100_MAX_SIZE_MB: dict[int, float] = {2: 64, 4: 32, 8: 1}
+# refer to it rather than repeat it. vLLM's TP16 row is multi-node MNNVL (four
+# GB200 trays), which the runner spreads over a multi-node job. A Rust test
+# (simulator/op/fused_all_reduce_limit.rs) checks these rows against
+# the simulator's copy of vLLM's table.
+SM100_MAX_SIZE_MB: dict[int, float] = {2: 64, 4: 32, 8: 1, 16: 64}
+# The same table's SM103 (B300) row, ``FI_ALLREDUCE_FUSION_MAX_SIZE_MB[103]``.
+SM103_MAX_SIZE_MB: dict[int, float] = {2: 64, 4: 64, 8: 4, 16: 64}
+#: vLLM keys the budget by the exact compute capability.
+MAX_SIZE_MB_BY_CAPABILITY: dict[tuple[int, int], dict[int, float]] = {
+    (10, 0): SM100_MAX_SIZE_MB,
+    (10, 3): SM103_MAX_SIZE_MB,
+}
 MIB = 1024 * 1024
 # vLLM ``PDL_ADVANCE_LAUNCH_TOKENS``; FlashInfer ignores it on MNNVL but the
 # call keeps production's arguments.
@@ -56,17 +71,33 @@ PDL_ADVANCE_LAUNCH_TOKENS = 16
 RMS_EPS = 1e-6
 # FlashInfer ``MNNVL_ONE_SHOT_THRESHOLD`` (bytes of num_tokens*hidden*tp*elem).
 ONE_SHOT_THRESHOLD_BYTES = 64 * 1024 * 8 * 2
-# Graph replay amortizes host launch cost over several back-to-back collectives.
-OPERATIONS_PER_GRAPH = 10
-# The family default (100 timed ops, about 1 ms at small T) leaves microsecond
-# rows at +-30% run to run; time at least this many ops per shape instead.
-MIN_TIMED_OPERATIONS = 1000
 
 _ELEM_SIZE = {DType.BF16: 2, DType.FP16: 2, DType.FP32: 4}
 
 
-def max_workspace_bytes(num_gpus: int) -> int:
-    return int(SM100_MAX_SIZE_MB[num_gpus] * MIB)
+def _device_capability() -> tuple[int, int]:
+    """The measuring device's capability; SM100 where no GPU is visible (CPU tests)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return tuple(torch.cuda.get_device_capability())
+    except ImportError:
+        pass
+    return (10, 0)
+
+
+def budget_table(capability: tuple[int, int] | None = None) -> dict[int, float]:
+    capability = _device_capability() if capability is None else capability
+    if capability not in MAX_SIZE_MB_BY_CAPABILITY:
+        raise ProfilerNotImplemented(
+            f"no vLLM FlashInfer all-reduce budget for compute capability {capability}"
+        )
+    return MAX_SIZE_MB_BY_CAPABILITY[capability]
+
+
+def max_workspace_bytes(num_gpus: int, capability: tuple[int, int] | None = None) -> int:
+    return int(budget_table(capability)[num_gpus] * MIB)
 
 
 def uses_oneshot(num_gpus: int, num_tokens: int, hidden_dim: int, dtype: DType) -> bool:
@@ -78,9 +109,10 @@ def spec_error(spec: dict) -> str | None:
     """Reason vLLM would not route ``spec`` to the MNNVL all-reduce, else None."""
     num_gpus = int(spec["num_gpus"])
     if num_gpus not in SM100_MAX_SIZE_MB:
+        # Every capability's table has the same TP keys (a Rust test checks both).
         sizes = "/".join(str(size) for size in sorted(SM100_MAX_SIZE_MB))
         return (
-            f"the FlashInfer MNNVL all-reduce runner measures TP {sizes} (one node), got {num_gpus}"
+            f"the FlashInfer MNNVL all-reduce runner measures TP {sizes}, got {num_gpus}"
         )
     if spec["fabric"] != "nvlink":
         return f"FlashInfer MNNVL all-reduce needs NVLink multicast, got fabric={spec['fabric']!r}"
@@ -101,6 +133,14 @@ def spec_error(spec: dict) -> str | None:
     return None
 
 
+def unbudgeted_spec_error(spec: dict) -> str | None:
+    """``spec_error`` without vLLM's byte budget: the workspace is sized to the request."""
+    error = spec_error(spec)
+    if error is not None and "budget" in error:
+        return None
+    return error
+
+
 def fused_spec_error(spec: dict) -> str | None:
     """``spec_error`` plus the fused call's strategy: vLLM never forces it on MNNVL."""
     if spec["strategy"] != "auto":
@@ -119,6 +159,16 @@ def profile_all_reduce_residual_rms_norm_batch(kwargs_list: list[dict]) -> list[
     return _profile_batch(kwargs_list, fused_spec_error, _fused_per_rank_batch)
 
 
+def profile_all_reduce_fusion_unbudgeted_twoshot_batch(
+    kwargs_list: list[dict],
+) -> list[RunnerResult]:
+    return _profile_batch(
+        kwargs_list,
+        unbudgeted_spec_error,
+        partial(_all_reduce_per_rank_batch, sized=True, use_oneshot=False),
+    )
+
+
 def _profile_batch(kwargs_list: list[dict], error_fn, per_rank_fn) -> list[RunnerResult]:
     if not kwargs_list:
         return []
@@ -132,8 +182,15 @@ def _profile_batch(kwargs_list: list[dict], error_fn, per_rank_fn) -> list[Runne
             results[index] = RunnerResult(error=error)
     if runnable:
         num_gpus = int(kwargs_list[runnable[0]]["num_gpus"])
+        fabric = str(kwargs_list[runnable[0]].get("fabric", "nvlink"))
+        # A TP group larger than one NVL72 tray spans the job's trays over MNNVL.
+        launcher = (
+            MultiNodeTorchLauncher(num_gpus, backend="cpu:gloo,cuda:nccl")
+            if spans_nodes(num_gpus, fabric)
+            else TorchMpLauncher(num_gpus, backend="cpu:gloo,cuda:nccl")
+        )
         measured = run_comm_batch(
-            TorchMpLauncher(num_gpus, backend="cpu:gloo,cuda:nccl"),
+            launcher,
             per_rank_fn,
             [kwargs_list[index] for index in runnable],
         )
@@ -143,19 +200,37 @@ def _profile_batch(kwargs_list: list[dict], error_fn, per_rank_fn) -> list[Runne
 
 
 def _all_reduce_per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict], warmup: int, rep: int
+    *,
+    rank: int,
+    world_size: int,
+    specs: list[dict],
+    sized: bool = False,
+    use_oneshot: bool | None = None,
 ) -> list[dict] | None:
-    return _per_rank_batch(_profile_one_shape, rank, world_size, specs, warmup, rep)
+    """``sized`` sizes the workspace to the chunk's largest request instead of vLLM's
+    budget; ``use_oneshot`` forces the strategy (None leaves FlashInfer's AUTO)."""
+    return _per_rank_batch(
+        partial(_profile_one_shape, use_oneshot=use_oneshot),
+        rank,
+        world_size,
+        specs,
+        sized=sized,
+    )
 
 
 def _fused_per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict], warmup: int, rep: int
+    *, rank: int, world_size: int, specs: list[dict]
 ) -> list[dict] | None:
-    return _per_rank_batch(_profile_one_fused_shape, rank, world_size, specs, warmup, rep)
+    return _per_rank_batch(_profile_one_fused_shape, rank, world_size, specs)
 
 
 def _per_rank_batch(
-    profile_one, rank: int, world_size: int, specs: list[dict], warmup: int, rep: int
+    profile_one,
+    rank: int,
+    world_size: int,
+    specs: list[dict],
+    *,
+    sized: bool = False,
 ) -> list[dict] | None:
     flashinfer_comm, torch, dist, torch_dist_backend = _imports()
     # vLLM passes the TP group's gloo CPU group to the workspace.
@@ -169,11 +244,15 @@ def _per_rank_batch(
     try:
         for (hidden_dim, dtype), indexed_specs in by_workspace.items():
             torch_dtype = dtype.torch()
+            if sized:
+                max_token_num = max(int(spec["num_tokens"]) for _, spec in indexed_specs)
+            else:
+                max_token_num = max_workspace_bytes(world_size) // (hidden_dim * _ELEM_SIZE[dtype])
             workspace = flashinfer_comm.create_allreduce_fusion_workspace(
                 backend="mnnvl",
                 world_size=world_size,
                 rank=rank,
-                max_token_num=max_workspace_bytes(world_size) // (hidden_dim * _ELEM_SIZE[dtype]),
+                max_token_num=max_token_num,
                 hidden_dim=hidden_dim,
                 dtype=torch_dtype,
                 comm_backend=torch_dist_backend(group=cpu_group),
@@ -192,8 +271,6 @@ def _per_rank_batch(
                         world_size=world_size,
                         spec=spec,
                         torch_dtype=torch_dtype,
-                        warmup=warmup,
-                        rep=rep,
                     )
             finally:
                 workspace.destroy()
@@ -230,16 +307,19 @@ def _profile_one_shape(
     world_size: int,
     spec: dict,
     torch_dtype,
-    warmup: int,
-    rep: int,
+    use_oneshot: bool | None = None,
 ) -> dict:
+    from flashinfer.comm.trtllm_mnnvl_ar import MNNVLAllreduceFusionStrategy as Strategy
+
     num_tokens = int(spec["num_tokens"])
     hidden_dim = int(spec["hidden_dim"])
+    strategy = {None: Strategy.AUTO, True: Strategy.ONESHOT, False: Strategy.TWOSHOT}[use_oneshot]
     if not workspace.is_buffer_size_sufficient(
         tp_size=world_size,
         num_tokens=num_tokens,
         hidden_dim=hidden_dim,
         dtype=torch_dtype,
+        strategy=strategy,
     ):
         raise ValueError(
             f"MNNVL workspace cannot hold num_tokens={num_tokens} hidden_dim={hidden_dim}"
@@ -256,6 +336,7 @@ def _profile_one_shape(
             pattern=flashinfer_comm.AllReduceFusionPattern.kAllReduce,
             launch_with_pdl=True,
             trigger_completion_at_end=num_tokens > PDL_ADVANCE_LAUNCH_TOKENS,
+            use_oneshot=use_oneshot,
         )
 
     output_tensor = launch()
@@ -268,15 +349,7 @@ def _profile_one_shape(
         world_size=world_size,
     )
 
-    time_ms = _time_cuda_graph(
-        torch=torch,
-        dist=dist,
-        launch=launch,
-        input_tensor=input_tensor,
-        warmup=warmup,
-        rep=max(rep, MIN_TIMED_OPERATIONS),
-        operations_per_graph=OPERATIONS_PER_GRAPH,
-    )
+    time_ms = collective_time_ms(torch, launch)
     return _comm_payload(
         time_ms=time_ms,
         message_size_bytes=input_tensor.numel() * input_tensor.element_size(),
@@ -294,8 +367,6 @@ def _profile_one_fused_shape(
     world_size: int,
     spec: dict,
     torch_dtype,
-    warmup: int,
-    rep: int,
 ) -> dict:
     num_tokens = int(spec["num_tokens"])
     hidden_dim = int(spec["hidden_dim"])
@@ -349,15 +420,7 @@ def _profile_one_fused_shape(
     _check_close(torch=torch, dist=dist, actual=residual_out, reference=summed, what="residual")
     _check_close(torch=torch, dist=dist, actual=norm_out, reference=normed, what="RMSNorm")
 
-    time_ms = _time_cuda_graph(
-        torch=torch,
-        dist=dist,
-        launch=launch,
-        input_tensor=input_tensor,
-        warmup=warmup,
-        rep=max(rep, MIN_TIMED_OPERATIONS),
-        operations_per_graph=OPERATIONS_PER_GRAPH,
-    )
+    time_ms = collective_time_ms(torch, launch)
     return _comm_payload(
         time_ms=time_ms,
         message_size_bytes=input_tensor.numel() * input_tensor.element_size(),

@@ -1,4 +1,4 @@
-//! Achievable-peaks sidecar — the "achievable limit" rung between R4 and R5.
+//! Achievable-peaks sidecar — the R4b "achievable limit" rung between R4a and R5.
 //!
 //! R5 divides each leaf's work by the spec-sheet peak, which no kernel reaches.
 //! The achievable rung divides it by the best rate a real kernel of the same
@@ -12,8 +12,8 @@
 //! `profiling/db/achievable.py` owns that query; this module runs it once per
 //! analysis (`uv run python -m profiling.db.achievable`) in the checkout that
 //! owns the run, and caches the answer as `raw/achievable_peaks.json`. A missing
-//! `profile.db`, GPU, or dtype class leaves the affected leaves at R4, so the
-//! kernel gap reads zero and R5 is unchanged. Nothing here aborts an analysis.
+//! `profile.db`, GPU, or dtype class leaves the affected leaves' R4b at R4a, so
+//! the power gap reads zero and R5 is unchanged. Nothing here aborts an analysis.
 
 use std::path::Path;
 use std::process::Command;

@@ -35,7 +35,7 @@ the final textual diff as the specification.
 Keep the original branch and artifacts intact until the clean branch passes the
 equivalence checks.
 
-## 2. Start From Current Master
+## 2. Start From Current Main
 
 Create a fresh branch and worktree from the current remote main commit. Record
 the exact base SHA. Refresh the remote ref when authorized; otherwise state how
@@ -146,7 +146,7 @@ The branch is ready to propose for main only when:
 - no accepted behavior depends on code left only in the old branch;
 - duplication and test-value passes were completed per implementation unit;
 - the final diff follows current main conventions and contains no temporary
-  migration scaffolding without an active consumer;
+  scaffolding without an active consumer;
 - equivalence evidence and intentional differences are recorded;
 - relevant tests pass, with baseline failures and unavailable tiers stated;
 - commits are reviewable units that explain behavior, not the chronology of the

@@ -7,10 +7,8 @@ at load time ``prepare_fp4_layer_for_marlin`` repacks the packed E2M1 weight and
 its per-16 E4M3 scales into Marlin's tile layout, and every forward calls
 ``apply_fp4_marlin_linear`` on the BF16 activation (no activation quantization:
 the input stays BF16). Marlin splits a large ``m`` over several launches (1 at
-decode sizes, 2-3 for mixed steps in the captures); the CUPTI timer sums every
-launch of the call, so a row is the whole linear. Measured on the ServingStudio
-vLLM fork on H100 and H200 (2026-11-03 captures), this is 50-77% of Qwen3.8-27B's
-GPU time on Hopper.
+decode sizes, 2-3 for mixed steps); the CUPTI timer sums every launch of the call,
+so a row is the whole linear.
 
 The runner builds the layer the same way (same attribute names and shapes as the
 ModelOpt loader leaves them), runs vLLM's own repack, and times
@@ -45,7 +43,9 @@ def _validate(m: int, n: int, k: int, dtype: DType | str) -> tuple[int, int, int
     if m < 1 or n < 1 or k < 1:
         raise ValueError(f"vllm_marlin_nvfp4 requires positive m, n, k, got m={m} n={n} k={k}")
     if k % GROUP_SIZE:
-        raise ValueError(f"vllm_marlin_nvfp4 requires k to be a multiple of {GROUP_SIZE}, got k={k}")
+        raise ValueError(
+            f"vllm_marlin_nvfp4 requires k to be a multiple of {GROUP_SIZE}, got k={k}"
+        )
     return m, n, k
 
 
@@ -57,7 +57,9 @@ def _load_runtime() -> tuple[Any, Any, Any]:
             prepare_fp4_layer_for_marlin,
         )
     except ImportError as exc:
-        raise ProfilerNotImplemented("vllm_marlin_nvfp4 requires the vLLM environment (vllm_env)") from exc
+        raise ProfilerNotImplemented(
+            "vllm_marlin_nvfp4 requires the vLLM environment (vllm_env)"
+        ) from exc
     return torch, prepare_fp4_layer_for_marlin, apply_fp4_marlin_linear
 
 
@@ -66,20 +68,26 @@ def _dequantize(torch: Any, packed: Any, scales: Any, global_scale: float, n: in
     = even column), one E4M3 scale per 16 columns, one FP32 global scale."""
     lut = torch.tensor(_E2M1, device=packed.device, dtype=torch.float32)
     lo, hi = (packed & 0x0F).long(), (packed >> 4).long()
+
     def nib(v: Any) -> Any:
         mag = lut[v & 0x7]
         return torch.where((v & 0x8) != 0, -mag, mag)
+
     w = torch.stack((nib(lo), nib(hi)), dim=-1).reshape(n, k)
     return w * scales.float().repeat_interleave(GROUP_SIZE, dim=1) * global_scale
 
 
-def profile_single_gemm_vllm_marlin_nvfp4(m: int, n: int, k: int, dtype: DType | str) -> ComputeMetrics:
+def profile_single_gemm_vllm_marlin_nvfp4(
+    m: int, n: int, k: int, dtype: DType | str
+) -> ComputeMetrics:
     m, n, k = _validate(m, n, k, dtype)
     torch, prepare, apply = _load_runtime()
     try:
         g = torch.Generator(device="cuda").manual_seed(0)
         packed = torch.randint(0, 256, (n, k // 2), device="cuda", dtype=torch.uint8, generator=g)
-        scales = (torch.rand(n, k // GROUP_SIZE, device="cuda", generator=g) * 3 + 0.25).to(torch.float8_e4m3fn)
+        scales = (torch.rand(n, k // GROUP_SIZE, device="cuda", generator=g) * 3 + 0.25).to(
+            torch.float8_e4m3fn
+        )
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=g)
         reference_w = _dequantize(torch, packed, scales, _GLOBAL_SCALE, n, k)
 
@@ -114,7 +122,8 @@ def profile_single_gemm_vllm_marlin_nvfp4(m: int, n: int, k: int, dtype: DType |
         err = ((out[rows].float() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
         if not err <= REL_FROBENIUS_TOL:
             raise KernelLaunchFailed(
-                f"vllm_marlin_nvfp4 output mismatch: relative Frobenius error {err:.3e} > {REL_FROBENIUS_TOL:.0e}"
+                f"vllm_marlin_nvfp4 output mismatch: relative Frobenius error {err:.3e} "
+                f"> {REL_FROBENIUS_TOL:.0e}"
             )
         del out, ref, reference_w
         # Marlin may launch a reduction alongside the GEMM; sum every launch.

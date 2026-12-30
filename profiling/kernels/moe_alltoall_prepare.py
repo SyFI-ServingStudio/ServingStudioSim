@@ -1,7 +1,7 @@
 """FlashInfer MNNVL MoE all-to-all metadata preparation kernel kind.
 
 Wire string: ``"moe_alltoall_prepare"`` — matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/moe_alltoall_prepare.rs``.
+``simulator/kernel/kernels/moe_alltoall_prepare.rs``.
 
 One call to ``MnnvlMoe.mnnvl_moe_alltoallv_prepare_without_allgather`` decides,
 from the router's expert ids alone, which rows go to which rank: it counts them
@@ -34,6 +34,8 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.db.work import KernelWork
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND: str = "moe_alltoall_prepare"
 
@@ -68,11 +70,7 @@ DOC = KernelDoc(
         "busbw = algbw",
     ),
     default_metric="time_ms",
-    method=(
-        "Mean time per call from CUDA events around 20 replays of a CUDA graph "
-        "that captures 4 to 100 prepare calls, fewer for larger routing tables. "
-        "Ten eager calls and two replays warm up first. Rank 0's time is kept."
-    ),
+    method=COLLECTIVE_METHOD,
     caveats=(
         "Uniform routing reads low: the runner's notes record a real skewed "
         "layer at 8k tokens taking about 9% longer.",
@@ -81,7 +79,17 @@ DOC = KernelDoc(
     ),
     # No separate PyTorch reference implements this multi-GPU metadata pass.
     reference=None,
+    fuses_communication=True,
 )
+
+
+def work(args: MoeAlltoallPrepareArgs) -> KernelWork:
+    """The local HBM traffic of one GPU: its expert IDs and weights read, and
+    the send / receive row indices written; the row's bus bandwidth gives the
+    network bytes."""
+
+    rows = args.tokens_per_rank * args.top_k
+    return KernelWork(flops=0.0, hbm_bytes=float(rows * (4 + 4) + rows * 4 * 2))
 
 
 register(
@@ -107,6 +115,43 @@ register(
                 "mnnvl_moe_alltoallv_prepare_without_allgather, timed as one call."
             ),
             url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/comm/trtllm_alltoall.py",
+        ),
+    )
+)
+
+
+# FlashInfer 0.7 removed `flashinfer.comm.trtllm_alltoall`, which the
+# `flashinfer_mnnvl` backend above imports. vLLM's flashinfer_nvlink_two_sided
+# path now calls `flashinfer.moe_ep.NVLinkTwoSidedAlltoAll`, whose kernel-level
+# call is built from the same CUDA source. Measured in the vLLM image (FlashInfer
+# 0.7.x) with an IMEX channel, which its fabric-handle workspace needs inside the
+# container.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_nvlink_two_sided",
+        supports=BackendSupport(
+            compute=None,
+            sm_targets=frozenset({"sm_100a"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.flashinfer_mnnvl_alltoall",
+            function_name="profile_moe_alltoall_prepare_two_sided_batch",
+        ),
+        table_name=KIND,
+        args_schema=MoeAlltoallPrepareArgs,
+        metric_family=MetricFamily.COMM,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        gpu_count_fn=lambda spec: int(spec["ep_size"]),
+        list_native=True,
+        subprocess_env="vllm_env",
+        imex_channel=True,
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer 0.7 moe_ep NVLink two-sided prepare (routing exchange "
+                "and send/receive indices), timed as one call."
+            ),
+            url="https://github.com/flashinfer-ai/flashinfer/tree/main/flashinfer/moe_ep",
         ),
     )
 )

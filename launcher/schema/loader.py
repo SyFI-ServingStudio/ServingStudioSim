@@ -11,15 +11,17 @@ file; it never declares param data.
 × worker):
 
     {
-      "deployments": { "unified": {"pools": {"main": "iter_wise"}}, ... },
+      "deployments": { "unified": {"pools": {"main": "iter_wise"}},
+                       "pd": {"pools": {...}, "blocks": ["network"]}, ... },
       "providers": {
         "arch":   {"iter_wise": {"llama3_dense": {"params": [...]}, ...}, ...},
-        "worker": {"iter_wise": {"barebone": {"params": [...]}, ...}, ...}
+        "worker": {"iter_wise": {"whole_prompt": {"params": [...]}, ...}, ...}
       },
       "arch_common": [ ...ParamDef... ],   # fields every arch tag carries
       "group_common": [ ...ParamDef... ],  # flat fields every group carries (gpu/replicas)
       "pool_common": [ ...ParamDef... ],   # flat fields every pool carries (placement)
-      "common": {"workload": [...], "io": [...]}   # run-global params
+      "common": {"workload": [...], "io": [...],   # run-global params
+                 "network": [...]}                 # optional blocks a deployment lists
     }
 
 `Registry` parses that document; the structural walk (`iter_slots`,
@@ -136,7 +138,14 @@ def _merge_backends_file(preset: dict, source: str) -> dict:
     values are left intact for `expand_sweep_params` to substitute per combo. The
     file (the more specific pointer) wins on a key collision with the inline
     block. Mutates + returns the preset (dropping `backends_file`). Raises
-    `PresetError` on a malformed block / missing file / non-`pool/role` key."""
+    `PresetError` on a malformed block / missing file / non-`pool/role` key.
+
+    `backends_file` is a path, or `{path, rename}` to reuse another preset's
+    file for the same arch under a different pool / deployment: `rename` maps
+    a key prefix (e.g. `stage/pp.`) to its replacement (`prefill/pd.`), or to
+    null to drop the keys under it (a role the target deployment does not
+    have, such as PP's `pp_activation_transfer` under PD); every key must
+    start with one of its prefixes, the longest matching one applies."""
     flat: dict = {}
     inline = preset.get("backends")
     if inline is not None:
@@ -146,6 +155,24 @@ def _merge_backends_file(preset: dict, source: str) -> dict:
 
     file_ref = preset.pop("backends_file", None)
     if file_ref is not None:
+        rename = None
+        if isinstance(file_ref, dict):
+            if set(file_ref) - {"path", "rename"} or "path" not in file_ref:
+                raise PresetError(
+                    "`backends_file` as a mapping takes `path` and an optional `rename`"
+                )
+            rename = file_ref.get("rename")
+            file_ref = file_ref["path"]
+            if rename is not None and not (
+                isinstance(rename, dict)
+                and all(
+                    isinstance(old, str) and (new is None or isinstance(new, str))
+                    for old, new in rename.items()
+                )
+            ):
+                raise PresetError(
+                    "`backends_file.rename` must map key prefixes to prefixes (or null)"
+                )
         if not isinstance(file_ref, str):
             raise PresetError("`backends_file` must be a path string")
         path = Path(file_ref)
@@ -160,11 +187,34 @@ def _merge_backends_file(preset: dict, source: str) -> dict:
                 f"backends_file {file_ref!r}: expected a top-level `backends:` "
                 "mapping (the shape `--emit-backends` writes)"
             )
+        if rename:
+            renamed = {}
+            for key, value in file_map.items():
+                new_key = _rename_backend_key(key, rename, file_ref)
+                if new_key is not None:
+                    renamed[new_key] = value
+            file_map = renamed
         flat.update(file_map)
 
     if flat:
         preset["backends"] = _unflatten_backends(flat, "backends")
     return preset
+
+
+def _rename_backend_key(key: str, rename: dict, file_ref: str) -> str | None:
+    """`key` with the longest matching `rename` prefix replaced (None: dropped).
+    A key no prefix matches is an error, so a renamed file cannot leak roles
+    into the wrong pool."""
+    matches = [old for old in rename if key.startswith(old)]
+    if not matches:
+        raise PresetError(
+            f"backends_file {file_ref!r}: key {key!r} matches no `rename` prefix "
+            f"({list(rename)})"
+        )
+    old = max(matches, key=len)
+    new = rename[old]
+    return None if new is None else new + key[len(old) :]
+
 
 # Fixed skeleton key sets for the uniform pool shape (L6/L7 design).
 _POOL_KEYS = frozenset({"placement", "groups"})
@@ -212,7 +262,8 @@ class Registry:
 
     # deployment name -> {"pools": {role -> contract class}}
     # (e.g. {"pools": {"main": "iter_wise"}}).
-    deployments: dict[str, dict[str, dict[str, str]]]
+    # deployment -> {"pools": {role: contract}, "blocks": [optional block name]}
+    deployments: dict[str, dict[str, Any]]
     # contract -> arch tag -> {"params": [ParamDef]}; same for workers.
     arch_providers: dict[str, dict[str, dict[str, list[dict]]]]
     worker_providers: dict[str, dict[str, dict[str, list[dict]]]]
@@ -222,13 +273,38 @@ class Registry:
     pool_common: list[dict]
     workload_common: list[dict]
     io_common: list[dict]
+    # Optional run-global blocks (e.g. `network`) -> their ParamDefs; a
+    # deployment lists the ones it takes under `blocks`.
+    block_common: dict[str, list[dict]]
 
     def roles(self, deployment: str) -> dict[str, str]:
         """role -> contract for one deployment (e.g. {"main": "iter_wise"})."""
         return self.deployments[deployment]["pools"]
 
+    def blocks(self, deployment: str) -> list[str]:
+        """The optional run-global blocks one deployment takes (e.g. `network`)."""
+        return list(self.deployments[deployment].get("blocks", []))
+
     def arch_params(self, contract: str, arch_type: str | None) -> list[dict]:
         return self.arch_providers.get(contract, {}).get(arch_type or "", {}).get("params", [])
+
+    def _worker_inputs(self, arch: dict) -> list[dict]:
+        spec = self.arch_providers.get("iter_wise", {}).get(arch.get("type"), {})
+        return spec.get("worker_inputs", [])
+
+    def run_arch(self, arch: dict) -> dict:
+        """Drop a prediction preset's sizing fields when binding it to a worker."""
+        inputs = {p["name"] for p in self._worker_inputs(arch)}
+        return {k: v for k, v in arch.items() if k not in inputs}
+
+    def prediction_arch(self, arch: dict, worker: dict) -> dict:
+        """Supply the worker's build limits when projecting a run into a standalone model."""
+        limits = {
+            p["name"]: worker[p["worker_key"]]
+            for p in self._worker_inputs(arch)
+            if worker.get(p["worker_key"]) is not None
+        }
+        return {**arch, **limits}
 
     def worker_params(self, contract: str, worker_type: str | None) -> list[dict]:
         return self.worker_providers.get(contract, {}).get(worker_type or "", {}).get("params", [])
@@ -258,6 +334,7 @@ def schema_from_dict(raw: dict[str, Any]) -> Registry:
         pool_common=raw.get("pool_common", []),
         workload_common=common.get("workload", []),
         io_common=common.get("io", []),
+        block_common={k: v for k, v in common.items() if k not in ("workload", "io")},
     )
 
 
@@ -312,6 +389,14 @@ def iter_slots(registry: Registry, config: dict, *, create: bool = False) -> Ite
     if io is not None:
         for pdef in registry.io_common:
             yield Slot(io, pdef["name"], pdef, ("io", pdef["name"]))
+
+    # An optional block is walked only when the preset has it: absent means the
+    # deployment's default behavior, not the block's defaults.
+    for block in registry.blocks(deployment):
+        node = config.get(block)
+        if isinstance(node, dict):
+            for pdef in registry.block_common.get(block, []):
+                yield Slot(node, pdef["name"], pdef, (block, pdef["name"]))
 
     pools = _child(config, "pools")
     if pools is None:
@@ -374,8 +459,13 @@ def unknown_keys(registry: Registry, config: dict) -> list[str]:
                 where = f"{path}.{key}" if path else key
                 errors.append(where)
 
-    root_allowed = {"deployment", "workload", "io", "pools"} | CONTROL_KEYS
+    blocks = registry.blocks(deployment)
+    root_allowed = {"deployment", "workload", "io", "pools", *blocks} | CONTROL_KEYS
     _check(config, root_allowed, "")
+    for block in blocks:
+        node = config.get(block)
+        if isinstance(node, dict):
+            _check(node, {p["name"] for p in registry.block_common.get(block, [])}, block)
 
     workload = config.get("workload")
     if isinstance(workload, dict):

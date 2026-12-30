@@ -5,11 +5,8 @@ description: Use when the user wants to run a ServingStudio Sim simulation from 
 
 # Run ServingStudio Sim Simulation
 
-Prepare and run a ServingStudio Sim simulation from an existing preset. This is the
-ServingStudio Sim analogue of the global `run-moesim-experiment` skill — same shape (copy a
-preset into a dated experiment dir, encode variations as sweeps, launch), but
-the launcher and conventions below are ServingStudio Sim-specific. When in doubt about the
-preset/sweep philosophy, defer to `run-moesim-experiment`.
+Prepare and run a ServingStudio Sim simulation from an existing preset. Copy the
+preset into a dated experiment dir, encode the variations as sweeps, and launch.
 
 **Preset format is the nested config tree** (`deployment` / `workload` / `io` /
 `pools`, plus control blocks), authored in **YAML** (JSON also parses). The
@@ -29,8 +26,7 @@ Launcher (run from the repo root):
 - `uv run python -m launcher <preset>.yaml [--dry-run] [--override path=value ...]`
 
 `uv run` is mandatory — it pins the PyO3-embedded interpreter to the 3.12 venv;
-a bare `python` / `cargo` links the system 3.9 and crashes (see memory
-`vibesim_pyo3_build_python_pin`). The launcher builds the binary + schema itself,
+a bare `python` / `cargo` links the system 3.9 and crashes. The launcher builds the binary + schema itself,
 so you never set `LD_LIBRARY_PATH`/`PYTHONPATH` by hand.
 
 ## Trigger
@@ -71,12 +67,13 @@ If the user did not give a name, ask for one before proceeding.
 7. Edit the copied preset's internal `io.log_dir` to land under
    `logs/<experiment-name>`, preserving any template tail / placeholders (see
    log_dir Rewrite). Encode the requested variations in the `sweep` /
-   `compound` / `derived` control blocks (see Sweeps below). Unless the user
-   explicitly requests an analyzer subset, remove any inherited
-   `analyze_subjects` key from the copied preset or variants manifest so the
-   launcher runs every applicable analyzer subject. Do not add `--no-analyze`
-   to the launch command by default. `--no-plot` is also opt-in; see
-   "Plots and `--no-plot`" below.
+   `compound` / `derived` control blocks (see Sweeps below). Decide the
+   analysis by what the results are for (see "Analysis: run it as needed"
+   below): keep the analyzer when someone will read its reports, payloads or
+   the Analyzer UI; pass `--no-analyze` when only raw request metrics are
+   read. When you keep it, remove any inherited `analyze_subjects` key unless
+   the user asked for a subset. `--no-plot` is opt-in; see "Plots and
+   `--no-plot`" below.
    For MoE models, select the routing source using the MoE rule below before
    the dry run.
 8. **Dry-run first** — validate + expand without launching, and inspect the run
@@ -112,7 +109,7 @@ those select which schema applies and must be literal). Expanded by the launcher
   `{label: value}` gives readable `log_dir` labels (`fp8: {on: true, off: false}`).
 - **`compound`** → a named zip group whose members move **together** (correlated
   columns, no cartesian blow-up): `{group: {label: {member: value, ...}}}`. The
-  group name is one aggregation axis. Use this instead of the old `sweep_groups`.
+  group name is one aggregation axis.
 - **`derived`** → one name computed by a *formula* over sweep/compound inputs
   (e.g. `decode_replicas: "16 // decode_tp"`).
 - **`constraints`** → a list of boolean expressions that prune invalid combos.
@@ -126,10 +123,22 @@ placeholder — see `launcher/README.md`.
 
 Prefer one preset with internal sweeps over many sibling experiment folders.
 
+**Cost log on sweeps.** The per-iteration `raw/cost_log/` is the largest output
+of a long high-concurrency run and can be a large share of its sim wall time. Set
+`io.cost_log_mode` by what the sweep reads: keep `full` (the default) for any
+point whose kernel reports you will read; `stride` with
+`io.cost_log_stride_iterations: 16` when kernel shares / optimality only need to
+be estimates; `"off"` (quoted in YAML: bare `off` reads as `false`) when only
+request metrics, throughput and KV matter. The
+simulated results are identical in every mode; the analyzer marks sampled
+reports and reports `cost_log` subjects unavailable under `off` (see
+`simulator/log/README.md`).
+
 ## Per-kernel backend selection (optional)
 
 Every kernel picks its backend from a candidate set; best-of-N keeps the fastest
-at eval. The default set is the arch's const-default. To tailor it per kernel:
+at eval. The default set comes from the deployment's
+`BackendDefaults` (`simulator/kernel/backend_defaults.rs`). To tailor it per kernel:
 
 1. **Emit the skeleton** — enumerate the distinct kernels this preset touches
    (structural walk, NO GPU / profiling) and print a `backends:` skeleton, one
@@ -151,8 +160,8 @@ at eval. The default set is the arch's const-default. To tailor it per kernel:
    so backends cross-product with tp/ep like any other axis.
 
 3. **Point the preset at it** — add `backends_file: backends.yaml` (resolved
-   relative to the preset), or inline a `backends:` block. Keys are pool-prefixed
-   role names (e.g. `attn/afd.attn.prefill`), stable across a tp/ep sweep.
+   relative to the preset), or inline a `backends:` block. Keys are `<pool>/<kernel role>`,
+   stable across a tp/ep sweep; copy them from the skeleton.
 
 The launcher re-enumerates + validates every concrete run: an unknown/stale role
 key, a backend the kernel can't run at its dtype/GPU, or a role left unassigned
@@ -205,7 +214,7 @@ pools:
           model_config: model/config/llama3_8b.json
           tp_size: ${tensor_parallel}  # typed-int injection from the sweep below
         worker:
-          type: barebone
+          type: whole_prompt
 
 sweep:
   tensor_parallel: [1, 2, 4, 8]
@@ -214,7 +223,7 @@ sweep:
 ## Cache build output
 
 The launcher prebuilds each unique kernel cache key sequentially before any
-parallel launch. That output now lands under
+parallel launch. That output lands under
 `logs/<experiment-name>/.cache_build/<run-folder-label>/stdout.log` (inside the
 experiment dir, named after the run folder — not a scattered top-level hash
 dir). Nothing to configure; just expect that `.cache_build/` subdir.
@@ -237,6 +246,12 @@ part, and the max concurrency, with no profile.db, GPU or log_dir
 (`--kv-report-json` for the machine form). A finished run has the same document
 at `raw/kv_cache.json`. For KV questions in general, use skill
 `dev-calculate-kv-cache-capacity`.
+
+**Weights before a run.** `uv run python -m launcher <preset> --weight-report`
+prints each pool group's weights per layer and component (params, bytes at the
+served precision, active params per token, per-GPU bytes, decode weight-read
+inputs), also structure only (`--weight-report-json` for the machine form; see
+`launcher/README.md`). A model without a weight layout reports `weights: null`.
 
 ## GPU selection
 
@@ -286,7 +301,7 @@ is missing or ssh fails, stop and report it. Details: `launcher/README.md`,
 
 ## Analysis output
 
-Each finished run is auto-analyzed (best-effort — a failure never fails the run)
+Unless launched with `--no-analyze`, each finished run is analyzed (best-effort — a failure never fails the run)
 into `reports/` (numbers JSON), `payloads/` (plot JSON), and `plots/` (PNG) under
 its `log_dir`. The full list of analysis **subjects** a run produces and what each
 one reads and emits is the canonical Subjects catalog in
@@ -313,15 +328,35 @@ With either flag, you can later render one run's figures with
 `--no-plot` is not `--no-analyze`: `--no-analyze` skips the analyzer, so no
 reports, payloads, trace or PNGs are written.
 
-**Default invariant: run all applicable subjects.** Omit `analyze_subjects`
-(preferred; an empty list has the same launcher meaning) and do not pass
-`--no-analyze`. “All” means every registered subject whose applicability gate
-accepts that run; it does not mean forcing deployment-incompatible subjects.
-Do not inherit a narrow `analyze_subjects` list from the source preset merely
-because it was present there. Keep or create a subset only when the user
-explicitly requests specific subjects. If one subject fails, report that
-best-effort analysis failure rather than silently rerunning with a narrower
-list.
+### Analysis: run it as needed
+
+Run the analyzer only when its output will be read: the Analyzer UI,
+`operate-use-analyzer`, `reports/` (phase breakdown, kernel shares, KV, …) or
+`payloads/`. When the results are read straight from `raw/` (for example
+throughput / TTFT / TPOT computed from `raw/request_slo.parquet` for a
+report), pass `--no-analyze`. If unsure, ask the user before a large sweep.
+
+Analysis is not free on a big sweep. Its concurrency limit is separate from the
+simulation slots, and each `analyze` process is multithreaded and starts
+helper processes. When many runs finish together they are all analyzed at
+once: 140 GLM-5.3-Flash runs started 118 `analyze` processes and drove the
+5-minute load to ~900 on a 224-CPU host (2026-11-28). For hundreds of runs,
+either skip analysis or plan to analyze a chosen few afterwards with
+`target/release/analyze run <run log_dir>`.
+
+A run gets its `.complete` marker only after its analysis stages end, and a
+resumed launch re-simulates every run without it. So do not kill a running
+analysis to save CPU; lower its priority (`renice -n 19`) instead, and choose
+`--no-analyze` before the next launch.
+
+When you do analyze, run all applicable subjects: omit `analyze_subjects`
+(an empty list has the same launcher meaning). “All” means every registered
+subject whose applicability gate accepts that run; it does not mean forcing
+deployment-incompatible subjects. Do not inherit a narrow `analyze_subjects`
+list from the source preset merely because it was present there. Keep or
+create a subset only when the user explicitly requests specific subjects. If
+one subject fails, report that best-effort analysis failure rather than
+silently rerunning with a narrower list.
 
 ## Output
 
@@ -332,11 +367,11 @@ After setup and launch, report:
 - the `--dry-run` plan summary (run count)
 - exact launcher command used
 - MoE routing source: the selected corpus or popularity file, or the reason for uniform fallback
-- analysis selection (`all applicable` by default, or the user-requested subset),
-  and whether PNGs were rendered (`--no-plot`)
+- analysis selection (`--no-analyze`, all applicable subjects, or the
+  user-requested subset, and why), and whether PNGs were rendered (`--no-plot`)
 - any analyzer subjects that failed best-effort post-run analysis
 
-When the result reaches `ready`, switch to
+When an analyzed result reaches `ready`, switch to
 `skills/operate-use-analyzer/SKILL.md` before interpreting or reporting result
 values. Use the stable Analyzer experiment ID returned by this managed run; do
 not rediscover a different similarly named sweep unless this ID is unavailable.

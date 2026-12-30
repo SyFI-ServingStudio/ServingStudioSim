@@ -49,8 +49,6 @@ outcomes and are not independent predictions.
 
 Select the generated trace explicitly in the simulation preset. This command
 never edits worker settings, KV capacity, timing multipliers or analysis paths.
-Historical reuse, startup diagnostics and the duplicate RNG implementation are
-preserved on `spec5-alignment-experiments`, outside the feature's merge scope.
 
 Campaign `extract`/`compare` uses the E2E analysis manifest to audit independent
 CSV request identities, lengths and completion against `request_slo.parquet`.
@@ -82,6 +80,7 @@ alignment/
   load_generator/           thin req-frontend invocation adapter
   profiler/                 vLLM/SGLang lifecycle and NSYS capture
   nsys/                     shared NSYS evidence; serving iteration normalization
+  rocm/                     offline ROCm captures -> the same normalized files
   timing_predict_input/     measured iteration → generic predictor inputs
 
 launcher/
@@ -104,10 +103,67 @@ prefill chunk pairs. The original observation stays intact and all query tokens
 remain in the predicted workload. Missing evidence or unsupported short verification
 widths still fail validation.
 
+The records keep every verify's own width, but the speculative archs price one width,
+`1 + draft_tokens`. A capture whose engine sizes each verify by confidence (SGLang's
+`SGLANG_RAGGED_VERIFY_MODE=compact` with a cost table) therefore records correctly and
+is refused at the timing-predict input. Capture with uniform verifies to predict it.
+
 `alignment/nsys/evidence.py` owns framework-neutral process attribution, NVTX
 ranges, CUDA runtime correlation, kernel classification, and interval arithmetic.
 The serving-specific `alignment/nsys/parse.py` builds iteration semantics on top
 of that shared evidence rather than maintaining a second parser.
+
+## ROCm captures
+
+`parse-rocm` turns captures that already exist into the files `parse` writes
+(`parsed.json`, `parsed.kernels.parquet`, `kernel_sequences.json`). Labeling and
+kernel-align then run unchanged. No phase command takes a ROCm capture.
+
+```bash
+uv run python -m alignment parse-rocm --captures rank0.db rank1.db rank2.db rank3.db \
+  --metrics iterations.jsonl --output parsed.json --sequences-output kernel_sequences.json
+```
+
+It reads rocprofv3 `rocpd` databases (schema 3) and PyTorch profiler traces, one
+file per tensor-parallel rank in rank order. Data-parallel captures are refused.
+
+- **Iterations.** A kernel belongs to the iteration it was launched in, whenever it
+  ran. The capture needs `vllm_iteration(N): phase` host ranges together with the
+  HIP API calls, or a `vibesim_sentinel` kernel launched before each forward with
+  `N + 1` work-groups along y. A PyTorch trace without the launch grid (ROCm 6.2)
+  numbers its sentinel iterations from 0 and cannot be joined with `--metrics`.
+- **Recording with rocprofv3.** For host ranges use `--kernel-trace
+  --marker-trace --hip-runtime-trace --output-format rocpd`. Do not use
+  `--hip-trace`: it also records the HIP compiler API, and importing torch alone
+  adds about 108,000 `__hipRegisterFunction` regions. A small torch script gave a
+  220 MB database that way, a similar one about 14 MB with `--hip-runtime-trace`.
+- **Ranges or sentinels.** `torch.cuda.nvtx` ranges were recorded with torch 2.10
+  and the rocprofv3 of ROCm 7.1.0. PR #69 reports none recorded in a torch process
+  with ROCm 7.2 and rocprofv3 1.3.2. If a capture has no ranges, use the sentinel;
+  it needs only `--kernel-trace`.
+- **What is left out.** The command prints, and `captures` in `parsed.json` keeps,
+  how many dispatches fell in no iteration and why, and the copies and fills
+  recorded as memory operations instead of kernels. An iteration in which some rank
+  has no kernels or other phases than its peers is left out and named, and so is the
+  one before a gap in the sentinel numbers. It is an error if none remains. Module
+  loads are not read, so the `jit_*` fields are absent; the analyzer shows them as 0.
+- **The last sentinel iteration is kept but may be incomplete.** No later sentinel
+  closes it, so it holds whatever ran until the capture stopped. The command prints
+  that it runs to the end of the capture; do not read it as a complete measurement.
+- **Time axis.** Several ranks must state one shared clock: the same rocpd
+  `machine_id`, or the same Kineto `baseTimeNanoseconds`. The command refuses ranks
+  whose iterations do not overlap in time and warns when collectives do not. It
+  cannot tell whether every rank of the engine was given.
+- **Not supported.** HIP graphs in PyTorch traces, where one call launches many
+  kernels; several nodes; one process driving several GPUs.
+
+The tests read one real PyTorch trace (MI250). Everything else in them is
+constructed, including every rocpd database, iteration marker and multi-rank
+case. By hand, the readers were also checked on real MI210 captures with iteration
+markers (rocprofv3 of ROCm 7.1.0, 7.2.0 and 10.2, and a PyTorch 2.10 trace), and the
+rocpd reader on public MI300X captures without markers
+(`tests/fixtures/rocm/README.md`). Captures with markers from an MI300X, several
+ranks or a serving run have not been read yet.
 
 ## Phase configs
 
@@ -139,7 +195,7 @@ log_dir: ./profile
 gpu: NVIDIA H200
 cuda_visible_devices: "0"
 engine: vllm
-fork_python: ../../alignment/profiler/vllm/.venv/bin/python
+fork_python: ../../reference_engines/vllm/src/.venv/bin/python
 
 server:
   model_path: meta-llama/Meta-Llama-3-8B
@@ -185,14 +241,14 @@ no stream and no topology to state: a corpus records logical expert ids, so the
 pass produces routes alone. A model that does not implement EPLB opts out with
 `--no-enable-eplb` in `server.extra_args` and likewise records routes alone.
 
-Set `engine: sglang` to use the instrumented SGLang submodule instead. Its
-default environment path is
-`alignment/profiler/sglang/python/.venv-sglang/bin/python`, so
-`fork_python` may be omitted after that environment has been built. Both fork
-commits are pinned by the parent repository; initialize them with
-`git submodule update --init alignment/profiler/vllm
-alignment/profiler/sglang`. See `alignment/profiler/README.md` for the separate
-environment setup commands.
+Set `engine: sglang` to use the instrumented SGLang instead. Its default host
+environment path is
+`reference_engines/sglang/src/python/.venv-sglang/bin/python`, so
+`fork_python` may be omitted after that environment has been built. Both
+engines are an upstream commit plus patches (`reference_engines/README.md`);
+materialize a host source tree with `just ref materialize vllm` (or `sglang`).
+See `alignment/profiler/README.md` for the environment setup commands, or
+capture in the engine's image ("In-image capture") with no host environment.
 
 A session frontend selects a canonical `session-execution-v2` trace, whose
 prefix/new-input split per row is already materialized:
@@ -366,8 +422,8 @@ builder writes `timing_predict_cases.json`, `timing_predict_case_map.json`,
 launcher invokes the generic timing-predict command. The generated predictor
 config re-nests the preset's flat `"pool/role": [...]` backend policy into
 `{pool: {role: [...]}}` along with its arch and GPU, so iteration prediction
-rebuilds the same CostTree the simulation will use instead of reverting to an
-arch's default best-of-N candidates. Future multimodal/sharded builders are
+rebuilds the same CostTree the simulation will use instead of reverting to the
+model's default best-of-N candidates. Future multimodal/sharded builders are
 sibling tagged variants with their own required fields; no sparse all-purpose
 record is used.
 
@@ -517,11 +573,83 @@ data is never reconstructed or substituted from client measurements.
 ## Commands
 
 ```bash
-uv run python -m launcher alignment profile logs/<experiment>/profile.yaml
+uv run python -m launcher alignment profile logs/<experiment>/profile.yaml [--runtime image]
 uv run python -m launcher alignment timing-predict logs/<experiment>/timing_predict.yaml
 uv run python -m launcher alignment analyze logs/<experiment>/analyze_kernel.yaml
 uv run python -m launcher alignment sim logs/<experiment>/simulation.yaml
 uv run python -m launcher alignment analyze logs/<experiment>/analyze_e2e.yaml
+```
+
+### In-image capture
+
+`alignment profile <profile.yaml>` (`--runtime image`, the default) runs the capture inside
+the engine's image, `vllm` or `sglang` (`reference_engines/README.md`; the same
+image runs the engine's L1 kernels), instead of on a host venv and the host's
+Nsight Systems. The image fixes everything that decides what is measured: the
+engine's official image pinned by digest with our patches applied to the
+engine it installs, every FlashInfer cubin and its AOT JIT cache, Nsight Systems
+2025.5.2 (the apt package, at the same `/opt/nvidia/...` path as the hosts), the
+req-frontend `session_runner` at its gitlink, and the capture runner's own
+interpreter. This checkout's `alignment/` (minus its submodule), `launcher/`,
+`profiling/`, `gpu/` and `reference_engines/` are overlaid read-only, so a code
+change needs no rebuild. The vLLM server runs `/usr/bin/python3` (the official
+image's install) and the SGLang server `/opt/sglang/bin/python`; the config's
+`python_runtime` contract is checked against that interpreter as on a host, and
+with `--network none` a wheel the image lacks is refused, not installed.
+`alignment/image_runtime.py` owns the mapping:
+
+| Container path | Mount | Holds |
+| --- | --- | --- |
+| `/models/` | ro | the Hugging Face hub directory of each checkpoint the config names (`server.model_path`, `workload.tokenizer`, paths inside `server.extra_args`), whole: a repo's `blobs/` may link on into a shared store beside it (`<hub>/blobs/xx/<sha>`). Every file must resolve inside it through relative links, or the pass is refused before launch |
+| `/work/profile.yaml`, `/work/trace.csv`, `/work/text_corpus` | ro, one file each | the pass in container paths, its trace, its text corpus |
+| `/out` | rw | the pass's `log_dir` |
+| `/cache` | rw | `HOME=/cache/home`: FlashInfer, Triton, Inductor, vLLM, DeepGEMM caches and the warm-caches manifests, one directory per engine, official base and GPU architecture (`VIBESIM_PROFILE_CACHE_DIR`, default `~/.cache/vibesim-profiler`; `reference_engines/README.md#persistent-caches`) |
+
+The host keeps what belongs to the machine: the Slurm allocation, which GPUs
+(the config's `cuda_visible_devices`, passed to the container by UUID and
+renumbered from 0 inside), and the outputs. The container runs with
+`--network none` (nothing is downloaded at run time), `--ipc host`, unlimited
+memlock and IMEX channel 0 (the MNNVL all-reduce workspace uses fabric handles),
+as root under a rootless runtime (where root is the caller; any other uid writes
+files the caller cannot touch) and as the caller's uid otherwise. Before the
+server starts, every capture, host or image, writes `capture_facts.json`: GPU
+model/UUID/bus id/driver/clocks/power limit, `nvidia-smi topo -m`, NVLink status,
+fabric-handle and switch-multicast support per device, IMEX channel, memlock,
+`/dev/shm`, `perf_event_paranoid`, and the image manifest. It refuses to start
+when the devices contradict the config's `gpu` or `gpu_count` (`dp_size * tp_size` times the PP and, for vLLM, prefill-CP sizes in `extra_args`).
+
+An image capture does not tune kernels: before the container starts, the host
+requires the manifest `just ref warm-caches <engine> <profile.yaml>` wrote for
+this deployment (`alignment/warm_caches.py`) and fails at once without one;
+`--allow-autotune` (also on `alignment-campaign run`) lets a capture tune
+instead. An engine that still starts a tactic search stops with
+`VIBESIM_AUTOTUNE_FORBIDDEN`, and the pass fails naming it
+(`reference_engines/README.md#autotuning`).
+
+When the container exits 0, the host rewrites `profile_result.json` from
+container paths to its own (the container's copy stays as
+`profile_result.container.json`), so `timing-predict`, `analyze` and the
+campaign read an image capture exactly like a host one. `container_run.json`
+records the image tag and id, the docker argv, the GPUs and the path map;
+`profile.container.yaml` is the config the container ran. `--resume` always runs
+on the host, from the capture's own files. A config with `driver_compat_lib_dir`
+is refused, since the image brings its own CUDA user space. A `python_runtime`
+package must already be in the image (the vLLM image has `nvtx==0.2.15`, the
+SGLang image `nvtx==0.2.16`, and both FlashInfer 0.7.3): with no network, a
+missing one fails before the server starts.
+
+`prewarm` (optional, any runtime) sends requests that compile per-shape kernels
+before measurement: after the server is ready and before the load generator
+starts, one wave per length to every DP rank (vLLM's `X-data-parallel-rank`
+header), random token ids from `seed`, `max_tokens` each. The lengths are the
+workload's choice, for example the DSpark drafter's eager MXFP8 GEMM M buckets up
+to the chunk size, each of which otherwise JIT-compiles a CuTe DSL kernel inside
+the capture window. The results land in the drive summary's `prewarm`.
+
+```yaml
+prewarm:
+  prompt_lengths: [28, 60, 124, 252, 508, 764, 1020, 1276, 1532, 1788, 2044, 34000]
+  max_tokens: 4
 ```
 
 Kernel-align writes two complementary comparison views. The existing
@@ -563,9 +691,9 @@ Simulation uses the preset's explicit `worker.gpu_time_multiplier` (default 1.0)
 Kernel alignment reports a recommendation, but is not a simulation prerequisite
 and cannot override the preset. When adopting a recommendation, record its source
 and any cross-workload approximation in the experiment notes and set the value
-in the preset before running. Previously used report-source CLI flags are removed.
+in the preset before running.
 
-A co-located worker (`barebone`, `hp_unified`, `chunked_prefill`,
+A co-located worker (`whole_prompt`, `chunked_prefill`,
 `speculative`) may also set `prefill_gpu_time_multiplier` (>= 1.0): iterations
 that carry prefill tokens use it instead of `gpu_time_multiplier`,
 which then applies to decode-only iterations. It is a calibration like the
@@ -640,6 +768,41 @@ compile actually costs (the load call itself is microseconds and the Python
 compilation before it appears in no CUDA API row). It explains an exclusion; it
 never makes one.
 
+## Check the launched kernels against a capture
+
+`alignment.kernel_order` compares one captured step with the kernels the simulator's model lists for the same batch (`python -m launcher export`,
+`launcher/README.md`). It finds a kernel the model lacks, one it launches too often, or one in the wrong place, before any time is compared.
+
+```bash
+uv run python -m alignment.kernel_order logs/<experiment>/simulation.yaml --parsed logs/<experiment>/profile/parsed.json
+```
+
+The batch comes from the capture. By default it checks the middle iteration of each kind of step in the capture; `--iterations 641,695` picks others.
+`--device` picks the captured GPU, and `--rank` the rank of the program it runs, when that is not the device number. `--phases` names the
+capture's phases to read; the first one gives the batch. It needs no GPU.
+
+For each step it prints:
+
+- **Kernels without a name**: a `kind/backend` that `alignment/kernel_names.yaml` does not list, or a launch whose candidate backends have different
+  names. Pin the backend in the preset for the second.
+- **Counts**: every kernel name the model and the engine launch a different number of times, with the ops that launch it. Names in `any elementwise`
+  are too general to count.
+- **Order**, when the step ran on one CUDA stream: how many kernels pair up, then those listed but not in the engine, those in the engine but not
+  listed, and those in another order. With several streams there is no single order and it is not compared.
+
+The exit code is 0 when every kernel has a name and the counts agree. A difference in order does not change it.
+
+**Add a name.** `alignment/kernel_names.yaml` maps an L1 kind and backend to the CUDA kernels one launch stands for, in order, as regexes over the
+kernel name:
+
+```yaml
+single_gemm:
+  torch_linear: [gemm, '? splitKreduce']
+```
+
+`? ` marks a kernel the engine may leave out. A plain word such as `gemm` refers to an entry under `shared`. Take the names from the capture, and key
+them by kind and backend, never by model. Tests: `tests/test_kernel_order.py`.
+
 ## Campaigns: one phase across many cases
 
 A single alignment run is one workload. Validating a model means running a
@@ -707,10 +870,30 @@ labeling inventory stores one representative sequence only after proving that
 the ordered `(name, suggested_category)` sequence is identical on every device
 for every phase/iteration. Ranks driven by one scheduler are paired by exact
 iteration index and identical phase inventory; asynchronous host NVTX spans are
-not a join key. Independent data-parallel schedulers can have diverging counters,
-so the parser instead pairs only mutual, unique overlaps of attributed GPU-kernel
-envelopes. Missing kernel evidence, ambiguous overlap, and incomplete phase
-inventory remain explicitly unpaired. Analysis applies labels independently to
+not a join key; TP peers whose phase inventory differs stay unpaired
+(`unpaired_steps_by_device`). Independent data-parallel schedulers have
+diverging counters: each numbers its own scheduled steps, and an idle rank runs
+a dummy forward (no NVTX range, no scheduled work) to join its peers'
+collectives. Every rank runs one forward per global step, so the parser joins
+data-parallel ranks by the `forward_ordinal` their schema-5 metrics record
+(`step_alignment.rule: forward_ordinal`). The steps are the union of the
+forwards any rank ran with real work, so a forward the reference rank ran as a
+dummy is still a step; a step's `iteration` is its forward ordinal,
+`iteration_index_by_device` keeps each device's own index, and
+`dummy_dp_ranks` names the ranks that ran it as a dummy (they fold no metrics
+row, and timing-predict gives them an empty group). A rank that did real work
+in a forward but has no window for it is an error between that device's first
+and last captured forward, and outside them (the bounded capture cut the step)
+the forward is dropped and counted in `step_alignment.incomplete_steps`. A
+0-token step keeps its iteration index and the V1 runner still opens its
+`preprocess` scope, but it runs no forward and writes no record: such a window
+is skipped and counted in `zero_token_windows_by_device`. An
+`--iteration-start/--iteration-end` window is the reference rank's iterations,
+translated into the forwards they ran and applied to every rank. A
+multi-device DP capture without ordinals, or one with no device-to-DP-rank
+mapping, is refused ("predates forward ordinals"); measured time is never a
+join key across schedulers. A single-device capture reports
+`rule: single_device`. Analysis applies labels independently to
 each rank, then reduces the iteration with the barrier model
 (`doc/analyzer.md`): each run of synchronizing positions is a barrier costing
 `max(end) - max(start)`, and each window between barriers is won by the rank
@@ -763,7 +946,9 @@ is a cross-rank fan-out of *interchangeable replicas*, the analyzer forwards onl
 its critical child, and the optimality ladder's R2 rung folds `Max → mean` and
 labels the gap "imbalance". Two different computations sharing one GPU are none
 of those things — same-device overlap makes wall time ≥ max(children), not ≤ —
-so modelling it would need a new node kind, not a reused one.
+so the cost tree has a node of its own for it, `CostNode::Parallel`
+(`simulator/kernel/COST_TREE.md`).
+
 ## Alignment execution status
 
 The launcher checks each selected subject in the current `analyzer_timing.json`

@@ -1,0 +1,18 @@
+[package]
+name = "model-testing"
+version = "0.1.0"
+edition = "2021"
+description = "Test tools of the model crates: evaluate a model on a batch, and the arch golden files"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+contract = { path = "../contract" }
+kernel = { path = "../kernel" }
+model-shared = { path = "../models/shared" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+zstd = "0.13"

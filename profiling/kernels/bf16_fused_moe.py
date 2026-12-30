@@ -5,7 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, EP_RANKS_BY_LOAD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import (
+    CUPTI_METHOD,
+    EP_RANKS_BY_LOAD,
+    MOE_GRAPH_METHOD,
+    BackendDoc,
+    KernelDoc,
+    arg,
+)
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -75,18 +82,23 @@ DOC = KernelDoc(
     default_metric="time_ms",
     method=(
         f"{CUPTI_METHOD} "
-        "Overlapping launches count once, by the time the GPU is busy. Weight "
-        "preparation and one validated call run before timing."
+        f"{MOE_GRAPH_METHOD} "
+        "Weight preparation and one validated call run before timing."
     ),
     caveats=(
         "GB/s counts logical traffic: routing inputs, the local expert rows, "
         "the weights of experts that have rows, and the output.",
         "The measured call always finalizes the output; vLLM can defer the "
         "combine to a later kernel.",
+        "2,264 B200 rows of flashinfer_trtllm_sm100 of 300 us and more that deployments read "
+        "keep the times of an earlier timer. 1,135 pairs of an old and a new time in the same "
+        "ranges of duration differ by at most 2.3% in a range's median; the largest single "
+        "difference is 6%.",
     ),
     # The PyTorch check is private to this measured runner, not a separate reference module.
     reference=None,
     view=EP_RANKS_BY_LOAD,
+    routed_experts=True,
 )
 
 

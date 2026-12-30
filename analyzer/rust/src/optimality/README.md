@@ -12,12 +12,47 @@ each successive gap is an attributable source of sub-optimality:
 | R1 Busy            | `Σ total_time × G`   | **idle** (scheduler gaps) |
 | R2 Balanced        | real times, rank `Max`→mean, stream `Parallel` kept | **imbalance** (DP/EP straggler) |
 | R3 per-config best | unlocked: selected grid-peak throughput; locked: R2 unchanged | **batching** |
-| R4 ignore network  | R3, comm leaves → 0  | **communication** |
-| R4a sustained limit | active regime's work unit / back-to-back GEMM (same dtype class) or large-copy rate from `gpu/spec.json` `sustained` | **kernel gap** |
-| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy | **power gap** (power-capped clocks) |
-| R5 hardware limit  | active regime's work unit / matching GPU-spec peak | **hardware gap** (best measured ↔ spec) |
-| R6 segmented necessary | sum of per-location semantic rooflines | **redundant work** |
+| R4a sustained limit | active regime's work unit / back-to-back GEMM (same dtype class) or large-copy rate from `gpu/spec.json` `sustained`; network: the R4b rate | **kernel gap** |
+| R4b achievable peak | active regime's work unit / best measured `single_gemm` (same dtype class) or ≥1 GiB copy; network: the kind's best grid bus GB/s over the configs in this run's manifests | **power gap** (power-capped clocks) |
+| R5 hardware limit  | active regime's work unit / matching GPU-spec peak; network: one-way interconnect (half the bidirectional `interconnect_bandwidth_gbps`); cross-node (`p2p_inter`, NIC fabrics): R4b, as `gpu/spec.json` has no inter-node bandwidth (caveat) | **hardware gap** (best measured ↔ spec) |
+| R6 segmented necessary | sum of per-location semantic rooflines + routed-expert leaves' own R5 | **redundant work** |
 | R7 scope-fused necessary | fused semantic roofline within the allowed batch boundary | **fusion** |
+
+A routed-expert leaf (its kind's DOC declares `routed_experts`;
+`prepare::mark_routed_experts`) is the exception to "R6/R7 come from
+`model.work`": the labeler sends routed rows with zero work, and the fold keeps
+each such leaf's R5 contribution (`fold::RoutedWork`, split by compute/memory;
+for a fused dispatch/combine kind only the local part, `LeafLimits::routed_share`)
+as necessary work. It is anchored like R5 (`KernelRungs::routed`) and added to
+its location (`KernelNecessaryWork::add_routed`) and to both floors at every
+scope (`Floors::add_routed`, scoped `routed_gpu_s`). Without the kind vocabulary
+R6/R7 are withheld.
+
+A fused EP MoE leaf hides routing imbalance inside one leaf (its time is the
+busiest rank's), so the simulator logs `slot_routing_imbalance_ms`: its time
+above the same call under forced-balance routing, with that balanced call's
+FLOPs/bytes. Every rung from R2 takes `slot_time_ms − slot_routing_imbalance_ms`
+(`fold::balanced_time_ms`); rows carrying a value are folded once more at
+observed times, and the difference is `imbalance_routing`, the routing part of
+`R1 − R2`: cross-rank imbalance plus within-rank expert skew, since the
+reference is uniform over every slot (level field beside `imbalance`, per kernel `routing_imbalance`). See
+`doc/components/optimal_analyze.md`, "Routed-expert imbalance inside a fused EP
+MoE leaf". A log without the column folds as before.
+
+A communication leaf (`prepare::is_communication_kind`, the one list) is an
+ordinary leaf whose resource is the network: its bytes moved per GPU are divided
+by a link rate at every rung, and R6/R7 count it as unnecessary work (an ideal
+single device moves nothing). A kernel that fuses communication into compute
+stays a local leaf; its kind's DOC declares `fuses_communication`. Its kind
+module's `work(args)` (`profiling/db/work.py`) supplies the half its profile row
+lacks (FLOPs and HBM bytes for a fused GEMM + collective, network bytes for a
+MoE layer that dispatches its own tokens), so it logs FLOPs and HBM bytes like
+any local leaf, and its network bytes come back as FLOPs (or HBM bytes) times
+the config's `network_bytes_per_flop` / `network_bytes_per_byte` from
+`raw/kernel_grid_peaks.json`. Each rung is `min(rung above, max(local limit,
+network bytes / one-way interconnect))` (`fold::leaf_limits`). A mixed MMA's
+compute peak is its wider operand's: a config's wider `activation_dtype`
+overrides the marked weight dtype (MXFP8 x MXFP4 mega MoE runs at FP8).
 
 Buckets telescope and sum exactly back to Real, drawn as a stacked bar at five
 levels — cluster / pool / worker / iteration (idle 0 by construction) / per-kernel.
@@ -32,8 +67,7 @@ Speculative GLM-5.2 uses the executed draft/verify trajectory as its workload:
 rejected candidates remain necessary work. Raw request geometry in `groups`
 preserves query width, per-request sparse saturation and the MTP stages before
 Python derives work from the model config. Speculative shapes bypass the ordinary
-scalar affine approximation. Location maps cover index-share/full-index recurrent
-passes and the single-draft layout, for TP4 and TP8. FP4 target experts, BF16 MTP
+scalar affine approximation. FP4 target experts, BF16 MTP
 experts and FP8 index logits retain distinct hardware peaks through attribution.
 Historical logs without the required geometry remain unavailable rather than
 being interpreted as single-token decode workloads.
@@ -74,10 +108,9 @@ counterfactual, then divides every result by 10,000; it never multiplies sequenc
 
 For an exact iteration, a versioned semantic-location map provides the attribution
 rule. The independent labeler emits minimum FLOPs/bytes per semantic
-operation; the map assigns each row exactly once to an exact manifest location.
-Maps are selected by both model `arch_type` and the exact non-communication
-manifest location set, because unified and PD layouts may share one model arch
-type while using different location namespaces.
+operation; the map assigns each row exactly once to a location: the calls of the
+recorded tree that do its work. The worker takes the one map of its `arch_type` that
+fits its calls and their layers (`call_locations.rs`).
 Only a complete, reconciling map extends the kernel ladder with a
 location-attributed segmented-necessary rung. Otherwise the endpoint remains the
 unchanged R0..R5 ladder and records a caveat. Per-location redundancy is
@@ -104,8 +137,10 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   per-worker accumulators into named R0..R5 values and rolls them up; `levels_json`
   + `level_entry_json` + `rung_report_json` emit the level/report JSON.
 - `kernel.rs` — the kernel tier. Per-location bars (`kernel_levels_json`, single-leaf so
-  only batching/communication/kernel gap/power gap/hw), the report's `worst_batching`, and the
+  only batching/kernel gap/power gap/hw), the report's `worst_batching`, and the
   per-worker kernel rung ladders.
+- `call_locations.rs` — names each manifest slot after its semantic location, from its
+  call and the layers it prices, or gives the reason a worker has no attribution.
 - `ladder.rs` — typed kernel-ladder/work domain and the sole worker → pool →
   cluster reducer. It serializes at the publication boundary only. Unlocked parents
   recompute R6/R7 from additive work; locked parents add child rooflines that were
@@ -115,6 +150,9 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   batched `kernel-query peak` call (including maximum grid arithmetic intensity,
   used with the GPU ridge point to select one throughput basis), caches it as
   `raw/kernel_grid_peaks.json`. Absent + un-generatable → R3 = R2 with a caveat.
+  Every `analyze run` consumer (both batch modes, `kernel-limits`) loads or
+  generates it; generation is serialized per process, so the concurrent subjects
+  query once and read the same file.
 - `achievable.rs` — the R4b ceiling. Runs `python -m profiling.db.achievable` once
   in the owning checkout for the run's GPU (best `single_gemm` TFLOP/s per dtype,
   best elementwise copy GB/s at ≥1 GiB, outliers excluded) and caches it as
@@ -140,9 +178,10 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   checks that each pipelined pool's stages are exactly `0..N` and tile from layer 0.
 - `location.rs` — strict exact-iteration semantic-location mapping. It validates
   complete coverage, computes per-location `max(FLOPs/TFLOPS, bytes/BW)`, and
-  attaches R6 plus redundant/under-accounted diagnostics atomically. A PP stage uses
-  its arch's whole-pipeline map restricted to the locations the stage ran; the
-  coverage check is unchanged.
+  attaches R6 plus redundant/under-accounted diagnostics atomically.
+- `call_locations.rs` — joins the map (`model/work/location_maps/`) with the slots'
+  origins and the model's layer stacks, and names each slot by its location. A PP stage
+  answers for its own layers only.
 
 ## Offline scoped analysis
 
@@ -156,21 +195,38 @@ When the section is omitted it must resolve unambiguously. `--label` matches
 the node label exactly; `section::label` qualifies a label whose text occurs in
 more than one section. Supplying both flags is allowed only when they resolve
 to the same node. No-match and ambiguous selectors are errors.
+Every layer is labelled `layer` (or `micro_batch`), so select its layers by
+`--path`.
 
 The command recursively includes every descendant leaf, including leaves below
 `Scale` nodes, and writes only
-`reports/optimality_scoped_<slug>.json`. The report contains `selection`,
-`rungs`, `omitted_rungs`, and `provenance`. `rungs` can contain only the
-subtree-defined values `r0_measured`, `r5_hardware_limit`,
-`r6_segmented_necessary`, and `r7_scope_fused_necessary`, all in GPU·seconds.
-`r0_measured` is the CostTree wall fold of the selected node times its
-physical-GPU count. R5 is the balanced leaf fold of
-`max(FLOPs / hardware TFLOP/s, bytes / HBM GB/s)`; communication leaves make
-R5 undefined. R6 and R7 require an exact semantic location map plus a
-reconciling `model.work` label for every selected worker. Cluster-level values
-such as idle, imbalance, communication, balanced, busy, and ignore-network are
-omitted with machine-readable `{rung, reason}` entries rather than being
-reported under a subtree label.
+`reports/optimality_scoped_<slug>.json` (`--batch-locked`, or `mode=batch_locked`
+on the service routes, selects the locked ladder). The report contains
+`selection`, `rungs`, `omitted_rungs`, and `provenance`. `rungs` is the
+whole-run ladder for the subtree, all in GPU·seconds: `r0_measured` (the
+selected node's CostTree wall fold times its physical-GPU count, read from
+`run_meta.json` workers or a prediction's `prediction.meta.json` `gpu_count`),
+`r1_busy` (= R0: a subtree runs inside one iteration, so it holds no scheduler
+idle), then `r2_balanced`, `r3_per_config_best`,
+`r4a_sustained_limit`, `r4b_achievable_limit` and `r5_hardware_limit`, which
+are the whole-run per-leaf substitution (`fold::leaf_limits`) folded from the
+selected node with the same balanced attribution, so a rung means the same at every
+scope, communication leaves included (limited by link rates). Unlocked R3 reads the run's `raw/kernel_grid_peaks.json`;
+locked R3 = R2. `r6_segmented_necessary` and `r7_scope_fused_necessary` require
+an exact semantic location map plus a reconciling `model.work` label for every
+selected worker; a location map lists only non-communication leaves, so
+semantic selection skips communication. When they cannot be established they
+appear in `omitted_rungs` with the reason. `provenance.communication_leaves`
+lists the selected communication leaves, and `provenance.fused_communication_leaves` lists the
+selected leaves whose kind's DOC declares `fuses_communication` (a GEMM fused
+with an all-gather, a MoE layer that dispatches its own tokens): they stay local
+kernels whose limits are never below their network bytes at the one-way
+interconnect. Scoped R6/R7 price each `model.work` row at its own
+`compute_dtype` peak (the pool's model dtype only for rows from labelers that
+predate it), like the whole-run ladder. Unlocked scoped R6/R7 label the
+saturated workload (`UNLOCKED_ITERATION_REPLICATION_FACTOR` replicas, weight
+reads amortised), as the whole-run unlocked ladder does, so they sit on the same
+saturated-batch basis as unlocked R3..R5; locked mode labels the actual batch.
 
 ## Cost model notes
 
@@ -179,17 +235,18 @@ reported under a subtree label.
 - R0/R1 are exact SQL sums over every row; R2..R5 fold a 1-in-`stride`-iteration
   sample (rates are near-constant across iterations) **anchored to the exact R1**
   by the sampled ratio, so the ladder stays monotone and the buckets stay exact.
-- The balanced fold (`trace::manifest::BalancedFold`) re-evaluates each sampled
+- The balanced fold (`cost_tree::Attribution` with `RankFold::Balanced`) re-evaluates each sampled
   row's tree once for R2..R5: rank `Max` → mean/overlap, stream `Parallel` →
-  max/overlap (its slowest child for that rung). The same walk attributes each
+  its wall time with contention, at that rung's times. The same walk attributes each
   rung to the leaves, so per-worker totals and the per-kernel attribution add up.
   On the 555,785-row GLM-5.2 run (834 slots, 1,035 nodes, 11,115 sampled rows) the
   walk takes ~0.3 s of the fold's ~12 s, which is reading the sampled slot lists.
 - R3 is not a roofline of the current point. It approximates large-batch
   operation: if any fitted point's algorithmic intensity reaches the GPU-spec
   ridge, the config uses only its peak TFLOP/s; otherwise it uses only peak GB/s.
-- `analyze run --lock-batch-size` disables that counterfactual (`R3 = R2`) and
-  skips grid-peak generation. R5 then classifies every observed leaf separately
+- `analyze run --lock-batch-size` disables that counterfactual (`R3 = R2`); it
+  still loads (or generates) the grid-peaks sidecar for each communication kind's
+  best bus bandwidth (its R4a/R4b rate) and each fused kind's network bytes. R5 then classifies every observed leaf separately
   from its current `FLOPs / bytes` versus the GPU ridge point. R6/R7 remain available,
   but they preserve fixed iteration boundaries rather than assuming global rebatching.
 - Unlocked output uses `optimality_report.json` and
@@ -200,5 +257,5 @@ reported under a subtree label.
   locked variant. Exact iteration requests carry the mode explicitly.
 - R4a, R4b and R5 use the active regime: unlocked analysis reuses the R3 grid
   classification; locked analysis uses the current-point classification. R4a is
-  `min(R4 leaf, work / sustained rate)`, R4b `min(R4a leaf, work / achievable rate)`
+  `min(R3 leaf, work / sustained rate)`, R4b `min(R4a leaf, work / achievable rate)`
   and R5 `min(R4b leaf, work / spec peak)`.

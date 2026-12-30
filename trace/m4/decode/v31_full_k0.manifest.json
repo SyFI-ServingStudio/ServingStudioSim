@@ -1,0 +1,19 @@
+{
+  "generator": "trace/m4/decode/fold.py",
+  "source": "v31.csv",
+  "source_sha256": "f3e86a58ced8b50f238b2bbb4783d44323282f2afe53e54069ec8f77206d611c",
+  "k": 0,
+  "accept_rate": null,
+  "seed": 0,
+  "rows": 994110,
+  "mean_context": 197483.41682711168,
+  "mean_output": 601.1242810151795,
+  "max_context": 999946,
+  "max_context_plus_output": 1006172,
+  "context_p50_p90_p99": [
+    156333.0,
+    365856.1,
+    878574.6400000001
+  ],
+  "sha256": "609e0128dd2d0fd4806b474ad341be1acc4b4029e35ef18e2bd6b2695991c3f1"
+}

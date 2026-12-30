@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 
@@ -444,17 +445,45 @@ def test_qwen3_235b_matches_model_card():
     assert label.params["activated"]["layers"] == pytest.approx(21e9, rel=0.03)
 
 
-def test_moe_expert_loading_is_balls_in_bins():
-    from model.work.core import MatmulGroup
+def _routed_group(model, row: str):
+    """The ``(stack, group)`` behind semantic row ``row``."""
+    for stack in model.layers:
+        prefix = f"{stack.tag}." if stack.tag else ""
+        mixer = stack.mixer.matmul_groups() if stack.mixer is not None else []
+        for group in (
+            *stack.attn.matmul_groups(),
+            *stack.ffn.matmul_groups(),
+            *stack.extra_matmuls,
+            *mixer,
+        ):
+            if f"{prefix}{group.name}" == row:
+                return stack, group
+    raise KeyError(row)
+
+
+def _routed_expert_bytes(model, label) -> float:
+    """Every routed expert of ``label``'s routed rows read once at its stored
+    precision: the weight bytes ``model.work`` leaves to the run's MoE leaves."""
+    total = 0.0
+    for segment in label.segments:
+        if segment.routed:
+            stack, group = _routed_group(model, segment.name)
+            total += stack.count * group.total_count * model.weight_bytes_per_instance(group)
+    return total
+
+
+def test_routed_expert_rows_carry_flops_but_no_weight_bytes():
+    """Which experts a step reads is a run fact: the label keeps a routed row's
+    top-k FLOPs and leaves its weight bytes to the simulator's MoE leaves."""
     from model.work.ffn.moe import MoE
 
     expert = next(g for g in MoE(4096, 1536, 128, 8).matmul_groups() if g.name == "expert_gate_up")
     assert expert.routed and expert.total_count == 128 and expert.activated_mult == 8
-    assert expert.loaded_instances(1) < 8.0  # 8 draws -> a few collisions, <8 distinct
-    assert 40 < expert.loaded_instances(8) < 60  # 64 draws -> ~50 distinct
-    assert expert.loaded_instances(8192) == pytest.approx(128, abs=1e-6)  # all experts loaded
-    # a non-routed group loads all instances regardless of batch size
-    assert MatmulGroup("x", 100, 100, total_count=4).loaded_instances(1) == 4.0
+    label = load_model(QWEN3_235B_A22B).label(Workload.causal_lm(decode=[4096], sampled=1))
+    routed = {segment.name: segment for segment in label.segments if segment.routed}
+    assert set(routed) == {"expert_gate_up", "expert_down"}
+    assert all(segment.bytes == 0.0 and segment.flops > 0.0 for segment in routed.values())
+    assert routed["expert_gate_up"].flops == 2 * 8 * 2 * 1536 * 4096
 
 
 def test_moe_flops_use_top_k():
@@ -476,71 +505,128 @@ def test_unknown_architecture_errors():
 
 QWEN36 = Path(__file__).resolve().parents[1] / "model" / "config" / "qwen3_6_27b.json"
 QWEN36_MOE = Path(__file__).resolve().parents[1] / "model" / "config" / "qwen3_6_35b_a3b_fp8.json"
-QWEN36_LOCAL_MAP = (
-    Path(__file__).resolve().parents[1]
-    / "model"
-    / "work"
-    / "location_maps"
-    / "qwen36_local_unified.json"
-)
-# The set is checked against the compiled tree by the Rust test
-# `arch::qwen36_local::tests::necessary_work_map_covers_the_compiled_locations`.
-QWEN36_LOCAL_LOCATIONS = [
-    "unified.embedding",
-    "unified.gdn.input_add_rms_norm",
-    "unified.gdn.qkvz.input_quant",
-    "unified.gdn.qkvz.gemm",
-    "unified.gdn.ba",
-    "unified.gdn.split_b",
-    "unified.gdn.split_a",
-    "unified.gdn.core_output_zero",
-    "unified.gdn.state_gather",
-    "unified.gdn.state_zero",
-    "unified.gdn.prefill.causal_conv",
-    "unified.gdn.prefill.post_conv",
-    "unified.gdn.prefill.chunk_delta_rule",
-    "unified.gdn.state_scatter",
-    "unified.gdn.decode.causal_conv",
-    "unified.gdn.decode.recurrent",
-    "unified.gdn.core_output_copy",
-    "unified.gdn.gated_norm",
-    "unified.gdn.out_proj.input_quant",
-    "unified.gdn.out_proj.gemm",
-    "unified.gdn.post_attention_add_rms_norm",
-    "unified.router.router.gemm",
-    "unified.router.topk",
-    "unified.router.align",
-    "unified.routed_expert.gate_up.input_quant",
-    "unified.routed_expert.gate_up.gemm",
-    "unified.routed_expert.activation",
-    "unified.routed_expert.down.input_quant",
-    "unified.routed_expert.down.gemm",
-    "unified.shared_expert.gate_up.input_quant",
-    "unified.shared_expert.gate_up.gemm",
-    "unified.shared_expert.silu_and_mul",
-    "unified.shared_expert.down.input_quant",
-    "unified.shared_expert.down.gemm",
-    "unified.shared_expert.shared_gate",
-    "unified.shared_expert.shared_gate_sigmoid",
-    "unified.shared_expert.apply_shared_gate",
-    "unified.finalize.finalize",
-    "unified.finalize.shared_routed_add",
-    "unified.gated_gqa.input_add_rms_norm",
-    "unified.gated_gqa.qkv_gate.input_quant",
-    "unified.gated_gqa.qkv_gate.gemm",
-    "unified.gated_gqa.q_norm",
-    "unified.gated_gqa.k_norm",
-    "unified.gated_gqa.partial_rope",
-    "unified.gated_gqa.attention.kv_cache_append",
-    "unified.gated_gqa.attention.prefill",
-    "unified.gated_gqa.attention.decode",
-    "unified.gated_gqa.output_gate",
-    "unified.gated_gqa.out_proj.input_quant",
-    "unified.gated_gqa.out_proj.gemm",
-    "unified.gated_gqa.post_attention_add_rms_norm",
-    "unified.head.final_add_rms_norm",
-    "unified.head.lm_head",
+LOCATION_MAPS = Path(__file__).resolve().parents[1] / "model" / "work" / "location_maps"
+
+
+def _rows_by_calls(name: str, arch_type: str, *labels) -> list[tuple[set[str], list[str]]]:
+    """``(calls, rows)`` of each location of map ``name`` that ``labels`` have, after
+    checking that it covers every semantic row of theirs.
+
+    Two locations may share a row only as alternatives: a fused call and its parts.
+    """
+    location_map = json.loads((LOCATION_MAPS / f"{name}.json").read_text())
+    assert location_map["schema_version"] == 2
+    assert arch_type in location_map["arch_types"]
+    names = {segment.name for segment in labels[0].segments}
+    assert all({segment.name for segment in label.segments} == names for label in labels)
+    live = []
+    for location in location_map["locations"]:
+        rows = [row for row in location["semantics"] if row in names]
+        if rows:
+            live.append((set(location["calls"]), rows))
+    assert {row for _, rows in live for row in rows} == names
+    for index, (calls, rows) in enumerate(live):
+        for other_calls, other_rows in live[:index]:
+            assert not (set(rows) & set(other_rows) and calls & other_calls), rows
+    return live
+
+
+def _rows_of_call(live, call: str) -> list[list[str]]:
+    """The rows of each location that lists ``call``."""
+    return [rows for calls, rows in live if call in calls]
+
+
+def test_location_maps_list_each_call_and_row_once_per_layer_kind():
+    maps = {path.stem: json.loads(path.read_text()) for path in LOCATION_MAPS.glob("*.json")}
+    assert maps
+    for name, location_map in maps.items():
+        assert set(location_map) == {
+            "schema_version",
+            "mapping_id",
+            "arch_types",
+            "locations",
+            "no_work",
+        }
+        assert location_map["mapping_id"] == name.replace("_", "-")
+        assert location_map["no_work"] == sorted(set(location_map["no_work"]))
+        for location in location_map["locations"]:
+            assert location["calls"] and location["semantics"], name
+            assert len(location["semantics"]) == len(set(location["semantics"])), name
+
+
+#: Words that name opposite work, each with its other spellings.
+OPPOSITES = [
+    ({"prefill"}, {"decode"}),
+    ({"attn", "attention"}, {"mlp", "ffn"}),
+    ({"up"}, {"down"}),
+    ({"q", "k", "v", "kv", "qkv", "qkvr", "qkvz"}, {"o", "out"}),
+    ({"routed", "expert", "experts"}, {"shared"}),
+    ({"embedding"}, {"hidden", "head"}),
+    ({"gather", "read"}, {"scatter", "write"}),
 ]
+
+
+def _swapped_rows(locations: list[dict]) -> list[str]:
+    """What the names say is mapped to another call's row.
+
+    Coverage alone cannot tell: swapping the rows of two calls that run in the same
+    layers still covers every call and every row.
+
+    - A call named like a row of its layer kind (``kda.f_b_proj``,
+      ``<kind>.f_b_proj``) must be a call of that row.
+    - A call named after one of two opposites must not have rows named after the
+      other, unless it also has its own.
+    """
+    calls_by_row: dict[str, set[str]] = defaultdict(set)
+    for location in locations:
+        for row in location["semantics"]:
+            calls_by_row[row].update(location["calls"])
+    problems = []
+    for location in locations:
+        kinds = {row.rpartition(".")[0] for row in location["semantics"]}
+        rows = [
+            set(re.split(r"[._]", row.partition(".")[2] or row)) for row in location["semantics"]
+        ]
+        for call in location["calls"]:
+            leaf = call.rpartition(".")[2]
+            for kind in kinds:
+                namesake = f"{kind}.{leaf}" if kind else leaf
+                if call not in calls_by_row.get(namesake, {call}):
+                    problems.append(f"{call} is not a call of {namesake}")
+            if any(row.rpartition(".")[2] == leaf for row in location["semantics"]):
+                continue
+            words = set(re.split(r"[._]", call))
+            for pair in OPPOSITES:
+                for named, opposite in (pair, pair[::-1]):
+                    if words & named and not words & opposite:
+                        if any(row & opposite for row in rows) and not any(
+                            row & named for row in rows
+                        ):
+                            problems.append(f"{call} has the rows {location['semantics']}")
+    return problems
+
+
+def test_location_maps_do_not_swap_rows():
+    for path in LOCATION_MAPS.glob("*.json"):
+        assert _swapped_rows(json.loads(path.read_text())["locations"]) == [], path.name
+
+
+@pytest.mark.parametrize(
+    ("name", "rows"),
+    [
+        # Same shape, same layers: nothing else tells them apart.
+        ("glm53_flash", ("kda_moe.f_b_proj", "kda_moe.g_b_proj")),
+        ("llama3", ("qkv", "o")),
+        ("glm52", ("dflash2_draft.attention_conv_proj", "dflash2_draft.mlp_conv_proj")),
+        ("qwen4_exp", ("mtp_first.fc_embedding", "mtp_first.fc_hidden")),
+    ],
+)
+def test_a_swap_of_two_calls_rows_is_found(name, rows):
+    locations = json.loads((LOCATION_MAPS / f"{name}.json").read_text())["locations"]
+    first, second = (next(one for one in locations if one["semantics"] == [row]) for row in rows)
+    first["semantics"], second["semantics"] = second["semantics"], first["semantics"]
+    assert _swapped_rows(locations)
+
 
 GLM52 = Path(__file__).resolve().parents[1] / "model" / "config" / "glm52.json"
 
@@ -1010,20 +1096,15 @@ def _qwen36_bf16_matrix_bytes(n: int, k: int) -> int:
     return 2 * n * k
 
 
-def _qwen36_expected_loaded_experts(tokens: int) -> float:
-    return 256 * (1 - (255 / 256) ** (8 * tokens))
-
-
 def _qwen36_expected_weight_bytes(tokens: int) -> float:
     # G/F include their mechanism-specific learned vectors and external norms.
     gdn = 33_898_880
     gated_gqa = 27_278_848
-    fixed_moe = 4_199_168
-    routed_expert = 3_146_496
+    fixed_moe = 4_199_168  # router and shared expert; routed experts are the run's
     return (
         30 * gdn
         + 10 * gated_gqa
-        + 40 * (fixed_moe + _qwen36_expected_loaded_experts(tokens) * routed_expert)
+        + 40 * fixed_moe
         + 4096 * min(tokens, 248_320)
         + 2 * 2048 * 248_320
         + 4096
@@ -1250,37 +1331,18 @@ def test_qwen38_floors_label_the_served_fp8_kv_cache_under_the_fp4_arch(qwen38, 
 
 
 def test_qwen38_location_map_consumes_every_semantic_once(qwen38):
-    location_map = json.loads(
-        (
-            Path(__file__).resolve().parents[1]
-            / "model/work/location_maps/qwen35_vllm_nvfp4_gdn_dense_unified.json"
-        ).read_text()
+    live = _rows_by_calls(
+        "qwen35",
+        "qwen35_vllm_nvfp4_gdn_dense",
+        qwen38.label(Workload.causal_lm(decode=[4096] * 3, sampled=3)),
+        qwen38.label(Workload.causal_lm(prefill=[(2048, 0)], decode=[300], sampled=2)),
     )
-    assert location_map["schema_version"] == 1
-    assert location_map["mapping_id"] == "qwen35-vllm-nvfp4-gdn-dense-unified-v1"
-    assert location_map["arch_types"] == ["qwen35_vllm_nvfp4_gdn_dense"]
-    locations = [row["location"] for row in location_map["locations"]]
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
-    # 30 leaves for vLLM's first GDN layer (its input norm adds no residual), 30
-    # for the other 47, 15 per gated-GQA layer and 4 in the head; none communicate.
-    assert len(locations) == len(set(locations)) == 79
-    for workload in (
-        Workload.causal_lm(decode=[4096] * 3, sampled=3),
-        Workload.causal_lm(prefill=[(2048, 0)], decode=[300], sampled=2),
-    ):
-        names = [segment.name for segment in qwen38.label(workload).segments]
-        assert sorted(mapped) == sorted(names)
-    semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
-    # One semantic row covers all 48 GDN layers, so it sits on the 47-layer stack's
-    # leaf; the first layer's leaves carry none, except that its input norm is the
-    # embedding gather's consumer (the arch has no embedding leaf).
-    first = [location for location in locations if location.startswith("unified.gdn_first.")]
-    assert len(first) == 30
-    assert semantics["unified.gdn_first.input_norm"] == ["embedding"]
-    assert all(semantics[location] == [] for location in first[1:])
-    assert semantics["unified.gdn.gdn.qkvz"] == ["linear.qkvz"]
-    assert semantics["unified.gqa.gqa.kv_append"] == ["full.kv_cache_append"]
-    assert semantics["unified.lm_head"] == ["lm_head"]
+    # The first input norm consumes the embedding gather (the arch has no embedding leaf).
+    assert _rows_of_call(live, "input_norm") == [
+        ["embedding", "linear.input_norm", "full.input_norm"]
+    ]
+    assert _rows_of_call(live, "gdn.qkvz_proj") == [["linear.qkvz"]]
+    assert _rows_of_call(live, "lm_head") == [["lm_head"]]
 
 
 @pytest.fixture(scope="module")
@@ -1424,8 +1486,7 @@ def test_qwen36_moe_prefill_and_decode_work_goldens(qwen36_moe):
     }
     assert prefill.flops_total == 638_498_897_920
     assert prefill.bytes["kv"] == 64_880_640 + 2_621_440 == 67_502_080
-    assert prefill.bytes["weights"] == pytest.approx(_qwen36_expected_weight_bytes(128), rel=1e-14)
-    assert prefill.bytes["weights"] == pytest.approx(34_109_960_070.600513, rel=1e-14)
+    assert prefill.bytes["weights"] == _qwen36_expected_weight_bytes(128) == 2_475_368_704
 
     decode = qwen36_moe.label(Workload.causal_lm(decode=[4096], sampled=1))
     assert decode.flops == {
@@ -1437,8 +1498,7 @@ def test_qwen36_moe_prefill_and_decode_work_goldens(qwen36_moe):
     }
     assert decode.flops_total == 6_657_966_080
     assert decode.bytes["kv"] == 129_761_280 + 83_886_080 == 213_647_360
-    assert decode.bytes["weights"] == pytest.approx(_qwen36_expected_weight_bytes(1), rel=1e-14)
-    assert decode.bytes["weights"] == pytest.approx(3_468_068_334.75965, rel=1e-14)
+    assert decode.bytes["weights"] == _qwen36_expected_weight_bytes(1) == 2_474_848_512
 
 
 def test_qwen36_moe_weight_formulas_and_precision_exclusions(qwen36_moe):
@@ -1583,31 +1643,7 @@ def test_qwen36_moe_semantic_names_roll_up_and_sampled_head(qwen36_moe):
     assert norm.bytes_total == 4096
 
 
-def test_qwen36_local_location_map_identity_order_and_locality():
-    location_map = json.loads(QWEN36_LOCAL_MAP.read_text())
-    locations = [row["location"] for row in location_map["locations"]]
-    assert location_map["schema_version"] == 1
-    assert location_map["mapping_id"] == "qwen36-local-unified-v3"
-    assert location_map["arch_types"] == ["qwen36_local"]
-    assert locations == QWEN36_LOCAL_LOCATIONS
-    assert len(locations) == len(set(locations)) == 54
-    assert not any(
-        component in location
-        for location in locations
-        for component in (
-            "dispatch",
-            "combine",
-            "network",
-            "collective",
-            "all_reduce",
-            "all_to_all",
-        )
-    )
-
-
 def test_qwen36_local_location_map_consumes_mixed_semantics_exactly_once(qwen36_moe):
-    location_map = json.loads(QWEN36_LOCAL_MAP.read_text())
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
     mixed = qwen36_moe.label(
         Workload.causal_lm(
             prefill=[(64, 64), (64, 0)],
@@ -1616,85 +1652,23 @@ def test_qwen36_local_location_map_consumes_mixed_semantics_exactly_once(qwen36_
         )
     )
     segment_names = [segment.name for segment in mixed.segments]
-    assert len(mapped) == len(set(mapped)) == 43
-    assert set(mapped) == set(segment_names)
     assert len(segment_names) == len(set(segment_names)) == 43
     assert sum(segment.flops_total for segment in mixed.segments) == mixed.flops_total
     assert sum(segment.bytes_total for segment in mixed.segments) == pytest.approx(
         mixed.bytes_total
     )
-
-
-def test_qwen36_local_location_map_shared_rows_and_scale_multiplicity(qwen36_moe):
-    location_map = json.loads(QWEN36_LOCAL_MAP.read_text())
-    semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
-    assert semantics["unified.router.router.gemm"] == ["gdn.router", "gated_gqa.router"]
-    assert semantics["unified.routed_expert.gate_up.gemm"] == [
-        "gdn.expert_gate_up",
-        "gated_gqa.expert_gate_up",
-    ]
-    assert semantics["unified.routed_expert.down.gemm"] == [
-        "gdn.expert_down",
-        "gated_gqa.expert_down",
-    ]
-    assert semantics["unified.shared_expert.gate_up.gemm"] == [
-        "gdn.shared_gate_up",
-        "gated_gqa.shared_gate_up",
-    ]
-    assert semantics["unified.shared_expert.down.gemm"] == [
-        "gdn.shared_down",
-        "gated_gqa.shared_down",
-    ]
-    assert semantics["unified.shared_expert.shared_gate"] == [
-        "gdn.shared_gate",
-        "gated_gqa.shared_gate",
-    ]
-    # FlashInfer's fused chunked delta rule is the one GDN prefill launch.
-    assert semantics["unified.gdn.prefill.chunk_delta_rule"] == ["gdn.attn.prefill"]
+    live = _rows_by_calls("qwen36_local", "qwen36_local", mixed)
+    # Both layer kinds run one MoE, so one slot carries both kinds' rows.
+    for row in ("router", "expert_gate_up", "expert_down", "shared_gate_up", "shared_gate"):
+        assert [f"gdn.{row}", f"gated_gqa.{row}"] in [rows for _, rows in live]
+    # Scale multiplicity lives on semantic Segment.count, never duplicate map rows.
     assert [(stack.tag, stack.count) for stack in qwen36_moe.layers] == [
         ("gdn", 30),
         ("gated_gqa", 10),
     ]
-    label = qwen36_moe.label(Workload.causal_lm(decode=[32], sampled=1))
-    segments = {segment.name: segment for segment in label.segments}
+    segments = {segment.name: segment for segment in mixed.segments}
     assert segments["gdn.router"].count == 30
     assert segments["gated_gqa.router"].count == 10
-    # Scale multiplicity lives on semantic Segment.count, never duplicate map rows.
-    assert (
-        len([row for row in location_map["locations"] if row["location"].endswith("router.gemm")])
-        == 1
-    )
-
-
-def test_qwen36_local_location_map_empty_fusion_placeholders_are_exact():
-    location_map = json.loads(QWEN36_LOCAL_MAP.read_text())
-    empty = {row["location"] for row in location_map["locations"] if not row["semantics"]}
-    assert empty == {
-        "unified.gdn.qkvz.input_quant",
-        "unified.gdn.split_b",
-        "unified.gdn.split_a",
-        "unified.gdn.core_output_zero",
-        "unified.gdn.state_zero",
-        "unified.gdn.core_output_copy",
-        "unified.gdn.out_proj.input_quant",
-        "unified.router.topk",
-        "unified.router.align",
-        "unified.routed_expert.gate_up.input_quant",
-        "unified.routed_expert.activation",
-        "unified.routed_expert.down.input_quant",
-        "unified.shared_expert.gate_up.input_quant",
-        "unified.shared_expert.silu_and_mul",
-        "unified.shared_expert.down.input_quant",
-        "unified.shared_expert.shared_gate_sigmoid",
-        "unified.shared_expert.apply_shared_gate",
-        "unified.finalize.finalize",
-        "unified.finalize.shared_routed_add",
-        "unified.gated_gqa.qkv_gate.input_quant",
-        "unified.gated_gqa.partial_rope",
-        "unified.gated_gqa.output_gate",
-        "unified.gated_gqa.out_proj.input_quant",
-    }
-    assert len(empty) == 23
 
 
 def test_moe_shared_scalar_gate_is_opt_in():
@@ -1799,8 +1773,8 @@ QWEN3_235B_A22B_FP8 = (
     Path(__file__).resolve().parents[1] / "model" / "config" / "qwen3_235b_fp8.json"
 )
 
-# Enough tokens that balls-in-bins loads every routed expert, so weight bytes are
-# the whole checkpoint rather than the hit subset.
+# A large prefill: the checkpoint-reconcile tests add every routed expert's
+# weights (`_routed_expert_bytes`), which the label leaves to the run.
 FULL_LOAD = Workload.causal_lm(prefill=[(1_000_000, 0)], sampled=1)
 
 
@@ -1859,9 +1833,12 @@ def test_glm52_fp8_weight_bytes_are_half_the_bf16_checkpoint():
         + converted / (128 * 128) * 4  # one FP32 scale per 128x128 block
         + (not_converted + norm_params + embed_and_head) * GLM_BF16_BYTES
     )
-    assert fp8_label.bytes["weights"] == pytest.approx(predicted)
-    assert fp8_label.bytes["weights"] == pytest.approx(745.58e9, rel=1e-3)
-    fp8_ratio = fp8_label.bytes["weights"] / bf16_label.bytes["weights"]
+    # The label leaves routed experts to the run; every one is read under FULL_LOAD.
+    fp8_weights = fp8_label.bytes["weights"] + _routed_expert_bytes(fp8, fp8_label)
+    bf16_weights = bf16_label.bytes["weights"] + _routed_expert_bytes(bf16, bf16_label)
+    assert fp8_weights == pytest.approx(predicted)
+    assert fp8_weights == pytest.approx(745.58e9, rel=1e-3)
+    fp8_ratio = fp8_weights / bf16_weights
     assert fp8_ratio == pytest.approx(0.5015, abs=1e-4)
 
     # Quantization changes stored bytes, never parameter counts or FLOPs.
@@ -1894,13 +1871,15 @@ def test_glm52_nvfp4_hand_derived_weight_and_work_goldens():
     bf16_label = bf16.label(FULL_LOAD)
 
     routed_elements = 75 * GLM_EXPERT_PARAMS
+    # Stored bytes with every routed expert read once (the label leaves them to the run).
+    bf16_weights = bf16_label.bytes["weights"] + _routed_expert_bytes(bf16, bf16_label)
+    nvfp4_weights = nvfp4_label.bytes["weights"] + _routed_expert_bytes(nvfp4, nvfp4_label)
     expected_weights = (
-        bf16_label.bytes["weights"]
-        - routed_elements * GLM_BF16_BYTES
-        + routed_elements * (0.5 + 1 / 16)
+        bf16_weights - routed_elements * GLM_BF16_BYTES + routed_elements * (0.5 + 1 / 16)
     )
-    assert nvfp4_label.bytes["weights"] == pytest.approx(expected_weights)
-    assert nvfp4_label.bytes["weights"] == pytest.approx(444_888_882_432.0)
+    assert nvfp4_weights == pytest.approx(expected_weights)
+    assert nvfp4_weights == pytest.approx(444_888_882_432.0)
+    assert nvfp4_label.bytes["weights"] == bf16_label.bytes["weights"]
     assert nvfp4_label.params == bf16_label.params
     assert nvfp4_label.flops == bf16_label.flops
     assert gpu_peak_tflops("B200", "fp4") == 9000
@@ -1929,45 +1908,13 @@ def test_glm52_nvfp4_quantizes_only_routed_experts_and_uses_fp8_mla_cache():
 
 
 def test_glm52_nvfp4_location_map_consumes_every_semantic_once():
-    names = {
-        segment.name
-        for segment in load_model(GLM52_NVFP4)
-        .label(Workload.causal_lm(prefill=[(8, 0)], decode=[4096], sampled=2))
-        .segments
-    }
-    map_path = (
-        Path(__file__).resolve().parents[1]
-        / "model"
-        / "work"
-        / "location_maps"
-        / "glm52_vllm_nvfp4_dsa_moe_unified.json"
+    label = load_model(GLM52_NVFP4).label(
+        Workload.causal_lm(prefill=[(8, 0)], decode=[4096], sampled=2)
     )
-    location_map = json.loads(map_path.read_text())
-    locations = [row["location"] for row in location_map["locations"]]
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
-
-    assert location_map["schema_version"] == 1
-    assert location_map["arch_types"] == [
-        "glm52_vllm_nvfp4_dsa_moe",
-        "glm52_vllm_nvfp4_pp_dsa_moe",
-    ]
-    assert len(locations) == len(set(locations)) == 114
-    assert len(mapped) == len(set(mapped))
-    assert set(mapped) == names
-    assert not any(location.endswith(".tp_allreduce") for location in locations)
-    semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
-    for tag in (
-        "sparse_initial_index_share",
-        "sparse_cycle_full_index",
-        "sparse_cycle_index_share",
-    ):
-        base = f"unified.body.{tag}.moe.routed_experts"
-        assert f"{base}.input_quant" in locations
-        assert not semantics[f"{base}.input_quant"]
-        assert semantics[f"{base}.fused_moe"] == [
-            f"{tag}.expert_gate_up",
-            f"{tag}.expert_down",
-        ]
+    live = _rows_by_calls("glm52", "glm52_vllm_nvfp4_dsa_moe", label)
+    tag = "sparse_cycle_full_index"
+    fused = _rows_of_call(live, "moe.routed_experts")
+    assert [f"{tag}.expert_gate_up", f"{tag}.expert_down"] in fused
 
 
 #: One MTP layer: a full-index DSA block, a sparse MoE, the embedding/hidden
@@ -2192,39 +2139,18 @@ def test_every_public_arch_on_an_fp4_checkpoint_is_labeled_fp4():
             "quant_algo"
         ) == "NVFP4"
         assert (preset["arch"]["type"] in work_floors._FP4_ARCHS) == fp4, path.name
+        mxfp4 = (raw.get("quantization_config") or {}).get("quant_method") == "mxfp4"
+        assert (preset["arch"]["type"] in work_floors._MXFP4_FP8_COMPUTE_ARCHS) == mxfp4, path.name
 
 
-def test_vllm_location_map_covers_every_non_communication_leaf():
-    """Same semantic rows as the native map, over vLLM's finer leaf decomposition."""
-    names = {
-        segment.name
-        for segment in load_model(GLM52_FP8)
-        .label(Workload.causal_lm(prefill=[(8, 0)], decode=[4096], sampled=2))
-        .segments
-    }
-    maps_dir = Path(__file__).resolve().parents[1] / "model" / "work" / "location_maps"
-    location_map = json.loads((maps_dir / "glm52_vllm_dsa_moe_unified.json").read_text())
-    assert location_map["schema_version"] == 1
-    assert location_map["arch_types"] == ["glm52_vllm_dsa_moe"]
-    locations = [row["location"] for row in location_map["locations"]]
-    assert len(locations) == len(set(locations)) == 166
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
-    assert len(mapped) == len(set(mapped))
-    assert set(mapped) == names
-    # The MoE exchange itself is communication and must not appear as a location.
-    assert not any(location.endswith((".moe.dispatch", ".moe.combine")) for location in locations)
-    # vLLM splits each routed-expert projection into a quantize and a grouped GEMM;
-    # only the GEMM carries the semantic weight work.
-    vllm_semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
-    for tag in (
-        "sparse_initial_index_share",
-        "sparse_cycle_full_index",
-        "sparse_cycle_index_share",
-    ):
-        for projection in ("gate_up", "down"):
-            native_name = f"unified.body.{tag}.moe.routed_experts.{projection}"
-            assert vllm_semantics[f"{native_name}.gemm"]
-            assert vllm_semantics[f"{native_name}.input_quant"] == []
+def test_vllm_location_map_covers_every_semantic_row():
+    label = load_model(GLM52_FP8).label(
+        Workload.causal_lm(prefill=[(8, 0)], decode=[4096], sampled=2)
+    )
+    live = _rows_by_calls("glm52", "glm52_vllm_dsa_moe", label)
+    assert ["sparse_cycle_full_index.expert_gate_up"] in _rows_of_call(
+        live, "moe.routed_experts.gate_up.gemm"
+    )
 
 
 def test_qwen3_moe_fp8_quantizes_experts_but_not_the_router():
@@ -2245,7 +2171,9 @@ def test_qwen3_moe_fp8_quantizes_experts_but_not_the_router():
     assert fp8_label.flops == bf16_label.flops
     # lm_head and the embedding table stay BF16 in this checkpoint too, so the
     # ratio sits just above the 0.5 a fully converted model would reach.
-    ratio = fp8_label.bytes["weights"] / bf16_label.bytes["weights"]
+    ratio = (fp8_label.bytes["weights"] + _routed_expert_bytes(fp8, fp8_label)) / (
+        bf16_label.bytes["weights"] + _routed_expert_bytes(bf16, bf16_label)
+    )
     assert 0.50 < ratio < 0.52
 
     # modules_to_not_convert is an exclusion list over the Linear modules the
@@ -2652,6 +2580,53 @@ def test_glm53_request_geometry_rebuilds_the_exact_causal_workload(glm53):
         work_floors._aggregate_workload({**totals, "decode_kv": 6000})
 
 
+def test_layer_stacks_name_the_decoder_layers_of_each_row_prefix(tmp_path):
+    configs = {
+        "main": ("glm53_flash_vllm_fp8_kda_dsa_moe", GLM53),
+        "missing": ("glm53_flash_vllm_fp8_kda_dsa_moe", GLM53.with_name("no_such_config.json")),
+    }
+    pools = {
+        pool: {
+            "groups": [
+                {
+                    "gpu": "NVIDIA B200",
+                    "arch": {"type": arch_type, "model_config": str(config), "fp8": True},
+                }
+            ]
+        }
+        for pool, (arch_type, config) in configs.items()
+    }
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / "params.json").write_text(json.dumps({"pools": pools}))
+    result = work_floors.layer_stacks(tmp_path, ["main", "missing"])
+    stacks = {stack["tag"]: stack for stack in result["main"]["stacks"]}
+    assert stacks["dsa_moe"]["layers"] == list(range(3, 44, 4))
+    # Every decoder layer belongs to exactly one stack.
+    num_layers = json.loads(GLM53.read_text())["num_hidden_layers"]
+    covered = sorted(layer for stack in stacks.values() for layer in stack["layers"])
+    assert covered == list(range(num_layers))
+    assert "error" in result["missing"]
+
+
+def test_layer_stacks_count_mtp_passes_past_the_decoder_layers(tmp_path):
+    def stacks(draft_tokens):
+        arch = {
+            "type": "glm52_vllm_nvfp4_dsa_moe_speculative",
+            "model_config": str(GLM53.with_name("glm52_nvfp4.json")),
+            "mtp_mode": "full_index",
+            "draft_tokens": draft_tokens,
+        }
+        pools = {"main": {"groups": [{"gpu": "NVIDIA B200", "arch": arch}]}}
+        (tmp_path / "raw").mkdir(exist_ok=True)
+        (tmp_path / "raw" / "params.json").write_text(json.dumps({"pools": pools}))
+        result = work_floors.layer_stacks(tmp_path, ["main"])["main"]["stacks"]
+        return {s["tag"]: s["layers"] for s in result if s["tag"].startswith("mtp")}
+
+    assert stacks(5) == {"mtp_first_index": [78], "mtp_recurrent": [79, 80, 81, 82]}
+    # One draft token runs no recurrent pass.
+    assert stacks(1) == {"mtp_first_index": [78], "mtp_recurrent": []}
+
+
 def test_glm53_locked_floor_uses_the_served_fp8_mla_cache(tmp_path):
     (tmp_path / "raw").mkdir()
     (tmp_path / "raw" / "params.json").write_text(
@@ -2860,46 +2835,18 @@ def test_split_basis_falls_back_when_validation_fails(monkeypatch, tmp_path):
     assert result["composition"]["direct_fallback_bases"] == 1
 
 
-G53_LOCATION_MAP = (
-    Path(__file__).resolve().parent.parent
-    / "model/work/location_maps/glm53_flash_vllm_fp8_kda_dsa_moe_unified.json"
-)
-
-
-def test_glm53_location_map_consumes_every_semantic_row_once():
-    """Every served-model semantic row maps to exactly one TP4/EP4 CostTree location.
-
-    The simulator test ``necessary_work_map_covers_the_compiled_locations`` pins the
-    location side. Redundancy is mapped to ``[]``: the duplicate router GEMM
-    (``gate_recompute``), the fp32 indexer head-weights recompute, glue/copy/quant
-    placeholders, and EP ranks 1-3 (ranks run concurrently, so the whole-model routed
-    expert work sits on rank 0's location).
-    """
-    mapping = json.loads(G53_LOCATION_MAP.read_text())
-    assert mapping["schema_version"] == 1
-    assert mapping["arch_types"] == ["glm53_flash_vllm_fp8_kda_dsa_moe"]
-    rules = {row["location"]: row["semantics"] for row in mapping["locations"]}
-    assert len(rules) == len(mapping["locations"]) == 125
-    mapped = [semantic for semantics in rules.values() for semantic in semantics]
-    assert len(mapped) == len(set(mapped))
-    model = work_floors._model_for_spec(
-        {"arch_type": "glm53_flash_vllm_fp8_kda_dsa_moe", "config": str(GLM53)}
-    )
-    for prefill, decode in (([], [2048] * 32), ([(0, 2048)], []), ([(2019, 29)], [3000])):
-        workload = work_floors._aggregate_workload(_g53_geometry_totals(prefill, decode))
-        assert {segment.name for segment in model.label(workload).segments} == set(mapped)
-    for tag in ("dsa_moe", "kda_moe"):
-        assert rules[f"unified.{tag}.moe.router.gate"] == [f"{tag}.router", f"{tag}.router_bias"]
-        assert rules[f"unified.{tag}.moe.router.gate_recompute"] == []
-        assert rules[f"unified.{tag}.moe.routed_rank0.fused_moe"] == [
-            f"{tag}.expert_gate_up",
-            f"{tag}.expert_down",
-        ]
-        for rank in (1, 2, 3):
-            assert rules[f"unified.{tag}.moe.routed_rank{rank}.fused_moe"] == []
-    assert rules["unified.first_kda_dense.attn_mhc_pre"][0] == "first_kda_dense.mhc.attn_fn"
-    assert rules["unified.final_mhc_post"] == ["mhc.final_post"]
-    assert rules["unified.hc_expand"] == rules["unified.hc_contract_mean"] == []
+@pytest.mark.parametrize("dtype", ["fp8", "nvfp4"])
+@pytest.mark.parametrize("arch", ["kda_dsa_moe", "dp_attn_ep_moe", "pp_kda_dsa_moe"])
+def test_glm53_location_map_consumes_every_semantic_row_once(dtype, arch):
+    arch_type = f"glm53_flash_vllm_{dtype}_{arch}"
+    config = GLM53 if dtype == "fp8" else GLM53_NVFP4
+    model = work_floors._model_for_spec({"arch_type": arch_type, "config": str(config)})
+    shapes = (([], [2048] * 32), ([(0, 2048)], []), ([(2019, 29)], [3000]))
+    labels = [
+        model.label(work_floors._aggregate_workload(_g53_geometry_totals(prefill, decode)))
+        for prefill, decode in shapes
+    ]
+    _rows_by_calls("glm53_flash", arch_type, *labels)
 
 
 # --- DFlash2 proposer (glm53_vllm_nvfp4_dsa_moe_dflash2) -------------------------
@@ -3036,117 +2983,15 @@ def test_dflash2_rejects_a_sliding_window_the_checkpoint_does_not_have():
         work_floors._dflash2_model(str(GLM52_NVFP4), str(GLM53_DFLASH2), 4096)
 
 
-@pytest.mark.parametrize(("variant", "ranks"), [("ep8", 8), ("moe_tp", 1)])
-def test_glm53_location_map_variants_differ_only_in_routed_rank_fan_out(variant, ranks):
-    """EP8 and MoE TP keep the TP4/EP4 semantic attribution; only the empty routed-rank rows change.
-
-    The analyzer picks the map whose locations equal the run's manifest, so each
-    routed-rank fan-out (EP4, EP8, and one rank under MoE TP) has its own file.
-    """
-    base_rows = json.loads(G53_LOCATION_MAP.read_text())["locations"]
-    base = {row["location"]: row["semantics"] for row in base_rows}
-    path = G53_LOCATION_MAP.with_name(f"glm53_flash_vllm_fp8_kda_dsa_moe_unified_{variant}.json")
-    mapping = json.loads(path.read_text())
-    assert mapping["arch_types"] == ["glm53_flash_vllm_fp8_kda_dsa_moe"]
-    rules = {row["location"]: row["semantics"] for row in mapping["locations"]}
-    assert len(rules) == len(mapping["locations"])
-
-    def rank(location):
-        match = re.search(r"\.routed_rank(\d+)\.", location)
-        return int(match.group(1)) if match else None
-
-    assert {loc: sem for loc, sem in rules.items() if rank(loc) is None} == {
-        loc: sem for loc, sem in base.items() if rank(loc) is None
-    }
-    assert {rank(loc) for loc in rules if rank(loc) is not None} == set(range(ranks))
-    assert all(rules[loc] == base[loc] for loc in rules if rank(loc) == 0)
-    assert all(rules[loc] == [] for loc in rules if (rank(loc) or 0) > 0)
-
-
-def test_glm53_dp_attn_ep_location_maps_consume_every_semantic_row_once():
-    """DP4/EP4 and DP8/EP8 maps reuse the TP map's semantics; collectives are not
-    locations, since the analyzer matches a map to the non-communication leaves."""
-    tp_rules = {
-        row["location"]: row["semantics"]
-        for row in json.loads(G53_LOCATION_MAP.read_text())["locations"]
-    }
-    model = work_floors._model_for_spec(
-        {"arch_type": "glm53_flash_vllm_fp8_dp_attn_ep_moe", "config": str(GLM53)}
-    )
-    workload = work_floors._aggregate_workload(_g53_geometry_totals([(0, 2048)], [3000]))
-    expected = {segment.name for segment in model.label(workload).segments}
-    for ep in (4, 8):
-        path = G53_LOCATION_MAP.with_name(f"glm53_flash_vllm_fp8_dp_attn_ep_moe_ep{ep}.json")
-        mapping = json.loads(path.read_text())
-        assert mapping["arch_types"] == ["glm53_flash_vllm_fp8_dp_attn_ep_moe"]
-        rules = {row["location"]: row["semantics"] for row in mapping["locations"]}
-        mapped = [semantic for semantics in rules.values() for semantic in semantics]
-        assert len(mapped) == len(set(mapped))
-        assert set(mapped) == expected
-        for tag in ("dsa_moe", "kda_moe"):
-            assert rules[f"unified.{tag}.moe.dispatch_quant"] == []
-            for op in ("dispatch_all_gather", "combine_reduce_scatter"):
-                assert f"unified.{tag}.moe.{op}" not in rules
-            for rank in range(1, ep):
-                assert rules[f"unified.{tag}.moe.routed_rank{rank}.fused_moe"] == []
-        for location, semantics in rules.items():
-            if location in tp_rules:
-                assert semantics == tp_rules[location], location
-
-
-@pytest.mark.parametrize(
-    ("nvfp4", "fp8"),
-    [
-        ("kda_dsa_moe_unified", "kda_dsa_moe_unified"),
-        ("kda_dsa_moe_unified_ep8", "kda_dsa_moe_unified_ep8"),
-        ("kda_dsa_moe_unified_moe_tp", "kda_dsa_moe_unified_moe_tp"),
-        ("pp_kda_dsa_moe_pp", "pp_kda_dsa_moe_pp"),
-        ("dp_attn_ep_moe_ep4", "dp_attn_ep_moe_ep4"),
-        ("dp_attn_ep_moe_ep8", "dp_attn_ep_moe_ep8"),
-    ],
-)
-def test_glm53_nvfp4_location_maps_are_the_fp8_maps_less_the_shared_expert_quant(nvfp4, fp8):
-    """Same semantics as FP8: the BF16 shared expert has no input quants, and the
-    DP arch's vLLM top-k select (``router_select``) is glue like the quants."""
-    root = G53_LOCATION_MAP.parent
-    mapping = json.loads((root / f"glm53_flash_vllm_nvfp4_{nvfp4}.json").read_text())
-    base = json.loads((root / f"glm53_flash_vllm_fp8_{fp8}.json").read_text())
-    arch = base["arch_types"][0].replace("_fp8_", "_nvfp4_")
-    assert mapping["arch_types"] == [arch]
-    rules = {row["location"]: row["semantics"] for row in mapping["locations"]}
-    fp8_rules = {row["location"]: row["semantics"] for row in base["locations"]}
-    dropped = {
-        loc for loc in fp8_rules if re.search(r"shared_expert\.(gate_up|down)_input_quant$", loc)
-    }
-    added = {loc for loc in rules if loc.endswith(".moe.router_select")}
-    assert len(dropped) == 4
-    assert len(added) == (2 if "dp_attn" in nvfp4 else 0)
-    assert all(fp8_rules[loc] == [] for loc in dropped)
-    assert all(rules[loc] == [] for loc in added)
-    assert set(rules) == (set(fp8_rules) - dropped) | added
-    assert all(rules[loc] == fp8_rules[loc] for loc in set(rules) - added)
-    model = work_floors._model_for_spec({"arch_type": arch, "config": str(GLM53_NVFP4)})
-    workload = work_floors._aggregate_workload(_g53_geometry_totals([(0, 2048)], [3000]))
-    mapped = [semantic for semantics in rules.values() for semantic in semantics]
-    assert len(mapped) == len(set(mapped))
-    assert {segment.name for segment in model.label(workload).segments} == set(mapped)
-
-
 # --------------------------------------------------------------------------- #
 # DeepSeek-V4.1-Flash: sliding-window + compressed sparse attention, mHC, engram
 # --------------------------------------------------------------------------- #
 # Hand-derived from DeepSeek's reference inference/model.py, the config, and the
 # checkpoint's safetensors headers (logical FP4 elements unpacked, scales not
-# parameters). The DSpark MTP layers and the vision tower are excluded.
+# parameters). The vision tower is excluded; the DSpark draft (mtp.*) is staged and
+# counts only when a workload runs it (DSpark goldens below).
 
 DSV41 = Path(__file__).resolve().parents[1] / "model" / "config" / "deepseek_v41_flash.json"
-DSV41_MAP = (
-    Path(__file__).resolve().parents[1]
-    / "model"
-    / "work"
-    / "location_maps"
-    / "deepseek_v41_vllm_tp4_ep4_unified.json"
-)
 V41_H, V41_V, V41_Q, V41_HD, V41_NH, V41_OL, V41_OG = 5120, 129280, 1280, 512, 64, 1024, 8
 V41_E, V41_K, V41_I = 384, 6, 2304
 V41_IH, V41_ID, V41_TOPK, V41_W, V41_HC, V41_MIX = 32, 128, 512, 128, 4, 24
@@ -3231,16 +3076,13 @@ def test_dsv41_weight_bytes_reconcile_with_the_checkpoint(dsv41):
     assert (40 * V41_E + 3 * 128) * V41_EXPERT // 2 == 278_585_671_680
     # 196.9 GB quoted for engram = both FP8 tables plus both wkv, values only.
     assert sum(V41_ENGRAM_ROWS) * 256 + 2 * V41_ENGRAM_WKV == 196_928_422_400
-    # A 2048-token batch hits every expert, so its weight floor reads all of them.
     label = dsv41.label(Workload.causal_lm(prefill=[(2048, 0)], sampled=1))
     by_name = {segment.name: segment for segment in label.segments}
-    experts = sum(
-        segment.bytes_total
-        for name, segment in by_name.items()
-        if name.endswith(("expert_gate_up", "expert_down")) and "shared" not in name
-    )
-    loaded = V41_E * (1 - (1 - 1 / V41_E) ** (2048 * V41_K))
-    assert experts == pytest.approx(40 * loaded * expert_bytes, rel=1e-12)
+    # Routed experts are read as the run routes them; the model gives one's bytes.
+    routed = [segment for segment in label.segments if segment.routed]
+    assert sum(segment.count for segment in routed) == 2 * 40
+    assert all(segment.bytes == 0.0 for segment in routed)
+    assert _routed_expert_bytes(dsv41, label) == 40 * V41_E * expert_bytes
     # FP8 32x32 blocks with one E8M0 byte each; FP32 mixing; gathered engram rows.
     assert by_name["l0_swa.wq_a"].bytes == V41_Q * V41_H + (V41_Q // 32) * (V41_H // 32)
     assert by_name["l0_swa.wo_a"].bytes == V41_OG * (V41_OL * 4096 + 32 * 128)
@@ -3360,7 +3202,8 @@ def test_dsv41_sparse_caps_and_candidate_restriction(dsv41):
 
 def test_dsv41_excludes_mtp_and_vision_and_keeps_bf16_modules(dsv41):
     assert dsv41.num_layers == 40
-    assert [stack.count for stack in dsv41.layers] == [1, 1, 2, 10, 1, 5, 1, 12, 4, 3]
+    body = [stack.count for stack in dsv41.layers if stack.stage is None]
+    assert body == [1, 1, 2, 10, 1, 5, 1, 12, 4, 3]
     label = dsv41.label(Workload.causal_lm(decode=[4096], sampled=1))
     dtypes = {segment.name: segment.compute_dtype for segment in label.segments}
     assert dtypes["c2_source.compressor.wkv"] == "bf16"
@@ -3372,39 +3215,156 @@ def test_dsv41_excludes_mtp_and_vision_and_keeps_bf16_modules(dsv41):
     assert not any(name.startswith(("mtp", "dspark", "vision")) for name in dtypes)
 
 
-def test_dsv41_location_map_consumes_every_semantic_once(dsv41):
-    location_map = json.loads(DSV41_MAP.read_text())
-    assert location_map["schema_version"] == 1
-    assert location_map["mapping_id"] == "deepseek-v41-vllm-tp4-ep4-unified-v1"
-    assert location_map["arch_types"] == ["deepseek_v41_vllm"]
-    locations = [row["location"] for row in location_map["locations"]]
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
-    assert len(locations) == len(set(locations)) == 292
-    assert len(mapped) == len(set(mapped))
-    for workload in (
-        Workload.causal_lm(decode=[4096] * 3, sampled=3),
-        Workload.causal_lm(prefill=[(2048, 0)], sampled=1),
-        work_floors._aggregate_workload(
-            {"matmul_tokens": 2048, "prefill_tokens": 2003, "decode_passes": 45,
-             "prefill_pairs": 1_829_000, "prefill_cached": 4005, "decode_kv": 83_176,
-             "prefill_requests": 2}
-        ),
-    ):
-        assert set(mapped) == {segment.name for segment in dsv41.label(workload).segments}
-    semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
-    assert semantics["unified.layer20.attn.indexer.score.candidates"] == []
-    assert semantics["unified.layer24.attn.indexer.score.decode_logits"] == [
-        "c1_candidate_index.indexer.decode"
-    ]
-    assert semantics["unified.engram_prefetch.layer14.engram_lookup"] == [
-        "c2_source_engram.engram.table"
-    ]
-    assert semantics["unified.layer2.ffn.routed.fused_moe"] == [
-        "c2_source.expert_gate_up",
-        "c2_source.expert_down",
-    ]
-    assert not any("all_reduce" in location or "all_gather" in location for location in locations)
-    assert sum(not row["semantics"] for row in location_map["locations"]) == 99
+# --- DSpark proposer (the checkpoint's mtp.{0,1,2}) -------------------------------
+#
+# Hand-derived from the reference inference/model.py (DSparkBlock, DSparkAttention,
+# DSparkMarkovHead, forward_spec) and the safetensors headers: three sliding-window
+# draft layers with the body's attention shapes, a 128-expert top-3 MXFP4 MoE with
+# one FP8 shared expert, main_proj over layers 37/38/39 (3 x 5120 -> 5120), a
+# rank-256 Markov head, block size 5. The confidence head and bias_vl never run.
+
+V41_DS_L, V41_DS_E, V41_DS_K, V41_DS_RANK, V41_DS_BLOCK = 3, 128, 3, 256, 5
+V41_DS_LAYER = (
+    V41_ATTN_MM
+    + V41_ATTN_VEC
+    + 2 * V41_H  # attn_norm, ffn_norm
+    + V41_MHC
+    + V41_DS_E * V41_H  # router
+    + V41_DS_E  # router selection bias
+    + V41_DS_E * V41_EXPERT
+    + V41_EXPERT  # shared expert
+)
+V41_DS_PARAMS = (
+    V41_DS_L * V41_DS_LAYER
+    + 3 * V41_H * V41_H  # main_proj
+    + 2 * V41_H  # main_norm, final norm
+    + 2 * V41_V * V41_DS_RANK  # markov embed + head
+)
+
+
+def _dspark_workload(prefill, decode, depth=V41_DS_BLOCK):
+    from model.work.speculative import aggregate_workload
+
+    geometry = {"draft_tokens": depth, "max_model_len": 131072, "prefill": prefill,
+                "decode": decode}
+    totals = {
+        "matmul_tokens": sum(q for _, q in prefill) + sum(q for _, q in decode),
+        "prefill_tokens": sum(q for _, q in prefill),
+        "prefill_requests": len(prefill),
+        "prefill_pairs": sum(q * p + q * (q + 1) // 2 for p, q in prefill),
+        "prefill_cached": sum(p for p, _ in prefill),
+        "decode_passes": len(decode),
+        "decode_kv": sum(kv - q for kv, q in decode),
+        "speculative_geometry": {json.dumps(geometry): 1},
+    }
+    return aggregate_workload(totals, "dspark")
+
+
+def test_dsv41_moe_fusion_only_groups_the_fused_calls(dsv41):
+    label = dsv41.label(_dspark_workload([[0, 16]], [[100, 6]]))
+    live = _rows_by_calls("deepseek_v41", "deepseek_v41_vllm_dp_attn_ep_moe_dspark", label)
+    # The same work is reached either by five separate locations or by two fused calls.
+    for prefix in ("ffn.", "draft.ffn."):
+        def rows(call):
+            return sorted(row for group in _rows_of_call(live, prefix + call) for row in group)
+
+        gate, topk = rows("routed.gate"), rows("routed.topk")
+        routed, up, down = rows("routed.experts"), rows("shared.gate_up"), rows("shared.down")
+        separate = gate + topk + routed + up + down
+        assert all((gate, topk, routed, up, down))
+        assert len(set(separate)) == len(separate)
+        assert rows("routed.mega_gate") == sorted(gate + topk)
+        assert rows("routed.mega_moe") == sorted(routed + up + down)
+
+
+def test_dspark_params_reconcile_with_the_checkpoint(dsv41):
+    from model.work.speculative import proposer_for
+
+    assert proposer_for({s.stage for s in dsv41.layers if s.stage}) == "dspark"
+    # Sum of every mtp.* safetensors tensor (I8 FP4 packs x2, scales excluded),
+    # 14,225,362,530, minus three bias_vl [128] and the confidence head [1, 5376].
+    assert V41_DS_PARAMS == 14_225_362_530 - 3 * 128 - 5376 == 14_225_356_770
+    wl = _dspark_workload([[0, 16]], [[100, 6]])
+    body = dsv41.label(replace(wl, stages={})).params
+    label = dsv41.label(wl).params
+    assert label["total"] - body["total"] == V41_DS_PARAMS
+    active = (
+        V41_DS_L * (V41_DS_LAYER - V41_DS_E * V41_EXPERT + V41_DS_K * V41_EXPERT)
+        + 3 * V41_H * V41_H
+        + 2 * V41_H
+        + V41_DS_RANK  # one gathered markov embedding row
+        + V41_V * V41_DS_RANK  # markov head
+    )
+    assert label["activated"]["layers"] - body["activated"]["layers"] == active
+    # The non-speculative parameter overview is unchanged.
+    assert compute_parameter_counts(DSV41)["total"] == 748_494_669_424
+
+
+def test_dspark_stage_flop_and_byte_goldens(dsv41):
+    # One 16-token prompt and two verifies (width 6) ending at contexts 100 and
+    # 4104: R = 3 requests, C = 28 target rows, 15 block rows, 15 Markov steps.
+    label = dsv41.label(_dspark_workload([[0, 16]], [[100, 6], [4104, 6]]))
+    seg = {s.name: s for s in label.segments}
+    fp8 = lambda n, k: n * k + (n // 32) * (k // 32)  # noqa: E731  FP8 32x32 + UE8M0
+    # Context: main_proj over every target row, then each layer's wkv and the
+    # surviving window entries (min(rows, 128) per request) at 528 B.
+    assert seg["dspark_context.main_proj"].flops_total == 2 * 28 * V41_H * 3 * V41_H
+    assert seg["dspark_context.main_proj"].bytes_total == fp8(V41_H, 3 * V41_H)
+    assert seg["dspark_context.main_proj"].compute_dtype == "fp8"
+    assert seg["dspark_context_kv.wkv"].flops_total == V41_DS_L * 2 * 28 * V41_HD * V41_H
+    assert seg["dspark_context_kv.window_cache_append"].bytes_total == V41_DS_L * 28 * 528
+    # Draft: 15 block rows through three full layers.
+    rows = 15
+    assert seg["dspark_draft.wq_b"].flops_total == V41_DS_L * 2 * rows * V41_NH * V41_HD * V41_Q
+    assert seg["dspark_draft.router"].flops_total == V41_DS_L * 2 * rows * V41_DS_E * V41_H
+    assert seg["dspark_draft.expert_gate_up"].flops_total == (
+        V41_DS_L * 2 * rows * V41_DS_K * 2 * V41_I * V41_H
+    )
+    # One MXFP4 gate|up expert; which ones a step reads is the run's routing.
+    expert_bytes = 2 * V41_I * V41_H // 2 + 2 * V41_I * V41_H // 32
+    assert seg["dspark_draft.expert_gate_up"].bytes_total == 0.0
+    _stack, gate_up = _routed_group(dsv41, "dspark_draft.expert_gate_up")
+    assert dsv41.weight_bytes_per_instance(gate_up) == expert_bytes
+    assert seg["dspark_draft.mhc_ffn.fn"].flops_total == V41_DS_L * 2 * rows * V41_MIX * 4 * V41_H
+    # Each block query sees min(128, context) context keys plus the 5 block keys.
+    pairs = 5 * ((16 + 5) + (100 + 5) + (128 + 5))
+    assert seg["dspark_draft.attn"].flops_total == V41_DS_L * 2 * V41_NH * 2 * V41_HD * pairs
+    assert seg["dspark_draft.attn"].bytes_total == V41_DS_L * (16 + 100 + 128) * 528
+    assert "dspark_draft.window_cache_append" not in seg  # block keys are not cached
+    # The target's head over every block row: FLOPs only, its weights read once.
+    assert seg["dspark_draft.lm_head"].flops_total == 2 * rows * V41_H * V41_V
+    assert seg["dspark_draft.lm_head"].bytes_total == 0
+    # Markov: one rank-256 bias per drafted position, the BF16 head read once.
+    assert seg["dspark_markov.markov_head"].flops_total == 2 * rows * V41_DS_RANK * V41_V
+    assert seg["dspark_markov.markov_head"].bytes_total == V41_V * V41_DS_RANK * 2
+    assert seg["dspark_markov.markov_embed"].bytes_total == rows * V41_DS_RANK * 2
+    # The target verifies and samples every row.
+    assert seg["lm_head"].flops_total == 2 * (1 + 12) * V41_H * V41_V
+    draft_flops = sum(s.flops_total for name, s in seg.items() if name.startswith("dspark"))
+    expected = (
+        2 * 28 * V41_H * 3 * V41_H
+        + V41_DS_L * 2 * 28 * V41_HD * V41_H
+        + V41_DS_L * 2 * rows * (
+            V41_ATTN_MM
+            + 2 * V41_MIX * 4 * V41_H
+            + V41_DS_E * V41_H
+            + (V41_DS_K + 1) * V41_EXPERT
+        )
+        + V41_DS_L * 2 * V41_NH * 2 * V41_HD * pairs
+        + 2 * rows * V41_H * V41_V
+        + 2 * rows * V41_DS_RANK * V41_V
+    )
+    assert draft_flops == expected
+
+
+def test_dspark_rejects_a_depth_other_than_its_block(dsv41):
+    with pytest.raises(ValueError, match="5 query rows"):
+        dsv41.label(_dspark_workload([], [[100, 4]], depth=3))
+
+
+def test_dspark_never_touches_a_non_speculative_label(dsv41):
+    workload = Workload.causal_lm(decode=[4096] * 3, sampled=3)
+    assert not any(s.name.startswith("dspark") for s in dsv41.label(workload).segments)
 
 
 # ---------------------------------------------------------------------------
@@ -3586,6 +3546,29 @@ def test_locked_pipeline_stages_refuse_bad_layouts(monkeypatch):
         )
 
 
+def test_locked_pipeline_stages_accept_whole_replicated_pipelines(monkeypatch):
+    _pp_model, stages = _pp_case(monkeypatch, "glm53")
+    composition = _columns([{"occurrences": 1, "totals": _PP_DECODE}])
+    ranges = list(stages.values())
+    # Two replicas of the pipeline: each stage's layer range appears twice.
+    replicated = {f"pp/{index}": layers for index, layers in enumerate(ranges + ranges)}
+    aliases = {key: "pp/0" for key in replicated if key != "pp/0"}
+    result = work_floors.compute_locked_compositions(
+        Path("unused"), {"pp/0": composition}, replicated, aliases
+    )
+    assert all("error" not in result[key] for key in replicated)
+    assert result[f"pp/{len(ranges)}"]["necessary"] == result["pp/0"]["necessary"]
+    # One replica short a stage is not a whole number of pipelines.
+    partial = {f"pp/{index}": layers for index, layers in enumerate(ranges + ranges[:1])}
+    result = work_floors.compute_locked_compositions(
+        Path("unused"),
+        {"pp/0": composition},
+        partial,
+        {key: "pp/0" for key in partial if key != "pp/0"},
+    )
+    assert "not whole pipeline replicas" in result["pp/0"]["error"]
+
+
 @pytest.mark.parametrize("arch", sorted(_PP_LAYOUTS))
 def test_unlocked_pipeline_stage_levels_add_up_to_one_whole_model(monkeypatch, arch):
     _pp_model, stages = _pp_case(monkeypatch, arch)
@@ -3616,7 +3599,6 @@ INKLING_SMALL = (
     Path(__file__).resolve().parents[1] / "model" / "config" / "inkling_small_nvfp4.json"
 )
 INKLING_LARGE = Path(__file__).resolve().parents[1] / "model" / "config" / "inkling_nvfp4.json"
-INKLING_MAPS = Path(__file__).resolve().parents[1] / "model" / "work" / "location_maps"
 # Inkling-Small text_config, read off config.json and the checkpoint shapes.
 INK_H, INK_LAYERS, INK_HEADS, INK_KV, INK_HD, INK_DREL = 4096, 42, 32, 8, 128, 16
 INK_REL_EXTENT, INK_WINDOW, INK_SCONV = 1024, 512, 4
@@ -3739,7 +3721,7 @@ def test_inkling_saturated_weight_bytes_reconcile_with_the_checkpoint(inkling):
     """With every expert hit, every table row gathered and every context past the
     relative extent, the label reads each text-path tensor once at its stored
     precision — exactly the checkpoint bytes less the bytes no forward needs."""
-    tokens = 300_000  # > vocab, and enough top-6 draws to hit all 256 experts
+    tokens = 300_000  # > vocab; every routed expert read once is added below
     workload = Workload(
         matmul_tokens=tokens,
         head_positions=tokens,
@@ -3748,7 +3730,8 @@ def test_inkling_saturated_weight_bytes_reconcile_with_the_checkpoint(inkling):
         attention_step_count_by_phase={"prefill": 0, "decode": tokens},
         attention_tokens_by_phase={"prefill": 0, "decode": tokens},
     )
-    weights = inkling.label(workload).bytes["weights"]
+    label = inkling.label(workload)
+    weights = label.bytes["weights"] + _routed_expert_bytes(inkling, label)
     assert weights == INK_SMALL_TEXT_BYTES - INK_SMALL_UNREAD_BYTES
 
 
@@ -3834,12 +3817,15 @@ def test_inkling_decode_byte_goldens(inkling):
     assert rows["global_nvfp4_moe.rel_logits"] == INK_DREL * INK_REL_EXTENT * 2
     assert rows["local_dense.rel_logits"] == INK_DREL * INK_WINDOW * 2
     # NVFP4: half a byte per weight plus one FP8 scale per 16; BF16 elsewhere.
+    # One routed expert's bytes; which experts a step reads is the run's routing.
     expert = 3 * INK_I * INK_H
-    hit = INK_E * (1 - (1 - 1 / INK_E) ** INK_TOPK)
-    nvfp4 = rows["local_nvfp4_moe.expert_gate_up"] + rows["local_nvfp4_moe.expert_down"]
-    assert nvfp4 == pytest.approx(hit * expert * (0.5 + 1 / 16))
-    bf16 = rows["local_bf16_moe.expert_gate_up"] + rows["local_bf16_moe.expert_down"]
-    assert bf16 == pytest.approx(hit * expert * 2)
+    for stack, per_weight in (("local_nvfp4_moe", 0.5 + 1 / 16), ("local_bf16_moe", 2)):
+        rows_ = (f"{stack}.expert_gate_up", f"{stack}.expert_down")
+        assert rows[rows_[0]] == rows[rows_[1]] == 0.0
+        groups = [_routed_group(inkling, row)[1] for row in rows_]
+        assert sum(inkling.weight_bytes_per_instance(g) for g in groups) == pytest.approx(
+            expert * per_weight
+        )
     assert rows["local_nvfp4_moe.shared_gate_up"] == 2 * INK_I * INK_SINKS * INK_H * 2
     assert rows["local_nvfp4_moe.router"] == (INK_E + INK_SINKS) * INK_H * 2
     assert rows["local_nvfp4_moe.router_bias"] == INK_E * 4
@@ -3950,68 +3936,31 @@ def test_inkling_floors_accept_the_nvfp4_arch(inkling):
     work_floors._check_precision(inkling, spec)
 
 
-@pytest.mark.parametrize(
-    ("map_file", "config", "ranks", "location_count"),
-    [
-        # Inkling-Small-NVFP4 at TP4 + EP4.
-        ("inkling_vllm_nvfp4_tp4_ep4_unified.json", INKLING_SMALL, 4, 69),
-        # Inkling-NVFP4 at TP8 + EP8: four more routed ranks in each of the three
-        # MoE groups, with an input quant per rank on the two NVFP4 groups.
-        ("inkling_vllm_nvfp4_tp8_ep8_unified.json", INKLING_LARGE, 8, 69 + 4 * (1 + 2 + 2)),
-    ],
-)
-def test_inkling_location_map_consumes_every_semantic_once(
-    map_file, config, ranks, location_count
-):
-    location_map = json.loads((INKLING_MAPS / map_file).read_text())
+@pytest.mark.parametrize("config", [INKLING_SMALL, INKLING_LARGE])
+def test_inkling_location_map_consumes_every_semantic_once(config):
     model = load_model(config)
-    assert location_map["schema_version"] == 1
-    assert location_map["mapping_id"] == f"inkling-vllm-nvfp4-tp{ranks}-ep{ranks}-unified-v1"
-    assert location_map["arch_types"] == ["inkling_vllm_nvfp4_rel_attn_moe"]
-    # The set is checked against the compiled tree by the Rust test
-    # `necessary_work_map_covers_the_compiled_locations` in
-    # `simulator/src/arch/inkling_vllm_nvfp4_rel_attn_moe.rs`.
-    locations = [row["location"] for row in location_map["locations"]]
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
-    assert len(locations) == len(set(locations)) == location_count
-    assert len(mapped) == len(set(mapped)) == 96
-    for workload in (
-        Workload.causal_lm(decode=[4096] * 3, sampled=3),
-        Workload.causal_lm(prefill=[(2048, 0)], sampled=1),
-        work_floors._aggregate_workload(
-            {"matmul_tokens": 2048, "prefill_tokens": 2020, "decode_passes": 28,
-             "prefill_pairs": 2020 * 2021 // 2, "prefill_cached": 0, "decode_kv": 60_000,
-             "prefill_requests": 1}
-        ),
-    ):
-        assert set(mapped) == {segment.name for segment in model.label(workload).segments}
-    semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
-    # The logits all-gather is communication and has no row.
-    assert "unified.logits_all_gather" not in semantics
+    labels = [
+        model.label(workload)
+        for workload in (
+            Workload.causal_lm(decode=[4096] * 3, sampled=3),
+            Workload.causal_lm(prefill=[(2048, 0)], sampled=1),
+            work_floors._aggregate_workload(
+                {"matmul_tokens": 2048, "prefill_tokens": 2020, "decode_passes": 28,
+                 "prefill_pairs": 2020 * 2021 // 2, "prefill_cached": 0, "decode_kv": 60_000,
+                 "prefill_requests": 1}
+            ),
+        )
+    ]
+    live = _rows_by_calls("inkling", "inkling_vllm_nvfp4_rel_attn_moe", *labels)
+    rows = [rows for _, rows in live]
     # The Lamport boundary is not a communication kind: it carries the sublayer
     # short convolution, its state and the next norm.
-    assert semantics["unified.local_dense.attn.rs_sconv_ag_norm"] == [
-        "local_dense.attn_sconv", "local_dense.attn_sconv_state", "local_dense.mlp_norm"
-    ]
-    assert semantics["unified.global_nvfp4_moe.moe.rs_sconv_ag_norm"][-1] == "final_norm"
+    boundary = ("attn_sconv", "attn_sconv_state", "mlp_norm")
+    assert [f"local_dense.{row}" for row in boundary] in rows
+    assert any(row[0].startswith("global_nvfp4_moe") and row[-1] == "final_norm" for row in rows)
     for tag in ("local_bf16_moe", "local_nvfp4_moe", "global_nvfp4_moe"):
-        assert semantics[f"unified.{tag}.moe.gate_select"] == [
-            f"{tag}.router_bias", f"{tag}.router_global_scale"
-        ]
-        assert semantics[f"unified.{tag}.moe.routed_rank0.fused_moe"] == [
-            f"{tag}.expert_gate_up", f"{tag}.expert_down"
-        ]
-        for rank in range(1, ranks):
-            assert semantics[f"unified.{tag}.moe.routed_rank{rank}.fused_moe"] == []
-        assert f"unified.{tag}.moe.routed_rank{ranks}.fused_moe" not in semantics
-    assert not any(
-        location.endswith("input_quant") and rules for location, rules in semantics.items()
-    )
-    # Zero-minimum leaves: the tau launches, the two activations, the top-k copies,
-    # ranks 1.. of each routed fold, and one NVFP4 activation quant per rank on
-    # the two NVFP4 groups.
-    zero = 1 + 1 + 3 * (2 + ranks - 1) + 2 * ranks
-    assert sum(not row["semantics"] for row in location_map["locations"]) == zero
+        assert [f"{tag}.router_bias", f"{tag}.router_global_scale"] in rows
+        assert [f"{tag}.expert_gate_up", f"{tag}.expert_down"] in rows
 
 
 # ---------------------------------------------------------------------------
@@ -4165,10 +4114,9 @@ def test_mimo_flop_and_byte_goldens(mimo, prefill, decode, sampled):
     ga_qkv = MIMO_GA_QKV + 106 * 32 * 4
     swa_qkv = MIMO_SWA_QKV + 116 * 32 * 4
     dense = MIMO_DENSE + (256 * 32 + 32 * 128) * 4  # gate|up 32768x4096, down 4096x16384
-    # MXFP4 experts: half a byte per weight + one E8M0 byte per 32, only hit experts
-    # (uniform balls-in-bins over tokens·top_k draws).
-    hit = 256 * (1 - (255 / 256) ** (8 * tokens))
-    experts = 47 * hit * MIMO_EXPERT * (1 / 2 + 1 / 32)
+    # MXFP4 experts: half a byte per weight + one E8M0 byte per 32, every one read
+    # once here (the label leaves routed experts to the run).
+    experts = 47 * 256 * MIMO_EXPERT * (1 / 2 + 1 / 32)
     expected_weights = (
         9 * ga_qkv + 39 * swa_qkv + 48 * 2 * MIMO_O  # BF16 o_proj (ignored_layers)
         + dense + experts
@@ -4177,7 +4125,8 @@ def test_mimo_flop_and_byte_goldens(mimo, prefill, decode, sampled):
         + 2 * 4096 * min(tokens, MIMO_V)  # embedding rows gathered
         + 2 * MIMO_TABLE  # BF16 lm_head
     )
-    assert label.bytes["weights"] == pytest.approx(expected_weights, rel=1e-12)
+    weights = label.bytes["weights"] + _routed_expert_bytes(mimo, label)
+    assert weights == pytest.approx(expected_weights, rel=1e-12)
     assert sum(segment.flops_total for segment in label.segments) == sum(label.flops.values())
 
 
@@ -4323,41 +4272,20 @@ def test_mimo_floors_label_logged_request_geometry_exactly(mimo):
 
 
 def test_mimo_location_map_consumes_every_semantic_once(mimo):
-    location_map = json.loads(
-        (INKLING_MAPS / "mimo_v2_vllm_fp8_swa_moe_tp4_ep4_unified.json").read_text()
+    live = _rows_by_calls(
+        "mimo_v2",
+        "mimo_v2_vllm_fp8_swa_moe",
+        mimo.label(Workload.causal_lm(decode=[4096] * 3, sampled=3)),
+        mimo.label(Workload.causal_lm(prefill=[(2048, 0)], decode=[300], sampled=2)),
     )
-    assert location_map["schema_version"] == 1
-    assert location_map["mapping_id"] == "mimo-v2-vllm-fp8-swa-moe-tp4-ep4-unified-v1"
-    assert location_map["arch_types"] == ["mimo_v2_vllm_fp8_swa_moe"]
-    locations = [row["location"] for row in location_map["locations"]]
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
-    # 58 compiled leaves at TP4 = EP4 less the 7 fused all-reduce + residual +
-    # RMSNorm leaves, their 7 unfused all-reduces and the logits all-gather, which
-    # are communication.
-    assert len(locations) == len(set(locations)) == 43
-    for workload in (
-        Workload.causal_lm(decode=[4096] * 3, sampled=3),
-        Workload.causal_lm(prefill=[(2048, 0)], decode=[300], sampled=2),
-    ):
-        names = [segment.name for segment in mimo.label(workload).segments]
-        assert sorted(mapped) == sorted(names)
-    semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
+    rows = [rows for _, rows in live]
     # The RMSNorms run inside the fused communication leaves (or, above the fused
     # cap, the residual-norm leaves), so each learned scale sits at the GEMM its
     # output feeds; the final norm feeds the head.
-    assert semantics["unified.swa_moe.attn.qkv_proj.gemm"] == ["swa_moe.qkv", "swa_moe.input_norm"]
-    assert semantics["unified.lm_head"] == ["lm_head", "final_norm"]
-    assert semantics["unified.swa_moe.attn.attention"][-1] == "swa_moe.attention_sinks"
+    assert ["swa_moe.qkv", "swa_moe.input_norm"] in rows
+    assert ["lm_head", "final_norm"] in rows
     for tag in ("swa_moe", "global_moe"):
-        assert semantics[f"unified.{tag}.moe.routed_rank0.fused_moe"] == [
-            f"{tag}.expert_gate_up", f"{tag}.expert_down", f"{tag}.router_bias"
-        ]
-        for rank in (1, 2, 3):
-            assert semantics[f"unified.{tag}.moe.routed_rank{rank}.fused_moe"] == []
-    # Zero-minimum leaves: three qkv input quants, three RoPEs, the dense FFN's two
-    # input quants and activation, six routed ranks past rank 0, the logits select,
-    # and the seven unfused residual norms.
-    assert sum(not row["semantics"] for row in location_map["locations"]) == 3 + 3 + 3 + 6 + 1 + 7
+        assert [f"{tag}.expert_gate_up", f"{tag}.expert_down", f"{tag}.router_bias"] in rows
 
 
 # ---------------------------------------------------------------------------
@@ -4641,15 +4569,12 @@ def test_qf_decode_byte_goldens(qf):
     label = qf.label(Workload.causal_lm(decode=[4096] * 256))
     tokens = 256
     # Weights read once: every BF16 matrix and vector of the body except the
-    # experts, the PLE table, embedding and head; the hit experts (balls in bins
-    # over 2,560 draws into 512) in NVFP4; the gathered embedding and PLE rows; the
-    # BF16 head.
+    # experts, the PLE table, embedding and head; the gathered embedding and PLE
+    # rows; the BF16 head. Routed experts are read as the run routes them.
     dense = QF_BODY_PARAMS - 48 * 512 * QF_EXPERT - QF_PLE_TABLE - 2 * QF_TABLE
     assert dense == 3_676_300_160
-    hit = 512 * (1 - (511 / 512) ** (10 * tokens))
     expected_weights = (
         2 * dense
-        + 48 * hit * QF_EXPERT * (0.5 + 1 / 16)
         + 2 * QF_H * tokens
         + tokens * 16 * 160  # FP8 PLE rows
         + 2 * QF_TABLE
@@ -4672,8 +4597,9 @@ def test_qf_decode_byte_goldens(qf):
 def test_qf_prefill_byte_goldens(qf):
     tokens = 8192
     label = qf.label(Workload.causal_lm(prefill=[(tokens, 0)]))
-    # Weights read once, as for decode, but 81,920 routed draws hit all 512 experts
-    # of every layer; one embedding row, 16 FP8 PLE rows (160 wide) per token.
+    # Weights read once, as for decode, plus every NVFP4 expert of every layer read
+    # once (added to the label, which leaves routed experts to the run); one
+    # embedding row, 16 FP8 PLE rows (160 wide) per token.
     dense = QF_BODY_PARAMS - 48 * 512 * QF_EXPERT - QF_PLE_TABLE - 2 * QF_TABLE
     expected_weights = (
         2 * dense
@@ -4683,7 +4609,8 @@ def test_qf_prefill_byte_goldens(qf):
         + 2 * QF_TABLE
     )
     assert expected_weights == 76_634_638_080
-    assert label.bytes["weights"] == pytest.approx(expected_weights, rel=1e-12)
+    weights = label.bytes["weights"] + _routed_expert_bytes(qf, label)
+    assert weights == pytest.approx(expected_weights, rel=1e-12)
     # A fresh request reads no state and no cached keys. GDN writes its FP32 state
     # (48x128x128) and BF16 conv state (10240x4) once; QSA appends every token's
     # K/V (2 heads x 256 x 2, BF16) and one 128-wide BF16 index entry per completed
@@ -4922,49 +4849,205 @@ def test_qf_floors_resolve_the_arch_defaults(qf, tmp_path):
     assert work_floors._pool_specs(tmp_path)["main"]["draft_tokens"] == 2
 
 
-@pytest.mark.parametrize(
-    ("depth", "mapping"),
-    [
-        (3, "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified"),
-        (5, "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_unified"),
-        (1, "qwen4_exp_vllm_nvfp4_gdn_qsa_moe_speculative_single_draft_unified"),
-    ],
-)
-def test_qf_location_maps_consume_every_semantic_once(qf, depth, mapping):
-    maps = Path(__file__).resolve().parents[1] / "model/work/location_maps"
-    location_map = json.loads((maps / f"{mapping}.json").read_text())
-    assert location_map["schema_version"] == 1
-    assert location_map["mapping_id"] == mapping.replace("_", "-") + "-v1"
-    assert location_map["arch_types"] == [QF_ARCH]
-    locations = [row["location"] for row in location_map["locations"]]
-    # 340 single-GPU leaves; a one-token draft compiles no recurrent MTP pass (54).
-    assert len(locations) == len(set(locations)) == (286 if depth == 1 else 340)
-    mapped = [semantic for row in location_map["locations"] for semantic in row["semantics"]]
-    for prefill, decode in (
-        ([[0, 2048]], [[4100, depth + 1]]),
-        ([], [[4100, depth + 1], [900, depth + 1]]),
-        ([[100, 500]], []),
-    ):
-        names = [s.name for s in _qf_speculative_label(qf, depth, prefill, decode).segments]
-        assert sorted(mapped) == sorted(names)
-    semantics = {row["location"]: row["semantics"] for row in location_map["locations"]}
+@pytest.mark.parametrize("depth", [1, 3, 5])
+def test_qf_location_map_consumes_every_semantic_once(qf, depth):
+    labels = [
+        _qf_speculative_label(qf, depth, prefill, decode)
+        for prefill, decode in (
+            ([[0, 2048]], [[4100, depth + 1]]),
+            ([], [[4100, depth + 1], [900, depth + 1]]),
+            ([[100, 500]], []),
+        )
+    ]
+    live = _rows_by_calls("qwen4_exp", QF_ARCH, *labels)
+    rows = [rows for _, rows in live]
     # Layer 0 mixes the repeated embedding: no combine is pending.
-    assert semantics["unified.gdn_first.attn_hc.grouped_norm"] == ["gdn_first.hc.attn.norm"]
+    assert ["gdn_first.hc.attn.norm"] in rows
     # The PLE layer runs its pending combine standalone before adding the n-gram
     # embedding, so its attention module's entry is a plain norm.
-    assert semantics["unified.gdn_ple.ple.hc_combine"] == ["gdn_ple.hc.attn.combine"]
-    assert semantics["unified.gdn_ple.attn_hc.grouped_norm"] == ["gdn_ple.hc.attn.norm"]
-    assert semantics["unified.qsa.attn_hc.combine_norm"] == [
-        "qsa.hc.attn.combine",
-        "qsa.hc.attn.norm",
-    ]
+    assert ["gdn_ple.hc.attn.combine"] in rows
+    assert ["gdn_ple.hc.attn.norm"] in rows
+    assert ["qsa.hc.attn.combine", "qsa.hc.attn.norm"] in rows
     # The merged down GEMM also emits the next combine's injection weights.
-    assert semantics["unified.gdn.mlp_hc.down"] == ["gdn.hc.mlp.down", "gdn.hc.mlp.inject"]
-    # A pure verify step takes the fused GDN verify kernels.
-    assert semantics["unified.gdn.gdn.verify_recurrent_norm"][0] == "gdn.attn.decode"
-    assert semantics["unified.qsa.qsa.indexer.prepare"][-1] == "qsa.index_cache_append"
+    assert ["gdn.hc.mlp.down", "gdn.hc.mlp.inject"] in rows
     # The MTP attention module merges the projected embedding with unit weight.
-    assert semantics["unified.mtp.step_0.attn_hc.combine_norm"] == ["mtp_first.hc.attn.norm"]
-    assert semantics["unified.mtp.step_0.head.lm_head"] == ["mtp_first.lm_head"]
-    assert semantics["unified.head.lm_head"] == ["lm_head"]
-    assert semantics["unified.sample.rejection_resample"] == []
+    assert ["mtp_first.hc.attn.norm"] in rows
+    assert any(row[0].startswith("mtp_recurrent.") for row in rows) == (depth > 1)
+
+
+@pytest.mark.parametrize(("prefix", "q", "verify"), [(0, 17, False), (131072, 8, True)])
+def test_minimax_m4_target_and_dense_dspark(prefix, q, verify):
+    """Enumerate visible pages/finished pools directly, independent of prefix sums."""
+    from model.work.speculative import aggregate_workload
+
+    model = load_model(CONFIG.with_name("minimax_m4.json"))
+    h, v, layers = 7168, 200064, 68
+    positions = range(prefix + 1, prefix + q + 1)
+    sampled = q if verify else 1
+    target = Workload.causal_lm(prefill=[(q, prefix)], sampled=sampled)
+    if verify:
+        geometry = dict(draft_tokens=7, max_model_len=1048576, prefill=[], decode=[[prefix + q, q]])
+        staged = aggregate_workload(
+            dict(
+                speculative_geometry={json.dumps(geometry): 1},
+                matmul_tokens=q,
+                prefill_tokens=0,
+                decode_passes=1,
+                prefill_requests=0,
+                prefill_pairs=0,
+                prefill_cached=0,
+            ),
+            proposer="dspark",
+        )
+        target = replace(staged, stages={})
+
+    label = model.label(target)
+    proj = layers * h * (128 * 256 + 256 + 17 * 128 + 128 * 192)
+    dense = 4 * 3 * h * 20480
+    one_expert = 64 * 3 * h * 5120
+    router = 64 * h * 384
+    norms = layers * (2 * h + 2 * 256 + 2 * 128) + h
+    pool_weights, bias = layers * 128, 64 * 384
+    active = proj + dense + 5 * one_expert + router + norms + pool_weights + bias
+    assert label.params["activated"] == dict(layers=active, with_embed_head=active + 2 * h * v)
+    assert label.params["total"] == active + 380 * one_expert + 2 * h * v
+    selected = sum(min((c - 1) // 16, 127) * 16 + (c - 1) % 16 + 1 for c in positions)
+    scores = sum(c // 4 for c in positions)
+    assert label.flops == {
+        "attn_proj": 2 * q * proj,
+        "attn_internal": layers
+        * (2 * 128 * (256 + 192) * selected + 2 * 16 * 128 * scores + 4 * 128 * q),
+        "ffn": 2 * q * (dense + 5 * one_expert),
+        "router": 2 * q * router,
+        "lm_head": 2 * sampled * h * v,
+    }
+    assert label.bytes == {
+        "weights": proj
+        + dense
+        + one_expert
+        + 2 * (router + norms + pool_weights + h * v + q * h)
+        + 4 * bias,
+        "kv": layers
+        * (256 * (min(prefix // 16, 127) * 16 + prefix % 16 + q) + 72 * ((prefix + q) // 4)),
+    }
+    if verify:
+        block = model.label(staged)
+        delta = {k: block.flops[k] - label.flops[k] for k in label.flops}
+        cached = prefix + q
+        # Released DSpark: 7-row block, 128 q heads x 256, one KV head, window 2048.
+        draft_pairs = sum(min(cached + 7, 2048 + i) for i in range(7))
+        assert delta == {
+            "attn_proj": 2 * q * (5 * h * h + 5 * h * 2 * 1 * 256)
+            + 2 * 7 * 5 * h * (128 * 256 + (128 + 2 * 1) * 256),
+            "attn_internal": 5 * 4 * 128 * 256 * draft_pairs,
+            "ffn": 2 * 7 * 5 * 3 * h * 20480,
+            "router": 0,
+            "lm_head": 2 * 7 * v * (h + 256),
+        }
+        assert block.bytes["kv"] - label.bytes["kv"] == 5 * 2 * 1 * 256 * 2 * (q + 2047)
+
+
+def test_minimax_m4_floors_target_only_and_fused_shared_expert():
+    """draft_tokens 0 is an ordinary causal-LM run; MegaMoE's shared expert is
+    the routed leaf's work, while ag_rs keeps it in the label."""
+    spec = dict(
+        arch_type="minimax_m4_dp_attn_ep_moe_dspark",
+        config=str(CONFIG.with_name("minimax_m4.json")),
+        draft_tokens=0,
+    )
+    work_floors._validate_speculative_totals(spec, {})
+    with pytest.raises(ValueError, match="requires a speculative architecture"):
+        work_floors._validate_speculative_totals(spec, {"speculative_geometry": {"{}": 1}})
+    with pytest.raises(ValueError, match="per-stage workload geometry"):
+        work_floors._validate_speculative_totals(dict(spec, draft_tokens=7), {})
+    workload = Workload.causal_lm(decode=[5000], sampled=1)
+    shared = {"moe.shared_gate_up", "moe.shared_down"}
+    mega = work_floors._floor_label(work_floors._model_for_spec(spec), workload)
+    ag_rs = work_floors._floor_label(
+        work_floors._model_for_spec(dict(spec, moe_path="ag_rs")), workload
+    )
+    assert all(s.flops == s.bytes == 0 for s in mega.segments if s.name in shared)
+    assert all(s.flops > 0 and s.bytes > 0 for s in ag_rs.segments if s.name in shared)
+    others = {s.name: (s.flops, s.bytes) for s in mega.segments if s.name not in shared}
+    assert others == {s.name: (s.flops, s.bytes) for s in ag_rs.segments if s.name not in shared}
+    # The PP prefill arch prices its MoE layers the same way.
+    pp_model = work_floors._model_for_spec(dict(spec, arch_type="minimax_m4_pp"))
+    pp = work_floors._floor_label(pp_model, workload)
+    assert {s.name: (s.flops, s.bytes) for s in pp.segments} == {
+        s.name: (s.flops, s.bytes) for s in mega.segments
+    }
+
+
+def _m4_label(prefill, decode, verify):
+    """A target-only (``verify=False``, decode = KV lengths) or DSpark k7
+    (decode = final context, eight verify rows) label of MiniMax-M4."""
+    from model.work.speculative import aggregate_workload
+
+    model = load_model(CONFIG.with_name("minimax_m4.json"))
+    if not verify:
+        attn = [AttnInteraction(a, p + a, p, "causal", "prefill") for p, a in prefill]
+        attn += [AttnInteraction(1, kv, kv - 1, "causal", "decode") for kv in decode]
+        tokens = sum(a for _, a in prefill) + len(decode)
+        return model.label(
+            Workload(
+                matmul_tokens=tokens,
+                head_positions=len(prefill) + len(decode),
+                attn=attn,
+                attention_tokens_by_phase={
+                    "prefill": sum(a for _, a in prefill),
+                    "decode": len(decode),
+                },
+            )
+        )
+    geometry = dict(
+        draft_tokens=7,
+        max_model_len=1048576,
+        prefill=[[p, a] for p, a in prefill],
+        decode=[[kv, 8] for kv in decode],
+    )
+    rows = sum(a for _, a in prefill) + 8 * len(decode)
+    totals = dict(
+        speculative_geometry={json.dumps(geometry): 1},
+        matmul_tokens=rows,
+        prefill_tokens=sum(a for _, a in prefill),
+        decode_passes=len(decode),
+        prefill_requests=len(prefill),
+        prefill_pairs=sum(a * p + a * (a + 1) // 2 for p, a in prefill),
+        prefill_cached=sum(p for p, _ in prefill),
+    )
+    return model.label(aggregate_workload(totals, proposer="dspark"))
+
+
+@pytest.mark.parametrize(
+    ("mapping", "arch_type", "verify"),
+    [
+        ("minimax_m4", "minimax_m4_tp_attn_ep_moe_dspark", True),
+        ("minimax_m4", "minimax_m4_dp_attn_ep_moe_dspark", True),
+        ("minimax_m4", "minimax_m4_owner_attn_ep_moe_dspark", True),
+        ("minimax_m4", "minimax_m4_owner_attn_ep_moe_dspark", False),
+        ("minimax_m4", "minimax_m4_pp", False),
+        ("minimax_m4_separate_prologue", "minimax_m4_owner_attn_ep_moe_dspark", True),
+        ("minimax_m4_separate_prologue", "minimax_m4_tp_attn_ep_moe_dspark", True),
+        ("minimax_m4_separate_prologue", "minimax_m4_tp_attn_ep_moe_dspark", False),
+        ("minimax_m4_cp_prefill", "minimax_m4_cp_prefill_ep_moe", False),
+    ],
+)
+def test_minimax_m4_location_maps_consume_every_semantic_once(mapping, arch_type, verify):
+    shapes = (([(0, 2048)], [4100]), ([], [4100, 900]), ([(100, 500)], []))
+    labels = [_m4_label(prefill, decode, verify) for prefill, decode in shapes]
+    live = _rows_by_calls(mapping, arch_type, *labels)
+    rows = [rows for _, rows in live]
+    # Layer 0's MLP shares the dense layers' location.
+    assert ["first.gate_up", "dense.gate_up"] in rows
+    # The routed leaf runs the shared expert too; floors.py takes both from its R5.
+    experts = ("expert_gate_up", "expert_down", "shared_gate_up", "shared_down")
+    assert [f"moe.{row}" for row in experts] in rows
+    pooled_index = ["index_pool.prefill", "index_pool.decode", "pool_query"]
+    stored = ["index_k_norm", "index_cache_append"]
+    fused = ["q_norm", "k_norm", "kv_cache_append", *pooled_index, *stored]
+    if mapping == "minimax_m4_separate_prologue":
+        # The indexer pools and stores its own keys.
+        assert [f"moe.{name}" for name in stored] in rows
+    else:
+        # The fused attention prologue writes the pooled index keys.
+        assert [f"moe.{name}" for name in fused] in rows

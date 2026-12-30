@@ -67,8 +67,11 @@ DOC = KernelDoc(
     default_metric="time_ms",
     method=(
         f"{CUPTI_METHOD} Every launch of the call is counted: selection, the "
-        "value sort and the index conversion. FlashInfer's selected values are "
-        "checked against torch.topk before timing."
+        "value sort and the index conversion. For a wide matrix (20,000 columns "
+        "or more for up to 20 rows, down to 400 columns for more than 4,000 rows) "
+        "torch.topk also clears two counter buffers on every call, by memset; "
+        "those 3 to 4 us are counted. FlashInfer's selected values are checked "
+        "against torch.topk before timing."
     ),
     caveats=(
         "TFLOPS treats one score comparison per input element as nominal work; "
@@ -120,6 +123,31 @@ register(
                 "call vLLM's logits processor makes."
             ),
             url="https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/topk.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="triton_threshold",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.dflash2.draft_chain",
+            function_name="profile_logits_topk_triton_threshold",
+        ),
+        table_name=KIND,
+        args_schema=LogitsTopkArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary=(
+                "In-repo exact threshold top-k (slice maxima, a per-row "
+                "threshold, candidates at or above it, exact final select): ids "
+                "and values identical to FlashInfer deterministic, fp32 values and "
+                "int64 ids written directly."
+            ),
         ),
     )
 )

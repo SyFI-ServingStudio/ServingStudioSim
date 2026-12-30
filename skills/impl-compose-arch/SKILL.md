@@ -1,136 +1,231 @@
 ---
 name: impl-compose-arch
 description: >-
-  Use when implementing an L4 model_arch under simulator/src/arch/ after its L3
-  worklets build — the full-model wire file for one worker type that forwards
-  ModelCfg into worklet configs, compiles the per-iter CostTree once, and exposes
-  IterwiseUnifiedModel. Covers the live code contract: build_configs/resolve_configs/
-  build + cost_tree/eval_iter + the Scale{n} layer fold + the config.rs selector.
-  Follows the code, not design.md's retired dry_run/JitPlan/Describe. NOT for L3
-  worklets (impl-compose-worklet).
+  Write the program of a model under simulator/models/ from existing ops:
+  its blocks, partition, batch rule, backends, and KV layout. Not for writing an op
+  (impl-compose-op) or making the model selectable (impl-wire-new-arch).
 ---
 
-# Impl Compose Arch
+# Compose a Model Program
 
-You implement one L4 `model_arch` under `simulator/src/arch/`, the full-model wire
-for one worker type. Its L3 worklets must already build. This is the top of the
-bottom-up build; after it, register the arch selector so the launcher can run it.
+A program is Rust code that calls ops in the order the engine launches them. It runs
+once, when the model is built. The recording is compiled into a cost tree, and each
+iteration is priced by evaluating that tree on the batch.
 
-**Code is the contract**: the live arch
-uses `build_configs` / `resolve_configs` / `build` + `cost_tree` +
-`IterwiseUnifiedModel` over the CostTree — NOT the design doc's `dry_run` →
-`JitPlan` or `Describe` (retired; dry-run is now `build` against a dry-run bridge,
-and the label render lives in `CostNode::Labeled`).
+Read `doc/detailed_design/L3.md` for the program, `doc/detailed_design/L4.md` for
+what it compiles to, and `simulator/language/README.md` for the files.
 
-## Read First
+You need the decision table from `top-split-model-into-kernels`, and an op for every
+row of it.
 
-- `simulator/src/arch/README.md` — the L4↔L5 contract, the build shape, the
-  `Scale{n}` fold.
-- `simulator/src/arch/llama3_dense.rs` — the reference dense-local arch (every
-  member below); `arch/llama3_dense_tp.rs` for a TP variant.
-- `simulator/src/arch/contract.rs` — `IterwiseUnifiedModel` / `UnifiedArchInput`.
-- `simulator/src/arch/config.rs` + `model_cfg.rs` — the arch selector enum + `ModelCfg`.
+## 1. Start from the closest model
 
-## File & scope
+| Your model | Read |
+|---|---|
+| Dense, tensor parallel | `simulator/models/llama3/dense_tp.rs`, `simulator/models/shared/gqa_blocks.rs` |
+| Attention data parallel | `simulator/models/llama3/dense.rs` |
+| MoE with expert parallelism | `simulator/models/qwen3_moe/` |
+| Pipeline parallel | `simulator/models/shared/pipeline.rs`, `simulator/models/glm52/programs/pipeline/` |
+| Speculative decoding | `simulator/models/ergo/` |
 
-`arch/<family>.rs` (or `<family>_{attn,ffn}.rs` for split worker types),
-re-exported via `mod.rs`. You also register the selector in `arch/config.rs`
-(`IterArchSel` tagged enum) so the launcher/deployment can pick it. Different
-backends/algorithms = different arch files (no in-file if/match polymorphism).
+Each model family is a crate, `simulator/models/<name>/`. Small models use `lib.rs` and
+`config.rs`; larger ones the files listed in the README. Copy the `Cargo.toml` of another
+model, add `model-<name>` to the root `Cargo.toml` and `pub use model_<name> as <name>;` to
+`simulator/models/mod.rs`.
 
-## Contract (mirror `llama3_dense.rs`)
+Write the blocks of your model in its own crate, even if another model has similar
+ones. A model never depends on another model's crate; `simulator/models/coupling_tests.rs`
+checks this. The modules every model may use are in `simulator/models/shared/`.
 
-- a per-arch numeric parallel struct (e.g. `DenseParallel { gpu_name }`) — each
-  arch owns the parallel dims it needs (the shared `ParallelCfg` union is retired).
-- `*Configs` aggregate — one field per worklet/op `*Config` + `num_layers`.
-- `*Resolved` aggregate — one field per worklet `*Resolved` (atomic ops pass their
-  `*KernelConfig` straight through).
-- `*Model` — `name` + the built worklets/ops + `cost_flat: Vec<FlatCostNode>` +
-  `n_slots` (the CostTree compiled once at build).
-- `build_configs(&ModelCfg, &Parallel) -> *Configs` — forward dims 1:1, bake
-  `gpu_name`, pick each role's `backends`. **No bridge.**
-- `resolve_configs(&Configs) -> *Resolved` — call each worklet
-  `::resolve_config(&cfgs.<field>)`; nothing else.
-- `build(name, resolved, bridge) -> Result<*Model, BuildError>` — `Op::new` /
-  `*Worklet::build` each member with `format!("{name}.<slot>")`, then compile the
-  tree once: `let tree = model.cost_tree(); model.cost_flat = tree.flatten();
-  model.n_slots = tree.n_slots();`.
-- `cost_tree(&self) -> CostTree` — build with `CostTreeBuilder`; wrap the
-  homogeneous decoder layer in `CostNode::Scale { n: num_layers, child }` (leaves
-  minted once, the fold supplies `×num_layers`); a `Labeled` root; `b.finish(root)`.
-- `eval_into(&self, batch, ev)` — the single eval body, streaming leaves in exact
-  `cost_tree` order (the cursor must fill `n_slots`).
-- `impl IterwiseUnifiedModel` — `eval_iter` (fill `slots`, `CostTree::aggregate`),
-  `eval_iter_with_inputs` (same via `Evaluator::with_inputs` for cost_log),
-  `cost_log_manifest`, `kv_cache_layout`, `gpus_per_replica`.
-- an arch-specific `kv_cache_layout(resolved) -> KvCacheLayout` (KV layout is
-  arch knowledge, so it lives here, not on `ModelCfg`). Build it from
-  `KvCachePart`s (`arch/kv_layout.rs`), one per kind of cached state:
-  `per_token` for GQA/MLA KV, `compressed(name, tokens_per_entry, …)` for a
-  DSA indexer or compressed cache, `sliding_window` for SWA or a short-conv
-  window, `per_request` for a GDN/KDA state or ring buffer.
-  - Bytes are summed over the part's layers **and every rank of one KV
-    partition** (one attention TP group). For GQA use `gqa_kv_bytes_per_token`,
-    which counts heads replicated when TP exceeds `num_kv_heads`. A state every
-    rank holds whole (MLA latent, recurrent state) is described for one rank
-    and finished with `.held_on_each_rank(attn_tp)`.
-  - `bytes_per_entry` is the model's own state. Put what vLLM allocates on top
-    in the overhead, never in `bytes_per_entry`: `.padded_to(…)` (padded head,
-    mamba page, packed group page), `.with_copies(…)` (speculative blocks), and
-    `EngineOverhead { block_tokens, fixed_device_bytes }` (large hybrid block,
-    null block). Do not add align mode's extra state copy; L5 adds it.
-  - Mark state a prefix hit cannot resume from with `.not_prefix_reusable()`
-    (bounded-replay SWA, a buffer vLLM never caches).
-  - When a vLLM capture exists, pin the layout with a unit test that resolves it
-    at the logged KV budget and checks `KvAccounting::concurrency_at(max_model_len)`
-    against the logged "Maximum concurrency" (pattern:
-    `kv_cache_layout_reproduces_vllms_packed_groups` in `deepseek_v4_vllm.rs` /
-    `deepseek_v41_vllm.rs`, 0.5% tolerance). A larger miss usually means a
-    missing part or overhead term.
-  - Read the result instead of recomputing it: `launcher <preset> --kv-report`
-    prints the layout per GPU, one request's per-part charge and the
-    concurrency, and `simulator cost-trees` carries the arch's `kv_cache`
-    (skill `dev-calculate-kv-cache-capacity`).
+## 2. Config
 
-## Rules
+Read the dimensions from the Hugging Face config in a `ModelCfg::from_json`
+(`simulator/models/llama3/config.rs` is the example). Hard-code no dimension. Put the deployment
+settings in a separate `*Parallel` struct.
 
-- `build_configs` never touches the bridge (M2); `resolve_configs` only calls each
-  worklet's `resolve_config` (M3).
-- Dry-run = `build` against a dry-run bridge (it tallies missing specs); there is no
-  separate traversal / `JitPlan`.
-- `Scale{num_layers}` mints per-layer leaves once; `eval_into` streams in exactly
-  the order `cost_tree` minted them.
-- `gpu_name` is the single source of truth threaded into every kernel lookup.
-- Multi-rank fan-out uses `CostNode::Max` / `LeafMetrics` with overlap_factor `1.0`
-  at L4 — real <1.0 overlap only lives inside an L3 worklet. Concurrent streams
-  on one device (an auxiliary-stream branch) use `CostNode::Parallel`, never
-  `Max`: Optimality folds every `Max` to its mean and reports the gap as imbalance.
-- Preserve each worklet's source barriers and common spine. L4 may fold
-  homogeneous layer repetition with `Scale`, but must not clone phase-specific
-  trees, expand ranks/chunks into slots, or move children across a join. A
-  serial-stream architecture variant changes composition only; it keeps the
-  same worklets, leaves, inputs, and operation boundaries.
+Name each dimension: `Dim::param("hidden", 4096)`. Arithmetic on a `Dim` keeps the
+formula, so a config in the cost tree can say `intermediate / tp`.
 
-## Tests And Smoke
+## 3. Weights and partition
 
-- Unit-test `build_configs` (dims + `gpu_name` threaded) and `resolve_configs`
-  (worklet shapes baked) with **no bridge** (as `llama3_dense.rs`).
-- `just test-cpu`.
-- Real smoke: run the launcher dry-run so `build` runs against a dry-run bridge —
-  `uv run python -m launcher <preset>.json --dry-run` (the arch must be registered
-  in `config.rs` and reachable from a preset). It prints the compiled cost-tree
-  manifest + the missing-spec tally.
+Create weights with `dsl::parameter(name, shape, dtype)` when the block is
+constructed. The shape is one rank's part, so the partition is written once, there:
 
-**Next — hand off to `impl-wire-new-arch`.** This skill's proof is the no-bridge
-unit tests (the arch builds in isolation). Making the arch *reachable* from a
-config/predictor and a worker — the `arch/build.rs` builder + its
-`build_{iter,attn,ffn}_model` predictor dispatch, and the deployment arm — is the
-wiring phase. The launcher-reachable dry-run / timing-predict smoke above only
-passes once that wiring exists.
+```rust
+let tp = Dim::param("tp", parallel.tp_size);
+let shard = intermediate / tp;   // assert first that it divides evenly
+```
 
-## Report Back
+- Assert that every split divides evenly, and name the dimension.
+- Tensor parallelism splits heads and intermediate widths. It does not split
+  `hidden`: an all-reduce sends the full `[tokens, hidden]`.
+- Tensor parallelism of 1 is the same code. `op::all_reduce` handles a group of
+  one rank.
 
-Return: files changed (arch file + `config.rs` selector); the `*Configs` /
-`*Resolved` aggregates; the `cost_tree` structure (Sum/Scale shape) + slot count;
-the `IterwiseUnifiedModel` methods implemented; `cargo test` + launcher dry-run
-output; and any unsupported gpu/dtype the `build` rejects.
+Use `dsl::request_state` for the KV cache and other state kept between iterations.
+
+## 4. The forward
+
+```rust
+#[program("forward")]
+fn forward(&self) {
+    let tokens = dsl::input_port(..);
+    let mut hidden = op::embedding("embedding", tokens, self.embedding);
+    for (index, layer) in self.layers.iter().enumerate() {
+        hidden = dsl::in_layer(index, || layer.forward(hidden));
+    }
+    // final norm, last token of each request, lm_head
+    dsl::output_port("logits", vec![logits]);
+}
+```
+
+Record every launch in the order the engine issues it. Layers wrapped in
+`dsl::in_layer` that cost the same are priced once and multiplied; write the loop
+over all layers and do not fold by hand.
+
+Tensors have a row count that the batch decides (`RowCountSource`), such as
+`Tokens` or `Requests`. `dsl::view_with_rows` selects rows, as for the last token of
+each request before `lm_head`.
+
+### Choosing between paths
+
+| The path depends on | Use |
+|---|---|
+| The batch | `dsl::when(&BatchPredicate::.., \|\| ..)`. When it does not hold, the slots stay and cost zero. |
+| The batch, and later calls read either result | `dsl::if_else(&predicate, name, \|\| a, \|\| b)` returns the side the batch takes. Several tensors go in a struct that derives `Stash`: its field names are the names in the export |
+| The deployment | `dsl::variant(segment, chosen, [(choice, &closure), ..])` |
+
+### Several ranks
+
+All ranks run the same launches with the same rows: write one rank. This is the
+normal case for tensor parallelism.
+
+Ranks differ in rows: `dsl::per_rank(n, |rank| ..)`, or
+`dsl::per_rank_with_local_batch` when each rank has requests of its own, as with
+attention data parallelism. The region costs as much as its slowest rank. The
+difference between the ranks is load imbalance, so do not use this for overlap.
+
+After the region, `dsl::own_rank` continues with each rank's own output.
+`dsl::one_rank_for_all` continues with one rank's output and needs an
+`Approximation`.
+
+### Overlap
+
+```rust
+let (done, shared) = dsl::start_async(STREAM, || shared_experts.forward(x));
+let routed = experts.forward(x);
+dsl::wait(done);
+```
+
+Use it only where the engine runs two CUDA streams at once. Put `wait` where the
+engine joins them. Find the streams and the join in the framework source and in the
+capture before choosing between calls in sequence, `per_rank`, and `start_async`.
+
+### What you leave out
+
+Never drop a launch silently.
+
+| Case | Write |
+|---|---|
+| A launch with no price | `dsl::omitted_launch(name, reads, reason)` |
+| The price is an estimate | `dsl::approximate_last_call(Approximation::PriceOnly(reason))` |
+| The recorded data flow is not the real one | `Approximation::Undefined(reason)` |
+
+`launcher export` prints these.
+
+## 5. Batch rule
+
+The batch rule turns the worker's `UnifiedArchInput` into an `IterationBatch`, which
+gives every row count a value. `one_batch_per_group` and `single_group` in
+`simulator/models/shared/iterwise.rs` cover the plain cases. Return an error for an input the
+deployment cannot run, never a wrong price. Do not refuse a batch the engine would
+run.
+
+A row count of your own is `RowCountSource::Named`. Set it in the batch rule with
+`with_row_count` and declare it in the program with `dsl::provide_row_counts`. The
+build fails on an undeclared one.
+
+## 6. Backends
+
+`backend_defaults()` returns the kernels this deployment uses:
+
+```rust
+BackendDefaults::new()
+    .kind::<RmsNormSpec>(&["flashinfer"])
+    .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch", "torch_linear"])
+    .call("lm_head", &["torch"])
+```
+
+`call` wins over `kind_with_dtype`, which wins over `kind`. Several names mean the
+fastest one is taken. A kernel with no entry, and a `call` name that matches no call,
+fail the build. Take the names from the capture.
+
+## 7. Build
+
+`build` records the program, compiles it, and wraps it. See
+`simulator/models/llama3/dense_tp.rs::build`:
+
+1. `dsl::record(gpu_name, || Model::new(..).forward())`
+2. `CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AdjacentIdentical, &backend_defaults(), bridge)`
+3. Return `UnisonIterwiseModel { .. }`.
+
+`UnisonIterwiseModel` (`simulator/models/shared/iterwise.rs`) serves any model with one program and one
+batch per iteration. When that is not enough, for example with a draft model or
+an attention-only side, write a type of your own that implements the trait its worker
+needs (`simulator/contract/lib.rs`; L4 lists the traits).
+
+`LayerFolding::AllIdentical` also merges identical layers that are not next to each
+other.
+
+## 8. KV cache and weights
+
+`kv_cache_layout` decides how many requests fit. Use `gqa_kv_cache_layout` for plain
+GQA. Otherwise build a `KvCacheLayout` with one `KvCachePart` per kind of state
+(`simulator/contract/kv_layout.rs`; L4 explains the parts, their placement on
+ranks, and the engine's overhead). Derive the parts with
+`dev-calculate-kv-cache-capacity`. If you have a vLLM log, test the layout against
+its "Maximum concurrency" line.
+
+`weight_layout` (`simulator/contract/weight_layout.rs`) lists the weight bytes per
+GPU. The wiring step can also fill it from the config, as the Llama models do.
+
+## 9. Look at the result
+
+This needs the selector from `impl-wire-new-arch`, but no GPU and no profile rows.
+
+```bash
+CASE='{"groups":[{"prefill_chunk_pairs":[[0,2048]],"decode_kv_lens":[900]}]}'
+uv run python -m launcher export <preset> --batch "$CASE"
+uv run python -m launcher export <preset> --batch "$CASE" --rank 0
+uv run python -m launcher export <preset> --batch "$CASE" --rank 0 --memory
+uv run python -m launcher export <preset> --batch "$CASE" --rank 0 --layout
+```
+
+| Flag | Shows |
+|---|---|
+| none | Every call: kernel, backends, Input, tensors, approximations. `+` launches, `-` does not. |
+| `--rank R` | Only what rank R launches. With nested rank regions, `1/0`. |
+| `--memory` | The size of every buffer, and the calls that write it and use it last |
+| `--layout` | An address for every buffer; needs `--rank` |
+| `--layout --layers 3-5` | The layout of these layers only |
+| `--call NAME` | Calls whose name contains NAME |
+
+Compare the list with the decision table. Every row must appear once, in the
+engine's order, with one rank's shapes. Also export a decode-only, a prefill-only,
+and a mixed batch, and check that the right calls launch.
+
+## Tests
+
+Test the shapes per rank, the batch rule, the KV layout, and each path the batch
+selects. `PerfApiBridge::structure_only()` builds a model without `profile.db`.
+`impl-wire-new-arch` adds the goldens.
+
+```bash
+uv run cargo test --release -p model-<name> --lib
+```
+
+## Done when
+
+The model builds, its tests and `coupling_tests` pass, and the export matches the
+decision table. Report the files, the partition, the paths, and everything left out
+or approximated.

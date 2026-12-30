@@ -1,4 +1,4 @@
-# Routing: uniform; this arch reads no capture.
+# Routing: borrowed from the Qwen3-235B Thinking-2507 FP8 capture, its 128 experts resampled to 160; no capture of this model exists.
 checkpoint: Qwen/Qwen3-Coder-480B-A35B-Instruct
 gpu: NVIDIA H200
 arch:
@@ -7,6 +7,7 @@ arch:
   attn_tp_size: ${attn_tp_size}
   ep_size: 8
   nvl_num_gpu: 8
-  routing: uniform
+  routing: popularity
+  expert_popularity_file: model/expert_popularity/qwen3_coder_480b_borrowed_qwen3_235b_thinking.popularity.json
 sweep:
   attn_tp_size: [1, 4]

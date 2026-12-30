@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from profiling.db.args import DType
 from profiling.runners.exceptions import ProfilerNotImplemented
 
 
@@ -98,6 +99,12 @@ def reject_verify_tokens(backend: str, batch_size: int, num_tokens: int | None) 
             f"{backend} decodes one token per request; num_tokens={num_tokens} with "
             f"batch_size={batch_size} is a verify step"
         )
+
+
+def reject_other_weight_dtype(backend: str, dtype: Any, weight_dtype: Any) -> None:
+    """Refuse a filter whose element type differs from the activations'."""
+    if weight_dtype is not None and DType.from_value(weight_dtype) is not DType.from_value(dtype):
+        raise ValueError(f"{backend} requires weight_dtype={dtype}, got {weight_dtype}")
 
 
 def accepted_counts(batch_size: int, per_request: int) -> tuple[int, ...]:

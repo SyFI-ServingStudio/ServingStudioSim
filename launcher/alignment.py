@@ -9,14 +9,17 @@ NSYS normalization, and timing-predict input conversion.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import filecmp
 import json
+import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from alignment import artifact_paths
 from alignment.runner import run_profile
 from alignment.timing_predict_input import BuildRequest, build_inputs
 from alignment.timing_predict_input.builder import INPUT_MANIFEST_NAME
@@ -83,6 +86,31 @@ def _build_parser() -> argparse.ArgumentParser:
             "failure so the GPU capture is never repeated."
         ),
     )
+    profile.add_argument(
+        "--runtime",
+        choices=("host", "image"),
+        default=None,
+        help=(
+            "image (the default): the engine's reference image (vllm, sglang; "
+            "reference_engines/) with this checkout's capture code overlaid "
+            "(alignment/image_runtime.py); the host keeps GPU choice and outputs, "
+            "and autotuning is refused without a warm-caches manifest. "
+            "host: a host venv of the engine and the configured nsys; strongly "
+            "discouraged: no autotune guard and no preflight, so the engine may tune "
+            "or compile inside the measurement. --resume always runs on the host."
+        ),
+    )
+    profile.add_argument(
+        "--allow-autotune",
+        action="store_true",
+        help=(
+            "--runtime image: let the engine tune kernel tactics during this capture. "
+            "Without it the capture needs a warm-caches manifest for its deployment "
+            "(`just ref warm-caches <engine> <profile.yaml>`) and fails before the "
+            "container starts when there is none."
+        ),
+    )
+    profile.add_argument("--warm-caches", action="store_true", help=argparse.SUPPRESS)
 
     predict = commands.add_parser(
         "timing-predict",
@@ -219,9 +247,14 @@ def _load_profile_result(profile_log_dir: Path) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise ValueError(f"profile result must be a JSON object: {result_path}")
     recorded = result.get("log_dir")
-    if not isinstance(recorded, str) or Path(recorded).resolve() != profile_log_dir.resolve():
+    # The recorded root is where the capture ran; a profile copied from a remote
+    # GPU host, or moved, keeps its directory name and reads where it lands.
+    if not isinstance(recorded, str) or (
+        Path(recorded).resolve() != profile_log_dir.resolve()
+        and Path(recorded).name != profile_log_dir.resolve().name
+    ):
         raise ValueError(f"profile result does not identify configured directory: {result_path}")
-    return result
+    return artifact_paths.localize(result, profile_log_dir)
 
 
 def _profile_artifact(result: dict[str, Any], key: str) -> Path:
@@ -259,11 +292,23 @@ def _same_trace_source(left: Any, right: Any) -> bool:
         return False
 
 
-def _warn_if_trace_mismatch(params: dict[str, Any], profile_result: dict[str, Any]) -> None:
+def _warn_if_trace_mismatch(
+    params: dict[str, Any], profile_result: dict[str, Any], profile_log_dir: Path
+) -> None:
     workload = params.get("workload")
     traces = workload.get("trace_files") if isinstance(workload, dict) else None
     drive_summary = profile_result.get("drive_summary")
     profile_trace = drive_summary.get("source_trace") if isinstance(drive_summary, dict) else None
+    if isinstance(profile_trace, str):
+        # A capture run elsewhere (a remote GPU host) names its trace there.
+        recorded_root = profile_result.get("log_dir")
+        profile_trace = str(
+            artifact_paths.resolve_beside(
+                profile_trace,
+                profile_log_dir,
+                recorded_root if isinstance(recorded_root, str) else None,
+            )
+        )
     resolved_simulation = []
     if isinstance(traces, list) and all(isinstance(item, str) for item in traces):
         resolved_simulation = [
@@ -473,12 +518,81 @@ def _run_profile(args: argparse.Namespace) -> int:
         args.config,
         require_python_runtime=not args.resume,
     )
+    from alignment.image_runtime import (
+        container_config,
+        in_image,
+        run_profile_in_image,
+        run_profile_unhosted,
+    )
+    from reference_engines.autotune_guard import POLICY_ENV
+
+    if args.runtime is None:
+        # A resume re-derives artifacts from an existing capture; inside an image
+        # the container is already the runtime.
+        args.runtime = "host" if args.resume or in_image() else "image"
+    elif args.runtime == "host" and not args.resume and not in_image():
+        print(
+            "[alignment] WARNING: --runtime host captures with no autotune guard and no "
+            "warm-caches preflight; the engine may tune or JIT-compile inside the "
+            "measurement. Use the default --runtime image.",
+            file=sys.stderr,
+            flush=True,
+        )
+    if args.runtime == "image" and (args.resume or in_image()):
+        raise ValueError(
+            "--runtime image starts a container from the host; resume an image "
+            "capture on the host with --resume, and run nothing nested"
+        )
+    # In an image that no host-side runner started (a remote job, a pod), the
+    # capture owns the autotune policy itself (`run_profile_unhosted`).
+    unhosted = (
+        in_image() and not args.resume and not args.warm_caches and POLICY_ENV not in os.environ
+    )
+    if args.allow_autotune and args.runtime != "image" and not unhosted:
+        raise ValueError(
+            "--allow-autotune governs the engine image's autotune guard; it needs --runtime image"
+        )
     if args.dry_run:
+        if args.runtime == "image":
+            # Every path the container would need, mapped and checked.
+            container_config(args.config, Path(config.log_dir))
         print(f"[alignment] profile validated: {args.config} (log_dir={config.log_dir})")
         return 0
-    write_artifact_kind(Path(config.log_dir).parent, ArtifactKind.ALIGNMENT_BUNDLE)
-    _snapshot_config(args.config, Path(config.log_dir), "profile")
+    if args.runtime == "image" and args.warm_caches:
+        # From the host this is `python -m reference_engines warm-caches` (the
+        # entry point, which also takes --startup-timeout): the image's
+        # warm-only pass, logged under `<log_dir>.warm-caches`, then its
+        # manifest. It writes nothing into the capture's own log_dir.
+        print(f"[alignment] warming caches in image: {args.config}")
+        return run_profile_in_image(args.config, warm_caches=True)
+    if not in_image() and not args.warm_caches:
+        # In an image the host already did both, against the host paths.
+        write_artifact_kind(Path(config.log_dir).parent, ArtifactKind.ALIGNMENT_BUNDLE)
+        _snapshot_config(args.config, Path(config.log_dir), "profile")
+    if args.runtime == "image":
+        print(f"[alignment] profiling in image: {args.config}")
+        returncode = run_profile_in_image(args.config, allow_autotune=args.allow_autotune)
+        if returncode == 0:
+            print(f"[alignment] profiling complete: {config.log_dir}/profile_result.json")
+        return returncode
+    if unhosted:
+        print(f"[alignment] profiling in this image: {args.config}")
+        run_profile_unhosted(args.config, allow_autotune=args.allow_autotune)
+        print(f"[alignment] profiling complete: {config.log_dir}/profile_result.json")
+        return 0
     print(f"[alignment] {'resuming' if args.resume else 'profiling'}: {args.config}")
+    if args.warm_caches:
+        # In the image, for `python -m reference_engines warm-caches` (whose
+        # host side already pointed log_dir at `<log_dir>.warm-caches`). An
+        # explicit host warm-up logs there too, not into the capture's log_dir.
+        if not in_image():
+            warm_dir = Path(config.log_dir)
+            config = dataclasses.replace(
+                config, log_dir=str(warm_dir.with_name(warm_dir.name + ".warm-caches"))
+            )
+        run_profile(config, warm_only=True)
+        print(f"[alignment] engine reached ready and was stopped: {config.log_dir}")
+        return 0
     result = run_profile(config, resume=args.resume)
     if result.get("profile_kind", "nsys") == "nsys":
         print(
@@ -520,12 +634,14 @@ def _build_timing_predict_inputs(
     # so it needs the gpu / arch / backends but never a finished simulation.
     preset = _normalize_simulation_preset(config.simulation_preset, build_type=build_type)
     gpu, arch = _simulation_target(preset)
+    worker = preset["pools"]["main"]["groups"][0].get("worker", {})
+    arch = load_schema(build_type).prediction_arch(arch, worker)
     profile_result = _load_profile_result(config.profile_log_dir)
     # No profile/simulation parallelism pre-check here: every arch spells its
     # sharding differently, so a launcher-side guess is brittle. A genuine
     # mismatch surfaces on its own downstream (e.g. the per-rank device-symmetry
     # fold and the labeled-slot coverage), which is where it is meaningful.
-    _warn_if_trace_mismatch(preset, profile_result)
+    _warn_if_trace_mismatch(preset, profile_result, Path(config.profile_log_dir))
     build_result = build_inputs(
         BuildRequest(
             simulation_preset=config.simulation_preset,

@@ -14,6 +14,8 @@ from profiling.db.registry import (
     RunnerRef,
     register,
 )
+from profiling.kernels._collective import COLLECTIVE_METHOD
+from profiling.runners.comm._multinode import local_rank_count
 
 KIND = "moe_ep_all_gather"
 
@@ -33,7 +35,9 @@ class MoeEpAllGatherArgs(KernelArgs):
         )
     )
     router_dtype: DType = arg(doc="Element type of the router logits; fp32 is measured.")
-    fabric: str = arg(doc="Interconnect label; this backend requires nvlink.")
+    fabric: str = arg(
+        doc="Interconnect: nvlink (one node), or infiniband (vllm_pynccl over the job's nodes)."
+    )
 
 
 DOC = KernelDoc(
@@ -59,10 +63,8 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        "CUDA-event time around 100 repeated groups of PyNCCL calls after "
-        "50 warm-up groups and a barrier. Each GPU times its own stream; the "
-        "largest mean per-call time across ranks is kept. Input tensors are "
-        "built before timing."
+        "Input tensors are built before timing. "
+        + COLLECTIVE_METHOD
     ),
     caveats=(
         "Measured with NCCL_NVLS_ENABLE=0: NVLS multicast is unavailable on the profiling host.",
@@ -97,7 +99,12 @@ register(
         # error". With NVLS off NCCL runs its NVLink ring/tree algorithms.
         # all_gatherv is grouped broadcasts, which never use NVLS anyway.
         worker_env=(("NCCL_NVLS_ENABLE", "0"),),
-        gpu_count_fn=lambda spec: int(spec["num_gpus"]),
+        # Over InfiniBand the group spans the job's nodes: L1b reserves this
+        # node's share and the other nodes' peer agents run the rest
+        # (`profiling.runners.comm._multinode`).
+        gpu_count_fn=lambda spec: local_rank_count(
+            int(spec["num_gpus"]), str(spec.get("fabric", "nvlink"))
+        ),
         list_native=True,
         doc=BackendDoc(
             summary=(
