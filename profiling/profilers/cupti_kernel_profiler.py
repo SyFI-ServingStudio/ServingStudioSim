@@ -97,7 +97,8 @@ def _require_no_device_copies(
     """Fail when a copy inside device memory is not declared: the time read would lack it.
 
     ``clears`` L2 clears lie between the launches, and ``clear`` holds the records of one
-    alone. It fills a scalar of its own; what is there beyond that is the callable's.
+    alone, which fills a scalar of its own. The window's copies and fills are counted as a
+    whole: there may be as many as its clears make. Which launch made one is not looked at.
     """
     copies = _device_copies(records)
     kinds = Counter(record.name.partition("_")[0] for record in copies)

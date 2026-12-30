@@ -66,8 +66,7 @@ from statistics import median
 from typing import Any, NamedTuple
 
 from profiling.profilers.board import wait_for_full_clock
-from profiling.profilers.timer import append_trace
-from profiling.runners.metrics import RefusedTime
+from profiling.runners.metrics import RefusedTime, TracedTime
 
 GRAPH_CALLS = 24
 _EAGER_CALLS = 6  # JIT, connection setup and allocator warmup.
@@ -194,10 +193,7 @@ def collective_time_ms(
         (idle_without, idle_slowed, without, slowed[dropped:]),
         replays[dropped:],
     )
-    row_ms, trace = _row_ms(gather(mine))
-    if dist.get_rank(group) == 0:
-        append_trace(trace)
-    return row_ms
+    return _row_ms(gather(mine))
 
 
 class _Turn(NamedTuple):
@@ -254,32 +250,36 @@ def _turns(records: list[dict], between: int, meeting: int) -> list[_Turn] | str
     return turns
 
 
-def _row_ms(ranks: list[_Rank]) -> tuple[float, dict[str, Any]]:
+def _row_ms(ranks: list[_Rank]) -> TracedTime:
     """The row, or why there is none, and what else the ranks' records say about it."""
     trace: dict[str, Any] = {"timer": "collective", "ranks": len(ranks)}
     if not any(rank.calls for rank in ranks):
-        return RefusedTime("no rank has a call"), trace
+        return RefusedTime("no rank has a call", trace)
     times, held, left, started = [], [], [], []
     for replay in zip(*(rank.replays for rank in ranks), strict=True):
         wrong = [turns for turns in replay if isinstance(turns, str)]
         if wrong:
-            return RefusedTime(f"CUPTI's records do not fit the graph: {wrong[0]}"), trace
+            return RefusedTime(f"CUPTI's records do not fit the graph: {wrong[0]}", trace)
         # The first turn starts as the ranks arrive from the host.
         for turn in list(zip(*replay, strict=True))[1:]:
             held.append((min(one.met for one in turn) - max(one.arrived for one in turn)) / 1e3)
             trace["ranks_are_in_the_meeting_together_us"] = [median(held), min(held)]
             if held[-1] < 0:
                 why = "a GPU left a meeting before the last one came: the GPUs' clocks disagree"
-                return RefusedTime(why), trace
+                return RefusedTime(why, trace)
             calls = [one for one, rank in zip(turn, ranks, strict=True) if rank.calls]
             if any(one.done is None for one in calls):
-                return RefusedTime("CUPTI has no kernel of a rank's call"), trace
+                return RefusedTime("CUPTI has no kernel of a rank's call", trace)
+            if any(one.started >= one.done for one in calls):
+                return RefusedTime("a rank's call ends before it starts", trace)
+            if any(one.done and not rank.calls for one, rank in zip(turn, ranks, strict=True)):
+                return RefusedTime("a rank without a call has kernels of one", trace)
             met, starts = [one.met for one in calls], [one.started for one in calls]
             times.append((max(one.done for one in calls) - max(met)) / 1e3)
             left.append((max(met) - min(met)) / 1e3)
             started.append((max(starts) - min(starts)) / 1e3)
     if min(times) <= 0:
-        return RefusedTime(f"a call of {min(times):.1f} us"), trace
+        return RefusedTime(f"a call of {min(times):.1f} us", trace)
     row = median(times)
     # The ranks end a replay together: its slowest rank's turn is the turn.
     idle, idle_slowed, turn, turn_slowed = (
@@ -299,8 +299,8 @@ def _row_ms(ranks: list[_Rank]) -> tuple[float, dict[str, Any]]:
     }
     if abs(whole - alone) > limit:
         why = f"CUPTI changes a call by {whole - alone:.1f} us: its {row:.1f} us are not the time"
-        return RefusedTime(why), trace
-    return row / 1e3, trace
+        return RefusedTime(why, trace)
+    return TracedTime(row / 1e3, trace)
 
 
 @lru_cache(maxsize=8)
