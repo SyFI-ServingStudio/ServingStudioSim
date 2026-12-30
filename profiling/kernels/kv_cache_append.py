@@ -65,6 +65,9 @@ DOC = KernelDoc(
         "vllm_cuda needs head_dim_v == head_dim; vllm_triton_diffkv writes one packed "
         "[num_blocks, block_size, num_kv_heads, head_dim + head_dim_v] cache.",
         "GB/s counts the K and V reads and writes and the int64 slot map, not the scales.",
+        "80 H200 vllm_cuda rows that no deployment reads are of an earlier timer and may read "
+        "low: 12 others of that age, measured again, came out 3% lower to 43% higher, median "
+        "15% higher.",
     ),
     # The torch backend is the PyTorch reference; it lives in the runner module.
     reference=None,

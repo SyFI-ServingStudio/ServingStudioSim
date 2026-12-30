@@ -95,6 +95,14 @@ DOC = KernelDoc(
         "the keys (next_n ≤ 4 at 32 heads), so next_n 5–8 at 32 heads reads "
         "them twice. The pass width is read off B200 timings and the kernel's "
         "Q-block tiling; SM90 rows (next_n 1) are one pass either way.",
+        "B200 deepgemm_fp8 rows come from two timings. Uniform rows with 32 heads and "
+        "next_n 1, 6 or 8 were measured as described here, except six with next_n 8. "
+        "Every row with 64 heads, with 32 heads and next_n 2, 3, 4, 5 or 7, or with "
+        "ragged contexts is older and probably reads low when short. On the 5,674 rows "
+        "measured both ways (32 heads only), the old time was a median 42% low at "
+        "3–5 us, 36% at 5–10 us and 13% at 10–20 us; from 20 us up it was a median "
+        "4% low, but above 50 us 228 of 964 old times were more than 1.5 times too high, "
+        "213 of them at next_n 6.",
     ),
     reference="profiling.runners.attention.dsa_paged_mqa_logits_decode_reference",
 )
