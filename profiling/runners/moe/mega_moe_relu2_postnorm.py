@@ -478,7 +478,7 @@ class _Layer:
         def launch() -> None:
             self._call(y, inputs["x_bf16"])
 
-        time_ms = collective_time_ms(torch, launch)
+        time_ms = collective_time_ms(torch, launch, reads_weights=True)
 
         energy_j = (
             self._energy(time_ms, inputs, num_tokens, y) if energy_enabled() else 0.0

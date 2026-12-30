@@ -237,6 +237,13 @@ def default_l2_flush_bytes(device: int | str | Any = 0) -> int:
     return max(64 * 1024 * 1024, 2 * int(l2_size))
 
 
+def l2_clear_buffer(device: int | str | Any = 0, clear_bytes: int | None = None) -> Any:
+    """The buffer whose ``sum()`` displaces what the last kernel left in L2."""
+    torch_mod = _require_torch()
+    size = default_l2_flush_bytes(device) if clear_bytes is None else clear_bytes
+    return torch_mod.ones(size // 4, device=device, dtype=torch_mod.float32)
+
+
 def clear_l2_cache(buffer: Any) -> None:
     """Read-displace L2, then synchronize before the next measured interval.
 
@@ -619,11 +626,7 @@ class CuptiKernelProfiler:
         self.clear_l2_bytes = (
             default_l2_flush_bytes(self.device) if clear_l2_bytes is None else clear_l2_bytes
         )
-        self._clear_buffer = torch_mod.ones(
-            self.clear_l2_bytes // 4,
-            device=self.device,
-            dtype=torch_mod.float32,
-        )
+        self._clear_buffer = l2_clear_buffer(self.device, self.clear_l2_bytes)
 
     def clear_l2_cache(self) -> None:
         clear_l2_cache(self._clear_buffer)

@@ -50,7 +50,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork, ep_exchange_bytes, mxfp8_row_bytes
-from profiling.kernels._collective import COLLECTIVE_METHOD
+from profiling.kernels._collective import WEIGHTS_METHOD
 
 KIND = "mega_moe"
 
@@ -157,7 +157,7 @@ DOC = KernelDoc(
         "activations (fp8 in, fp8 intermediate, bf16 out) + bf16 output",
     ),
     default_metric="time_ms",
-    method=COLLECTIVE_METHOD,
+    method=WEIGHTS_METHOD,
     caveats=(
         "The timed calls repeat on one set of weights. The experts a call touches fill more "
         "than L2 except at a few tokens per GPU, where a repeated call finds them in L2.",

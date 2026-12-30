@@ -74,6 +74,11 @@ class _Cuda:
 
         node() if self.capture is None else self.capture.append(node)
 
+    def sum(self):
+        """The L2 clear."""
+        clear = lambda: self.launch("clear", 80.0)  # noqa: E731
+        clear() if self.capture is None else self.capture.append(clear)
+
     def start(self):
         assert self.records is None
         self.records = []
@@ -83,7 +88,7 @@ class _Cuda:
         return records
 
 
-def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine):
+def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine, reads_weights=False):
     cuda, barriers, meetings = _Cuda(call_us), [], []
     _graph._nccl_group.cache_clear()
 
@@ -94,7 +99,7 @@ def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine):
             cuda.capture.append(cuda.meet)
 
     def all_gather_object(ranks, mine, group):
-        ranks[:] = [mine, other_rank(mine)]
+        ranks[:] = [mine, other_rank(mine) if isinstance(mine, tuple) else mine]
 
     dist = types.SimpleNamespace(
         barrier=lambda group: barriers.append(group),
@@ -110,13 +115,17 @@ def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine):
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
     monkeypatch.setattr(cupti_kernel_profiler, "kernel_activity_profiler", lambda: cuda)
+    monkeypatch.setattr(cupti_kernel_profiler, "l2_clear_buffer", lambda device: cuda)
     rests = []
     monkeypatch.setattr(_graph, "wait_for_full_clock", lambda: rests.append(len(barriers)))
-    time_ms = _graph.collective_time_ms(torch, cuda.call if joins else None, group="g")
-    # Every rank takes part in the same barriers and meetings, whether it has a call or not.
-    assert barriers == ["g"] * (2 * _graph._REPLAYS + _graph._DROPPED_REPLAYS + 1)
-    assert meetings == [False] + [True] * (_graph.GRAPH_CALLS + 1) + [True]
-    assert rests == [0]
+    time_ms = _graph.collective_time_ms(
+        torch, cuda.call if joins else None, group="g", reads_weights=reads_weights
+    )
+    # Every rank takes part in the same meetings, whether it has a call or not: once from the
+    # host, around every call, and in the two graphs that show how many kernels that is.
+    each = 2 if reads_weights else 1
+    assert meetings == [False] * each + [True] * (each * (_graph.GRAPH_CALLS + 2) + 1)
+    assert rests == [2]
     return 1e3 * time_ms
 
 
@@ -132,8 +141,32 @@ def _slower_by(us):
 
 def test_time_is_the_median_call(monkeypatch):
     # The first replays under CUPTI and one late one do not move the median.
-    slow = {_graph._REPLAYS + 1: 90.0, _graph._REPLAYS + 2: 90.0, _graph._REPLAYS + 4: 50.0}
-    assert _time(monkeypatch, lambda replay, cupti: slow.get(replay, 25.0)) == pytest.approx(25.0)
+    seen = []
+
+    def call_us(replay, cupti):
+        if cupti and replay not in seen:
+            seen.append(replay)
+        return {1: 90.0, 2: 90.0, 4: 50.0}.get(len(seen) if cupti else 0, 25.0)
+
+    assert _time(monkeypatch, call_us) == pytest.approx(25.0)
+
+
+def test_calls_run_a_while_before_they_are_timed(monkeypatch):
+    """Up to 0.3 s after the first call a kernel runs faster than the power limit lets it."""
+    clock_us = 0.0
+
+    def call_us(replay, cupti):
+        nonlocal clock_us
+        time_us = 800.0 if clock_us < 200_000 else 1000.0
+        clock_us += time_us
+        return time_us
+
+    assert _time(monkeypatch, call_us) == pytest.approx(1000.0)
+
+
+def test_the_l2_clear_is_in_no_calls_time(monkeypatch):
+    time_us = _time(monkeypatch, lambda replay, cupti: 25.0, reads_weights=True)
+    assert time_us == pytest.approx(25.0)
 
 
 def test_the_slowest_rank_sets_the_time(monkeypatch):
@@ -172,9 +205,9 @@ def test_clocks_that_disagree_are_an_error(monkeypatch):
 def test_records_that_do_not_fit_the_graph_are_an_error():
     turn = [{"name": name, "start_ns": 0, "end_ns": 1} for name in ("meeting", "call")]
     fit = turn * _graph.GRAPH_CALLS + turn[:1]
-    assert _graph._spans(fit, 1) == [(0, 1, 1)] * _graph.GRAPH_CALLS
-    assert "records in" in _graph._spans(fit[1:], 1)
-    assert "should be" in _graph._spans([turn[1], turn[0]] * _graph.GRAPH_CALLS + turn[:1], 1)
+    assert _graph._spans(fit, 1, 1) == [(0, 1, 1)] * _graph.GRAPH_CALLS
+    assert "records in" in _graph._spans(fit[1:], 1, 1)
+    assert "should be" in _graph._spans([turn[1], turn[0]] * _graph.GRAPH_CALLS + turn[:1], 1, 1)
 
 
 def test_every_replay_ends_where_the_next_starts():
@@ -185,4 +218,4 @@ def test_every_replay_ends_where_the_next_starts():
 def test_the_call_count_is_no_argument():
     """Ranks that capture different counts deadlock."""
     parameters = inspect.signature(_graph.collective_time_ms).parameters
-    assert list(parameters) == ["torch", "run_once", "group"]
+    assert list(parameters) == ["torch", "run_once", "group", "reads_weights"]

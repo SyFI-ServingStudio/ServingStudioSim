@@ -44,7 +44,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork, ep_exchange_bytes, mxfp8_row_bytes
-from profiling.kernels._collective import COLLECTIVE_METHOD
+from profiling.kernels._collective import WEIGHTS_METHOD
 
 KIND = "mega_moe_relu2_postnorm"
 
@@ -91,9 +91,7 @@ class MegaMoeRelu2PostnormArgs(KernelArgs):
     weight_dtype: DType = arg(
         doc="Routed expert weight format: mxfp4_e2m1 (one UE8M0 scale per 32)."
     )
-    shared_weight_dtype: DType = arg(
-        doc="Fused shared expert weight and activation format: bf16."
-    )
+    shared_weight_dtype: DType = arg(doc="Fused shared expert weight and activation format: bf16.")
     per_slot_rows: tuple[int, ...] = arg(
         unit="rows",
         doc=(
@@ -128,7 +126,7 @@ DOC = KernelDoc(
         "bytes per GPU = touched local FP4 routed weights + FP32 post-norm scales + routed activations + BF16 shared weights and activations",
     ),
     default_metric="time_ms",
-    method=COLLECTIVE_METHOD,
+    method=WEIGHTS_METHOD,
     caveats=(
         "The timed calls repeat on one set of weights. The experts a call touches fill more "
         "than L2 except at a few tokens per GPU, where a repeated call finds them in L2.",

@@ -22,7 +22,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork
-from profiling.kernels._collective import COLLECTIVE_METHOD
+from profiling.kernels._collective import WEIGHTS_METHOD
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND: str = "fused_ag_gemm"
@@ -76,8 +76,7 @@ DOC = KernelDoc(
     method=(
         "torch.ops.symm_mem.fused_all_gather_matmul(..., return_A=False) over "
         "a pre-reserved torch symmetric-memory workspace. Each shape is verified "
-        "against an FP32 PyTorch all-gather + matmul reference. " + COLLECTIVE_METHOD + " Every "
-        "call has its own copy of the weight, which is therefore not in L2."
+        "against an FP32 PyTorch all-gather + matmul reference. " + WEIGHTS_METHOD
     ),
     caveats=(
         "Requires CUDA symmetric-memory NVLink fabric (fabric='nvlink'), BF16 "
