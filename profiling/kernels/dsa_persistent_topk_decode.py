@@ -93,8 +93,9 @@ DOC = KernelDoc(
         "separated. At 7 and 8 rows the replay is 32 to 35% below the recorded time, and part of "
         "that is unexplained.",
         "Above 64 rows the op switches to a sampled top-k when the host max_seq_len "
-        "reaches 98304 (K=512); serving passes the token max_seq_len, vllm_cuda the "
-        "row length. On B200 the difference measured within 2% at 37,500 and 75,000. "
+        "reaches 98304 (top_k 512) or 65536 (top_k 1024 and 2048); serving passes the token "
+        "max_seq_len, vllm_cuda the row length. On B200 the difference "
+        "measured within 2% at 37,500 and 75,000. "
         "Under a full CUDA graph the bound is the capture-time max_model_len; "
         "vllm_cuda_graph passes that.",
         "GB/s counts the valid FP32 logits, one int32 length and top_k int32 "
