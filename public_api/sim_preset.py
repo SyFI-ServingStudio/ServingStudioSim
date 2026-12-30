@@ -111,6 +111,8 @@ def load(path: Path) -> dict:
         worker = group["worker"]
         if not isinstance(worker, dict) or not isinstance(worker.get("type"), str):
             raise SimPresetError(f"{path}: pool {role}'s worker needs a literal type")
+    if errors := public_preset.expression_errors(preset):
+        raise SimPresetError(f"{path}: " + "; ".join(errors))
     return preset
 
 

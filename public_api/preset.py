@@ -23,6 +23,10 @@ MoE routing is either written in ``arch`` (``routing: uniform``) or swept as a
 ``compound`` group named ``workload``: each row is a workload the preset
 supports, binding ``routing`` and the capture it reads (a full
 ``hf://datasets/...`` reference). The first row is the default.
+
+``derived`` and ``constraints`` keep to the launcher's expression grammar
+(``launcher/schema/expr.py``), which the site also reads. A list is not an
+expression: put it in the rows of a ``compound`` axis.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from pathlib import Path
 import yaml
 
 from launcher.schema.expand import expand_sweep_params, normalize_arch
+from launcher.schema.expr import _check_expr_grammar
 from launcher.schema.loader import Registry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -77,7 +82,21 @@ def load(path: Path, catalog: dict | None = None) -> dict:
         raise PresetError(
             f"{path}: put it under its checkpoint's directory ({preset['checkpoint']})"
         )
+    if errors := expression_errors(preset):
+        raise PresetError(f"{path}: " + "; ".join(errors))
     return preset | {"_config": entry["config"]}
+
+
+def expression_errors(preset: dict) -> list[str]:
+    """What ``derived`` and ``constraints`` write outside the launcher's
+    expression grammar. The evaluator runs more than the grammar allows, so
+    expanding the preset does not find it."""
+    described = space(preset)
+    return [
+        error
+        for expression in (*described["derived"].values(), *described["constraints"])
+        for error in _check_expr_grammar(str(expression))
+    ]
 
 
 def members(preset: dict, registry: Registry | None = None) -> list[dict]:
