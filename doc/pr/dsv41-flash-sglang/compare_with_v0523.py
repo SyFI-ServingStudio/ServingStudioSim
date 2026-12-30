@@ -1,14 +1,16 @@
 r"""Our prices against PR #128's captures of the same deployment on SGLang v0.5.23.
 
     uv run python doc/pr/dsv41-flash-sglang/compare_with_v0523.py \
-        --kernels DIR --requests DIR --out DIR
+        --kernels DIR --kernels-fabric pcie --requests DIR --requests-fabric pcie --out DIR
 
 History, not an acceptance check: the program follows SGLang 9d547e19, the captures are of v0.5.23
 with patches. `--kernels` is a case with a profiler pass (`profile_nsys/`): its steps are priced
 with `timing-predict`. `--requests` is a case with a pass without the profiler
-(`profile_workload/`): its requests are replayed, with the acceptance that pass measured. Both use
-`--no-gpu`: where `profile.db` lacks a row the script stops and measures nothing. `--measured-only`
-needs no rows and prints the captures' side alone. Writes `comparison.md` and `comparison.json`.
+(`profile_workload/`): its requests are replayed, with the acceptance that pass measured. PR #128's
+`07_balanced_anchor_c16` has both, of one host (`pcie`). Its `20_balanced_anchor_c16_p2p` has
+kernels only (`pcie_p2p`): its requests waited for the profiler. Ours runs with `--no-gpu`: where
+`profile.db` lacks a row the script stops and measures nothing. `--measured-only` needs no rows and
+prints the captures' side alone. Writes `comparison.md` and `comparison.json`.
 """
 
 from __future__ import annotations
@@ -40,6 +42,9 @@ QUANTILES = (50, 90, 99)
 OUTLIER_LAUNCHES = 2.0
 #: A step this long (ms) is the server's first compilation.
 STALL_MS = 1000.0
+
+
+ENGRAM = "Engram lookup"
 
 
 @dataclass(frozen=True)
@@ -96,13 +101,7 @@ FAMILIES = (
         r"_rope_tail_fake_quant_fp4_kernel|_fp4_index_logits_kernel|(mb|sb)topk::",
         ("dense_indexer_select_decode", "dense_indexer_select_prefill"),
     ),
-    Family(
-        "Engram lookup",
-        r"_engram_gather_kernel",
-        ("engram_lookup",),
-        incomparable="the capture's host had no huge pages in shared memory (its server warns of "
-        "slower lookups); our rows are of one GPU on huge pages",
-    ),
+    Family(ENGRAM, r"_engram_gather_kernel", ("engram_lookup",)),
     Family("Engram hash and gate", r"_engram_(hash|gate)_kernel", ("engram_gate", "ple_ngram_ids")),
     Family("router top-k", r"route_warp_kernel|_router_triton_kernel", ("moe_topk_softplus_sqrt",)),
     Family("SwiGLU", r"silu_mul_clamp_kernel", ("clamped_swiglu",)),
@@ -148,9 +147,25 @@ NOTES = (
     "MoE. They slow each other in the capture; our rows are each kernel alone. So the rows add up "
     "to more than the GPU busy time, which counts every moment once and holds every row, also "
     "those that cannot be compared.",
+    "Engram lookup: the capture's four GPUs read one table at the same time; ours is one GPU "
+    "alone, on its own process's anonymous huge pages.",
     "MoE: the busiest GPU of the capture. Collectives: the GPU that waits least. Other rows: the "
     "mean of the four GPUs.",
 )
+
+
+def not_comparable(case: Path) -> dict[str, str]:
+    """The families whose two sides are not the same work, and why."""
+    reasons = {family.name: family.incomparable for family in FAMILIES if family.incomparable}
+    (log,) = (case / "profile_nsys/sglang").glob("*_server.log")
+    shares = re.findall(r"engram host table .* in huge pages \((\d+)%\)", log.read_text())
+    if not shares:
+        raise SystemExit(f"{log} does not say which pages hold the Engram table")
+    if min(map(int, shares)) < 100:
+        reasons[ENGRAM] = (
+            "the capture's host kept the shared table on 4 KiB pages; our rows are on huge pages"
+        )
+    return reasons
 
 
 def family_of_kernel(name: str) -> str:
@@ -457,7 +472,7 @@ def number(value: float | None) -> str:
     return "—" if value is None else f"{value:.3f}"
 
 
-def kernel_table(steps: list[Step]) -> list[dict]:
+def kernel_table(steps: list[Step], apart: dict[str, str]) -> list[dict]:
     """One row per step kind and family, each the median of its steps."""
     groups: dict[str, list[Step]] = defaultdict(list)
     for step in steps:
@@ -479,10 +494,10 @@ def kernel_table(steps: list[Step]) -> list[dict]:
                     "kernels": family.name,
                     "measured_ms": middle(lambda step: step.measured[family.name]),
                     "ours_ms": middle(lambda step: step.ours and step.ours[family.name]),
-                    "incomparable": family.incomparable,
+                    "incomparable": apart.get(family.name, ""),
                 }
             )
-        comparable = [family.name for family in FAMILIES if not family.incomparable]
+        comparable = [family.name for family in FAMILIES if family.name not in apart]
         rows.append(
             {
                 "step": kind,
@@ -536,6 +551,7 @@ def render(
     left_out: list[Step],
     served: Served,
     fabrics: tuple[str, str],
+    apart: dict[str, str],
 ) -> str:
     lines = [
         "# History: our prices against SGLang v0.5.23 on four RTX PRO 6000",
@@ -546,11 +562,7 @@ def render(
         "",
         "Rows that cannot be compared:",
         "",
-        *(
-            f"- **{family.name}**: {family.incomparable}."
-            for family in FAMILIES
-            if family.incomparable
-        ),
+        *(f"- **{name}**: {reason}." for name, reason in apart.items()),
         "",
         "How to read the others:",
         "",
@@ -615,14 +627,14 @@ def main() -> None:
     parser.add_argument(
         "--kernels-fabric",
         choices=fabrics,
-        default="pcie_p2p",
-        help="of the host of --kernels (default: %(default)s)",
+        required=True,
+        help="of the host of --kernels",
     )
     parser.add_argument(
         "--requests-fabric",
         choices=fabrics,
-        default="pcie",
-        help="of the host of --requests (default: %(default)s)",
+        required=True,
+        help="of the host of --requests",
     )
     parser.add_argument("--measured-only", action="store_true")
     options = parser.parse_args()
@@ -640,7 +652,8 @@ def main() -> None:
         ours = simulate(our_deployment(options.requests_fabric), options.requests, served, out)
         if set(ours) != set(served.times):
             raise SystemExit("the replay and the pass have different requests")
-    kernels, requests = kernel_table(steps), request_table(served, ours)
+    apart = not_comparable(options.kernels)
+    kernels, requests = kernel_table(steps, apart), request_table(served, ours)
     (out / "comparison.json").write_text(
         json.dumps(
             {
@@ -654,7 +667,12 @@ def main() -> None:
     )
     (out / "comparison.md").write_text(
         render(
-            kernels, requests, left_out, served, (options.kernels_fabric, options.requests_fabric)
+            kernels,
+            requests,
+            left_out,
+            served,
+            (options.kernels_fabric, options.requests_fabric),
+            apart,
         )
     )
     print(out / "comparison.md")

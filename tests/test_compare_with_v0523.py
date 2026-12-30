@@ -80,3 +80,15 @@ def test_kernels_and_ops_meet_in_one_family(script):
         assert script.family_of_kernel(kernel) == script.family_of_slot(kind, backend)
     with pytest.raises(SystemExit, match="no family"):
         script.family_of_slot("some_new_kind", "x")
+
+
+@pytest.mark.parametrize("share, apart", [(100, False), (0, True)])
+def test_the_engram_lookup_is_comparable_when_the_capture_used_huge_pages(
+    script, tmp_path, share, apart
+):
+    log = tmp_path / "profile_nsys/sglang/case_server.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        f"engram host table layer 1: layout=shared, 9 MiB resident, 9 MiB in huge pages ({share}%)"
+    )
+    assert (script.ENGRAM in script.not_comparable(tmp_path)) == apart
