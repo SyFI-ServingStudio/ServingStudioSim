@@ -7,13 +7,12 @@ evidence for it. The captures were taken on 2026-11-03 for PR #111 (author IKACE
 
 | | H100 | H200 |
 |---|---|---|
-| Rows | one missing: `gdn_prefill_post_conv` at 262,144 tokens. Until it is measured the model does not build | complete |
+| Rows | complete; one comes from another machine (below) | complete |
 | Kernel time per step against the captures | 1.6% low | 1.4% low |
 | Attention projection on batches off the grid | fails for decode-only steps, twice | passes, twice |
 | Output tokens per second against the captures | 1.8% to 4.8% high | 1.7% to 4.9% high |
-| Public presets | none, because the projection fails | arch and sim preset, beside the B200 |
+| Public presets | arch and sim preset, against the plan (last section) | arch and sim preset |
 
-The H100 results below were computed before the missing row became required. No step of the captures comes near it.
 
 ## Captures
 
@@ -100,15 +99,15 @@ Rows of equal width differ by 0-2% (median) between pages of 16, 32 and 64 token
 `flash_attn_version` is set. The captured fork ran version 3, which is what the program prices, so both alignment
 packs set it.
 
-**Larger step budgets.** The captured servers, the packs and the H200 public preset all use a budget of 2,048 tokens, the size of
+**Larger step budgets.** The captured servers, the packs and the public presets all use a budget of 2,048 tokens, the size of
 the largest graph. A larger `max_batch_tokens` is allowed. It can produce the steps described under "Many prompts in one step
 past the graph", and for those no single-step accuracy holds.
 
 ## Rows
 
-2,464 H100 rows (H100 80GB HBM3, driver 620.70.10) and 2,354 H200 rows, measured on 2026-12-30 at `9790a709f` in the images
-`vllm:06bfcd935548ec9e` and `default:1d164b041d4e8891`. One H200 row, `gdn_prefill_post_conv` at 262,144 tokens, was added at
-`ea4a06a9e`; three older rows measured beside it came out within 0.13%. None of PR #111's rows is included: they came from an
+2,465 H100 rows (H100 80GB HBM3) and 2,354 H200 rows, measured on 2026-12-30 at `9790a709f` in the images
+`vllm:06bfcd935548ec9e` and `default:1d164b041d4e8891`. One row per GPU, `gdn_prefill_post_conv` at 262,144 tokens, was
+added at `ea4a06a9e` in the same vLLM image. On the H200 three older rows measured beside it came out within 0.13%. None of PR #111's rows is included: they came from an
 uncommitted tree, another engine build, and the timer before the full-clock wait. New time over PR #111's for the same key,
 median:
 
@@ -123,6 +122,12 @@ median:
 
 The packed KV append costs more than `vllm_cuda` at the same shape: 2.5% to 7% on the H100 and 4% to 15% on the H200 from 32
 tokens on, and 19% and 37% for one token (0.6 and 1.2 us).
+
+**The H100 row at 262,144 tokens comes from another machine,** with driver 620.70.06 where the other 2,464 H100 rows have 620.70.10.
+It reads 5.607 ms. Three older rows measured beside it came out at -0.36% (2,048 tokens), -2.17% (65,536) and -2.70% (131,072), so
+expect it to sit up to about 3% below what the first machine would read. The value is not adjusted and the older rows are kept. Twice
+the tokens take 2.00 times as long on that machine and 2.01 times on the H200. Between the two H100 rows as shipped the ratio is 1.95,
+because they come from two machines.
 
 ## Attention on batches the grid does not hold
 
@@ -303,9 +308,9 @@ and the simulation's error:
 
 ## What is open
 
-- **One H100 row**, `gdn_prefill_post_conv` at 262,144 tokens.
 - **H100 decode-only attention** reads 7% to 11% high (median). The plan written before the measurement keeps attention rows that fail
-  set r out of the public presets, so there is no public H100 preset.
+  set r out of the public presets. Set r failed on the H100, and the H100 is offered all the same. That was decided later, because
+  the effect on a whole step is at most about 1.2% in the captures.
 - **FP8 projections and the two norms** read low, not explained (above).
 - **Steps past 2,048 tokens with many short prompts** have no single-step accuracy (above).
 - **Alignment.** [`qwen38_27b_nvfp4_h100_tp1`](../../../presets/alignment/qwen38_27b_nvfp4_h100_tp1/campaign.yaml) and

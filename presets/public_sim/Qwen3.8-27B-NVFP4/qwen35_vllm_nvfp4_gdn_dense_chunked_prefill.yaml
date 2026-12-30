@@ -5,9 +5,10 @@
 # in the capture's server log (x 1.073741824). gpu_time_multiplier is that capture's kernel alignment
 # recommendation (recommended_gpu_time_multiplier 1.0483, nsys job 6443), as the alignment pack declares it.
 # H200: as the servers of PR #111's captures ran (vLLM e1423a4d7, FlashAttention 3), with the pool their logs give,
-# 95.54 GiB at --gpu-memory-utilization 0.85. No gpu_time_multiplier is calibrated there, so it is 1.0
-# (doc/pr/qwen38-27b-hopper/README.md has the measured ratios).
-# The step budget equals the largest CUDA graph, 2048 tokens. A larger budget is allowed, but on H200 the attention
+# 95.54 GiB at --gpu-memory-utilization 0.85. H100: likewise, 36.89 GiB at 0.75 with --max-num-seqs 256, since the
+# default runs out of memory there. No gpu_time_multiplier is calibrated on either, so it is 1.0
+# (doc/pr/qwen38-27b-hopper/README.md has the measured ratios and the H100's failed attention check).
+# The step budget equals the largest CUDA graph, 2048 tokens. A larger budget is allowed, but on H200 and H100 the attention
 # of a step past the graph that mixes many short prompts can read tens of percent high (same README).
 deployment: unified
 pools:
@@ -23,9 +24,11 @@ pools:
           batch_policy: mix
           attn_gpu_memory_gb: ${attn_gpu_memory_gb}
           gpu_time_multiplier: ${gpu_time_multiplier}
+          max_num_seqs: ${max_num_seqs}
 sweep:
   replicas: [1, 2]
 compound:
   gpu:
-    NVIDIA B200: {attn_gpu_memory_gb: 134.7761, gpu_time_multiplier: 1.0483}
-    NVIDIA H200: {attn_gpu_memory_gb: 102.585294, gpu_time_multiplier: 1.0}
+    NVIDIA B200: {attn_gpu_memory_gb: 134.7761, gpu_time_multiplier: 1.0483, max_num_seqs: null}
+    NVIDIA H200: {attn_gpu_memory_gb: 102.585294, gpu_time_multiplier: 1.0, max_num_seqs: null}
+    NVIDIA H100 80GB HBM3: {attn_gpu_memory_gb: 39.610336, gpu_time_multiplier: 1.0, max_num_seqs: 256}

@@ -40,15 +40,23 @@ kernels there than on the B200.
 - `gpu/spec.json` gives the H100 SXM5 and H200 L2 size, 50 MB.
 
 **Presets.** Two alignment packs, `qwen38_27b_nvfp4_{h100,h200}_tp1`. The public arch and sim presets of Qwen3.8-27B-NVFP4 now
-serve the B200 and the H200, and `gpu` is a required parameter: **a request written before must add `"gpu": "NVIDIA B200"`**.
-B200 answers do not change. The H200 has its server's KV pool and multiplier 1.0, since none is calibrated.
+serve the B200, the H200 and the H100, and `gpu` is a required parameter: **a request written before must add `"gpu": "NVIDIA B200"`**.
+B200 answers do not change. The H200 and the H100 have their servers' KV pools, the H100 also its limit of 256 sequences, and
+multiplier 1.0, since none is calibrated.
 
-**H100 is not public.** The plan written before the measurement keeps attention rows that fail set r out of the public presets, and
-on the H100 two of nine groups fail: `c32_decode` +11.1% (worst +11.9%) and `c64_decode` +10.4% (worst +12.6%). In the captures this
-moves a decode step by at most about 1.2%. One H100 row is also missing.
+**The H100 is offered against the plan.** The plan written before the measurement keeps attention rows out of the public presets
+when set r fails. Set r failed on the H100, in two of nine groups: `c32_decode` +11.1% (worst +11.9%) and `c64_decode` +10.4% (worst
++12.6%). The H100 is offered all the same. That is a later decision, because the effect on a whole step is at most about 1.2% in the
+captures. The plan, its limits and the verdict are unchanged: expect the attention of an H100 decode-only step to read about 10% to
+11% high. The H100 presets and the goldens are the last two commits of the branch.
 
-**Profile data.** 2,464 H100 and 2,354 H200 rows in 15 kinds, in commits of their own. No row of another GPU changes. #155 conflicts
+**Profile data.** 2,465 H100 and 2,354 H200 rows in 15 kinds, in commits of their own. No row of another GPU changes. #155 conflicts
 with this branch only in the shared `profile_db` files, which `just merge-db` resolves.
+
+One H100 row, `gdn_prefill_post_conv` at 262,144 tokens (5.607 ms), comes from another machine, with driver 620.70.06 where the other
+H100 rows have 620.70.10; engine and image are the same. Three shipped rows measured again beside it read -0.36%, -2.17% and -2.70%
+(2,048, 65,536 and 131,072 tokens), so expect it to sit up to about 3% below what the first machine would read. The value is not
+adjusted and the shipped rows are kept.
 
 [`README.md`](README.md) has the model, the measurements and what is open.
 
@@ -113,20 +121,19 @@ just test-arch-golden
 
 ## Test Result
 
-- **Python, CPU tier:** 7,351 passed, 32 skipped. **Preset tier:** 305 passed, 1 skipped, 1 failed:
-  `test_every_preset_deployment_is_listed`, since `tests/golden/arch/deployments.json` waits for the goldens below.
+- **Python, CPU tier:** 7,351 passed, 32 skipped. **Preset tier:** @@PRESETS@@
 - **Rust:** kernel crate 852 passed. The common, contract, language, op, `model-qwen35` and simulator crates, 1,092 passed.
 - **Arch goldens:** 686 tests, 4 fail, the same four that fail on main (three of `kimi_k31`, one of `fused_fp8_qkv_kv_cache`).
-- **Goldens to record,** all in `deployments.json` and what it drives:
-  - new: this model on the H200 (alignment pack and both public presets) and on the H100 (alignment pack; only once its missing
-    row is measured);
-  - renamed, same content: its three B200 entries, whose keys now start with `gpu=NVIDIA B200`.
-- **Missing rows:** 0 for the B200 and the H200. **1 for the H100,** `gdn_prefill_post_conv` at 262,144 tokens. Until it is measured the
-  H100 pack does not build. It is neither masked nor extrapolated. The H100 results below predate that grid cell, and no captured
-  step is near it.
+- **Goldens recorded,** only this model's:
+  - new: the H100 and the H200, each used by its alignment pack and both public presets;
+  - renamed, same content: the three B200 entries, whose keys now start with `gpu=NVIDIA B200`.
+
+  In `coverage.tsv` only this model's rows are written. The generator also rewrites about 250 rows of other models, on main as well.
+- **Missing rows:** 0 for the B200, the H200 and the H100. The H100's end-to-end reports are the same, value by value, with and
+  without the row at 262,144 tokens.
 - **B200 against main** (`d84bda449`): 47 prediction cases, some past 131,072 tokens, and the sim members are equal value by value.
-- **Public entry point:** `/predict` and a `diverse_100` replay through `/simulate` answer for the B200 and the H200. A missing or
-  unknown `gpu` answers 400.
+- **Public entry point:** `/predict` and a `diverse_100` replay through `/simulate` answer for the B200, the H200 and the H100.
+  A missing or unknown `gpu` answers 400.
 - **Kernel time against the captures, signed / absolute:** H100 -1.6 / 1.7%, H200 -1.4 / 1.9%.
 - **End to end at multiplier 1.0,** simulated against measured. All eight cases can be compared. TTFT and TPOT are the engine's own:
 
@@ -145,8 +152,8 @@ just test-arch-golden
     early (median).
   - **04, -243 ms (H100, 1,269 to 1,027 ms) and -248 ms (H200, 1,254 to 1,006 ms):** a real difference, not one of the 32 requests
     that arrive together. The other 96 alone are 141 and 126 ms early on average, where a step takes about 200 ms. The engine takes
-    about one step longer from scheduling a request to its first token. That fits an engine that schedules a step ahead, but the captures
-    do not record it, so the cause is not shown.
+    about one step longer from scheduling a request to its first token. That fits an engine that schedules a step ahead, but the
+    captures do not record it, so the cause is not shown.
 - **Measured GPU cycle over critical path** (03, 04, 05, 11): H100 1.0187, 1.0168, 1.0334, 1.0154; H200 1.0199, 1.0148, 1.0339,
   1.0203. No preset uses them.
 

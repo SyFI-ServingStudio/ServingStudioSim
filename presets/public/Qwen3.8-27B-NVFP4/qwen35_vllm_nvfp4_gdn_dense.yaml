@@ -5,10 +5,11 @@
 # --max-cudagraph-capture-size 2048, FULL_AND_PIECEWISE). cudagraph_capture_sizes is
 # vLLM's list for that cap. The linears' precisions come from the checkpoint's
 # quantization_config; `fp8` is not read.
-# On H200 the same steps run other kernels: FlashAttention 3, Marlin for the NVFP4 linears and
+# On H200 and H100 the same steps run other kernels: FlashAttention 3, Marlin for the NVFP4 linears and
 # CUTLASS for the FP8 projections, as the servers of PR #111's captures ran (vLLM e1423a4d7,
-# same flags plus --attention-config.flash_attn_version=3). H100 is not offered: its attention
-# projection fails its held-out check on decode-only steps (doc/pr/qwen38-27b-hopper/README.md).
+# same flags plus --attention-config.flash_attn_version=3). On H100 the attention of decode-only
+# steps reads about 10% high and fails its held-out check; in the captures that is at most about
+# 1.2% of a step (doc/pr/qwen38-27b-hopper/README.md).
 checkpoint: nvidia/Qwen3.8-27B-NVFP4
 gpu: ${gpu}
 arch:
@@ -27,4 +28,4 @@ arch:
                             1680, 1696, 1712, 1728, 1744, 1760, 1776, 1792, 1808, 1824, 1840, 1856,
                             1872, 1888, 1904, 1920, 1936, 1952, 1968, 1984, 2000, 2016, 2032, 2048]
 sweep:
-  gpu: [NVIDIA B200, NVIDIA H200]
+  gpu: [NVIDIA B200, NVIDIA H200, NVIDIA H100 80GB HBM3]

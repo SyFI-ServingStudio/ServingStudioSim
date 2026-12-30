@@ -113,13 +113,18 @@ def test_every_sim_member_builds_and_is_measured(sims):
 
 
 def test_each_gpu_of_qwen38_27b_runs_with_its_own_servers_settings():
-    """The KV pool comes from each GPU's server log. Only B200 has a calibrated GPU time
-    multiplier."""
+    """The KV pool comes from each GPU's server log, the H100's sequence limit from its command
+    line. Only B200 has a calibrated GPU time multiplier."""
     [path] = [p for p in sim_preset.sim_preset_paths() if p.parent.name == "Qwen3.8-27B-NVFP4"]
     shared = {"type": "chunked_prefill", "max_batch_tokens": 2048, "batch_policy": "mix"}
     expected = {
         "NVIDIA B200": {"attn_gpu_memory_gb": 134.7761, "gpu_time_multiplier": 1.0483},
         "NVIDIA H200": {"attn_gpu_memory_gb": 102.585294, "gpu_time_multiplier": 1.0},
+        "NVIDIA H100 80GB HBM3": {
+            "attn_gpu_memory_gb": 39.610336,
+            "gpu_time_multiplier": 1.0,
+            "max_num_seqs": 256,
+        },
     }
     found = {}
     for member in sim_preset.members(sim_preset.load(path)):
