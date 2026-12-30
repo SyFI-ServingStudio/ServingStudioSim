@@ -23,6 +23,24 @@ class TruncatedDraft(ValueError):
     so such a step has no prediction; the caller excludes it by name."""
 
 
+def _sglang_chunk_is_last(metric: dict[str, Any], context: str) -> list[bool]:
+    """Whether each prefill chunk of a speculative SGLang record ends its prompt."""
+    pairs = metric.get("prefill_chunk_pairs") or []
+    is_last = metric.get("prefill_chunk_is_last")
+    if is_last is None and not pairs:
+        return []
+    if (
+        not isinstance(is_last, list)
+        or len(is_last) != len(pairs)
+        or any(type(value) is not bool for value in is_last)
+    ):
+        raise ValueError(
+            f"{context}: speculative prediction requires recorded prefill_chunk_is_last, "
+            f"one boolean per prefill chunk; got {is_last!r} for {len(pairs)}"
+        )
+    return is_last
+
+
 def _validated_shape(
     metric: dict[str, Any], context: str, draft_tokens: int | None = None
 ) -> tuple[list[list[int]], list[int] | list[list[int]], int]:
@@ -30,6 +48,11 @@ def _validated_shape(
 
     The record is the measurement; a malformed one is a capture defect, never
     something to repair silently.
+
+    A record may hold verifies of any width, but the speculative archs price every
+    verify at `draft_tokens + 1` rows. A step with any other width is refused, and
+    with it the whole conversion (`TruncatedDraft` alone is set aside): a capture of
+    an engine that sizes each verify by confidence has no prediction yet.
     """
     if metric.get("input_adapter") not in SUPPORTED_INPUT_ADAPTERS:
         raise ValueError(
@@ -52,6 +75,8 @@ def _validated_shape(
         for pair in pairs
     ):
         raise ValueError(f"{context}: invalid prefill_chunk_pairs")
+    if draft_tokens is not None and metric["input_adapter"] == "sglang_text":
+        _sglang_chunk_is_last(metric, context)
     minimum_kv = 0 if draft_tokens is not None else 1
     if any(type(value) is not int or value < minimum_kv for value in decode_kv_lens):
         raise ValueError(f"{context}: invalid decode_kv_lens")
@@ -69,8 +94,6 @@ def _validated_shape(
                 f"{context}: speculative/multi-token decode requires a speculative arch"
             )
         return pairs, decode_kv_lens, prefill_tokens + decode_requests
-    if metric["input_adapter"] != "vllm_text":
-        raise ValueError(f"{context}: speculative shape lowering is only defined for vllm_text")
     queries = metric.get("decode_query_lens")
     if metric["schema_version"] < 3 or not isinstance(queries, list):
         raise ValueError(f"{context}: speculative prediction requires recorded decode_query_lens")
@@ -117,11 +140,12 @@ def _validated_shape(
                     f"{context}: draft truncated to {query - 1} of {draft_tokens} tokens"
                 )
             raise ValueError(
-                f"{context}: query lengths must equal draft_tokens + 1 ({draft_tokens + 1})"
+                f"{context}: verify widths {queries} must all equal draft_tokens + 1 "
+                f"({draft_tokens + 1}); the speculative archs have no other width"
             )
         if kv == 0:
             raise ValueError(f"{context}: invalid decode_kv_lens")
-        # vLLM seq_lens includes the current input and every draft position.
+        # A verify's kv_len leaves its queries out; the arch's length counts them.
         decode.append([kv + query, query])
     return lowered_pairs, decode, prefill_tokens + scheduled_decode
 
@@ -150,13 +174,14 @@ def _iterations_with_drafts_unused(details: list[dict[str, Any]]) -> set[int]:
     """Iterations in which no request can use the drafts proposed after them.
 
     Those are the steps of prompt chunks alone, each short of its prompt's end.
-    A record gives neither a chunk's request nor its prompt length, so the later
-    records decide: a chunk ending at position C is the last of its prompt when a
-    request's first decode row then starts from C, and is not when another chunk
-    does. A chunk followed by neither (the end of the window, a request of one
-    output token) counts as its prompt's last.
+    SGLang's records say which chunks end a prompt (`prefill_chunk_is_last`). vLLM's
+    give neither a chunk's request nor its prompt length, so the later records
+    decide: a chunk ending at position C is the last of its prompt when a request's
+    first decode row then starts from C, and is not when another chunk does. A chunk
+    followed by neither (the end of the window, a request of one output token) counts
+    as its prompt's last.
 
-    A step with a decode is never listed. The engine also skips the drafts of a
+    A step with a decode is never listed. vLLM also skips the drafts of a
     request on its last output token, but the records do not hold max_tokens.
     """
     records = [
@@ -165,6 +190,18 @@ def _iterations_with_drafts_unused(details: list[dict[str, Any]]) -> set[int]:
         if isinstance(detail.get("metrics"), dict)
     ]
     records.sort(key=lambda record: record[0])
+    if any(m.get("input_adapter") == "sglang_text" for _, m in records):
+        ends_a_prompt = {
+            iteration: any(_sglang_chunk_is_last(metric, f"iteration {iteration}"))
+            for iteration, metric in records
+        }
+        return {
+            iteration
+            for iteration, metric in records
+            if metric.get("prefill_chunk_pairs")
+            and not metric.get("decode_kv_lens")
+            and not ends_a_prompt[iteration]
+        }
     if any(m.get("decode_kv_lens") and not m.get("decode_request_progress") for _, m in records):
         return set()  # Before schema 4 the decode rows do not name their requests.
     unused = {

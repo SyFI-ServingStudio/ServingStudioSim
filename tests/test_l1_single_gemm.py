@@ -145,6 +145,8 @@ def test_single_gemm_known_backends_include_framework_dispatches():
         "sglang_fused_a_auto",
         "deepgemm",
         "flashinfer_fp8_tensor",
+        "vllm_cutlass_fp8_tensor",
+        "vllm_marlin_nvfp4",
         "flashinfer_cutedsl",
         "flashinfer_mxfp8",
         "flashinfer_mxfp8_prequantized",

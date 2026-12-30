@@ -246,7 +246,10 @@ fn minimax_m4_pipeline_calls_have_locations() {
 
 #[test]
 fn qwen35_calls_have_locations() {
-    assert_covers("qwen35", "qwen35_vllm_nvfp4_gdn_dense", B200, "qwen3_8_27b_nvfp4.json", &[], json!({}));
+    // SM100 prices prefill and decode attention apart; SM90 runs them as one call.
+    for gpu in [B200, "NVIDIA H100 80GB HBM3", "NVIDIA H200"] {
+        assert_covers("qwen35", "qwen35_vllm_nvfp4_gdn_dense", gpu, "qwen3_8_27b_nvfp4.json", &[], json!({}));
+    }
 }
 
 #[test]

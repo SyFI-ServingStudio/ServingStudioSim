@@ -13,6 +13,8 @@ from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.vllm_inductor import compile_like_vllm
 
 _BACKEND = "silu_and_mul:vllm_inductor"
+# Tokens the check compares at once, so that its float32 copies fit beside the operands.
+_CHECK_TOKENS = 65536
 
 
 def profile_silu_and_mul_vllm_inductor(
@@ -46,9 +48,11 @@ def profile_silu_and_mul_vllm_inductor(
         inputs = make_inputs(num_tokens)
         actual = compiled(*inputs)
         torch.cuda.synchronize()
-        torch.testing.assert_close(
-            actual, silu_and_mul_reference(torch, inputs[0]), rtol=2e-2, atol=2e-2
-        )
+        for start in range(0, num_tokens, _CHECK_TOKENS):
+            rows = slice(start, start + _CHECK_TOKENS)
+            expected = silu_and_mul_reference(torch, inputs[0][rows])
+            torch.testing.assert_close(actual[rows], expected, rtol=2e-2, atol=2e-2)
+        del actual, expected
 
         def launch() -> None:
             compiled(*inputs)

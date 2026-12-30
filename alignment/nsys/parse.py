@@ -286,6 +286,9 @@ def fold_rank_metrics(rows: list[dict], iteration_index: int) -> dict:
         "prefill_chunk_pairs": [
             pair for row in rows for pair in row.get("prefill_chunk_pairs", [])
         ],
+        "prefill_chunk_is_last": [
+            is_last for row in rows for is_last in row.get("prefill_chunk_is_last", [])
+        ],
         "decode_kv_lens": [kv_len for row in rows for kv_len in row.get("decode_kv_lens", [])],
         "decode_query_lens": [query for row in rows for query in row.get("decode_query_lens", [])],
         "decode_request_progress": [
@@ -683,34 +686,24 @@ def attach_kernels_by_correlation(
 ) -> int:
     """Attach kernels owned by CUDA runtime calls launched inside each NVTX range.
 
-    Ownership path: for each range, find runtime API calls on the emitting
-    globalTid within [start, end), collect their correlationIds, then pull every
-    kernel with a matching correlationId on that globalPid. Robust to CUDA-graph
-    kernels that execute outside the range wall-clock.
+    Ownership path: for each range, take the runtime API calls on the emitting
+    globalTid within [start, end), and every kernel on that globalPid whose
+    correlationId is one of theirs. Robust to CUDA-graph kernels that execute
+    outside the range wall-clock.
+
+    The ids stay in SQLite: one range can launch more kernels than a statement
+    can bind variables.
     """
     kernel_rows = 0
     for item in ranges:
-        global_tid = item.launch_global_tid
-        correlation_ids = [
-            int(row[0])
-            for row in con.execute(
-                """
-                SELECT correlationId
-                FROM CUPTI_ACTIVITY_KIND_RUNTIME
-                WHERE globalTid = ?
-                  AND start >= ?
-                  AND start < ?
-                  AND correlationId IS NOT NULL
-                """,
-                (global_tid, item.start, item.end),
-            )
-        ]
-        if not correlation_ids:
-            continue
-
-        placeholders = ",".join("?" for _ in correlation_ids)
-        params = [item.worker.global_pid, *correlation_ids]
-        query = f"""
+        for (
+            start,
+            end,
+            name,
+            stream_id,
+            correlation_id,
+        ) in con.execute(
+            """
             SELECT
                 k.start,
                 k.end,
@@ -719,16 +712,17 @@ def attach_kernels_by_correlation(
                 k.correlationId
             FROM CUPTI_ACTIVITY_KIND_KERNEL k
             WHERE k.globalPid = ?
-              AND k.correlationId IN ({placeholders})
+              AND k.correlationId IN (
+                  SELECT correlationId
+                  FROM CUPTI_ACTIVITY_KIND_RUNTIME
+                  WHERE globalTid = ?
+                    AND start >= ?
+                    AND start < ?
+              )
             ORDER BY k.start
-        """
-        for (
-            start,
-            end,
-            name,
-            stream_id,
-            correlation_id,
-        ) in con.execute(query, params):
+            """,
+            (item.worker.global_pid, item.launch_global_tid, item.start, item.end),
+        ):
             kernel_rows += 1
             start = int(start)
             end = int(end)

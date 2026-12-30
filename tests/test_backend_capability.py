@@ -83,6 +83,7 @@ def test_supported_backends_filters_options_by_dtype():
     assert supported_backends("single_gemm", DType.FP8_E4M3) == [
         "deepgemm",
         "flashinfer_fp8_tensor",
+        "vllm_cutlass_fp8_tensor",
     ]
     # bmm_fp8's SM10x runners: per-tensor FP8 is not offered on Hopper.
     assert "flashinfer_fp8_tensor" not in supported_backends(
@@ -91,6 +92,17 @@ def test_supported_backends_filters_options_by_dtype():
     assert "flashinfer_fp8_tensor" in supported_backends(
         "single_gemm", DType.FP8_E4M3, gpu="NVIDIA B200"
     )
+    # vLLM's quantized linears on SM90: one backend per format, neither on SM10x.
+    for dtype, backend in (
+        (DType.FP8_E4M3, "vllm_cutlass_fp8_tensor"),
+        (DType.NVFP4_E2M1, "vllm_marlin_nvfp4"),
+    ):
+        for gpu in ("NVIDIA H100", "NVIDIA H200"):
+            assert backend_supports("single_gemm", backend, dtype, gpu=gpu)
+        assert not backend_supports("single_gemm", backend, dtype, gpu="NVIDIA B200")
+    assert supported_backends("single_gemm", DType.NVFP4_E2M1, gpu="NVIDIA H200") == [
+        "vllm_marlin_nvfp4"
+    ]
     assert supported_backends("single_gemm", DType.BF16) == [
         "torch",
         "torch_linear_vllm",

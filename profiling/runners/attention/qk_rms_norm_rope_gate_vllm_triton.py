@@ -23,6 +23,8 @@ _BACKEND = "qk_rms_norm_rope_gate:vllm_triton"
 # neither the cos/sin table length nor the position values moved the time.
 _EPS = 1e-6
 _COS_SIN_ROWS = 4096
+# Tokens the check compares at once: float32 copies of 2^20 tokens do not fit beside the operands.
+_CHECK_TOKENS = 65536
 # Qwen3-Next's rope_theta; any base gives a real cos/sin table in [-1, 1].
 _ROPE_THETA = 10_000_000.0
 
@@ -123,20 +125,23 @@ def profile_qk_rms_norm_rope_gate_vllm_triton(
 
         actual = launch()
         torch.cuda.synchronize()
-        expected = qk_rms_norm_rope_gate_reference(
-            torch,
-            q_gate,
-            k,
-            q_weight,
-            k_weight,
-            cos_sin_cache,
-            token_positions,
-            _EPS,
-            head_dim,
-            rotary_dim,
-        )
-        for actual_plane, expected_plane in zip(actual, expected, strict=True):
-            torch.testing.assert_close(actual_plane, expected_plane, rtol=2e-2, atol=2e-2)
+        for start in range(0, num_tokens, _CHECK_TOKENS):
+            rows = slice(start, start + _CHECK_TOKENS)
+            expected = qk_rms_norm_rope_gate_reference(
+                torch,
+                q_gate[rows],
+                k[rows],
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                token_positions[rows],
+                _EPS,
+                head_dim,
+                rotary_dim,
+            )
+            for actual_plane, expected_plane in zip(actual, expected, strict=True):
+                torch.testing.assert_close(actual_plane[rows], expected_plane, rtol=2e-2, atol=2e-2)
+        del actual, expected, actual_plane, expected_plane
 
         time_ms = Timer.cupti(launch, warmup=3, kernel_name=None)
         energy_j = Energy.perf(launch, warmup=3, per_iter_time_ms=time_ms)
