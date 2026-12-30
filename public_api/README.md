@@ -100,6 +100,10 @@ parameter's values; a compound axis also gives the fields each row binds),
 preset file writes them in the launcher's sweep language. Its members are
 every combination of axis values that the constraints keep, the derived
 names evaluated first; expressions are Python syntax (`launcher/schema/expr.py`).
+A request gives every axis; none has a default. So a preset offered on several
+GPUs has a `gpu` axis and needs `gpu` in `params`. The three Ergo presets gained
+theirs with the B300: a request written before that must add
+`"gpu": "NVIDIA B200"`.
 A query that names no member answers 400 with `{message, axes, derived,
 constraints}`, the message naming the axis value that is off its axis or the
 constraints that drop the combination.

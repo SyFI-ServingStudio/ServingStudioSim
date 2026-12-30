@@ -11,7 +11,7 @@ from launcher.schema.loader import schema_from_dict
 from profiling.perf_api import DB_PATH
 from public_api import preset as public_preset
 from public_api import sim_preset, simulate, workloads
-from public_api.deployments import DeploymentIndex
+from public_api.deployments import BadMember, DeploymentIndex
 from public_api.sources import Sources
 
 PRESETS = sim_preset.sim_preset_paths()
@@ -220,3 +220,66 @@ def test_a_speculative_trace_fits_as_vllm_admits_it_and_matches_its_width(bound,
     )
     fits = header + 'a,0.0,100,10,"[0.9,0.8,0.7,0.6,0.5]"\nb,0.0,8000,192,0.6\n'
     assert len(_plan_run(bound, tmp_path, *spec, fits, ["speculative"])) == 2
+
+
+ERGO = "Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"
+MIXED = {"target": "sequence_parallel_mixed_kv", "workload": "diverse_100"}
+PAGED = {"target": "replicated_paged_fp8", "workload": "diverse_100"}
+
+
+@pytest.mark.presets
+@ONE_WORKER
+@pytest.mark.needs_binary
+def test_ergo_names_its_gpu_and_the_b200_keeps_its_deployments(bound):
+    """The Ergo presets were B200 only. With `gpu` given, each of their five
+    members is the deployment it was; without it, or with a GPU they are not
+    offered on, a request is refused."""
+    sims, _ = bound
+    b200, b300 = "NVIDIA B200", "NVIDIA B300"
+    sglang_b300 = ("in_moe_kernel", "sglang_communicator", "raised_to_32")
+    as_before = (None, "flashinfer_then_nccl", None)
+    for gpu, target, max_model_len, layout, choices in (
+        (b200, MIXED, 131072, ("sequence_parallel", "mixed_kv"), as_before),
+        (b200, PAGED, 131072, ("replicated", "paged_fp8"), as_before),
+        (b300, MIXED, 131072, ("sequence_parallel", "mixed_kv"), as_before),
+        (b300, PAGED, 262144, ("replicated", "paged_fp8"), sglang_b300),
+    ):
+        params = {"max_model_len": max_model_len, **target}
+        _, member = sims.index.member(ERGO, {"gpu": gpu, **params})
+        assert member.gpu == gpu and member.error is None
+        assert (member.arch["residual"], member.arch["attention"]) == layout
+        names = ("expert_exchange", "all_reduce", "decode_kv_splits")
+        assert tuple(member.arch.get(name) for name in names) == choices
+        with pytest.raises(BadMember, match="missing .'gpu'."):
+            sims.index.member(ERGO, params)
+        with pytest.raises(BadMember, match="gpu is one of"):
+            sims.index.member(ERGO, {"gpu": "NVIDIA H200", **params})
+
+    periodic = {"prefill_schedule_mode": "periodic"}
+    after_prefill = {"prefill_schedule_mode": "after-prefill"}
+    mixed = {"batch_policy": "mix", "max_batch_tokens": 8192, "attn_gpu_memory_gb": 53.687091}
+    vllm = {"gpu_time_multiplier": 1.0145, "prefill_gpu_time_multiplier": 1.0542}
+    for name, params, worker in (
+        ("speculative", {}, mixed | vllm),
+        ("replicated_paged_fp8", periodic, mixed | {"prefill_schedule_interval": 1}),
+        ("replicated_paged_fp8", after_prefill, mixed | {"prefill_schedule_interval": 2}),
+    ):
+        preset, params = f"{ERGO}_{name}", {"replicas": 1, **params}
+        member = sims.member(preset, {"gpu": b200, **params})
+        (pool,) = member.pools.values()
+        assert member.error is None and pool["arch_params"]["gpu"] == b200
+        fixed = {"type": "speculative", "draft_tokens": 8, "acceptance_seed": 73}
+        assert pool["worker"] == {
+            **fixed,
+            **{k: params[k] for k in params if k != "replicas"},
+            **worker,
+        }
+        with pytest.raises(BadMember, match="missing .'gpu'."):
+            sims.member(preset, params)
+        with pytest.raises(BadMember, match="gpu is one of"):
+            sims.member(preset, {"gpu": "NVIDIA H200", **params})
+        if params.get("prefill_schedule_mode") != "after-prefill":
+            assert (
+                sims.member(preset, {"gpu": b300, **params}).pools["main"]["arch_params"]["gpu"]
+                == b300
+            )

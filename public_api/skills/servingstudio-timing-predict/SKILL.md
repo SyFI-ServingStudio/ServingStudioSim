@@ -96,6 +96,10 @@ When several members fit the question:
   passes after it.
   Pick the one the user's deployment runs; otherwise report both, from
   members that share every other axis value.
+- A preset with a `gpu` axis is offered on several GPUs; `params` must give one,
+  spelled as the axis does (`"gpu": "NVIDIA B200"`). There is no default. The
+  Ergo preset has this axis since it runs on the B300 too: add
+  `"gpu": "NVIDIA B200"` to an older request for it.
 - A preset with no `axes` has one member; post `"params": {}`.
 - Prefer an `iter` preset for "how long is one step": it times the whole
   replica. `attn` and `ffn` presets time one side of a disaggregated
