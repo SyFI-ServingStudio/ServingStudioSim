@@ -1,6 +1,7 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -46,6 +47,46 @@ def test_both_kinds_register_the_trtllm_gen_backend_on_vllm_env():
         assert spec.subprocess_env == "vllm_env"
         assert {str(d) for d in spec.supports.compute} == {"fp8_e4m3", "bf16"}
         assert {str(d) for d in spec.supports.kv} == {"fp8_e4m3", "bf16"}
+
+
+@pytest.mark.parametrize("window, left", [(0, -1), (512, 511)])
+def test_sglang_context_call_uses_separate_p64_pools_and_token_offsets(monkeypatch, window, left):
+    # A vLLM runner in another image would still use packed P32 pages and count
+    # pages in cu_seqlens_k. Hold the actual FlashInfer kwargs to SGLang's layout.
+    spec = find_kernel_profiler_spec("paged_attn_batch_prefill", "sglang_trtllm_gen")
+    assert spec.subprocess_env == "sglang_env"
+    assert spec.supports.compute == spec.supports.kv == {DType.FP8_E4M3}
+    call = SimpleNamespace(trtllm_batch_context_with_kv_cache=lambda **kwargs: kwargs)
+    monkeypatch.setattr(runner, "_import_flashinfer", lambda _kind: (None, call))
+    monkeypatch.setattr(runner, "_workspace", lambda _torch, _device, size: size)
+    shape = _prefill(
+        num_qo_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        requests=((100, 4), (0, 64)),
+        sliding_window=window,
+    )
+    work, run = runner.build_prefill(torch, shape, torch.device("cpu"), sglang=True)
+    args = run()
+    key, value = args["kv_cache"]
+    assert key.shape == value.shape == (4, 1, 64, 128)
+    assert key.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+    assert key.dtype == value.dtype == args["query"].dtype == torch.float8_e4m3fn
+    assert args["out"].dtype == torch.bfloat16
+    assert args["window_left"] == left
+    assert args["cum_seq_lens_q"].tolist() == [0, 4, 68]
+    assert args["cum_seq_lens_kv"].tolist() == [0, 104, 168]
+    assert args["seq_lens"].tolist() == [104, 64]
+    assert args["workspace_buffer"] == 512 << 20
+    assert args["block_tables"].shape == (2, (1 << 20) // 64)
+    assert work.page_counts == [2, 1]
+
+
+def test_sglang_context_refuses_bf16_as_an_fp8_measurement():
+    with pytest.raises(ProfilerNotImplemented, match="requires FP8"):
+        runner.profile_sglang_paged_attn_batch_prefill(
+            **{**_GEOMETRY, "q_dtype": "bf16", "kv_dtype": "bf16", "requests": ((0, 128),)}
+        )
 
 
 def test_canonical_decode_batch_holds_the_key():

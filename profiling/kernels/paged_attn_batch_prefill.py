@@ -128,4 +128,33 @@ register(
     )
 )
 
+# SGLang uses the same SM100 TRTLLM-gen context cubin through FlashInfer,
+# with separate K/V pools, 64-token pages and token-based cumulative lengths.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_trtllm_gen",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_sglang_paged_attn_batch_prefill",
+        ),
+        table_name=KIND,
+        args_schema=PagedAttnBatchPrefillArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            kv=frozenset({DType.FP8_E4M3}),
+            sm_targets=_SUPPORT.sm_targets,
+        ),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang trtllm_mha FP8 paged prefill with separate K/V pools, "
+                "64-token pages and BF16 output."
+            ),
+        ),
+    )
+)
+
 __all__ = ["KIND", "PagedAttnBatchPrefillArgs"]
