@@ -57,9 +57,9 @@ on engine-like batches the grid does not hold, per GPU: a median error within 5%
 
 **KV page.** The hybrid allocator grows a page to 1,568 tokens. FlashAttention accepts any multiple of 16, so on SM90 vLLM
 views the page whole, for the KV append as well as for attention, and both are keyed on 1,568. On B200 FlashInfer accepts
-16, 32, 64 and larger powers of two, so vLLM views the page as 32-token ones; that model's append rows are keyed on 16
-and on the NHD layout where the engine resolves HND. Rows of equal width differ by about 1% between pages of 16, 32 and 64
-tokens; the layout has not been measured.
+16, 32, 64 and larger powers of two, so vLLM views the page as 32-token ones: the B200 capture ran the `P32` attention
+kernels and logged the LBHNC layout. That model's append rows are keyed on 16 and NHD. The append is 0.58% of the B200
+kernel time, and rows of equal width differ by 0-2% (median) between pages of 16, 32 and 64 tokens; HND has no rows.
 
 **FlashAttention version.** vLLM v0.36 picks FlashAttention 4 for an FP8 cache with 256-wide heads on SM90 unless
 `flash_attn_version` is set. The captured fork ran version 3, which is what the program prices, so both alignment
