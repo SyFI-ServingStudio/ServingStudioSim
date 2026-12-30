@@ -33,6 +33,7 @@ from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.row_slices import row_slices
+from profiling.runners.vllm_inductor import compile_like_vllm
 
 # Only scales the cos/sin values, never the shape or the access pattern, so it
 # stays out of the cache identity. GLM-5.2's value keeps the reference
@@ -248,22 +249,27 @@ def profile_vllm_mla_rope_vllm_inductor(
         is_neox_style=is_neox_style,
         torch_dtype=torch_dtype,
     )
-    # Every spec compiles the same block code object. Without a reset, dynamo
-    # counts each earlier spec in this worker toward its recompile limit (8) and
-    # past it stops specialising, so a row's time depended on how many shapes
-    # the worker profiled before it (2-5.5x on B200). Reset so every row is
-    # measured on its own shape-specialised kernel.
-    torch._dynamo.reset()
-    compiled_block = torch.compile(_build_block(torch, rotary_emb, qk_nope_head_dim), dynamic=False)
-    operands = _allocate_operands(
+
+    def make_inputs(tokens: int) -> tuple[Any, Any, Any]:
+        return _allocate_operands(
+            torch,
+            num_tokens=tokens,
+            num_heads=num_heads,
+            qk_head_dim=qk_head_dim,
+            rope_dim=rope_dim,
+            max_position=max_position,
+            torch_dtype=torch_dtype,
+        )
+
+    # Positions, query and key hold the tokens in dimension 0.
+    compiled_block = compile_like_vllm(
         torch,
-        num_tokens=num_tokens,
-        num_heads=num_heads,
-        qk_head_dim=qk_head_dim,
-        rope_dim=rope_dim,
-        max_position=max_position,
-        torch_dtype=torch_dtype,
+        _build_block(torch, rotary_emb, qk_nope_head_dim),
+        make_inputs,
+        {0: 0, 1: 0, 2: 0},
+        num_tokens,
     )
+    operands = make_inputs(num_tokens)
 
     # Compile and check semantics before timing so the first-call graph build is
     # not inside the measured window.
