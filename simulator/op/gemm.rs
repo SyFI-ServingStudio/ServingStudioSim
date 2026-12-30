@@ -288,10 +288,10 @@ impl SingleKernelOp for GemmWgrad {
     }
 }
 
-/// A linear whose kernel quantizes the activation itself: bf16 input [m, k], quantized weight [n, k] (e.g. MXFP8), activation quantized in
-/// the same launch, bf16 output → L1 `single_gemm` with the weight's format as dtype. For linears with a separate quantize launch use
-/// [`gemm`] instead.
-pub fn gemm_quantizing_input(name: &str, input: Tensor, weight: Tensor) -> Tensor {
+/// A linear whose kernel takes the bf16 activation [m, k] and a quantized weight [n, k], bf16 output → L1 `single_gemm` with the
+/// weight's format as dtype. The kernel quantizes the activation in the same launch (MXFP8) or unpacks the weight to bf16 (NVFP4 on a
+/// GPU without its arithmetic); the backend says which. For linears with a separate quantize launch use [`gemm`] instead.
+pub fn gemm_with_quantized_weight(name: &str, input: Tensor, weight: Tensor) -> Tensor {
     let input_info = dsl::tensor_info(input);
     let weight_info = dsl::tensor_info(weight);
     assert_eq!(weight_info.shape[1].fixed(), input_info.last_fixed_dimension(), "{name}: inner dimensions do not match");

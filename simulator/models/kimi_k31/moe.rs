@@ -37,7 +37,7 @@ impl GatedMlp {
     pub fn forward(&self, input: Tensor) -> Tensor {
         let linear = |suffix: &str, input: Tensor, weight: Tensor| {
             let name = format!("{}.{suffix}", self.name);
-            if weight.dtype() == input.dtype() { op::gemm(&name, input, weight.transposed(), GemmOutput::New) } else { op::gemm_quantizing_input(&name, input, weight) }
+            if weight.dtype() == input.dtype() { op::gemm(&name, input, weight.transposed(), GemmOutput::New) } else { op::gemm_with_quantized_weight(&name, input, weight) }
         };
         let gate_up = linear("gate_up", input, self.gate_up);
         let activated = op::silu_and_mul(&format!("{}.situ_and_mul", self.name), gate_up, self.intermediate.clone());

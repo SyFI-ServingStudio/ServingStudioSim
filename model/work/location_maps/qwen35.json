@@ -25,6 +25,7 @@
     {"calls": ["gqa.kv_append"], "semantics": ["full.kv_cache_append"]},
     {"calls": ["gqa.prefill_attention"], "semantics": ["full.attn.prefill"]},
     {"calls": ["gqa.decode_attention"], "semantics": ["full.attn.decode"]},
+    {"calls": ["gqa.attention"], "semantics": ["full.attn.prefill", "full.attn.decode"]},
     {"calls": ["gqa.o_proj"], "semantics": ["full.o"]},
     {"calls": ["final_norm"], "semantics": ["final_norm"]},
     {"calls": ["lm_head"], "semantics": ["lm_head"]}

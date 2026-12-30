@@ -26,6 +26,8 @@ _BACKEND = "multi_add_rms_norm:vllm_inductor"
 # Runtime constants: neither changes the generated kernel's shape or traffic.
 _EPS = 1e-6
 _FP8_SCALE = 1.0 / 16.0
+# Tokens the check compares at once, so that its float32 copies fit beside the operands.
+_CHECK_TOKENS = 65536
 
 
 def _validate_args(
@@ -127,24 +129,23 @@ def profile_multi_add_rms_norm_vllm_inductor(
             torch, block, make_inputs, {index: 0 for index in range(num_addends)}, num_tokens
         )
         inputs = make_inputs(num_tokens)
-        outputs = iter(compiled(*inputs))
+        outputs = compiled(*inputs)
         torch.cuda.synchronize()
-        expected = multi_add_rms_norm_reference(torch, inputs[:num_addends], weight, scale, _EPS)
-        for stored, reference, tolerance in zip(
-            (store_sum, store_normed, store_fp8),
-            expected,
-            # The sum is rounded once; normalized rows differ by a bf16 ulp from the
-            # reference's rounding order; FP8 rows by one E4M3 step (2^-3 relative).
-            ((1e-2, 1e-2), (2e-2, 2e-2), (0.13, 2e-2)),
-            strict=True,
-        ):
-            if stored:
+        # The sum is rounded once; normalized rows differ by a bf16 ulp from the
+        # reference's rounding order; FP8 rows by one E4M3 step (2^-3 relative).
+        tolerances = ((1e-2, 1e-2), (2e-2, 2e-2), (0.13, 2e-2))
+        planes = [i for i, on in enumerate((store_sum, store_normed, store_fp8)) if on]
+        for start in range(0, num_tokens, _CHECK_TOKENS):
+            rows = slice(start, start + _CHECK_TOKENS)
+            expected = multi_add_rms_norm_reference(
+                torch, [addend[rows] for addend in inputs[:num_addends]], weight, scale, _EPS
+            )
+            for output, plane in zip(outputs, planes, strict=True):
+                rtol, atol = tolerances[plane]
                 torch.testing.assert_close(
-                    next(outputs).float(),
-                    reference.float(),
-                    rtol=tolerance[0],
-                    atol=tolerance[1],
+                    output[rows].float(), expected[plane].float(), rtol=rtol, atol=atol
                 )
+        del outputs, output, expected
 
         def launch() -> None:
             compiled(*inputs)

@@ -10,12 +10,15 @@ import subprocess
 
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 
 from launcher.corpus import ROUTING_FILES
 from profiling.perf_api import DB_PATH
 from public_api import predict, sim_preset
 from public_api import preset as public_preset
+from public_api.app import create_app
 from public_api.deployments import DeploymentIndex, _axes
+from public_api.kernels import KernelLibrary
 from public_api.sources import Sources
 
 PRESETS = public_preset.preset_paths()
@@ -85,7 +88,7 @@ def test_a_public_preset_loads_and_expands(path):
     members = public_preset.members(public_preset.load(path))
 
     assert members
-    keys = [json.dumps(member["arch"], sort_keys=True) for member in members]
+    keys = [json.dumps([member["gpu"], member["arch"]], sort_keys=True) for member in members]
     assert len(set(keys)) == len(keys), "two members are the same deployment"
 
 
@@ -151,6 +154,34 @@ def index(sim_bin) -> DeploymentIndex:
     )
     index.check(lambda member: predict.missing_specs(member), jobs=JOBS)
     return index
+
+
+@pytest.mark.presets
+@ONE_WORKER
+@pytest.mark.needs_binary
+@pytest.mark.needs_db
+def test_a_request_names_the_gpu_of_a_preset_that_serves_several(index, tmp_path):
+    """The GPU is an axis like any other: each value is that GPU's deployment, and a request
+    that leaves it out or names another one is refused, never answered for a default."""
+    client = TestClient(create_app(KernelLibrary(Sources(db_path=DB_PATH), index), tmp_path))
+    several = [
+        (preset, axis["values"])
+        for preset in index.presets.values()
+        for axis in preset.axes
+        if axis["name"] == "gpu"
+    ]
+    assert several
+    for preset, gpus in several:
+        route = f"/api/public/v1/models/{preset.id}/tree"
+        assert {member.gpu for member in preset.members} == set(gpus)
+        for member in preset.members:
+            assert member.params["gpu"] == member.gpu == member.block["gpu"]
+            assert client.get(route, params=member.params).status_code == 200
+        unnamed = {k: v for k, v in preset.members[0].params.items() if k != "gpu"}
+        for params in (unnamed, {**unnamed, "gpu": "NVIDIA T4"}):
+            answer = client.get(route, params=params)
+            assert answer.status_code == 400, (preset.id, params)
+            assert "gpu" in answer.json()["detail"]["message"]
 
 
 @pytest.mark.presets

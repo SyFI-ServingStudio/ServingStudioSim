@@ -6051,7 +6051,7 @@
     "max_batch_tokens": 65536
    }
   },
-  "qwen35_vllm_nvfp4_gdn_dense: cudagraph_capture_sizes=up_to_8192_531_sizes": {
+  "qwen35_vllm_nvfp4_gdn_dense: gpu=NVIDIA B200 cudagraph_capture_sizes=up_to_8192_531_sizes": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "qwen35_vllm_nvfp4_gdn_dense",
@@ -6063,7 +6063,7 @@
     "max_batch_tokens": 8192
    }
   },
-  "qwen35_vllm_nvfp4_gdn_dense: cudagraph_capture_sizes=up_to_4096_275_sizes": {
+  "qwen35_vllm_nvfp4_gdn_dense: gpu=NVIDIA B200 cudagraph_capture_sizes=up_to_4096_275_sizes": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "qwen35_vllm_nvfp4_gdn_dense",
@@ -6075,7 +6075,7 @@
     "max_batch_tokens": 4096
    }
   },
-  "qwen35_vllm_nvfp4_gdn_dense: cudagraph_capture_sizes=up_to_2048_147_sizes": {
+  "qwen35_vllm_nvfp4_gdn_dense: gpu=NVIDIA B200 cudagraph_capture_sizes=up_to_2048_147_sizes": {
    "gpu": "NVIDIA B200",
    "arch": {
     "type": "qwen35_vllm_nvfp4_gdn_dense",
@@ -6083,6 +6083,30 @@
     "model_config": "model/config/qwen3_8_27b_nvfp4.json"
    },
    "presets": ["alignment/qwen38_27b_nvfp4_b200_tp1", "public/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense.yaml", "public_sim/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense_chunked_prefill.yaml"],
+   "worker_limits": {
+    "max_batch_tokens": 2048
+   }
+  },
+  "qwen35_vllm_nvfp4_gdn_dense: gpu=NVIDIA H100 80GB HBM3 cudagraph_capture_sizes=up_to_2048_147_sizes": {
+   "gpu": "NVIDIA H100 80GB HBM3",
+   "arch": {
+    "type": "qwen35_vllm_nvfp4_gdn_dense",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
+    "model_config": "model/config/qwen3_8_27b_nvfp4.json"
+   },
+   "presets": ["alignment/qwen38_27b_nvfp4_h100_tp1", "public/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense.yaml", "public_sim/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense_chunked_prefill.yaml"],
+   "worker_limits": {
+    "max_batch_tokens": 2048
+   }
+  },
+  "qwen35_vllm_nvfp4_gdn_dense: gpu=NVIDIA H200 cudagraph_capture_sizes=up_to_2048_147_sizes": {
+   "gpu": "NVIDIA H200",
+   "arch": {
+    "type": "qwen35_vllm_nvfp4_gdn_dense",
+    "cudagraph_capture_sizes": "up_to_2048_147_sizes",
+    "model_config": "model/config/qwen3_8_27b_nvfp4.json"
+   },
+   "presets": ["alignment/qwen38_27b_nvfp4_h200_tp1", "public/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense.yaml", "public_sim/Qwen3.8-27B-NVFP4/qwen35_vllm_nvfp4_gdn_dense_chunked_prefill.yaml"],
    "worker_limits": {
     "max_batch_tokens": 2048
    }
