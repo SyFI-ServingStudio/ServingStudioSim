@@ -101,7 +101,6 @@ pub(crate) fn price_batch(
         share.scale((f64::from(queries) / f64::from(num_queries)) as f32);
         total.add(share);
         let alone = point(&Coords::new([f64::from(queries), context, 1.0]));
-        total.coverage |= alone.coverage;
         slowest_alone = slowest_alone.max(alone.m.time_ms);
     }
     total.m.time_ms = total.m.time_ms.max(slowest_alone);
