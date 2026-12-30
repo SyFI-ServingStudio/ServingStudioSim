@@ -68,12 +68,23 @@ DOC = KernelDoc(
         "warm-up call."
     ),
     caveats=(
-        "Only one sequence is measured, on seeded standard-normal scores: "
-        "unsorted like MQA logits, deterministic, and practically tie-free. "
+        "Only one sequence is measured, on seeded normal scores (mean 0, standard "
+        "deviation 0.74): unsorted like MQA logits, deterministic, and practically "
+        "tie-free. "
         "Rows measured before 2026-10-08 used one sorted linspace row for "
         "every query, which slows vLLM's radix select about 1.7x at long "
         "rows. sglang_cuda takes only top_k = 2048; torch and vllm_cuda take "
         "any top_k.",
+        "sglang_cuda is measured without a rescan. Its first pass bins the FP16 "
+        "scores four to an octave; when the bin holding the cutoff has 4,096 keys "
+        "or more, five more passes over the row follow, 3.4 to 4.1x the time on a "
+        "B200 (1, 64 and 1,024 queries, 262,144 and 1,048,576 keys). The "
+        "score scale is chosen to keep that bin below 4,096 at every length up to "
+        "1,048,576 keys, not taken from served scores, which were not checked. By "
+        "formula, for zero-mean normal scores of a scale drawn evenly over one "
+        "octave, the rescan happens at 0% of scales up to 131,072 keys, 7% at "
+        "262,144, 20% at 524,288 and 33% at 1,048,576; scores with a mean far "
+        "from 0 rescan more often.",
         "deep_select takes no row start, so it fits a span whose rows all "
         "begin at key 0: one request, or a query slice of one. vLLM's prefill "
         "indexer packs several short requests into one call with nonzero row "
