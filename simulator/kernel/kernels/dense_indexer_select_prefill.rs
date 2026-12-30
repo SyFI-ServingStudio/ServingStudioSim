@@ -57,9 +57,10 @@ impl SweepCoords for DenseIndexerSelectPrefillKernelInput {
     }
 }
 
-const QUERY_ROWS: [u32; 6] = [1, 128, 1024, 2048, 4096, 8192];
-/// 2,048 tokens: a whole first chunk, whose rows are its context.
-const CONTEXTS: [u32; 8] = [256, 1024, 2048, 4096, 16_384, 65_536, 262_144, 1_048_576];
+const QUERY_ROWS: [u32; 8] = [1, 32, 128, 512, 1024, 2048, 4096, 8192];
+/// Up to 2,048 tokens these are also the row points, so a first chunk, whose rows are its
+/// context, is interpolated between measured rows.
+const CONTEXTS: [u32; 9] = [256, 512, 1024, 2048, 4096, 16_384, 65_536, 262_144, 1_048_576];
 
 pub struct DenseIndexerSelectPrefillSpec;
 
@@ -155,8 +156,8 @@ mod tests {
     #[test]
     fn the_axes_end_at_the_first_point_past_the_configs_limits() {
         let axes = |rows| DenseIndexerSelectPrefillSpec::sweep_grid(&config(rows)).axes().to_vec();
-        assert_eq!(axes(2048)[0], [1.0, 128.0, 1024.0, 2048.0]);
-        assert_eq!(axes(128)[0], [1.0, 128.0]);
+        assert_eq!(axes(2048)[0], [1.0, 32.0, 128.0, 512.0, 1024.0, 2048.0]);
+        assert_eq!(axes(128)[0], [1.0, 32.0, 128.0]);
         assert_eq!(axes(128)[1].last(), Some(&1_048_576.0));
     }
 
