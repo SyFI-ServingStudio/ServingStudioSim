@@ -269,6 +269,10 @@ struct GatedAttention {
     path: KernelPath,
     /// Tokens of a KV page: the hybrid allocator grows it until one page holds a GDN layer's state.
     page_tokens: u32,
+    /// Tokens of a page of the cache view the KV append writes. FlashAttention takes any multiple of 16, so on SM90 the append and
+    /// the attention both see the whole page. On SM100 FlashInfer takes 16, 32, 64 or a larger power of two and vLLM views the
+    /// 1568-token page as 32-token ones; the rows are keyed on 16.
+    append_page_tokens: u32,
     /// Tokens of the longest step the deployment replays as a CUDA graph.
     graph_tokens: u32,
 }
@@ -278,6 +282,7 @@ impl GatedAttention {
         let heads = AttentionHeads { query_heads: model.gqa_heads.into(), kv_heads: model.gqa_kv_heads.into(), head_dim: model.gqa_head_dim.into() };
         let weight = |name: &str, rows: Dim, columns: Dim| dsl::parameter(&format!("layers.{layer}.gqa.{name}.weight"), vec![rows, columns], DType::Fp8E4m3);
         let query_width = heads.query_heads.clone() * heads.head_dim.clone();
+        let page_tokens = kv_cache_layout(model).engine.block_tokens.unwrap_or(KV_BLOCK_SIZE);
         GatedAttention {
             qkv_proj: weight("qkv_proj", 2 * query_width.clone() + 2 * heads.kv_heads.clone() * heads.head_dim.clone(), hidden.clone()),
             o_proj: weight("o_proj", hidden.clone(), query_width),
@@ -285,7 +290,11 @@ impl GatedAttention {
             rotary_dim: model.rotary_dim,
             mrope: model.mrope,
             path,
-            page_tokens: kv_cache_layout(model).engine.block_tokens.unwrap_or(KV_BLOCK_SIZE),
+            page_tokens,
+            append_page_tokens: match path {
+                KernelPath::Sm100 => KV_BLOCK_SIZE,
+                KernelPath::Sm90 => page_tokens,
+            },
             graph_tokens,
         }
     }
@@ -301,7 +310,7 @@ impl GatedAttention {
         let [key, value] = ["key", "value"].map(|part| dsl::view_with_rows(dsl::part(rotated, part), RowCountSource::Tokens, &format!("gqa.new_{part}")));
         let append_heads = VarlenAttentionHeads { query_heads, kv_heads, head_dim: head_dim.clone(), value_head_dim: head_dim };
         op::kv_cache_append("gqa.kv_append", key, value, &append_heads,
-            &PagedKvCache { dtype: KV_DTYPE, block_size: KV_BLOCK_SIZE, layout: "NHD".to_string(), scale_granularity: "tensor".to_string() });
+            &PagedKvCache { dtype: KV_DTYPE, block_size: self.append_page_tokens, layout: "NHD".to_string(), scale_granularity: "tensor".to_string() });
         let attention = dsl::variant("gqa.attention", self.path, [
             (KernelPath::Sm100, &|| self.split_attention(query)),
             (KernelPath::Sm90, &|| op::fa3_varlen_attention("gqa.attention", query, &self.heads, KV_DTYPE, self.page_tokens, self.graph_tokens)),
@@ -563,7 +572,9 @@ mod tests {
     #[test]
     fn sm90_runs_marlin_cutlass_and_one_attention_call_per_step() {
         let calls = |model: &UnisonIterwiseModel| model.forward.tree().slots.iter().map(|slot| slot.name.trim_start_matches("qwen35.").to_string()).collect::<BTreeSet<_>>();
-        let sm100 = calls(&build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap());
+        let b200 = build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap();
+        assert_eq!(call_configs(b200.forward.tree(), "gqa.kv_append", &["block_size"]), json!([[16]]));
+        let sm100 = calls(&b200);
         for gpu in ["NVIDIA H100", "NVIDIA H200"] {
             let model = build_on(gpu, "qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only().answering_misses()).unwrap();
             let sm90 = calls(&model);
@@ -575,7 +586,8 @@ mod tests {
             for call in ["mlp.gate_up", "mlp.down", "lm_head"] {
                 assert_eq!(backends(call), json!([[["vllm_marlin_nvfp4"]]]), "{call}");
             }
-            // One page holds a GDN layer's state: 1568 tokens, as the engine logs.
+            // One page holds a GDN layer's state: 1568 tokens, as the engine logs. The append and the attention share the view.
+            assert_eq!(call_configs(model.forward.tree(), "gqa.kv_append", &["block_size"]), json!([[1568]]));
             assert_eq!(call_configs(model.forward.tree(), "gqa.attention", &["page_size", "graph_tokens", "q_dtype"]), json!([[1568, 2048, "fp8_e4m3"]]));
             let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &iteration(1, &[group(&[(0, 629)], &[400, 500])]));
             assert_eq!(call_inputs(&evaluated, "gqa.attention", "query_context_pairs")[0], json!([[1, 400], [1, 500], [629, 629]]));
