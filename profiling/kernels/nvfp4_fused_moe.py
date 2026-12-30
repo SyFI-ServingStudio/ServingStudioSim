@@ -176,8 +176,9 @@ DOC = KernelDoc(
         f"{CUPTI_METHOD} "
         "Overlapping launches count once, by the time the GPU is busy. The vLLM"
         " backend autotunes the call first, as vLLM does; the SGLang backend "
-        "does not, because SGLang tunes a different signature. Three warm-up "
-        "calls follow."
+        "does not, because SGLang tunes a different signature. The call is then "
+        "captured in a CUDA graph, and replays of the graph are timed, so the GPU "
+        "does not wait for the host between kernels."
     ),
     caveats=(
         "The backends end at different points, so their times cover "
