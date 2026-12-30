@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 
+from alignment.nsys.parse import fold_rank_metrics
 from alignment.timing_predict_input.engine_text import TruncatedDraft, _validated_shape, build_cases
 
 
@@ -62,6 +63,55 @@ def test_an_sglang_verify_lowers_like_a_vllm_one():
         "decode_kv_lens": [367, 95], "decode_query_lens": [6, 6],
     }
     assert _validated_shape(metric, "test", 5) == ([], [[373, 6], [101, 6]], 12)
+
+
+def test_a_verify_of_another_width_is_refused():
+    """The record may hold it (SGLang's compact mode sizes verifies by confidence);
+    the archs price one width, so the conversion says so and stops."""
+    metric = {
+        "input_adapter": "sglang_text", "schema_version": 3,
+        "prefill_chunk_pairs": [], "prefill_tokens": 0,
+        "decode_requests": 2, "decode_tokens_scheduled": 9,
+        "decode_kv_lens": [367, 95], "decode_query_lens": [6, 3],
+    }
+    with pytest.raises(ValueError, match=r"verify widths \[6, 3\] must all equal") as error:
+        _validated_shape(metric, "test", 5)
+    assert not isinstance(error.value, TruncatedDraft)
+
+
+def sglang_step(iteration, chunks=(), kv_lens=()):
+    """One captured SGLang step: (prefix, append, ends its prompt) chunks, or verifies."""
+    return {
+        "iteration": iteration,
+        "ranges": [{"phase": "forward", "kernel_count": 10}],
+        "metrics": {
+            "input_adapter": "sglang_text", "schema_version": 3,
+            "prefill_chunk_pairs": [[prefix, append] for prefix, append, _ in chunks],
+            "prefill_chunk_is_last": [is_last for *_, is_last in chunks],
+            "prefill_tokens": sum(append for _, append, _ in chunks),
+            "decode_requests": len(kv_lens), "decode_tokens_scheduled": 4 * len(kv_lens),
+            "decode_kv_lens": list(kv_lens), "decode_query_lens": [4] * len(kv_lens),
+        },
+    }
+
+
+def test_sglang_says_which_chunks_end_a_prompt():
+    """Its verify rows name no request, and a running request can sit at a chunk's end."""
+    assert drafts_unused([
+        sglang_step(1, [(0, 2048, False)]),
+        sglang_step(2, [(2048, 1152, True), (0, 896, False)]),
+        sglang_step(3, kv_lens=[3200]),
+        sglang_step(4, [(896, 2304, False)]),
+        sglang_step(5, kv_lens=[3204]),
+        sglang_step(6, [(3200, 100, True)]),
+    ]) == [True, False, False, True, False, False]
+
+
+def test_an_sglang_prefill_that_does_not_say_is_refused():
+    step = sglang_step(1, [(0, 2048, False)])
+    del step["metrics"]["prefill_chunk_is_last"]
+    with pytest.raises(ValueError, match="requires recorded prefill_chunk_is_last"):
+        drafts_unused([step])
 
 
 @pytest.mark.parametrize("defect", ["schema 2", "no widths"])
@@ -168,3 +218,10 @@ def test_drafts_count_as_used_without_request_names():
 def test_only_speculative_cases_carry_the_field():
     cases, _, _ = build_cases({"iteration_details": [step(1, [(0, 64)])]}, "forward")
     assert cases == [{"groups": [{"prefill_chunk_pairs": [[0, 64]], "decode_kv_lens": []}]}]
+
+
+def test_folding_the_ranks_keeps_each_chunks_flag():
+    rows = [sglang_step(1, [(0, 64, False)])["metrics"], sglang_step(1, [(64, 9, True)])["metrics"]]
+    folded = fold_rank_metrics([row | {"dp_rank": rank} for rank, row in enumerate(rows)], 1)
+    assert folded["prefill_chunk_pairs"] == [[0, 64], [64, 9]]
+    assert folded["prefill_chunk_is_last"] == [False, True]

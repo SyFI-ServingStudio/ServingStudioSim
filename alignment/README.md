@@ -102,6 +102,11 @@ prefill chunk pairs. The original observation stays intact and all query tokens
 remain in the predicted workload. Missing evidence or unsupported short verification
 widths still fail validation.
 
+The records keep every verify's own width, but the speculative archs price one width,
+`1 + draft_tokens`. A capture whose engine sizes each verify by confidence (SGLang's
+`SGLANG_RAGGED_VERIFY_MODE=compact` with a cost table) therefore records correctly and
+is refused at the timing-predict input. Capture with uniform verifies to predict it.
+
 `alignment/nsys/evidence.py` owns framework-neutral process attribution, NVTX
 ranges, CUDA runtime correlation, kernel classification, and interval arithmetic.
 The serving-specific `alignment/nsys/parse.py` builds iteration semantics on top

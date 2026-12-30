@@ -286,6 +286,9 @@ def fold_rank_metrics(rows: list[dict], iteration_index: int) -> dict:
         "prefill_chunk_pairs": [
             pair for row in rows for pair in row.get("prefill_chunk_pairs", [])
         ],
+        "prefill_chunk_is_last": [
+            is_last for row in rows for is_last in row.get("prefill_chunk_is_last", [])
+        ],
         "decode_kv_lens": [kv_len for row in rows for kv_len in row.get("decode_kv_lens", [])],
         "decode_query_lens": [query for row in rows for query in row.get("decode_query_lens", [])],
         "decode_request_progress": [
