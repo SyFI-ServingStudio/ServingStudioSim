@@ -573,6 +573,34 @@
       "nvl_domain_size": null,
       "dollar_per_hour": null,
       "notes": "BF16 and FP8 have same peak TFLOPS by design. Not listed on getdeploying at the as_of date."
+    },
+    {
+      "name": "RTX-PRO-6000-Blackwell-Server-96GB",
+      "aliases": [
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "RTX PRO 6000 Blackwell Server Edition"
+      ],
+      "vendor": "NVIDIA",
+      "architecture": "Blackwell",
+      "compute_capability": "12.0",
+      "sm_count": 188,
+      "year": 2025,
+      "mem_size_gb": 96,
+      "mem_type": "GDDR7",
+      "mem_bandwidth_gbps": 1597,
+      "l2_cache_mib": 128,
+      "fp16_tflops": null,
+      "fp8_tflops": null,
+      "bf16_tflops": null,
+      "fp32_tflops": 120,
+      "fp4_tflops": null,
+      "int8_tops": null,
+      "tdp_watts": 600,
+      "interconnect": "PCIe 5.0",
+      "interconnect_bandwidth_gbps": 128,
+      "nvl_domain_size": 1,
+      "dollar_per_hour": null,
+      "notes": "Server Edition only: the Workstation Edition has 1792 GB/s and other FP32 peaks. Tensor peaks are null because NVIDIA gives them rounded (FP4 4, FP8 2, FP16/BF16 1 PFLOPS) without saying whether they assume sparsity. TDP is the top of a configurable 400-600 W range."
     }
   ]
 }
