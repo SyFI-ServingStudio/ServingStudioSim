@@ -35,6 +35,7 @@ pub fn embedding_row_gather(name: &str, row_ids: Tensor, source: &RowGatherTable
             table_rows: u64::from(table_info.shape[0].fixed().get()),
             residency: source.residency.clone(),
             weight_dtype: table_info.dtype,
+            id_rows: None,
         },
         row_count_source: id_info.row_count_source(),
     };

@@ -30,6 +30,7 @@ pub fn layered_kv_norm_rope_cache_write(name: &str, key_value: Tensor, key_norm_
             page_size: page_tokens,
             input_dtype: key_value_info.dtype,
             kv_dtype,
+            rope_dim: None,
         },
         row_count_source: key_value_info.row_count_source(),
     };

@@ -87,6 +87,24 @@ pub fn state_block_tokens(compress_ratio: u32) -> u32 {
     if compress_ratio == 4 { 4 } else { 8 }
 }
 
+/// Whether the row count alone decides the active rows: all of them at ratio 1, every other one at ratio 2.
+fn rows_decide_active(compress_ratio: u32) -> bool {
+    compress_ratio <= 2
+}
+
+/// Rows of each request in a measured decode call of a low-ratio store: a verify step's.
+const LOW_RATIO_DECODE_ROWS: u32 = 8;
+
+/// What a low-ratio store is measured on: requests of consecutive rows, one request for the prefill call.
+fn low_ratio_input(num_tokens: u32, compress_ratio: u32, backend: &str) -> KvCompressStoreKernelInput {
+    let rows_each = if backend == LOW_RATIO_BACKENDS[0] { LOW_RATIO_DECODE_ROWS } else { num_tokens };
+    KvCompressStoreKernelInput {
+        row_positions: (0..num_tokens).map(|row| row % rows_each).collect(),
+        row_request_ids: (0..num_tokens).map(|row| row / rows_each).collect(),
+        state_block_table_width: (rows_each.min(num_tokens) - 1) / state_block_tokens(compress_ratio) + 1,
+    }
+}
+
 fn canonical_input(
     num_tokens: u32,
     num_active_tokens: u32,
@@ -134,6 +152,9 @@ fn logical_bytes(config: &KvCompressStoreKernelConfig, input: &KvCompressStoreKe
         + rows * f64::from(state_width * 20 + 16)
 }
 
+/// The decode and the prefill call of a low-ratio store. A deployment names the one its step makes.
+const LOW_RATIO_BACKENDS: [&str; 2] = ["sglang_decode", "sglang_prefill"];
+
 pub struct KvCompressStoreSpec;
 
 impl KernelSpec for KvCompressStoreSpec {
@@ -149,9 +170,13 @@ impl KernelSpec for KvCompressStoreSpec {
         anyhow::ensure!(config.num_kv_heads == 1, "the store writes one KV head, not {}", config.num_kv_heads);
         anyhow::ensure!(config.rope_head_dim.get() == 64, "the store's cache row has a 64-wide RoPE tail, not {}", config.rope_head_dim.get());
         let dtypes = [config.state_dtype, config.norm_dtype, config.kv_dtype];
+        // At ratio 1 there is nothing to pool: the projection comes in as bf16.
+        let state = if config.compress_ratio == 1 { DType::Bf16 } else { DType::Fp32 };
         anyhow::ensure!(
-            dtypes == [DType::Fp32, DType::Bf16, DType::Fp8E4m3],
-            "the store takes fp32 state, a bf16 norm and fp8_e4m3 KV, not {:?}",
+            dtypes == [state, DType::Bf16, DType::Fp8E4m3],
+            "the store takes {} state, a bf16 norm and fp8_e4m3 KV at ratio {}, not {:?}",
+            state.as_str(),
+            config.compress_ratio,
             dtypes.map(|dtype| dtype.as_str())
         );
         anyhow::ensure!(
@@ -159,14 +184,20 @@ impl KernelSpec for KvCompressStoreSpec {
             "the store writes cache_layout block_segregated_data_then_scales, not {:?}",
             config.cache_layout
         );
-        let (ratios, backend, cache_dtype, scale_format): (&[u32], _, _, _) = match config.head_dim.get() {
-            512 => (&[4, 128], "vllm_cutedsl", "fp8_ds_mla", "ue8m0"),
-            128 => (&[4], "vllm_triton", "fp8_indexer", "fp32_per_token"),
+        let (ratios, backends, cache_dtype, scale_format): (&[u32], &[&str], _, _) = match config.head_dim.get() {
+            512 if rows_decide_active(config.compress_ratio) => (&[1, 2], &LOW_RATIO_BACKENDS, "fp8_ds_mla", "ue8m0"),
+            512 => (&[4, 128], &["vllm_cutedsl"], "fp8_ds_mla", "ue8m0"),
+            128 => (&[4], &["vllm_triton"], "fp8_indexer", "fp32_per_token"),
             head_dim => anyhow::bail!("the store writes head_dim 512 (KV) or 128 (indexer), not {head_dim}"),
         };
         let head_dim = config.head_dim.get();
         anyhow::ensure!(ratios.contains(&config.compress_ratio), "head_dim {head_dim} is stored at compress_ratio {ratios:?}, not {}", config.compress_ratio);
-        anyhow::ensure!(config.backends == [backend], "head_dim {head_dim} is stored by {backend}, not {:?}", config.backends);
+        anyhow::ensure!(
+            matches!(config.backends[..], [backend] if backends.contains(&backend)),
+            "head_dim {head_dim} is stored at ratio {} by one of {backends:?}, not {:?}",
+            config.compress_ratio,
+            config.backends
+        );
         anyhow::ensure!(
             config.cache_dtype == cache_dtype && config.scale_format == scale_format,
             "head_dim {head_dim} is stored as {cache_dtype} with {scale_format} scales, not {} with {}",
@@ -178,7 +209,10 @@ impl KernelSpec for KvCompressStoreSpec {
         Ok(())
     }
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+        if rows_decide_active(config.compress_ratio) {
+            return SweepGrid::new(vec![Axis::pow2(0, 13), Axis::values([0])]);
+        }
         // This compound has two smooth work terms: save-partial-state scales
         // with all rows, while compress/store scales with boundary-active rows.
         // Crossing the dense shared token axis with itself would profile 1,595
@@ -197,7 +231,8 @@ impl KernelSpec for KvCompressStoreSpec {
 
     fn cache_coords(config: &Self::Config, input: &Self::Input) -> Coords {
         let (num_tokens, num_active_tokens) = input.work(config.compress_ratio);
-        Coords::new([f64::from(num_tokens), f64::from(num_active_tokens)])
+        let active = if rows_decide_active(config.compress_ratio) { 0 } else { num_active_tokens };
+        Coords::new([f64::from(num_tokens), f64::from(active)])
     }
 
     fn infeasible_mask(_config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -210,11 +245,11 @@ impl KernelSpec for KvCompressStoreSpec {
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
         grid.expand_2d(|num_tokens, num_active_tokens| {
-            let input = canonical_input(
-                num_tokens as u32,
-                num_active_tokens.min(num_tokens) as u32,
-                config.compress_ratio,
-            );
+            let input = if rows_decide_active(config.compress_ratio) {
+                low_ratio_input(num_tokens as u32, config.compress_ratio, backend)
+            } else {
+                canonical_input(num_tokens as u32, num_active_tokens.min(num_tokens) as u32, config.compress_ratio)
+            };
             ArgsPayload::new()
                 .with("backend", backend)
                 .with("row_positions", input.row_positions)
@@ -311,8 +346,11 @@ mod tests {
         };
         assert_eq!(refusal("head_dim", 512.into()), None);
         for (field, value, expected) in [
-            ("backends", serde_json::json!(["vllm_triton"]), "stored by vllm_cutedsl"),
-            ("compress_ratio", 2.into(), "compress_ratio [4, 128]"),
+            ("backends", serde_json::json!(["vllm_triton"]), "at ratio 128 by one of [\"vllm_cutedsl\"]"),
+            ("backends", serde_json::json!(["sglang_decode"]), "at ratio 128 by one of [\"vllm_cutedsl\"]"),
+            ("compress_ratio", 2.into(), "at ratio 2 by one of [\"sglang_decode\", \"sglang_prefill\"]"),
+            ("compress_ratio", 1.into(), "takes bf16 state"),
+            ("compress_ratio", 8.into(), "compress_ratio [4, 128]"),
             ("head_dim", 256.into(), "not 256"),
             ("logical_block_size", 128.into(), "measured at 256 only"),
         ] {

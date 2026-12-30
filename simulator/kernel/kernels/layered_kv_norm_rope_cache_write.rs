@@ -26,6 +26,9 @@ pub struct LayeredKvNormRopeCacheWriteKernelConfig {
     pub input_dtype: DType,
     #[kv_dtype]
     pub kv_dtype: DType,
+    /// Rotated elements at the end of a head. Unset, and absent from the row's key: the whole head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_dim: Option<u32>,
 }
 
 #[derive(Clone, SweepCoords, serde::Serialize, serde::Deserialize)]
@@ -56,7 +59,7 @@ impl KernelSpec for LayeredKvNormRopeCacheWriteSpec {
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
         grid.expand_1d(|num_tokens| {
-            ArgsPayload::new()
+            let row = ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_tokens", num_tokens as u32)
                 .with("num_layers", config.num_layers)
@@ -64,7 +67,11 @@ impl KernelSpec for LayeredKvNormRopeCacheWriteSpec {
                 .with("head_dim", config.head_dim.get())
                 .with("page_size", config.page_size)
                 .with("input_dtype", config.input_dtype.as_str())
-                .with("kv_dtype", config.kv_dtype.as_str())
+                .with("kv_dtype", config.kv_dtype.as_str());
+            match config.rope_dim {
+                Some(rope_dim) => row.with("rope_dim", rope_dim),
+                None => row,
+            }
         })
     }
 }
@@ -93,7 +100,7 @@ mod tests {
             head_dim: 128.into(),
             page_size: 16,
             input_dtype: DType::Bf16,
-            kv_dtype: DType::Fp8E4m3,
+            kv_dtype: DType::Fp8E4m3,            rope_dim: None,
         };
         let grid = LayeredKvNormRopeCacheWriteSpec::sweep_grid(&cfg);
         let payloads = LayeredKvNormRopeCacheWriteSpec::enumerate(&cfg, &grid, "vllm_triton");

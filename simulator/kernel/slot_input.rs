@@ -15,6 +15,7 @@
 use serde::Serialize;
 
 use crate::kernels::{
+    BiasedTokenSelectKernelInput, ResidualStreamMapKernelInput, RopeRotateKernelInput,
     AllGatherKernelInput, ReduceScatterKernelInput, GemmDgradKernelInput, GemmWgradKernelInput, RmsNormBackwardKernelInput, AttentionStateMergeKernelInput, ContiguousVarlenAttentionKernelInput, MlaCacheGatherDequantKernelInput, FlashAttentionTrainForwardKernelInput, FlashAttentionTrainBackwardKernelInput, MultiTensorAdamKernelInput, MultiTensorL2normKernelInput,
     KdaChunkTrainBackwardKernelInput, DsaSparseMlaTrainBackwardKernelInput, GroupedGemmWgradKernelInput,
     AllReduceFusionKernelInput, AllReduceKernelInput, AllReduceResidualRmsNormKernelInput,
@@ -217,6 +218,9 @@ log_inputs! {
     MegaMoeRelu2Postnorm => MegaMoeRelu2PostnormKernelInput,
     MegaGate => MegaGateKernelInput,
     MegaMhc => MegaMhcKernelInput,
+    RopeRotate => RopeRotateKernelInput,
+    ResidualStreamMap => ResidualStreamMapKernelInput,
+    BiasedTokenSelect => BiasedTokenSelectKernelInput,
     EngramGate => EngramGateKernelInput,
     FusedFp8QkvKvCache => FusedFp8QkvKvCacheKernelInput,
     FusedNormRopeCast => FusedNormRopeCastKernelInput,

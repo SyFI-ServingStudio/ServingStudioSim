@@ -33,6 +33,9 @@
 //! profiler reads the first `num_local_experts` entries as the rank it times,
 //! and `folded_rank_position = 0` puts the fold's critical rank there.
 //!
+//! `flashinfer_cutlass_sm120_mxfp4` is FlashInfer's CUTLASS call (`cutlass_fused_moe`), which SGLang takes on SM120, where TRT-LLM's does
+//! not run. Same weights and routing; its row starts at the BF16 hidden states and includes their MXFP8 quantization.
+//!
 //! The MXFP4/BF16 backend `flashinfer_trtllm_sm100_mxfp4_bf16`
 //! (`trtllm_fp4_block_scale_moe`, vLLM's `FLASHINFER_TRTLLM_MXFP4_BF16`
 //! monolithic experts) takes the same `mxfp4_e2m1` / group 32 weights but never
@@ -117,7 +120,7 @@ pub struct Nvfp4FusedMoeKernelInput {
 /// routers write for padding (0.36.0 `fused_moe/runner/moe_runner.py` 649-677, `experts/trtllm_nvfp4_moe.py`). None: some do, some do not.
 pub fn selects_experts_itself(backends: &[&str]) -> Option<bool> {
     let given_ids = |backend: &&str| match *backend {
-        "flashinfer_trtllm_routed_sm100" | "flashinfer_trtllm_routed_sm100_fork" | "flashinfer_trtllm_sm100_mxfp4" | "cutedsl_routed_fused_fc1_fc2_sm100" => true,
+        "flashinfer_trtllm_routed_sm100" | "flashinfer_trtllm_routed_sm100_fork" | "flashinfer_trtllm_sm100_mxfp4" | "flashinfer_cutlass_sm120_mxfp4" | "cutedsl_routed_fused_fc1_fc2_sm100" => true,
         "flashinfer_trtllm_sm100" | "flashinfer_trtllm_sm100_deferred_finalize" | "flashinfer_trtllm_fp8_block_sm100" | "flashinfer_trtllm_sm100_mxfp4_bf16" => false,
         other => panic!("nvfp4_fused_moe backend {other}: say here whether it selects the experts itself"),
     };
@@ -251,7 +254,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
 /// where the tile rows of every expert, 8 routed tokens to a row at worst, would
 /// pass CUDA's 65,535-row launch grid. `None` for the other backends.
 fn mxfp4_tokens_per_call(config: &Nvfp4FusedMoeKernelConfig, backend: &str) -> Option<u32> {
-    backend.contains("_mxfp4").then(|| {
+    (backend.starts_with("flashinfer_trtllm") && backend.contains("_mxfp4")).then(|| {
         ((65_535 - config.num_experts.get()) * 8 / config.top_k).clamp(1, 300_000)
     })
 }

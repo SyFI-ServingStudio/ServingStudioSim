@@ -33,6 +33,8 @@ pub fn engram_lookup(name: &str, hash_ids: Tensor, table: &EngramTable) -> Tenso
             table_rows: table.table_rows,
             residency: table.residency.to_string(),
             weight_dtype: table.weight_dtype,
+            hash_heads: None,
+            max_tokens_per_rank: None,
         },
         row_count_source: ids_info.row_count_source(),
     };
