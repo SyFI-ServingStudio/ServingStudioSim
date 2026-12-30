@@ -2,8 +2,9 @@
 
 Builds one varlen batch from ``query_context_pairs`` and makes the call
 ``FlashAttentionImpl.forward`` makes (``vllm/v1/attention/backends/flash_attn.py``)
-over an fp8 cache: fp8 queries, K and V as separate ``[pages, page_size,
-kv_heads, head_dim]`` views, one fp32 descale per (request, KV head), causal,
+over an fp8 cache: fp8 queries, K and V as the two halves of one ``[pages,
+page_size, kv_heads, 2 * head_dim]`` tensor (vLLM's default ``LBNHC`` layout, which
+no FlashAttention backend overrides), one fp32 descale per (request, KV head), causal,
 and the tile schedule from ``get_scheduler_metadata``, which vLLM builds once per
 step and passes to every layer. ``num_splits`` goes to both calls, as in vLLM.
 
@@ -104,8 +105,8 @@ def _validate_args(
 @dataclass
 class _Workload:
     q: Any  # [T, H, D] fp8
-    key_cache: Any  # [pages, page_size, Hkv, D] fp8
-    value_cache: Any  # [pages, page_size, Hkv, D] fp8
+    key_cache: Any  # [pages, page_size, Hkv, D] fp8 view
+    value_cache: Any  # [pages, page_size, Hkv, D] fp8 view
     block_table: Any  # [B, most pages of a request] int32
     seqused_k: Any  # [B] int32
     cu_seqlens_q: Any  # [B + 1] int32
@@ -135,14 +136,15 @@ def _build_workload(torch: Any, shape: _Shape, device: Any) -> _Workload:
             part.copy_(noise * 0.5)
         return out
 
-    cache = (sum(pages) + 1, shape.page_size, shape.num_kv_heads, shape.head_dim)
+    cache = fill((sum(pages) + 1, shape.page_size, shape.num_kv_heads, 2 * shape.head_dim))
+    key_cache, value_cache = cache.split(shape.head_dim, dim=-1)
     queries = (shape.num_tokens, shape.num_qo_heads, shape.head_dim)
     cu = torch.zeros(len(pages) + 1, dtype=torch.int32)
     cu[1:] = torch.cumsum(torch.tensor([query for query, _ in shape.pairs]), 0)
     return _Workload(
         q=fill(queries),
-        key_cache=fill(cache),
-        value_cache=fill(cache),
+        key_cache=key_cache,
+        value_cache=value_cache,
         block_table=block_table.to(device),
         seqused_k=torch.tensor([c for _, c in shape.pairs], dtype=torch.int32, device=device),
         cu_seqlens_q=cu.to(device),

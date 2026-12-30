@@ -76,6 +76,9 @@ def test_one_call_holds_the_whole_batch_and_passes_the_split_count_twice(monkeyp
     assert (calls["call"]["max_seqlen_q"], calls["call"]["max_seqlen_k"]) == (5, 60)
     assert calls["schedule"]["page_size"] == 24
     assert work.key_cache.shape == (1 + 1 + 3 + 2, 24, 2, 16)
+    # K and V of one head are neighbours in the page, as in the engine's cache.
+    assert work.key_cache.stride() == work.value_cache.stride() == (24 * 2 * 32, 2 * 32, 32, 1)
+    assert work.value_cache.storage_offset() == 16
     assert runner.check_against_reference(torch, shape, work) < 0.02
 
 
