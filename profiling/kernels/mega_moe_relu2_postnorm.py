@@ -134,6 +134,9 @@ DOC = KernelDoc(
         "Post-expert RMSNorm eps is fixed at 1e-12; it is a numerical stabilizer with no timing effect.",
         "Four B200 rows of 8 GPUs, of 640 to 1,024 tokens, keep the times of an earlier timer and "
         "are not checked: CUPTI changes these calls by 2.5 to 6.5%. The cause is not known.",
+        "On one B200 the calls run at the 1,000 W limit: from 1,536 tokens the SM clock settles "
+        "near 1.2 GHz instead of 1.97. The rows are that sustained time, 11 to 22% longer than an "
+        "earlier timer read. Over 8 GPUs a card draws about 650 W and keeps its clock.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_relu2_postnorm_reference",
