@@ -9,7 +9,8 @@
 # There is no GB200 to measure on any more (common::gpu::has_machine), so every
 # kernel is priced from the rows measured on this deployment: the decode top-k
 # from rows timed with the older scores (uniform_measured), and sizes without a
-# row from the measured ones, flagged as extrapolated.
+# row from the measured ones: between them by interpolation, beyond them flagged
+# as extrapolated.
 checkpoint: nvidia/Kimi-K3.1-Pro-NVFP4
 gpu: NVIDIA GB200
 arch:
