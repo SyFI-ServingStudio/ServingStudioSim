@@ -39,13 +39,16 @@ Nothing else that spans several GPUs may run on the machine. With two groups of 
 side on 8 B200s, 10 of the rows left the limits below that each group kept when alone, 9 were
 refused, and some calls stood still for milliseconds. The cause is not known.
 
-CUPTI gives the records of all GPUs on one clock, the host's. Its error between two GPUs is in
-the row: on 8 B200s it was mostly within 1 us, and up to 3 us for one GPU in some processes. A
-time that needs one GPU's clock only bounds it too: (call, call, meeting) less (call, meeting),
-by events and without CUPTI, for calls in which every rank holds the same amount. On 8 B200s 21
-such calls of 4-970 us came to the row within 1.0 us or 0.5%. ``all_reduce/nccl`` came out 4-6
-us longer at two of three sizes, on 4 B200s as well. Its second call follows a call instead of a
-meeting, which lengthens the meeting, an NCCL all-reduce too, by as much.
+CUPTI gives the records of all GPUs on one clock, the host's, but on 8 B200s one GPU drifted off
+it by 1 us a row, to 3 us. The host therefore launches kernels one by one at the end of the
+window, and a GPU whose kernels seem to start later than the mean of the GPUs has its records
+moved back by as much. In five rows that left the ends of an all-reduce or a mega MoE on the
+GPUs 0.3-0.4 us apart (root mean square), from 0.3-1.2 us. A time that needs one GPU's clock
+only bounds the error too: (call, call, meeting) less (call, meeting), by events and without
+CUPTI, for calls in which every rank holds the same amount. On 8 B200s 21 such calls of 4-970 us
+came to the row within 1.0 us or 0.5%. ``all_reduce/nccl`` came out 4-6 us longer at two of
+three sizes, on 4 B200s as well. Its second call follows a call instead of a meeting, which
+lengthens the meeting, an NCCL all-reduce too, by as much.
 
 A call that only moves data finds its buffers in L2, as in a step, where the exchange reads
 what the kernel before it just wrote. One that also computes with a layer's weights
@@ -63,6 +66,7 @@ that every replay ends where the next one starts.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 from functools import lru_cache
 from statistics import median
@@ -83,6 +87,8 @@ _DROPPED_REPLAYS = 2  # The first ones under CUPTI.
 # (``profiling.profilers.timer``): replayed that long before it is timed.
 _LEAD_US = 300_000
 _MAX_LEAD = 500
+# Kernels the host launches one by one at the end of the window, to compare the GPUs' clocks.
+_CLOCK_KERNELS = 100
 # What CUPTI may add to a call: the larger of the two.
 _SLOWED_US = 2.5
 _SLOWED_SHARE = 0.02
@@ -196,15 +202,22 @@ def collective_time_ms(
     dropped = max(_DROPPED_REPLAYS, lead) if reads_weights else _DROPPED_REPLAYS
     profiler.start()
     slowed = turns(graph, dropped + count)
-    replays = _replays(profiler.stop(), len(slowed), *sizes)
+    launched = []
+    for _ in range(_CLOCK_KERNELS):
+        launched.append(time.clock_gettime_ns(time.CLOCK_REALTIME))
+        token.add_(0)
+        torch.cuda.synchronize()
+    records = sorted(profiler.stop(), key=lambda item: item["start_ns"])
+    replays = _replays(records[:-_CLOCK_KERNELS], len(slowed), *sizes)
     replay(graph, dropped)
     after = turns(graph, count)
     mine = _Rank(
         run_once is not None,
         (idle_without, idle_slowed, before, slowed[dropped:], after),
         replays[dropped:],
+        _start_latency(records[-_CLOCK_KERNELS:], launched),
     )
-    return _row_ms(gather(mine))
+    return _row_ms(_on_one_clock(gather(mine)))
 
 
 class _Turn(NamedTuple):
@@ -225,6 +238,30 @@ class _Rank(NamedTuple):
     # the call, before CUPTI, with it and after it.
     turns_us: tuple[list[float], list[float], list[float], list[float], list[float]]
     replays: list[list[_Turn] | str]  # Or what is wrong with a replay's records.
+    start_latency: int  # ns from the host's launch to the kernel's start, by CUPTI's clock.
+
+
+def _start_latency(records: list[dict], launched: list[int]) -> int:
+    """The lower quartile: a launch may be held up, but none starts early."""
+    late = sorted(item["start_ns"] - at for item, at in zip(records, launched, strict=True))
+    return late[len(late) // 4]
+
+
+def _on_one_clock(ranks: list[_Rank]) -> list[_Rank]:
+    """Each rank's times, less what its kernels seem to start later than the ranks' mean."""
+    mean = sum(rank.start_latency for rank in ranks) / len(ranks)
+
+    def moved(rank: _Rank) -> _Rank:
+        by = round(rank.start_latency - mean)
+        replays = [
+            replay
+            if isinstance(replay, str)
+            else [_Turn(*(at if at is None else at - by for at in turn)) for turn in replay]
+            for replay in rank.replays
+        ]
+        return rank._replace(replays=replays)
+
+    return [moved(rank) for rank in ranks]
 
 
 def _replays(
@@ -266,7 +303,12 @@ def _turns(records: list[dict], between: int, meeting: int) -> list[_Turn] | str
 
 def _row_ms(ranks: list[_Rank]) -> TracedTime:
     """The row, or why there is none, and what else the ranks' records say about it."""
-    trace: dict[str, Any] = {"timer": "collective", "ranks": len(ranks)}
+    latency = [rank.start_latency / 1e3 for rank in ranks]
+    trace: dict[str, Any] = {
+        "timer": "collective",
+        "ranks": len(ranks),
+        "launch_to_start_by_rank_us": latency,
+    }
     if not any(rank.calls for rank in ranks):
         return RefusedTime("no rank has a call", trace)
     times, held, left, started = [], [], [], []
