@@ -52,7 +52,7 @@ impl KernelSpec for GroupedGemmSpec {
     type Input = GroupedGemmKernelInput;
 
     const KIND: KernelKind = "grouped_gemm";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         // grouped_gemm sweeps `global_expert_selections`, which on a per-GPU MoE

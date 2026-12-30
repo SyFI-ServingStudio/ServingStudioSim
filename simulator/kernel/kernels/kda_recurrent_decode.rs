@@ -52,7 +52,7 @@ impl KernelSpec for KdaRecurrentDecodeSpec {
     type Input = KdaRecurrentDecodeKernelInput;
 
     const KIND: KernelKind = "kda_recurrent_decode";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     /// Batch 1..512 in powers of two, plus 12 and 24. Batch 1 stays a measured point because
     /// it has no copy launches and so sits off the batch >= 2 line. A verify

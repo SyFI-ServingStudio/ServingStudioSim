@@ -34,7 +34,7 @@ impl KernelSpec for ExpertWeightedSiluAndMulSpec {
     type Input = ExpertWeightedSiluAndMulKernelInput;
 
     const KIND: KernelKind = "expert_weighted_silu_and_mul";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])

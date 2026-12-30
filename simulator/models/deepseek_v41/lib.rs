@@ -13,6 +13,17 @@
 //! | `deepseek_v41_vllm_pp` | `Pipeline`: one program per stage, recording the same layers |
 //!
 //! [`layers`] holds the building blocks both programs share, [`rules`] what the engines decide before a layer runs.
+//!
+//! For vLLM DP DSpark, `moe_backend: deep_gemm_mega_moe` replaces the default
+//! `flashinfer_trtllm` exchange on both models. It retains vLLM's mHC overlap,
+//! graph padding and sampler. The fused kernel includes the shared expert and
+//! EP exchange. The separate MXFP8 buffer preparation has no timing yet.
+//! `num_redundant_experts` and `draft_num_redundant_experts` add
+//! physical slots independently. Each total must divide evenly over four ranks.
+//! Both backends use the same target routing policy.
+//!
+//! Analyzer keeps separate locations for the unfused calls. Only the fused
+//! path groups the router with top-k and the routed experts with the shared expert.
 
 pub mod archs;
 pub mod config;

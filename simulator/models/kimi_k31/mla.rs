@@ -158,7 +158,8 @@ impl MlaAttentionBlock {
             rows_per_request: self.verify_width,
             tokens_per_key: 1,
             logits_context_mode: "uniform",
-            topk_context_mode: "uniform_random",
+            // A GPU without a machine keeps its rows, which are timed on draws from the scores a live indexer gave.
+            topk_context_mode: if common::gpu::has_machine(&dsl::gpu_name()) { "uniform_random" } else { "uniform_measured" },
             page_mapping: "unique_scattered",
         }
     }

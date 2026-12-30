@@ -54,7 +54,7 @@ impl KernelSpec for VllmMlaRopeSpec {
     type Input = VllmMlaRopeKernelInput;
 
     const KIND: KernelKind = "vllm_mla_rope";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // Explicit low counts before the shared token curve: decode steps land

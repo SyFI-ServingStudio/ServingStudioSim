@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bridge::{ArgsPayload, ConfigGrid, KernelKind, KernelMetrics, PerfApiBridge};
 use crate::cache::interp::{CoverageFlags, LeafMetrics};
-use crate::cache::{BackendCache, CacheKind, OutlierKind, PeakRates};
+use crate::cache::{BackendCache, CacheKind, OutlierKind, OutlierWarning, PeakRates};
 use crate::lookup_warn::{self, FireContext, LookupSite, SiteInfo};
 use crate::result::CacheProbe;
 use crate::sweep::{SweepCoords, SweepGrid};
@@ -315,6 +315,9 @@ impl BackendGrid {
 pub enum PastGrid<C: 'static, I: 'static> {
     /// Every such input follows the table's trend ([`BackendCache::eval_past_grid`]).
     Trend(Basis),
+    /// Fit each metric over [x_max / 4, x_max] for one-dimensional overshoots.
+    /// Below the grid, on other grids or without a usable fit, keep the ordinary trend.
+    UpperBand(Basis),
     /// The kernel is known to behave otherwise for some inputs; the function's comment says how it is known.
     /// It is given the kind's grid ([`KernelSpec::sweep_grid`]) as built with the kernel, so that no price builds it again.
     ByInput(fn(&C, &SweepGrid, &I, &'static str) -> OffGrid<I>),
@@ -323,7 +326,7 @@ pub enum PastGrid<C: 'static, I: 'static> {
 impl<C, I> PastGrid<C, I> {
     fn answer(&self, config: &C, grid: &SweepGrid, input: &I, backend: &'static str) -> OffGrid<I> {
         match self {
-            PastGrid::Trend(_) => OffGrid::Trend,
+            PastGrid::Trend(_) | PastGrid::UpperBand(_) => OffGrid::Trend,
             PastGrid::ByInput(rule) => rule(config, grid, input, backend),
         }
     }
@@ -374,7 +377,7 @@ impl<I> OffGrid<I> {
 /// What the trend of `S` rests on; `None` when `S` has a rule of its own.
 const fn basis<S: KernelSpec>() -> Option<Basis> {
     match S::PAST_GRID {
-        PastGrid::Trend(basis) => Some(basis),
+        PastGrid::Trend(basis) | PastGrid::UpperBand(basis) => Some(basis),
         PastGrid::ByInput(_) => None,
     }
 }
@@ -398,6 +401,7 @@ trait ConfiguredSpec {
     fn backend_grid(&self, backend: &'static str) -> Option<BackendGrid>;
     fn backend_coords(&self, kind_coords: &Coords) -> Coords;
     fn cache_kind(&self, backend: &'static str) -> CacheKind;
+    fn fit_backend(&self, kind: CacheKind, grid: &SweepGrid, samples: &[KernelMetrics]) -> (BackendCache, Vec<OutlierWarning>);
     fn cache_coord_field_names(&self) -> &'static [&'static str];
     fn backend_runs(&self, backend: &'static str, spec: &ArgsPayload) -> bool;
     fn backend_limit(&self, backend: &'static str) -> Option<String>;
@@ -452,6 +456,13 @@ impl<S: KernelSpec> ConfiguredSpec for Configured<'_, S> {
     }
     fn backend_coords(&self, kind_coords: &Coords) -> Coords {
         S::backend_coords(self.0, kind_coords)
+    }
+    fn fit_backend(&self, kind: CacheKind, grid: &SweepGrid, samples: &[KernelMetrics]) -> (BackendCache, Vec<OutlierWarning>) {
+        let (mut cache, warnings) = BackendCache::fit(kind, grid, samples);
+        if matches!(S::PAST_GRID, PastGrid::UpperBand(_)) {
+            cache.fit_upper_band(grid, samples);
+        }
+        (cache, warnings)
     }
     fn cache_kind(&self, backend: &'static str) -> CacheKind {
         S::cache_kind_for_config(self.0, backend)
@@ -773,34 +784,6 @@ impl KernelCaches {
         let plan = GridPlan::of(spec);
         let backends = spec.backends();
 
-        // Physically-infeasible grid cells (row-major). We never send these to
-        // the profiler — `profiled` strips them from a spec list before
-        // profiling, so the profiler is only ever asked about shapes that exist.
-        let profiled = |backend: &'static str| -> Vec<ArgsPayload> {
-            if let Some(own) = spec.backend_grid(backend) {
-                let unmeasured = own.unmeasured();
-                return own
-                    .specs
-                    .into_iter()
-                    .zip(unmeasured)
-                    .filter_map(|(args, unmeasured)| args.filter(|_| !unmeasured))
-                    .filter(|args| spec.backend_runs(backend, args))
-                    .collect();
-            }
-            let specs = plan.specs(spec, backend);
-            assert!(
-                plan.infeasible.is_empty() || plan.infeasible.len() == specs.len(),
-                "infeasible_mask must align row-major with the sweep grid"
-            );
-            specs
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| !plan.infeasible.get(i).copied().unwrap_or(false))
-                .map(|(_, spec)| spec.clone())
-                .filter(|args| spec.backend_runs(backend, args))
-                .collect()
-        };
-
         // Dry-run mode: don't fit caches — just tally how many specs are missing
         // from profile.db (the JIT work a real build would do) and report one line
         // for this kernel. The returned `Kernel` has empty caches; dry-run exits
@@ -809,7 +792,7 @@ impl KernelCaches {
             let mut missing = 0;
             let mut total = 0;
             for &backend in backends {
-                let specs = profiled(backend);
+                let specs = BackendCells::of(spec, &plan, backend, bridge)?.asked();
                 let specs =
                     bridge.unique_dry_run_specs(spec.profile_kind(), spec.gpu_name(), specs);
                 total += specs.len();
@@ -829,45 +812,10 @@ impl KernelCaches {
             let cache_kind = own
                 .as_ref()
                 .map_or_else(|| spec.cache_kind(backend), |r| r.cache_kind);
-            let mut specs = plan.specs(spec, backend).to_vec();
-            let mut infeasible = plan.infeasible.clone();
-            let mut sweep_grid: &SweepGrid = &plan.grid;
-            if let Some(own) = &own {
-                infeasible = own.unmeasured();
-                specs = own
-                    .specs
-                    .iter()
-                    .map(|spec| spec.clone().unwrap_or_else(ArgsPayload::new))
-                    .collect();
-                sweep_grid = &own.grid;
-            }
-            // Cells this backend's code cannot run (`backend_runs`), on top of
-            // the cells no backend can: neither is profiled. A cell that names no
-            // shape says nothing about the backend.
-            let runs: Vec<bool> = specs
-                .iter()
-                .map(|args| args.fields().is_empty() || spec.backend_runs(backend, args))
-                .collect();
-            let limited = runs.iter().any(|&ok| !ok);
-            let skipped: Vec<bool> = if limited {
-                runs.iter()
-                    .enumerate()
-                    .map(|(i, &ok)| !ok || infeasible.get(i).copied().unwrap_or(false))
-                    .collect()
-            } else {
-                infeasible
-            };
-            let kept: Vec<ArgsPayload> = if skipped.is_empty() {
-                specs
-            } else {
-                specs
-                    .into_iter()
-                    .zip(&skipped)
-                    .filter_map(|(spec, &drop)| (!drop).then_some(spec))
-                    .collect()
-            };
+            let cells = BackendCells::of(spec, &plan, backend, bridge)?;
+            let sweep_grid = &cells.grid;
             let profiled = bridge
-                .get_times(kept, spec.profile_kind(), spec.gpu_name())
+                .get_times(cells.asked(), spec.profile_kind(), spec.gpu_name())
                 .map_err(|err| BuildError::from_perf_api(spec.kind(), backend, err))?;
             let unusable = profiled.iter().filter(|sample| !sample.is_finite()).count();
             if unusable > 0 {
@@ -881,36 +829,22 @@ impl KernelCaches {
             // Reassemble the row-major sample grid: a non-finite placeholder at
             // each skipped cell (which the cache leaves out),
             // profiled samples filling the others in order.
-            let samples: Vec<KernelMetrics> = if skipped.is_empty() {
-                profiled
-            } else {
-                let mut profiled = profiled.into_iter();
-                skipped
-                    .iter()
-                    .map(|&drop| {
-                        if drop {
-                            KernelMetrics::non_finite()
-                        } else {
-                            profiled
-                                .next()
-                                .expect("feasible sample count must match the unmasked cells")
-                        }
-                    })
-                    .collect()
-            };
-            let (mut cache, mut warnings) = BackendCache::fit(cache_kind,
-                sweep_grid,
-                &samples,
-            );
-            if own.is_some() && skipped.iter().any(|&drop| drop) {
+            let mut profiled = profiled.into_iter();
+            let samples: Vec<KernelMetrics> = (0..cells.specs.len())
+                .map(|cell| {
+                    if cells.is_asked(cell) {
+                        profiled.next().expect("one sample per asked cell")
+                    } else {
+                        KernelMetrics::non_finite()
+                    }
+                })
+                .collect();
+            let (mut cache, mut warnings) = spec.fit_backend(cache_kind, sweep_grid, &samples);
+            if own.is_some() && (0..samples.len()).any(|cell| !cells.is_asked(cell)) {
                 cache.fill_gaps(cache_kind, sweep_grid, &samples);
             }
-            if limited {
-                warnings.extend(cache.limit_reach(cache_kind,
-                    sweep_grid,
-                    &runs,
-                    &samples,
-                ));
+            if cells.runs.contains(&false) {
+                warnings.extend(cache.limit_reach(cache_kind, sweep_grid, &cells.runs, &samples));
             }
             for warning in warnings.iter().filter(|warning| warning.kind != OutlierKind::NonFinite) {
                 tracing::debug!("[build]   kernel {name} ({}) backend={backend}: {}", spec.kind(), warning.detail);
@@ -1033,6 +967,10 @@ impl KernelCaches {
                 ("inside the grid, but not read from the cells around the input".to_string(), None)
             } else {
                 let policy = match off_grid(backend) {
+                    OffGrid::Trend if cache.uses_upper_band(coords) => {
+                        let policy = "least-squares slope over the upper band [x_max / 4, x_max]";
+                        basis.map_or_else(|| policy.to_string(), |basis| format!("{policy} ({basis:?})"))
+                    }
                     OffGrid::Trend => match basis {
                         Some(basis) => format!("the table's start plus its last point's work rate ({basis:?})"),
                         None => "the table's start plus its last point's work rate".to_string(),
@@ -1211,7 +1149,8 @@ where
     }
 
     fn held_out(&self) -> Vec<crate::cache::HeldOut> {
-        self.caches.backend_caches.iter().flat_map(BackendCache::held_out).collect()
+        let upper_band = matches!(S::PAST_GRID, PastGrid::UpperBand(_));
+        self.caches.backend_caches.iter().flat_map(|cache| cache.held_out(upper_band)).collect()
     }
 }
 
@@ -1731,6 +1670,91 @@ struct GridPlan {
     specs: Mutex<HashMap<&'static str, Arc<Vec<ArgsPayload>>>>,
 }
 
+/// The grid one backend is fitted on, row-major.
+struct BackendCells {
+    grid: SweepGrid,
+    specs: Vec<ArgsPayload>,
+    /// The backend's code runs the cell ([`KernelSpec::backend_runs`]). A cell that names no shape says nothing about the backend.
+    runs: Vec<bool>,
+    /// No backend is measured there: the shape does not fit a GPU, or the cell names none.
+    infeasible: Vec<bool>,
+}
+
+impl BackendCells {
+    /// On a GPU without a machine ([`common::gpu::has_machine`]), only the grid points measured there.
+    fn of(spec: &dyn ConfiguredSpec, plan: &GridPlan, backend: &'static str, bridge: &PerfApiBridge) -> Result<Self, BuildError> {
+        let (grid, specs, infeasible) = match spec.backend_grid(backend) {
+            Some(own) => {
+                let unmeasured = own.unmeasured();
+                (own.grid, own.specs.into_iter().map(|args| args.unwrap_or_else(ArgsPayload::new)).collect(), unmeasured)
+            }
+            None => {
+                let specs = plan.specs(spec, backend).to_vec();
+                let infeasible = if plan.infeasible.is_empty() { vec![false; specs.len()] } else { plan.infeasible.clone() };
+                (SweepGrid::clone(&plan.grid), specs, infeasible)
+            }
+        };
+        assert_eq!(infeasible.len(), specs.len(), "infeasible_mask must align row-major with the sweep grid");
+        let runs = specs.iter().map(|args| args.fields().is_empty() || spec.backend_runs(backend, args)).collect();
+        let cells = Self { grid, specs, runs, infeasible };
+        if common::gpu::has_machine(spec.gpu_name()) {
+            return Ok(cells);
+        }
+        let present = bridge
+            .rows_present(cells.asked(), spec.profile_kind(), backend, spec.gpu_name())
+            .map_err(|err| BuildError::from_perf_api(spec.kind(), backend, err))?;
+        Ok(cells.measured_lines(&present))
+    }
+
+    /// Whether profile.db is asked for the cell: a skipped one is never sent to the profiler.
+    fn is_asked(&self, cell: usize) -> bool {
+        self.runs[cell] && !self.infeasible[cell]
+    }
+
+    fn asked(&self) -> Vec<ArgsPayload> {
+        (0..self.specs.len()).filter(|&cell| self.is_asked(cell)).map(|cell| self.specs[cell].clone()).collect()
+    }
+
+    /// Without the axis points at which no cell has a row; `present` says which of the asked cells have one. A single missing cell
+    /// stays, and is an error as on any GPU, and so does every cell of a kernel without rows. That no row is lost is held by
+    /// `tests/test_rows_without_a_machine.py`.
+    fn measured_lines(self, present: &[bool]) -> Self {
+        if !present.contains(&true) {
+            return self;
+        }
+        let axes = self.grid.axes();
+        let index = |cell: usize, axis: usize| cell / axes[axis + 1..].iter().map(Vec::len).product::<usize>() % axes[axis].len();
+        // Per axis point: the asked cells there, and those with a row.
+        let mut counts: Vec<Vec<(usize, usize)>> = axes.iter().map(|axis| vec![(0, 0); axis.len()]).collect();
+        for (cell, &present) in (0..self.specs.len()).filter(|&cell| self.is_asked(cell)).zip(present) {
+            for (axis, counts) in counts.iter_mut().enumerate() {
+                let (asked, found) = &mut counts[index(cell, axis)];
+                *asked += 1;
+                *found += usize::from(present);
+            }
+        }
+        let keeps = |axis: usize, point: usize| matches!(counts[axis][point], (0, _) | (_, 1..));
+        let kept: Vec<bool> = (0..self.specs.len()).map(|cell| (0..axes.len()).all(|axis| keeps(axis, index(cell, axis)))).collect();
+        let grid = SweepGrid::new(axes.iter().enumerate().map(|(axis, points)| {
+            points.iter().enumerate().filter(|&(point, _)| keeps(axis, point)).map(|(_, &x)| x).collect()
+        }).collect());
+        fn only<T>(values: Vec<T>, kept: &[bool]) -> Vec<T> {
+            values.into_iter().zip(kept).filter_map(|(value, &keep)| keep.then_some(value)).collect()
+        }
+        // One point left of an axis says nothing about the axis: the missing rows stay an error.
+        if grid.axes().iter().zip(axes).any(|(left, points)| left.len() == 1 && points.len() > 1) {
+            return self;
+        }
+        let dropped: Vec<Vec<f64>> = axes.iter().zip(grid.axes()).map(|(points, left)| {
+            points.iter().copied().filter(|x| !left.contains(x)).collect()
+        }).collect();
+        if dropped.iter().any(|points| !points.is_empty()) {
+            tracing::info!("no machine to measure on, fitted without the axis points {dropped:?} of {:?}", self.specs.first());
+        }
+        Self { grid, specs: only(self.specs, &kept), runs: only(self.runs, &kept), infeasible: only(self.infeasible, &kept) }
+    }
+}
+
 /// The plans of the configs that share a spec type and a config hash, each
 /// beside its config.
 type GridPlans = HashMap<(TypeId, u64), Vec<(Box<dyn Any + Send>, Arc<GridPlan>)>>;
@@ -1870,7 +1894,7 @@ fn ensure_has_backends(
 mod tests {
     use std::marker::PhantomData;
 
-    use super::{Basis, PastGrid,
+    use super::{Basis, PastGrid, BackendCells,
         ensure_backends_compute, ensure_has_backends, Configured, Kernel, KernelCaches, KernelConfig, KernelSpec,
     };
     use crate::bridge::{ArgsPayload, KernelKind, KernelMetrics};
@@ -2104,6 +2128,80 @@ mod tests {
         }
     }
 
+    #[derive(serde::Deserialize, crate::SweepCoords)]
+    struct RowCount {
+        rows: u32,
+    }
+
+    struct Line<const BAND: bool>;
+
+    impl<const BAND: bool> KernelSpec for Line<BAND> {
+        type Config = DefaultCoordsConfig;
+        type Input = RowCount;
+        const KIND: KernelKind = "upper_band_test";
+        const PAST_GRID: PastGrid<Self::Config, Self::Input> = if BAND {
+            PastGrid::UpperBand(Basis::Untested)
+        } else {
+            PastGrid::Trend(Basis::Untested)
+        };
+
+        fn sweep_grid(_: &Self::Config) -> SweepGrid {
+            SweepGrid::new(vec![(1..=8).map(f64::from).collect()])
+        }
+
+        fn cache_kind(_: &'static str) -> CacheKind {
+            CacheKind::Cache1DLinear
+        }
+
+        fn enumerate(_: &Self::Config, grid: &SweepGrid, _: &'static str) -> Vec<ArgsPayload> {
+            grid.expand(|at| ArgsPayload::new().with("rows", at[0] as u32))
+        }
+    }
+
+    /// Use the production fit and lookup paths with a noisy final measurement.
+    fn line<const BAND: bool>() -> Kernel<Line<BAND>> {
+        use super::ConfiguredSpec;
+        let config = DefaultCoordsConfig { backends: vec!["test"], gpu_name: "test-gpu".into() };
+        let spec = Configured::<Line<BAND>>(&config);
+        let grid = spec.sweep_grid();
+        let samples = [1., 2., 3., 4., 5., 6., 7., 9.].map(metrics);
+        let (cache, _) = spec.fit_backend(spec.cache_kind("test"), &grid, &samples);
+        Kernel {
+            config,
+            caches: KernelCaches {
+                grid: Some(std::sync::Arc::new(grid)),
+                backend_caches: vec![cache],
+                own: Vec::new(),
+                answers_misses: false,
+            },
+            name: "test.line".into(),
+            lookup: std::sync::OnceLock::new(),
+            _spec: PhantomData,
+        }
+    }
+
+    #[test]
+    fn upper_band_is_opt_in_for_kernel_and_coordinate_queries() {
+        use crate::CacheProbe;
+        let (trend, fit) = (line::<false>(), line::<true>());
+        for rows in [0, 4, 8] {
+            let point = RowCount { rows };
+            assert_eq!(fit.eval(&point).m.time_ms, trend.eval(&point).m.time_ms);
+        }
+        let far = RowCount { rows: 16 };
+        // Trend clamps the inferred start to zero, so doubling the size doubles 9 ms.
+        assert_eq!(trend.eval(&far).m.time_ms, 18.0);
+        // The seven points 2..=8 give slope 31/28. The line starts at (8, 9).
+        let expected = 9.0 + 8.0 * 31.0 / 28.0;
+        let leaf = fit.eval(&far);
+        assert!((leaf.m.time_ms - expected).abs() < 1e-5);
+        assert_eq!(leaf.coverage, CoverageFlags::EXTRAPOLATED);
+        assert_eq!(leaf.backend_index, 0);
+        assert_eq!(fit.eval_coords(&[16.0]).unwrap().m.time_ms, leaf.m.time_ms);
+        assert_eq!(fit.eval_coords(&[7.5]).unwrap().m.time_ms, 8.0);
+        assert!((fit.eval_coords(&[8.001]).unwrap().m.time_ms - 9.0).abs() < 0.002);
+    }
+
     /// One backend per sample time; NaN drops every cell, so that backend
     /// answers `MISS` everywhere.
     fn kernel_with_backends(times: &[f64]) -> Kernel<DefaultCoordsSpec> {
@@ -2279,5 +2377,31 @@ mod tests {
         // Where the limited backend reaches the input, the faster one wins.
         let leaf = eval_at(&kernel, &Coords::new([2.0, 4.0]));
         assert_eq!((leaf.backend_index, leaf.m.time_ms), (0, 8.0));
+    }
+
+    /// Two batch sizes by three contexts, every cell run and feasible except the (2, 30) one.
+    fn cells() -> BackendCells {
+        let grid = SweepGrid::new(vec![vec![1.0, 2.0], vec![10.0, 20.0, 30.0]]);
+        let specs = grid.expand_2d(|a, b| ArgsPayload::new().with("a", a as u32).with("b", b as u32));
+        BackendCells { grid, specs, runs: vec![true; 6], infeasible: vec![false, false, false, false, false, true] }
+    }
+
+    /// Asked in order: (1, 10), (1, 20), (1, 30), (2, 10), (2, 20).
+    #[test]
+    fn without_a_machine_an_axis_point_with_no_row_is_left_out() {
+        let left = cells().measured_lines(&[true, false, true, true, false]);
+        assert_eq!(left.grid.axes(), [vec![1.0, 2.0], vec![10.0, 30.0]]);
+        assert_eq!(left.infeasible, [false, false, false, true]);
+        assert_eq!(left.asked().len(), 3);
+    }
+
+    /// A lone missing cell, a kernel without rows and an axis left with one point are asked for as they were, and so are an error.
+    #[test]
+    fn without_a_machine_other_missing_rows_are_still_asked_for() {
+        for present in [[true, false, true, true, true], [false; 5], [true, false, false, true, false]] {
+            let left = cells().measured_lines(&present);
+            assert_eq!(left.grid, cells().grid, "{present:?}");
+            assert_eq!(left.asked().len(), 5, "{present:?}");
+        }
     }
 }

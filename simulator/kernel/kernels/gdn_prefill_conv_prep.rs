@@ -36,7 +36,7 @@ impl KernelSpec for GdnPrefillConvPrepSpec {
     type Input = GdnPrefillConvPrepKernelInput;
 
     const KIND: KernelKind = "gdn_prefill_conv_prep";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     /// The chunk length changes after 512 and after 2048 tokens; both sides are measured.
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {

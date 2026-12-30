@@ -253,10 +253,10 @@ pub(crate) const DEEPINFER_GEMM_BACKENDS: &[&str] = &["deepgemm_mxfp8"];
 pub(crate) const DEEPINFER_WO_A_BACKENDS: &[&str] =
     &["deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out"];
 
-pub(crate) const DEEPINFER_MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_sm100"];
+pub(crate) const MEGA_MOE_BACKENDS: &[&str] = &["deepgemm_sm100"];
 
 /// DeepGEMM `bf16_mega_gate` (DeepInfer `v4_modules/mlp.py` `use_mega_gate`).
-pub(crate) const DEEPINFER_MEGA_GATE_BACKENDS: &[&str] = &["deepgemm_sm100"];
+pub(crate) const MEGA_GATE_BACKENDS: &[&str] = &["deepgemm_sm100"];
 
 /// TileKernels `engram_gate_fwd` (DeepInfer `v4_modules/engram.py`).
 pub(crate) const DEEPINFER_ENGRAM_GATE_BACKENDS: &[&str] = &["tile_kernels"];

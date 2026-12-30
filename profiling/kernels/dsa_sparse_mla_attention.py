@@ -87,6 +87,10 @@ DOC = KernelDoc(
         "its first read it stays in L2.",
         "GB/s includes 8 bytes per query head for the max-logit and log-sum-exp"
         " outputs, even for backends that return only the attention output.",
+        "2,889 B200 rows of flashinfer_trtllm_fp8 of 50 us and more that deployments read keep "
+        "the times of an earlier timer. 1,028 pairs of an old and a new time in the same ranges "
+        "of duration differ by at most 3.0% in a range's median; the largest single difference "
+        "is 23%.",
     ),
     reference="profiling.runners.attention.dsa_sparse_mla_attention_reference",
 )

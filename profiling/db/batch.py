@@ -214,6 +214,15 @@ def execute_profile_batch(
                 raise RuntimeError(
                     "successful profiling execution did not report observed_gpu_name"
                 )
+            if chunk_result.doubt:
+                logger.warning(
+                    "%s:%s low confidence after %d retries, stored: %s; %s",
+                    kernel_kind,
+                    backend,
+                    chunk_result.retries,
+                    chunk_result.doubt,
+                    prepared_spec.kernel_args,
+                )
             if observed not in observed_names:
                 observed_names.append(observed)
             successful_profiles.append((prepared_spec, chunk_result))
@@ -237,6 +246,8 @@ def execute_profile_batch(
                         backend=prepared_spec.backend,
                         cuda_version=chunk_result.cuda_version,
                         backend_version=chunk_result.backend_version,
+                        doubt=chunk_result.doubt,
+                        retries=chunk_result.retries,
                     )
                     for prepared_spec, chunk_result in successful_profiles
                     if chunk_result.metrics is not None

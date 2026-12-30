@@ -84,13 +84,17 @@ DOC = KernelDoc(
         "formula, for zero-mean normal scores of a scale drawn evenly over one "
         "octave, the rescan happens at 0% of scales up to 131,072 keys, 7% at "
         "262,144, 20% at 524,288 and 33% at 1,048,576; scores with a mean far "
-        "from 0 rescan more often.",
+        "from 0 rescan more often. These rows are that one chosen case: at a served load "
+        "they do not rank sglang_cuda against the other backends.",
         "deep_select takes no row start, so it fits a span whose rows all "
         "begin at key 0: one request, or a query slice of one. vLLM's prefill "
         "indexer packs several short requests into one call with nonzero row "
         "starts; those calls need vllm_cuda.",
         "GB/s counts valid scores, row bounds and output indices, not padding "
         "or torch intermediates; SGLang also counts its page-table output.",
+        "561 B200 rows of deep_select that deployments read keep the times of an earlier timer. "
+        "151 pairs of an old and a new time in the same ranges of duration differ by at most "
+        "0.9% in a range's median; the largest single difference is 14%.",
     ),
     reference="profiling.runners.attention.dsa_topk_prefill_reference",
 )

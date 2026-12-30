@@ -122,6 +122,9 @@ DOC = KernelDoc(
         "The cache insert and the logits projection belong to the QKV-prep kind, not to this call.",
         "KV pages are shuffled across a pool sized to the batch; the page table is "
         "max_model_len / page_size wide, as vLLM's.",
+        "4,306 B200 rows of tml_fa4 of 20 us and more that deployments read keep the times of "
+        "an earlier timer. 700 pairs of an old and a new time in the same ranges of duration "
+        "differ by at most 1.8% in a range's median; the largest single difference is 19%.",
     ),
     reference="profiling.runners.attention.rel_bias_attention_reference",
 )

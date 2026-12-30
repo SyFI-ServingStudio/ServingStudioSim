@@ -20,6 +20,9 @@ class ChunkResult:
     cuda_version: str | None = None
     backend_version: str | None = None
     error: str | None = None
+    # ``RunnerResult.doubt`` and ``RunnerResult.retries``.
+    doubt: str | None = None
+    retries: int = 0
 
 
 class GpuChunk(ABC):
