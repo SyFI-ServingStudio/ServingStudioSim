@@ -1544,7 +1544,12 @@ def test_cache_key_distinguishes_the_backends_override(schema):
     ("arch_type", "worker_type", "tokens", "requests"),
     [
         ("deepseek_v41_vllm", "chunked_prefill", "max_num_batched_tokens", "max_num_seqs"),
-        ("deepseek_v41_sglang_dspark", "speculative", "chunked_prefill_size", "max_running_requests"),
+        (
+            "deepseek_v41_sglang_dspark",
+            "speculative",
+            "chunked_prefill_size",
+            "max_running_requests",
+        ),
     ],
 )
 def test_worker_limits_key_model_builds(debug_sim_bin, arch_type, worker_type, tokens, requests):

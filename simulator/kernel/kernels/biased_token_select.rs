@@ -16,7 +16,7 @@ pub struct BiasedTokenSelectKernelConfig {
     /// Vocabulary columns of a row.
     pub width: Dim,
     pub has_bias: bool,
-    pub select: bool,
+    pub returns_argmax: bool,
     #[compute_dtype]
     pub input_dtype: DType,
     pub store_dtype: DType,
@@ -53,7 +53,7 @@ impl KernelSpec for BiasedTokenSelectSpec {
                 .with("num_rows", num_rows as u32)
                 .with("width", config.width.get())
                 .with("has_bias", config.has_bias)
-                .with("select", config.select)
+                .with("returns_argmax", config.returns_argmax)
                 .with("input_dtype", config.input_dtype.as_str())
                 .with("store_dtype", config.store_dtype.as_str())
         })

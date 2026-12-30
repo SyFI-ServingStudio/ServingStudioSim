@@ -33,7 +33,7 @@ fn stored_logits(name: &str, logits: Tensor, dtype: DType) -> NewOutput {
     NewOutput { name: format!("{name}.logits"), shape: logits.shape(), dtype }
 }
 
-fn description(logits: Tensor, has_bias: bool, select: bool, store_dtype: DType, max_rows: u32) -> BiasedTokenSelect {
+fn description(logits: Tensor, has_bias: bool, returns_argmax: bool, store_dtype: DType, max_rows: u32) -> BiasedTokenSelect {
     let info = dsl::tensor_info(logits);
     BiasedTokenSelect {
         config: BiasedTokenSelectKernelConfig {
@@ -41,7 +41,7 @@ fn description(logits: Tensor, has_bias: bool, select: bool, store_dtype: DType,
             gpu_name: dsl::gpu_name(),
             width: info.last_fixed_dimension().clone(),
             has_bias,
-            select,
+            returns_argmax,
             input_dtype: info.dtype,
             store_dtype,
             max_rows,
