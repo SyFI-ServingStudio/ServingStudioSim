@@ -132,6 +132,8 @@ DOC = KernelDoc(
         "spreads each slot's rows over the source GPUs with a fixed-seed shuffle.",
         "Every GPU runs the same token count; unequal per-GPU counts are not measured.",
         "Post-expert RMSNorm eps is fixed at 1e-12; it is a numerical stabilizer with no timing effect.",
+        "Four B200 rows of 8 GPUs, of 640 to 1,024 tokens, keep the times of an earlier timer and "
+        "are not checked: CUPTI changes these calls by 2.5 to 6.5%. The cause is not known.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_relu2_postnorm_reference",
