@@ -294,7 +294,9 @@ register(
                 "vLLM's FlashInferFP8ScaledMMLinearKernel after its activation "
                 "quantization: flashinfer bmm_fp8(backend='auto') on fp8 A and the "
                 "column-major fp8 weight, one FP32 scale each, bf16 output, tactic "
-                "autotuned per hybrid token bucket. SM10x only."
+                "autotuned per hybrid token bucket. Timed as replays of a CUDA graph, "
+                "because the cuDNN kernels the tuner picks for some buckets need about "
+                "80 us of host work a call. SM10x only."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/kernels/linear/scaled_mm/flashinfer.py",
         ),

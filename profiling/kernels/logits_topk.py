@@ -67,8 +67,11 @@ DOC = KernelDoc(
     default_metric="time_ms",
     method=(
         f"{CUPTI_METHOD} Every launch of the call is counted: selection, the "
-        "value sort and the index conversion. FlashInfer's selected values are "
-        "checked against torch.topk before timing."
+        "value sort and the index conversion. For a wide matrix (20,000 columns "
+        "or more for up to 20 rows, down to 400 columns for more than 4,000 rows) "
+        "torch.topk also clears two counter buffers on every call, by memset; "
+        "those 3 to 4 us are counted. FlashInfer's selected values are checked "
+        "against torch.topk before timing."
     ),
     caveats=(
         "TFLOPS treats one score comparison per input element as nominal work; "
