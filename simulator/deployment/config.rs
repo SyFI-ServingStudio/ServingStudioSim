@@ -279,8 +279,8 @@ impl CostLogMode {
 /// the worker supplies them, including for models with engine-specific names.
 pub(crate) fn worker_limit(name: &str) -> Option<&'static str> {
     match name {
-        "max_num_batched_tokens" | "max_batch_tokens" | "rank_token_budget" => Some("max_batch_tokens"),
-        "max_num_seqs" | "max_requests" => Some("max_num_seqs"),
+        "max_num_batched_tokens" | "max_batch_tokens" | "rank_token_budget" | "chunked_prefill_size" => Some("max_batch_tokens"),
+        "max_num_seqs" | "max_requests" | "max_running_requests" => Some("max_num_seqs"),
         _ => None,
     }
 }

@@ -230,6 +230,38 @@ mod tests {
         }
     }
 
+    /// SGLang's two launch values size its graphs and pools and are its scheduler's limits too, so a run writes them once, on the worker,
+    /// also in the decode pool of a `pd`. A prediction has no worker and writes them on the arch, which no run can.
+    #[test]
+    fn the_worker_supplies_sglangs_launch_values() {
+        const ARCH: &str = "type: deepseek_v41_sglang_dspark, routing: uniform, draft_routing: uniform, model_config: m.json, fp8: true, \
+            draft_tokens: 6, engram_placement: host_shared, fabric: pcie";
+        const PREFILL: &str = "{type: ergo_vllm_mxfp4_pp, routing: uniform, model_config: m.json, fp8: false, \
+            prefill_cudagraph_capture_token_sizes: [], decode_cudagraph_capture_request_sizes: []}";
+        let group = |arch: &str, worker: &str| format!("  placement: least-queued\n  groups:\n    - {{gpu: test, replicas: 1, arch: {arch}, worker: {worker}}}\n");
+        let decode = |extra: &str, limits: &str| group(&format!("{{{ARCH}{extra}}}"), &format!("{{type: speculative, attn_gpu_memory_gb: 80, draft_tokens: 6{limits}}}"));
+        let unified = |extra: &str, limits: &str| serde_yaml::from_str::<config::UnifiedPools>(&format!("main:\n{}", decode(extra, limits)))
+            .map(|pools| pools.main.groups[0].arch.clone());
+        let pd = |extra: &str, limits: &str| serde_yaml::from_str::<config::PdPools>(&format!("prefill:\n{}decode:\n{}",
+            group(PREFILL, "{type: pipeline_chunked_prefill, attn_gpu_memory_gb: 80, max_batch_tokens: 8192}"), decode(extra, limits)))
+            .map(|pools| pools.decode.groups[0].arch.clone());
+
+        let limits = ", max_batch_tokens: 2048, max_num_seqs: 16";
+        for parse in [&unified as &dyn Fn(&str, &str) -> Result<IterArchSel, serde_yaml::Error>, &pd] {
+            let IterArchSel::DeepseekV41SglangDspark(arch) = parse("", limits).unwrap() else { panic!("unexpected arch") };
+            assert_eq!((arch.chunked_prefill_size, arch.max_running_requests), (2048, 16));
+            let refusal = |extra: &str, limits: &str| parse(extra, limits).unwrap_err().to_string();
+            assert!(refusal(", max_running_requests: 16", limits).contains("move arch.max_running_requests to worker.max_num_seqs"));
+            assert!(refusal(", chunked_prefill_size: 2048", limits).contains("move arch.chunked_prefill_size to worker.max_batch_tokens"));
+            assert!(refusal("", ", max_batch_tokens: 2048").contains("requires worker.max_num_seqs"));
+            assert!(refusal("", ", max_num_seqs: 16").contains("max_batch_tokens"));
+        }
+
+        let alone = |fields: &str| serde_yaml::from_str::<IterArchSel>(&format!("{{{ARCH}{fields}}}"));
+        assert!(alone(", max_running_requests: 16, chunked_prefill_size: 2048").is_ok());
+        assert!(alone(", max_running_requests: 16").unwrap_err().to_string().contains("chunked_prefill_size"));
+    }
+
     #[test]
     fn official_dcp8_requires_a_single_request_per_worker() {
         let yaml = "main:

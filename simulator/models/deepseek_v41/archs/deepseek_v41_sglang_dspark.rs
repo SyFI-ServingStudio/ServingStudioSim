@@ -61,10 +61,11 @@ pub struct DeepseekV41SglangDspark {
     #[serde(default)]
     #[param(cache_key)]
     pub max_model_len: Option<u32>,
-    /// SGLang `--max-running-requests`. It also sizes the sliding-window cache.
+    /// SGLang `--max-running-requests`. It also sizes the decode graphs and the sliding-window cache. A run writes it as the worker's
+    /// `max_num_seqs`.
     #[param(cache_key)]
     pub max_running_requests: u32,
-    /// SGLang `--chunked-prefill-size`: most tokens of a prefill step.
+    /// SGLang `--chunked-prefill-size`: most tokens of a prefill step. A run writes it as the worker's `max_batch_tokens`.
     #[param(cache_key)]
     pub chunked_prefill_size: u32,
     /// Request counts of the decode graphs (`--cuda-graph-bs-decode`), ending at `max_running_requests`. Empty or absent: the list the
