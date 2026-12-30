@@ -239,3 +239,27 @@ fn ordinary_decode_uses_one_query_per_request_and_no_draft_pool() {
         None,
     );
 }
+
+/// Decoding 8 requests of 9 rows, 8 query heads and one KV head per rank. The first and the sliding-window MoE layers rotate q and k, the global ones do not.
+#[test]
+fn paged_fp8_normalizes_query_and_key_apart_and_rotates_only_windowed_layers() {
+    for layout in [ResidualLayout::SequenceParallel, ResidualLayout::Replicated] {
+        let model = target(layout, 8);
+        let batch = model.rules.speculative(&step(vec![], vec![1024; 8])).unwrap();
+        let program = model.forward_program();
+        let slots: Vec<_> = program.tree().slots.iter().zip(program.slot_launches(&batch)).filter(|(slot, _)| !slot.name.contains("draft")).collect();
+        let launched = |name: &str, field: &str| -> Vec<Value> {
+            let of_name = slots.iter().filter(|(slot, _)| slot.name.ends_with(&format!(".{name}")));
+            of_name.flat_map(|(_, launches)| launches.as_ref().unwrap().inputs.iter().map(|input| serde_json::to_value(input).unwrap()[field].clone())).collect()
+        };
+        assert!(!launched("q_copy", "num_tokens").is_empty());
+        for (name, field, rows) in [("q_copy", "num_tokens", 72), ("k_copy", "num_tokens", 72), ("q_norm", "m", 72 * 8), ("k_norm", "m", 72), ("qk_rope", "num_tokens", 72)] {
+            assert!(launched(name, field).iter().all(|value| *value == json!(rows)), "{name}: {:?}", launched(name, field));
+        }
+        assert!(launched("qk_norm_rope", "num_tokens").is_empty());
+        let backends = |name: &str| &slots.iter().find(|(slot, _)| slot.name.ends_with(name)).unwrap().0.kernel_config["backends"];
+        assert_eq!((backends(".k_copy"), backends(".k_norm")), (&json!(["torch_strided_copy_vllm"]), &json!(["sglang_triton"])));
+        // Three groups of alike layers: the first, the windowed and the global MoE layers.
+        assert_eq!((launched("q_norm", "m").len(), launched("qk_rope", "num_tokens").len()), (3, 2));
+    }
+}

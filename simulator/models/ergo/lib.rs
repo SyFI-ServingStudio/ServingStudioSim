@@ -92,7 +92,11 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
         TargetAttention::PagedFp8 => defaults
             .kind::<FusedFp8QkvKvCacheSpec>(&["sglang"])
             .kind::<PagedAttnBatchDecodeSpec>(&["sglang_trtllm_gen_kv_splits32"])
-            .kind::<PagedAttnBatchPrefillSpec>(&["sglang_trtllm_gen"]),
+            .kind::<PagedAttnBatchPrefillSpec>(&["sglang_trtllm_gen"])
+            .call("q_copy", &["torch_strided_copy_vllm"])
+            .call("k_copy", &["torch_strided_copy_vllm"])
+            .call("q_norm", &["sglang_triton"])
+            .call("k_norm", &["sglang_triton"]),
     };
     defaults = match parallel.all_reduce {
         AllReduceKernels::FlashinferThenNccl => {
