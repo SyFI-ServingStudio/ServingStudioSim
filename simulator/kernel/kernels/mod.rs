@@ -39,6 +39,9 @@ pub mod copy_engine_batch;
 pub mod cute_gemm_rs;
 pub mod deep_select_logits_topk;
 pub mod deep_select_topk;
+pub mod dense_indexer_select;
+pub mod dense_indexer_select_decode;
+pub mod dense_indexer_select_prefill;
 pub mod dsa_compressed_mqa_logits_prefill;
 pub mod dsa_compressed_topk_prefill;
 pub mod dsa_fp32_split_state_update;
@@ -158,6 +161,7 @@ pub mod paged_attn_batch_prefill;
 pub mod paged_kv_cache_load;
 pub mod paged_kv_cache_store;
 pub mod paged_mqa_logits_metadata;
+pub mod paged_sparse_mla;
 pub mod paired_rms_norm;
 pub mod recurrent_state_copy;
 pub mod speculative_rejection_sample;
@@ -290,6 +294,19 @@ pub use deep_select_topk::{
 pub use dsa_compressed_mqa_logits_prefill::{
     DsaCompressedMqaLogitsPrefillKernel, DsaCompressedMqaLogitsPrefillKernelConfig,
     DsaCompressedMqaLogitsPrefillSpec, DsaCompressedPrefillKernelInput,
+};
+pub use dense_indexer_select::DenseIndexSelection;
+pub use dense_indexer_select_decode::{
+    DenseIndexerSelectDecodeKernel, DenseIndexerSelectDecodeKernelConfig,
+    DenseIndexerSelectDecodeKernelInput, DenseIndexerSelectDecodeSpec,
+};
+pub use dense_indexer_select_prefill::{
+    DenseIndexerSelectPrefillKernel, DenseIndexerSelectPrefillKernelConfig,
+    DenseIndexerSelectPrefillKernelInput, DenseIndexerSelectPrefillSpec,
+};
+pub use paged_sparse_mla::{
+    PagedQueryRows, PagedSparseMlaKernel, PagedSparseMlaKernelConfig, PagedSparseMlaKernelInput,
+    PagedSparseMlaSpec, SwaVisibility,
 };
 pub use dsa_compressed_topk_prefill::{
     DsaCompressedTopkPrefillKernel, DsaCompressedTopkPrefillKernelConfig,

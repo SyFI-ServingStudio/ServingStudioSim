@@ -55,6 +55,9 @@ use crate::kernels::DsaPooledTopkPageTableKernelInput;
 use crate::kernels::SparseMlaNormRopeCastPrefillKernelInput;
 use crate::kernels::EmbeddingRowGatherKernelInput;
 use crate::kernels::EngramLookupKernelInput;
+use crate::kernels::{
+    DenseIndexerSelectDecodeKernelInput, DenseIndexerSelectPrefillKernelInput, PagedSparseMlaKernelInput,
+};
 use crate::kernels::QkNormRopeFp8KvWritePooledIndexKernelInput;
 use crate::kernels::Fp32RowSplitLayerNormKernelInput;
 use crate::kernels::HadamardFp8QuantKernelInput;
@@ -289,6 +292,9 @@ log_inputs! {
     SparseMlaNormRopeCastPrefill => SparseMlaNormRopeCastPrefillKernelInput,
     QPadKvRopeMxfp8Insert => QPadKvRopeMxfp8InsertKernelInput,
     EngramLookup => EngramLookupKernelInput,
+    DenseIndexerSelectDecode => DenseIndexerSelectDecodeKernelInput,
+    DenseIndexerSelectPrefill => DenseIndexerSelectPrefillKernelInput,
+    PagedSparseMla => PagedSparseMlaKernelInput,
     EmbeddingRowGather => EmbeddingRowGatherKernelInput,
     PleNgramIds => PleNgramIdsKernelInput,
     PleGate => PleGateKernelInput,
