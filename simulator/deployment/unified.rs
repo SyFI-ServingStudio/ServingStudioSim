@@ -120,12 +120,7 @@ fn refuse_pd_decode_options(worker: &IterWorkerSel) -> anyhow::Result<()> {
 
 /// Check that `worker` is a recipe `arch` runs on.
 fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<()> {
-    if let IterWorkerSel::ChunkedPrefill { batch_policy, .. } | IterWorkerSel::Speculative { batch_policy, .. } = worker {
-        ensure!(
-            *batch_policy != BatchPolicy::Mix || !arch.separates_prefill_and_decode(),
-            "unified: this arch's engine never mixes prefills and decodes in a step; set the worker's batch_policy to separate-prefill-priority"
-        );
-    }
+    ensure_batch_policy("unified", arch, worker)?;
     if let Some(draft_tokens) = arch.draft_tokens() {
         return ensure_speculative(worker, draft_tokens);
     }
@@ -142,6 +137,17 @@ fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<(
             bail!("unified: worker `pipeline_chunked_prefill` belongs to deployment `pp`")
         }
     }
+}
+
+/// Refuses a worker that mixes prefills and decodes for an arch whose engine never does.
+pub(super) fn ensure_batch_policy(owner: &str, arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<()> {
+    if let IterWorkerSel::ChunkedPrefill { batch_policy, .. } | IterWorkerSel::Speculative { batch_policy, .. } = worker {
+        ensure!(
+            *batch_policy != BatchPolicy::Mix || !arch.separates_prefill_and_decode(),
+            "{owner}: this arch's engine never mixes prefills and decodes in a step; set the worker's batch_policy to separate-prefill-priority"
+        );
+    }
+    Ok(())
 }
 
 /// The flow of an iter-wise model on the co-located recipe the pool selects,

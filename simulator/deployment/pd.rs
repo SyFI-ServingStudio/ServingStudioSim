@@ -158,6 +158,7 @@ fn build_pd(
             dg.worker
         );
     };
+    super::unified::ensure_batch_policy("pd decode", &dg.arch, &dg.worker)?;
     let mut decode_wc = super::unified::colocated_worker_config(
         "pd decode",
         &dg.worker,

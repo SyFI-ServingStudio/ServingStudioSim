@@ -94,9 +94,9 @@ pub struct DeepseekV41SglangDspark {
     /// `/sys/kernel/mm/transparent_hugepage/shmem_enabled` set to `advise`, `within_size` or `always`. Without them the engine still starts,
     /// but the table is on 4 KiB pages and the engine itself warns of lookups about ten times slower. No price here covers that case.
     ///
-    /// Where a shared table could not be measured, a preset can price it on an approximation: under `backends:`, the calls
-    /// `verify.engram.lookup` and `prefill.engram.lookup` on `sglang_triton_anonymous_table`. Those rows are of one GPU that reads the whole table from its own process's
-    /// anonymous huge pages, so the four ranks' contention for host memory is not in them.
+    /// Where a shared table could not be measured, a preset can price it on an approximation: in its backend map (`backends_file`),
+    /// `verify.engram.lookup` and `prefill.engram.lookup` on `sglang_triton_anonymous_table`. Those rows are of one GPU that reads the
+    /// whole table from its own process's anonymous huge pages, so the four ranks' contention for host memory is not in them.
     ///
     /// Tables in GPU memory are not offered: they do not fit beside the model on 96 GB cards, and no check here would say so.
     #[param(string, choices = ENGRAM_PLACEMENTS, cache_key)]
