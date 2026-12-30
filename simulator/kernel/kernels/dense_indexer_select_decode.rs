@@ -56,6 +56,9 @@ impl SweepCoords for DenseIndexerSelectDecodeKernelInput {
     }
 }
 
+/// The top-k over the whole table takes 2.8 times as long for 4 requests as for 2 on an
+/// SM120 GPU, so 3 is measured too.
+const REQUESTS: [u32; 10] = [1, 2, 3, 4, 8, 16, 32, 64, 128, 256];
 /// Measured contexts. 16,384 tokens is where the engine changes the selection.
 const CONTEXTS: [u32; 6] = [256, 8192, 16_384, 65_536, 262_144, 1_048_576];
 
@@ -88,7 +91,7 @@ impl KernelSpec for DenseIndexerSelectDecodeSpec {
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![
-            Axis::through(Axis::pow2(0, 8), config.max_requests),
+            Axis::through(Axis::values(REQUESTS), config.max_requests),
             // No request is longer than the table.
             Axis::through(Axis::values(CONTEXTS), config.max_context_len)
                 .into_iter()
@@ -155,7 +158,7 @@ mod tests {
     #[test]
     fn the_axes_end_at_the_first_point_past_the_configs_limits() {
         let axes = |config| DenseIndexerSelectDecodeSpec::sweep_grid(&config).axes().to_vec();
-        assert_eq!(axes(config(16_384)), [vec![1.0, 2.0, 4.0, 8.0, 16.0], vec![256.0, 8192.0, 16_384.0]]);
+        assert_eq!(axes(config(16_384)), [vec![1.0, 2.0, 3.0, 4.0, 8.0, 16.0], vec![256.0, 8192.0, 16_384.0]]);
         assert_eq!(axes(config(1_048_576))[1].last(), Some(&1_048_576.0));
         let short = DenseIndexerSelectDecodeKernelConfig { context_capacity: 33_037, ..config(32_768) };
         assert_eq!(axes(short)[1], [256.0, 8192.0, 16_384.0, 33_037.0]);
@@ -168,9 +171,9 @@ mod tests {
         let config = config(16_384);
         let grid = DenseIndexerSelectDecodeSpec::sweep_grid(&config);
         let rows = DenseIndexerSelectDecodeSpec::enumerate(&config, &grid, "sglang_torch_topk");
-        assert_eq!(rows.len(), 15);
+        assert_eq!(rows.len(), 18);
         assert_eq!(
-            serde_json::to_value(rows[14].fields()).unwrap(),
+            serde_json::to_value(rows[17].fields()).unwrap(),
             serde_json::json!({
                 "backend": "sglang_torch_topk", "batch_size": 16, "next_n": 7,
                 "context_len": 16_384, "context_capacity": 1_048_845, "num_heads": 32,
