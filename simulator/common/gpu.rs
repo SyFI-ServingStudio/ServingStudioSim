@@ -55,6 +55,14 @@ pub fn nvl_domain_size(gpu_name: &str) -> Option<u32> {
         .copied()
 }
 
+/// Whether `gpu_name` has a machine to measure rows on. One without keeps the rows it has: its kernels are fitted on the grid points
+/// measured there (`kernel::kernels::engine`), and its decode top-k on the scores it was timed with. Take a GPU off the list, and both
+/// go, once its missing rows are measured.
+pub fn has_machine(gpu_name: &str) -> bool {
+    const WITHOUT: [&str; 1] = ["NVIDIA GB200"];
+    !WITHOUT.iter().any(|name| key(name) == key(gpu_name))
+}
+
 /// The form a GPU name is matched in.
 fn key(name: &str) -> String {
     name.trim().to_ascii_lowercase()
