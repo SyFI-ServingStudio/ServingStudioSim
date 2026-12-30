@@ -2,9 +2,9 @@
 //! ([`dspark_draft`](model_shared::dspark_draft)), and pipeline parallelism ([`pipeline`]: each stage is a run of layers at TP1 / EP1). Engine
 //! rules are in [`batch`].
 //!
-//! With DSpark, `residual: replicated` selects a DP1 layout with TP all-reduces. Expert times still use
-//! the per-shard MegaMoE curve. Optional NCCL and prefill factors adjust the speculative worker's times
-//! and energy at evaluation, leaving the compiled program and the reported operation counts unchanged.
+//! The default [sequence_parallel] path splits the residual across TP ranks. With DSpark, [replicated]
+//! keeps the residual on each rank (DP1). It models shared and routed reductions separately but uses
+//! one fused MegaMoE measurement per EP shard for their combined computation.
 //!
 //! Source: `vllm/models/ergo/model.py` (`ErgoReluSquaredFeedForward`, `ErgoMoEFeedForward.forward_mega_moe`). Fused projections:
 //! `torch.ops.symm_mem.fused_all_gather_matmul` from 2048 rows, `Sm100GemmRsAr` from 1024. Attention: `flashinfer_trtllm_gen`.
@@ -18,12 +18,12 @@
 pub mod archs;
 mod attention;
 pub(crate) mod batch;
-mod calibration;
 pub mod config;
 mod ffn;
 mod model;
 pub mod pipeline;
 mod replicated;
+mod sequence_parallel;
 #[cfg(test)]
 mod launch_tests;
 #[cfg(test)]
@@ -80,7 +80,7 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
     if !backends.draft_ar_fusion.is_empty() {
         defaults = defaults.kind::<AllReduceFusionSpec>(&backends.draft_ar_fusion);
     }
-    if parallel.residual == config::ResidualLayout::Replicated && parallel.tp_size > 1 {
+    if parallel.layout() == config::ResidualLayout::Replicated {
         defaults = defaults
             .call("oneshot", &["flashinfer_mnnvl"])
             .call("twoshot", &["flashinfer_mnnvl_unbudgeted_twoshot"]);
@@ -96,7 +96,6 @@ pub struct UnisonErgoModel {
     pub name: String,
     rules: BatchRules,
     kv_cache_layout: KvCacheLayout,
-    calibration: Vec<(usize, f32)>,
     forward: CompiledProgram,
 }
 
@@ -112,7 +111,7 @@ pub fn build(name: String, model: &ErgoModelCfg, draft: Option<&DsparkConfig>, p
         None => kv_cache_layout_nospec(model, parallel.tp_size),
     };
     let rules = BatchRules { parallel, draft_window: draft.map_or(0, |draft| draft.sliding_window) };
-    Ok(UnisonErgoModel { name, rules, kv_cache_layout, forward, calibration: Vec::new() })
+    Ok(UnisonErgoModel { name, rules, kv_cache_layout, forward })
 }
 
 /// Records a run of layers. The embedding goes with layer 0; sampling and the draft go with the last layer.
@@ -126,7 +125,14 @@ fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &
             let path = if parallel.backends.draft_ar_fusion.is_empty() { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } };
             (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), path), config.num_aux_layers)
         });
-        Ergo::new(deployment.clone(), demand, layers, draft).forward();
+        match parallel.layout() {
+            config::ResidualLayout::SequenceParallel => {
+                Ergo::new(deployment, demand, layers, draft, sequence_parallel::moe).forward()
+            }
+            config::ResidualLayout::Replicated => {
+                Ergo::new(deployment, demand, layers, draft, replicated::moe).forward()
+            }
+        }
     })
 }
 
@@ -213,14 +219,12 @@ impl SpeculativeUnifiedModel for UnisonErgoModel {
     }
 
     fn eval_speculative_iter(&self, batch: &SpeculativeArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
-        let total = self.forward.eval(&self.rules.speculative(batch).expect("invalid Ergo input"), slots, scratch);
-        self.calibrated_total(total, slots, scratch)
+        self.forward.eval(&self.rules.speculative(batch).expect("invalid Ergo input"), slots, scratch)
     }
 
     fn eval_speculative_iter_with_inputs(&self, batch: &SpeculativeArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>,
         inputs: &mut Vec<SlotInput>) -> LeafMetrics {
-        let total = self.forward.eval_with_inputs(&self.rules.speculative(batch).expect("invalid Ergo input"), slots, scratch, inputs);
-        self.calibrated_total(total, slots, scratch)
+        self.forward.eval_with_inputs(&self.rules.speculative(batch).expect("invalid Ergo input"), slots, scratch, inputs)
     }
 
     fn cost_log_manifest(&self) -> CostManifest {

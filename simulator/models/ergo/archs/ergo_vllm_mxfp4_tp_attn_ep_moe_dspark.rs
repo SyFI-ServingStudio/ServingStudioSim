@@ -86,16 +86,6 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[serde(default)]
     #[param(string, choices = RESIDUALS, default = "sequence_parallel", cache_key)]
     pub residual: crate::config::ResidualLayout,
-    /// Optional calibration for large NCCL all-reduces of target and draft.
-    /// Defaults to 1. IPC and the logits exchange keep their measured cost.
-    #[serde(default)]
-    #[param(cache_key)]
-    pub nccl_allreduce_time_scale: Option<f64>,
-    /// Scale prefill attention time and energy when using BF16 measurements
-    /// to estimate another implementation, e.g. FP8 Q/K/V. Defaults to 1.
-    #[serde(default)]
-    #[param(cache_key)]
-    pub prefill_attn_time_scale: Option<f64>,
     /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
     /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
     #[param(string, choices = ROUTING_KINDS, cache_key)]
@@ -153,22 +143,7 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             residual: self.residual,
             backends: Default::default(),
         };
-        let calibration = crate::calibration::Calibration::new(
-            self.nccl_allreduce_time_scale,
-            self.prefill_attn_time_scale,
-        )?;
-        let mut built = crate::build(
-            name,
-            &model,
-            Some(&draft),
-            parallel,
-            &demand,
-            LayerFolding::AllIdentical,
-            bridge,
-        )
-        .context(BUILD_CONTEXT)?;
-        built.calibration = calibration.slots(&built.forward);
-        Ok(built)
+        crate::build(name, &model, Some(&draft), parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }
 }
 

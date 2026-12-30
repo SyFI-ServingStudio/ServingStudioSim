@@ -79,7 +79,6 @@ impl Pipeline {
                     name: stage_name,
                     rules: BatchRules { parallel: parallel.clone(), draft_window: 0 },
                     kv_cache_layout: stage_kv_cache_layout(model, ErgoStageLayerCounts::of((start, end), model)),
-                    calibration: Vec::new(),
                     forward,
                 },
             }));

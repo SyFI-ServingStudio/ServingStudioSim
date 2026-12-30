@@ -6,7 +6,7 @@
 //! whole iteration
 //! ├─ rank_batches[g]      projection group g (an attention DP group): Tokens are real rows, PaddedTokens the padded rows
 //! │  └─ DECODE_*          the group's decode requests split over three launches by the balancing rule (global attention layers)
-//! └─ EXPERT_RANK          the batch the MoE sees, equal on every EP rank: PaddedTokens of the busiest group enter, Tokens go to experts
+//! └─ EXPERT_RANK          sequence parallel only. The busiest group determines PaddedTokens and real Tokens per EP rank
 //!                         (vLLM marks padding rows `is_padding`, and the router gives them expert id -1)
 //! ```
 
@@ -24,7 +24,7 @@ pub const DECODE_LONGEST: &str = "decode_longest";
 pub const DECODE_LONG: &str = "decode_long";
 
 // ───── Row counts of a group's batch ─────
-/// Rows of the residual stream on each rank of the group.
+/// Rows of the sequence-parallel residual on each rank of the group.
 pub const SHARD_ROWS: RowCountSource = RowCountSource::Named("shard_rows");
 /// Real rows sent to experts per EP rank, excluding graph padding.
 pub const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
@@ -122,12 +122,6 @@ impl BatchRules {
 
         let rows = batch.padded_token_count;
         let shard_rows = rows.div_ceil(ranks);
-        let even_rows = shard_rows * ranks;
-        let sequence_parallel = ranks > 1 && parallel.residual == ResidualLayout::SequenceParallel;
-        let fuses_gather = sequence_parallel && rows > 0 && even_rows >= parallel.fused_ag_min_rows;
-        let fuses_scatter = sequence_parallel && rows > 0 && rows >= parallel.fused_rs_min_rows;
-        let taken = |path: bool, rows: u32| if path { rows } else { 0 };
-
         let cached_prefix_rows = batch.prefill_chunk_pairs.iter().fold(0_u32, |sum, &(prefix, _)| sum.saturating_add(prefix));
         // The decode attention of a whole graph runs its padding requests too; the draft and the sampler do not.
         let whole_graph = mode == GraphMode::Full && batch.token_count > 0;
@@ -138,12 +132,17 @@ impl BatchRules {
             IterationBatch { token_count: rows, padded_token_count: rows, decode_requests: contexts.into_iter().map(DecodeRequest::single).collect(), ..IterationBatch::default() }
         };
         let sampled_requests = if logits_rows == 0 { 0 } else { batch.request_count.div_ceil(ranks).max(1) };
-        let batch = if parallel.residual == ResidualLayout::Replicated && ranks > 1 {
+        let batch = if parallel.layout() == ResidualLayout::Replicated {
+            // Only the fused expert launch reads the real per-shard count. TP reductions carry padding.
             let routed = batch.token_count.div_ceil(ranks);
             batch
                 .with_row_count("routed_rows", routed)
                 .with_row_count("packed_rows", rows.saturating_mul(2))
         } else {
+            let even_rows = shard_rows * ranks;
+            let fuses_gather = ranks > 1 && rows > 0 && even_rows >= parallel.fused_ag_min_rows;
+            let fuses_scatter = ranks > 1 && rows > 0 && rows >= parallel.fused_rs_min_rows;
+            let taken = |path: bool, rows: u32| if path { rows } else { 0 };
             batch
                 .with_row_count("gathered_shard_rows", taken(!fuses_gather, shard_rows))
                 .with_row_count("gathered_rows", taken(!fuses_gather, rows))

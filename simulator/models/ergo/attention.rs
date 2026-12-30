@@ -1,28 +1,24 @@
-//! The attention sublayer: GQA. Every fourth layer is global (FP8 cache, no position encoding), the others use a 512 sliding window (bf16
-//! cache). The residual stream's rows are split over the group's ranks: gathered before the projection, scattered after it. The sandwich
-//! norm after the sublayer is here too; it also writes the FFN's input.
+//! Attention shared by both residual layouts. Every fourth layer uses global attention and an FP8 cache.
+//! Other layers use a sliding window, RoPE and a BF16 cache.
 
 use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Extent, Tensor};
-use op::{self, AttentionHeads, GemmOutput, PagedKvCache, RowsPerRank, VarlenAttentionHeads};
+use op::{self, AttentionHeads, PagedKvCache, VarlenAttentionHeads};
 
-use super::batch::{
-    has_rows, CACHED_PREFIX_ROWS, DECODE_LONG, DECODE_LONGEST, DECODE_MAIN, FUSED_GATHER_ROWS, FUSED_SCATTER_ROWS, GATHERED_ROWS, GATHERED_SHARD_ROWS,
-    SCATTERED_ROWS, SCATTERED_SHARD_ROWS, SHARD_ROWS,
-};
-use super::model::{Deployment, GroupStream, SandwichNorm};
+use super::batch::{has_rows, CACHED_PREFIX_ROWS, DECODE_LONG, DECODE_LONGEST, DECODE_MAIN};
+use super::model::{Deployment, SandwichNorm};
 
 pub struct AttentionBlock {
-    deployment: Deployment,
+    rows_per_request: u32,
     /// None is global attention.
     sliding_window: Option<u32>,
     heads: AttentionHeads,
     cache: PagedKvCache,
-    qkv: Tensor,
-    output: Tensor,
-    norm: SandwichNorm,
+    pub(super) qkv: Tensor,
+    pub(super) output: Tensor,
+    pub(super) norm: SandwichNorm,
 }
 
 impl AttentionBlock {
@@ -52,15 +48,13 @@ impl AttentionBlock {
             output: weight("wo", vec![hidden, query_width]),
             norm: SandwichNorm::new(&format!("layers.{layer}.post_attn_norm"), deployment),
             heads,
-            deployment: deployment.clone(),
+            rows_per_request: deployment.rows_per_request,
         }
     }
 
-    /// The attention sublayer of one projection group.
-    pub fn forward(&self, stream: GroupStream) -> GroupStream {
+    pub(super) fn attend_qkv(&self, qkv: Tensor) -> Tensor {
         let query_width = self.heads.query_heads.clone() * self.heads.head_dim.clone();
         let kv_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone();
-        let qkv = self.project_in(stream.hidden);
         dsl::define_parts(qkv, &[("query_key", query_width.clone() + kv_width.clone()), ("value", kv_width.clone())]);
         // Q and K norm. Sliding-window layers also apply rope, global layers do not; both are priced at the same bytes.
         let query_key = op::elementwise("qk_norm_rope", &[dsl::part(qkv, "query_key")], vec![query_width.clone() + kv_width.clone()], DType::Bf16);
@@ -68,58 +62,14 @@ impl AttentionBlock {
         let AttentionHeads { query_heads, kv_heads, head_dim } = self.heads.clone();
         let append_heads = VarlenAttentionHeads { query_heads, kv_heads, head_dim: head_dim.clone(), value_head_dim: head_dim };
         op::kv_cache_append("kv_append", dsl::part(query_key, "key"), dsl::part(qkv, "value"), &append_heads, &self.cache);
-        let attended = self.attend(dsl::part(query_key, "query"));
-        self.norm.forward("post_attn_norm", GroupStream { hidden: self.project_out(attended), ..stream })
-    }
-
-    /// Each rank's rows → Q, K, V of all rows (this rank's heads).
-    fn project_in(&self, normed: Tensor) -> Tensor {
-        let group = &self.deployment.row_group;
-        if self.deployment.replicated {
-            return op::gemm("wqkv_gemm", normed, self.qkv.transposed(), GemmOutput::New);
-        }
-        let project = |rows: Tensor| {
-            let qkv = op::gemm("wqkv_gemm", rows, self.qkv.transposed(), GemmOutput::New);
-            dsl::view_with_rows(qkv, RowCountSource::PaddedTokens, "wqkv_output")
-        };
-        if group.rank_count == 1 {
-            return project(dsl::view_with_rows(normed, GATHERED_ROWS, "wqkv_input"));
-        }
-        let gathered = dsl::when(&has_rows(GATHERED_ROWS), || {
-            project(op::row_all_gather("wqkv_ag", &[normed], RowsPerRank::Even(GATHERED_SHARD_ROWS), GATHERED_ROWS, group))
-        });
-        let fuses = has_rows(FUSED_GATHER_ROWS);
-        let fused = dsl::when(&fuses, || op::fused_all_gather_gemm("wqkv_fused_ag", normed, self.qkv, FUSED_GATHER_ROWS, RowCountSource::PaddedTokens, group));
-        dsl::select(&fuses, fused, gathered, "qkv")
-    }
-
-    /// Attention output of all rows → each rank's rows.
-    fn project_out(&self, attended: Tensor) -> Tensor {
-        let group = &self.deployment.row_group;
-        if self.deployment.replicated {
-            let partial = op::gemm(
-                "wo_gemm",
-                attended,
-                self.output.transposed(),
-                GemmOutput::New,
-            );
-            return super::replicated::reduce("wo_ar", partial, self.deployment.group());
-        }
-        let project = || op::gemm("wo_gemm", dsl::view_with_rows(attended, SCATTERED_ROWS, "wo_input"), self.output.transposed(), GemmOutput::New);
-        if group.rank_count == 1 {
-            return dsl::view_with_rows(project(), SHARD_ROWS, "attention_output");
-        }
-        let scattered = dsl::when(&has_rows(SCATTERED_ROWS), || op::row_reduce_scatter("wo_rs", project(), RowsPerRank::Even(SCATTERED_SHARD_ROWS), SHARD_ROWS, group));
-        let fuses = has_rows(FUSED_SCATTER_ROWS);
-        let fused = dsl::when(&fuses, || op::fused_gemm_reduce_scatter("wo_fused_rs", attended, self.output, FUSED_SCATTER_ROWS, SHARD_ROWS, group));
-        dsl::select(&fuses, fused, scattered, "attention_output")
+        self.attend(dsl::part(query_key, "query"))
     }
 
     /// Decode and prefill requests launch separately and write their own rows of the output.
     fn attend(&self, query: Tensor) -> Tensor {
         let attended = dsl::uninitialized_activation("attended", query.shape(), DType::Bf16, false);
         let decode = |name: &str, query: Tensor, attended: Tensor| {
-            op::paged_batch_decode(name, query, self.cache.dtype, attended, self.deployment.rows_per_request, self.sliding_window, None, &self.heads)
+            op::paged_batch_decode(name, query, self.cache.dtype, attended, self.rows_per_request, self.sliding_window, None, &self.heads)
         };
         if self.sliding_window.is_some() {
             decode("attn_decode", query, attended);

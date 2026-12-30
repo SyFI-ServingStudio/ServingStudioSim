@@ -1,4 +1,5 @@
-//! The whole network: prologue (embedding, layer 0's input norm) → layers → epilogue (LM head, sampling split by batch) → draft.
+//! Shared weights, embedding, residual normalization, DSpark inputs and sampling.
+//! Each residual layout supplies its own MoE weights and records its own forward pass.
 
 use std::ops::Range;
 
@@ -9,16 +10,15 @@ use kernel::expert_demand::ExpertDemand;
 use kernel::expert_placement::SlotPlacement;
 use kernel::Dim;
 use language::batch::RowCountSource;
-use language::dsl::{self, Approximation, program, Extent, Tensor};
+use language::dsl::{self, Approximation, Extent, Tensor};
 use model_shared::dspark_draft::DsparkDraft;
-use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, RowsPerRank, SandwichNormWeights};
+use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, SandwichNormWeights};
 
 use super::attention::AttentionBlock;
-use super::batch::{has_rows, LOGITS_ROWS, SAMPLED_REQUESTS, SAMPLED_ROWS, SHARD_ROWS};
-use super::ffn::{DenseMlpBlock, MegaMoeBlock};
+use super::batch::{has_rows, LOGITS_ROWS, SAMPLED_REQUESTS, SAMPLED_ROWS};
+use super::ffn::DenseMlpBlock;
 
 /// What recording knows of the deployment: group sizes and the ends of the profile grids.
-#[derive(Clone)]
 pub struct Deployment {
     pub model: ErgoModelCfg,
     pub tensor_parallel_size: u32,
@@ -27,7 +27,6 @@ pub struct Deployment {
     pub rows_per_request: u32,
     pub kv_block_tokens: u32,
     pub hidden: Dim,
-    pub replicated: bool,
     pub row_group: ExpertParallelGroup,
 }
 
@@ -41,8 +40,6 @@ impl Deployment {
             rows_per_request: parallel.draft_tokens + 1,
             kv_block_tokens: KV_BLOCK_TOKENS,
             hidden: Dim::param("hidden", model.hidden_size),
-            replicated: parallel.residual == crate::config::ResidualLayout::Replicated
-                && tensor_parallel_size > 1,
             row_group: ExpertParallelGroup {
                 rank_count: tensor_parallel_size,
                 fabric: Fabric::Nvlink,
@@ -87,56 +84,47 @@ impl SandwichNorm {
     }
 }
 
-enum Ffn {
+pub(super) enum Ffn<Moe> {
     Dense(DenseMlpBlock),
-    Moe(MegaMoeBlock),
+    Moe(Moe),
 }
 
-struct DecoderLayer {
-    attention: AttentionBlock,
-    ffn: Ffn,
+pub(super) struct DecoderLayer<Moe> {
+    pub(super) attention: AttentionBlock,
+    pub(super) ffn: Ffn<Moe>,
 }
 
-impl DecoderLayer {
-    fn forward(&self, streams: &[GroupStream]) -> Vec<GroupStream> {
-        match &self.ffn {
-            // Each group runs its MLP right after its own attention, without waiting for the others.
-            Ffn::Dense(mlp) => per_group(streams.len(), |group| mlp.forward(self.attention.forward(streams[group]))),
-            Ffn::Moe(moe) => moe.forward(&per_group(streams.len(), |group| self.attention.forward(streams[group]))),
-        }
-    }
-}
-
-/// The projection groups run at the same time and the slowest sets the wall time; a group without rows writes zero.
-fn per_group<Output>(groups: usize, region: impl Fn(usize) -> Output) -> Vec<Output> {
-    dsl::per_rank_with_local_batch(groups as u32, |group| dsl::when(&has_rows(RowCountSource::PaddedTokens), || region(group as usize)))
-}
-
-struct Prologue {
+pub(super) struct Prologue {
     embedding: Tensor,
     input_norm: Tensor,
 }
 
 /// The whole network, or the run of layers one pipeline stage holds.
-pub struct Ergo {
-    deployment: Deployment,
+pub(super) struct Ergo<Moe> {
+    pub(super) deployment: Deployment,
     /// The first layer's index in the checkpoint.
-    first_layer: usize,
-    layers: Vec<DecoderLayer>,
+    pub(super) first_layer: usize,
+    pub(super) layers: Vec<DecoderLayer<Moe>>,
     /// Only in the run that holds layer 0.
-    prologue: Option<Prologue>,
+    pub(super) prologue: Option<Prologue>,
     /// Only in the run that holds the last layer.
-    lm_head: Option<Tensor>,
-    num_aux_layers: u32,
-    draft: Option<DsparkDraft>,
+    pub(super) lm_head: Option<Tensor>,
+    pub(super) num_aux_layers: u32,
+    pub(super) draft: Option<DsparkDraft>,
 }
 
-impl Ergo {
+impl<Moe> Ergo<Moe> {
     /// draft: the draft model, and how many target layers' hidden states it reads.
-    pub fn new(deployment: Deployment, demand: &ExpertDemand, layer_range: Range<u32>, draft: Option<(DsparkDraft, u32)>) -> Self {
+    pub(super) fn new(
+        deployment: Deployment,
+        demand: &ExpertDemand,
+        layer_range: Range<u32>,
+        draft: Option<(DsparkDraft, u32)>,
+        build_moe: impl Fn(usize, &Deployment, &ExpertGroup) -> Moe,
+    ) -> Self {
         let model = &deployment.model;
         let experts = ExpertGroup {
-                swiglu_limit: None,
+            swiglu_limit: None,
             rank_count: deployment.tensor_parallel_size * deployment.data_parallel_size,
             num_experts: model.num_experts,
             experts_per_token: model.num_experts_per_tok,
@@ -153,7 +141,7 @@ impl Ergo {
                 ffn: if layer < model.num_dense_blocks as usize {
                     Ffn::Dense(DenseMlpBlock::new(layer, &deployment))
                 } else {
-                    Ffn::Moe(MegaMoeBlock::new(layer, &deployment, &experts))
+                    Ffn::Moe(build_moe(layer, &deployment, &experts))
                 },
             })
             .collect();
@@ -174,83 +162,38 @@ impl Ergo {
         }
     }
 
-    #[program("forward")]
-    pub fn forward(&self) {
-        let groups = self.deployment.data_parallel_size as usize;
-        let mut streams = match &self.prologue {
-            Some(prologue) => per_group(groups, |_| self.embed(prologue)),
-            None => (0..groups).map(|group| self.receive_stream(group)).collect(),
-        };
-        for (index, layer) in self.layers.iter().enumerate() {
-            streams = dsl::in_layer(self.first_layer + index, || layer.forward(&streams));
-        }
-        let Some(lm_head) = self.lm_head else {
-            // The next stage needs exactly these two streams; bytes sent per token are computed from these ports (`pipeline`).
-            dsl::output_port("residual", streams.iter().map(|stream| stream.residual).collect());
-            dsl::output_port("hidden", streams.iter().map(|stream| stream.hidden).collect());
-            return;
-        };
-        let aux_hidden = self.draft.as_ref().map(|_| per_group(groups, |group| self.gather_aux_hidden(streams[group])));
-        dsl::output_port("tokens", per_group(groups, |group| self.sample(lm_head, streams[group])));
-        if let (Some(draft), Some(aux_hidden)) = (&self.draft, aux_hidden) {
-            dsl::output_port("draft_tokens", per_group(groups, |group| draft.forward(aux_hidden[group])));
-        }
+    pub(super) fn round_aux(&self, stream: GroupStream) -> Tensor {
+        op::approximate_dtype(
+            "aux_residual",
+            stream.residual,
+            DType::Bf16,
+            Approximation::PriceOnly(
+                "the rounding to bf16 is not priced; 7 us, 0.04% of a decode step (B300 capture)",
+            ),
+        )
     }
 
-    /// The two streams from the previous stage (the stage worker counts the transfer).
-    fn receive_stream(&self, group: usize) -> GroupStream {
-        let receive = |what: &str, dtype: DType| {
-            let shape = vec![Extent::BatchRows(SHARD_ROWS), Extent::Fixed(self.deployment.hidden.clone())];
-            dsl::input_port(&format!("group{group}.{what}"), shape, dtype, false)
-        };
-        GroupStream { residual: receive("residual", DType::Fp32), hidden: receive("hidden", DType::Bf16) }
-    }
-
-    /// The vocabulary is split by rank: looked-up fp32 parts are reduce-scattered to the ranks' residual rows, then normed for layer 0.
-    fn embed(&self, prologue: &Prologue) -> GroupStream {
-        let group = &self.deployment.row_group;
-        let token_ids = dsl::input_port("token_ids", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(2))], DType::Fp32, false);
-        let embedded = op::embedding_with_token_ids("embed_lookup", token_ids, prologue.embedding);
-        let priced_as_bf16 = Approximation::PriceOnly("no conversion happens: embed_rs and l0_in_norm work on fp32 rows, but only bf16 is measured; under 0.1% of a decode step");
-        let embedded = op::approximate_dtype("embedded", embedded, DType::Bf16, priced_as_bf16);
-        let shard = if self.deployment.replicated {
-            super::replicated::reduce("embed_ar", embedded, self.deployment.group())
-        } else if group.rank_count == 1 {
-            dsl::view_with_rows(embedded, SHARD_ROWS, "embedded_shard")
-        } else {
-            op::row_reduce_scatter("embed_rs", embedded, RowsPerRank::Even(SHARD_ROWS), SHARD_ROWS, group)
-        };
-        GroupStream {
-            residual: op::approximate_dtype("residual", shard, DType::Fp32, priced_as_bf16),
-            hidden: op::rms_norm("l0_in_norm", shard, prologue.input_norm, None),
-        }
-    }
-
-    /// The residual streams of the layers the draft reads, rounded to bf16 and gathered on every rank: [Tokens, num_aux_layers·hidden].
-    fn gather_aux_hidden(&self, stream: GroupStream) -> Tensor {
-        let group = &self.deployment.row_group;
-        let rounded = op::approximate_dtype("aux_residual", stream.residual, DType::Bf16, Approximation::PriceOnly("the rounding to bf16 is not priced; 7 us, 0.04% of a decode step (B300 capture)"));
-        let gathered = if self.deployment.replicated || group.rank_count == 1 {
-            rounded
-        } else {
-            op::repeat("aux_gather", self.num_aux_layers, || op::row_all_gather("row_all_gather", &[rounded], RowsPerRank::Even(SHARD_ROWS), RowCountSource::PaddedTokens, group))
-        };
+    pub(super) fn draft_input(&self, gathered: Tensor) -> Tensor {
         let all_layers = self.deployment.hidden.clone() * self.num_aux_layers;
-        op::approximate_view("aux_hidden", gathered, vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(all_layers)], DType::Bf16,
-            Approximation::Undefined("stands for the rows of num_aux_layers different layers side by side; the recording gathers one layer that many times"))
+        op::approximate_view(
+            "aux_hidden",
+            gathered,
+            vec![
+                Extent::BatchRows(RowCountSource::Tokens),
+                Extent::Fixed(all_layers),
+            ],
+            DType::Bf16,
+            Approximation::Undefined(
+                "one residual stands for the rows of num_aux_layers different layers side by side",
+            ),
+        )
     }
 
     /// LM head split by vocabulary, sampling split by batch: an all-to-all turns [L, V/tp] into [L/tp, V], each rank samples, and the token
     /// ids are gathered. The final norm is the hidden that the last layer's sandwich norm wrote.
-    fn sample(&self, lm_head: Tensor, stream: GroupStream) -> Tensor {
+    pub(super) fn sample(&self, lm_head: Tensor, rows: Tensor) -> Tensor {
         let deployment = &self.deployment;
-        let group = &deployment.row_group;
-        let has_tensor_parallel = group.rank_count > 1;
-        let rows = if has_tensor_parallel && !deployment.replicated {
-            op::row_all_gather("final_ag", &[stream.hidden], RowsPerRank::Even(SHARD_ROWS), RowCountSource::PaddedTokens, group)
-        } else {
-            stream.hidden
-        };
+        let has_tensor_parallel = deployment.tensor_parallel_size > 1;
         dsl::when(&has_rows(LOGITS_ROWS), || {
             let logits = op::gemm("lm_head", dsl::view_with_rows(rows, LOGITS_ROWS, "logits_input"), lm_head.transposed(), GemmOutput::New);
             let own_logits = op::all_to_all_as_all_reduce("batch_sharded_all_to_all", logits, SAMPLED_ROWS, deployment.group());
@@ -265,5 +208,32 @@ impl Ergo {
                 Approximation::Undefined("each request reports its accepted tokens and two counts; how they are made from the sampled ids is not recorded"));
             op::elementwise("batch_sharded_gather", &[report], vec![report_width], DType::Fp32)
         })
+    }
+}
+
+impl Prologue {
+    const EMBEDDING_PRICE: Approximation = Approximation::PriceOnly(
+        "the embedding collective and l0_in_norm work on fp32 rows but only bf16 is measured",
+    );
+
+    pub(super) fn lookup(&self) -> Tensor {
+        let token_ids = dsl::input_port(
+            "token_ids",
+            vec![
+                Extent::BatchRows(RowCountSource::PaddedTokens),
+                Extent::Fixed(Dim::lit(2)),
+            ],
+            DType::Fp32,
+            false,
+        );
+        let embedded = op::embedding_with_token_ids("embed_lookup", token_ids, self.embedding);
+        op::approximate_dtype("embedded", embedded, DType::Bf16, Self::EMBEDDING_PRICE)
+    }
+
+    pub(super) fn normalize(&self, rows: Tensor) -> GroupStream {
+        GroupStream {
+            residual: op::approximate_dtype("residual", rows, DType::Fp32, Self::EMBEDDING_PRICE),
+            hidden: op::rms_norm("l0_in_norm", rows, self.input_norm, None),
+        }
     }
 }

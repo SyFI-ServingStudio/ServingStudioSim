@@ -205,6 +205,15 @@ pub struct ErgoParallel {
 }
 
 impl ErgoParallel {
+    /// TP1 has no residual exchange and uses the same program for both layouts.
+    pub(super) fn layout(&self) -> ResidualLayout {
+        if self.tp_size == 1 {
+            ResidualLayout::SequenceParallel
+        } else {
+            self.residual
+        }
+    }
+
     pub fn ep_size(&self) -> u16 {
         self.tp_size * self.dp_size
     }

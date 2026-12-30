@@ -141,9 +141,13 @@ fn a_decode_step_pads_its_requests_and_a_mixed_one_its_tokens() {
 }
 
 fn replicated(dp: u16) -> Result<UnisonErgoModel, BuildError> {
+    with_layout(dp, config::ResidualLayout::Replicated)
+}
+
+fn with_layout(dp: u16, residual: config::ResidualLayout) -> Result<UnisonErgoModel, BuildError> {
     let graphs = CudaGraphs::from_split_sizes(&[], &[4, 8], 9);
     let deployment = ErgoParallel {
-        residual: config::ResidualLayout::Replicated,
+        residual,
         graphs,
         ..parallel(8, dp, 8)
     };
@@ -230,8 +234,40 @@ fn replicated_residual_keeps_full_rows_but_prices_one_expert_shard() {
 }
 
 #[test]
-fn replicated_collectives_follow_message_size_and_scale_only_calibrated_work() {
-    let mut model = replicated(1).unwrap();
+fn target_layout_preserves_draft_launches_and_inputs() {
+    let sp = with_layout(1, config::ResidualLayout::SequenceParallel).unwrap();
+    let full = replicated(1).unwrap();
+    for input in [
+        step(vec![(0, 257)], vec![]),
+        step(vec![], vec![128; 7]),
+        step(vec![(0, 40)], vec![128; 4]),
+    ] {
+        let draft = |model: &UnisonErgoModel| {
+            let batch = model.rules.speculative(&input).unwrap();
+            let program = model.forward_program();
+            program
+                .tree()
+                .slots
+                .iter()
+                .zip(program.slot_launches(&batch))
+                .filter(|(slot, _)| slot.name.starts_with("ergo.draft."))
+                .filter_map(|(slot, launch)| {
+                    Some((
+                        slot.name.clone(),
+                        serde_json::to_value(launch?.inputs).unwrap(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = draft(&sp);
+        assert!(!expected.is_empty());
+        assert_eq!(draft(&full), expected);
+    }
+}
+
+#[test]
+fn replicated_collectives_follow_message_size() {
+    let model = replicated(1).unwrap();
     let program = model.forward_program();
     let slots = &program.tree().slots;
     for (rows, expected) in [
@@ -251,40 +287,6 @@ fn replicated_collectives_follow_message_size_and_scale_only_calibrated_work() {
             .collect();
         assert_eq!(names, [expected]);
     }
-    for bad in [0., -1., f64::INFINITY, f64::NAN, f64::MAX] {
-        assert!(calibration::Calibration::new(Some(bad), None).is_err());
-        assert!(calibration::Calibration::new(None, Some(bad)).is_err());
-    }
-    let mut metrics = vec![LeafMetrics::ZERO; slots.len()];
-    for slot in &mut metrics {
-        slot.m.time_ms = 1.;
-        slot.m.energy_j = 2.;
-        slot.m.flops = 3.;
-        slot.m.bytes = 4.;
-    }
-    let names: Vec<_> = slots.iter().map(|s| s.name.clone()).collect();
-    model.calibration = calibration::Calibration::new(Some(2.), Some(0.5))
-        .unwrap()
-        .slots(program);
-    let total = model.calibrated_total(LeafMetrics::ZERO, &mut metrics, &mut Vec::new());
-    assert!(total.m.time_ms > 0.);
-    for (name, factor) in [
-        ("draft.embedding_all_reduce_large", 2.),
-        ("embed_ar.nccl", 2.),
-        ("embed_ar.twoshot", 1.),
-        ("attn_prefill", 0.5),
-        ("batch_sharded_all_to_all", 1.),
-    ] {
-        let i = names
-            .iter()
-            .position(|n| n == &format!("ergo.{name}"))
-            .unwrap();
-        let m = &metrics[i].m;
-        assert_eq!(
-            (m.time_ms, m.energy_j, m.flops, m.bytes),
-            (factor, 2. * factor, 3., 4.)
-        );
-    }
 }
 
 #[test]
@@ -294,7 +296,7 @@ fn replicated_evaluation_with_profile_db() {
         residual: config::ResidualLayout::Replicated,
         ..parallel(8, 1, 8)
     };
-    let mut model = build(
+    let model = build(
         "ergo".into(),
         &load_target(),
         Some(&load_draft()),
@@ -310,22 +312,13 @@ fn replicated_evaluation_with_profile_db() {
         step(vec![], vec![128; 4]),
         step(vec![(0, 256)], vec![128; 4]),
     ] {
-        model.calibration.clear();
-        let base = model.eval_speculative_iter(&input, &mut slots, &mut scratch);
-        assert!(base.m.time_ms > 0.);
-        model.calibration = calibration::Calibration::new(Some(2.), Some(2.))
-            .unwrap()
-            .slots(model.forward_program());
-        let scaled = model.eval_speculative_iter(&input, &mut slots, &mut scratch);
+        let eval = model.eval_speculative_iter(&input, &mut slots, &mut scratch);
+        assert!(eval.m.time_ms > 0.);
         let logged =
             model.eval_speculative_iter_with_inputs(&input, &mut slots, &mut scratch, &mut inputs);
-        assert_eq!(logged.m.time_ms, scaled.m.time_ms);
-        assert_eq!(logged.m.flops, base.m.flops);
-        assert_eq!(logged.m.bytes, base.m.bytes);
-        if input.groups[0].prefill_tokens > 0 {
-            assert!(scaled.m.time_ms > base.m.time_ms);
-        } else {
-            assert_eq!(scaled.m.time_ms, base.m.time_ms);
-        }
+        assert_eq!(logged.m.time_ms, eval.m.time_ms);
+        assert_eq!(logged.m.energy_j, eval.m.energy_j);
+        assert_eq!(logged.m.flops, eval.m.flops);
+        assert_eq!(logged.m.bytes, eval.m.bytes);
     }
 }
