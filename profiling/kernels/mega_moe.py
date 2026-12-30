@@ -40,7 +40,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
+from profiling.db.doc import BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -50,6 +50,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork, ep_exchange_bytes, mxfp8_row_bytes
+from profiling.kernels._collective import COLLECTIVE_METHOD
 
 KIND = "mega_moe"
 
@@ -156,13 +157,10 @@ DOC = KernelDoc(
         "activations (fp8 in, fp8 intermediate, bf16 out) + bf16 output",
     ),
     default_metric="time_ms",
-    method=(
-        CUPTI_METHOD + " All GPUs launch together: each launch follows a GPU sleep "
-        "and a one-element NCCL all-reduce, so no GPU waits on another's late "
-        "launch. The time is the median over launches of the slowest GPU's kernel "
-        "time in that launch."
-    ),
+    method=COLLECTIVE_METHOD,
     caveats=(
+        "The timed calls repeat on one set of weights. The experts a call touches fill more "
+        "than L2 except at a few tokens per GPU, where a repeated call finds them in L2.",
         "Which source GPU a routed row comes from is not an input: the runner "
         "spreads each slot's rows over the source GPUs round-robin.",
         "With unequal per-GPU counts each source GPU's share of a slot's rows "

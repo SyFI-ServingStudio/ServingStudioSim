@@ -21,6 +21,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork
+from profiling.kernels._collective import COLLECTIVE_METHOD
 from profiling.runners.comm._multinode import local_rank_count
 
 KIND: str = "cute_gemm_rs"
@@ -69,9 +70,8 @@ DOC = KernelDoc(
     method=(
         "vLLM's GemmRsAr.apply (all_reduce=False) over a symmetric-memory "
         "multicast workspace. Each shape is checked against an FP32 PyTorch "
-        "matmul + reduce-scatter reference, then timed with synchronized "
-        "per-rank CUPTI captures (L2 cleared and ranks barrier-aligned before "
-        "each launch), keeping the median across launches of the slowest rank."
+        "matmul + reduce-scatter reference. " + COLLECTIVE_METHOD + " Every "
+        "call has its own copy of the weight, which is therefore not in L2."
     ),
     caveats=(
         "Requires SM100-family GPUs with NVLink multicast (fabric='nvlink'), "

@@ -2,72 +2,26 @@
 
 The call is `fused_all_gather_matmul(..., return_A=False)`: no copy of the gathered
 input is kept. vLLM v0.36.0's own `sp_all_gather_matmul` leaves `return_A` on, which
-adds one copy, so the runner calls torch and not that helper.
+adds one copy, so the runner calls torch and not that helper. ``_graph`` times it.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any
 
 from profiling.db.args import DType
-from profiling.profilers.copies import COUNT_COPIES
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import GRAPH_CALLS, collective_time_ms
 from profiling.runners.comm._launcher import VllmTpGroupLauncher
 from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, spans_nodes
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
-_WARMUP = 50
-_ITERS = 50
 _SEED = 2345
-_SLEEP_CYCLES = 10_000_000
 # `_should_use_multimem_all_gather_matmul` in torch/distributed/_symmetric_memory.
 _MULTIMEM_MAX_ROWS = 2048
-
-
-def _records_after_sync_barrier(records: list[Any]) -> list[Any]:
-    """Strip the GPU sleep and 1-element NCCL sync all-reduce preceding the timed op."""
-    barrier_end_ns = -1
-    for rec in records:
-        if "nccl" in rec.name.lower():
-            barrier_end_ns = max(barrier_end_ns, int(rec.end_ns))
-    if barrier_end_ns >= 0:
-        return [
-            rec
-            for rec in records
-            if int(rec.start_ns) >= barrier_end_ns and "sleep" not in rec.name.lower()
-        ]
-    return [rec for rec in records if "sleep" not in rec.name.lower()]
-
-
-def _try_capture_graph(torch_mod: Any, dist_mod: Any, device: Any, fn: Any) -> tuple[Any, Any]:
-    """Capture ``fn`` in a CUDA graph if all ranks succeed, else return ``(None, None)``."""
-    graph: Any = None
-    captured_out: Any = None
-    capture_stream = torch_mod.cuda.Stream(device=device)
-    try:
-        capture_stream.wait_stream(torch_mod.cuda.current_stream(device))
-        with torch_mod.cuda.stream(capture_stream):
-            fn()
-        torch_mod.cuda.synchronize(device)
-        dist_mod.barrier()
-        with torch_mod.cuda.stream(capture_stream):
-            g = torch_mod.cuda.CUDAGraph()
-            with torch_mod.cuda.graph(g, stream=capture_stream):
-                captured_out = fn()
-        torch_mod.cuda.current_stream(device).wait_stream(capture_stream)
-        torch_mod.cuda.synchronize(device)
-        graph = g
-    except Exception:
-        torch_mod.cuda.synchronize(device)
-        graph = None
-        captured_out = None
-    ok = torch_mod.tensor([1 if graph is not None else 0], device=device, dtype=torch_mod.int32)
-    dist_mod.all_reduce(ok, op=dist_mod.ReduceOp.MIN)
-    if int(ok.item()) == 0:
-        return None, None
-    return graph, captured_out
 
 
 def spec_error(spec: dict[str, Any]) -> str | None:
@@ -167,12 +121,6 @@ def _imports():
 def _per_rank_batch(
     *, rank: int, world_size: int, specs: list[dict[str, Any]]
 ) -> list[dict[str, float]] | None:
-    from profiling.profilers.board import wait_for_full_clock
-    from profiling.profilers.cupti_kernel_profiler import (
-        CuptiKernelProfiler,
-        interval_union_duration_ns,
-    )
-
     torch, dist, get_tp_group, symm_mem = _imports()
     group = get_tp_group()
     if group.world_size != world_size or group.rank_in_group != rank:
@@ -193,10 +141,6 @@ def _per_rank_batch(
         min_size=max(workspace_rows(int(s["m"])) * int(s["k"]) * 2 for s in specs),  # bf16
     )
 
-    # COUNT_COPIES also records the transfers by memcpy that overlap the chunked GEMMs;
-    # interval_union_duration_ns merges concurrent compute+copy streams without double-counting.
-    profiler = CuptiKernelProfiler(device=device, copies=COUNT_COPIES)
-
     ordered: list[dict[str, float] | None] = [None] * len(specs)
     for idx, spec in enumerate(specs):
         m = int(spec["m"])
@@ -212,9 +156,13 @@ def _per_rank_batch(
             / math.sqrt(k)
         ).to(torch.bfloat16)
 
-        def launch(x=x, w=w):
+        # Every call of the timed graph has its own copy: a layer's weight is not in L2 when
+        # the layer runs.
+        turn = itertools.cycle([w.clone() for _ in range(GRAPH_CALLS)])
+
+        def launch(x=x, turn=turn):
             _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-                x, [w.t()], gather_dim=0, group_name=group_name, return_A=False
+                x, [next(turn).t()], gather_dim=0, group_name=group_name, return_A=False
             )
             return outputs[0]
 
@@ -230,45 +178,7 @@ def _per_rank_batch(
             world_size=world_size,
         )
 
-        for _ in range(_WARMUP):
-            launch()
-        torch.cuda.synchronize(device)
-        dist.barrier()
-
-        # Capture in a CUDA graph (matching vLLM FULL_AND_PIECEWISE execution so
-        # multi-kernel m > 2048 schedules replay back-to-back without eager Python
-        # launch gaps) and align all ranks on-GPU via sleep + 1-element all_reduce.
-        graph, _captured_out = _try_capture_graph(torch, dist, device, launch)
-        exec_fn = graph.replay if graph is not None else launch
-        sync_token = torch.zeros((1,), device=device, dtype=torch.float32)
-
-        def timed_launch(
-            exec_fn=exec_fn, sync_token=sync_token, torch=torch, dist=dist
-        ) -> None:
-            torch.cuda._sleep(_SLEEP_CYCLES)
-            dist.all_reduce(sync_token)
-            exec_fn()
-
-        # Warm up the synchronized replay path once before CUPTI capture.
-        timed_launch()
-        wait_for_full_clock()
-        dist.barrier()
-
-        # Time the entire fused call (barriers + chunked GEMMs + splitKreduce + copies)
-        # as one synchronized CUPTI unit, keeping slowest rank median across launches.
-        per_launch_ms: list[float] = []
-        for _ in range(_ITERS):
-            records = profiler.capture_once(timed_launch, clear_l2_before_run=True)
-            op_records = _records_after_sync_barrier(records)
-            if not op_records:
-                raise KernelLaunchFailed("no CUPTI kernel records captured for fused_ag_gemm")
-            per_launch_ms.append(interval_union_duration_ns(op_records) / 1e6)
-
-        local = torch.tensor(per_launch_ms, device=device, dtype=torch.float64)
-        ranks = [torch.empty_like(local) for _ in range(world_size)]
-        dist.all_gather(ranks, local)
-        table = torch.stack(ranks)  # [rank, launch]
-        time_ms = float(table.max(dim=0).values.median().item())
+        time_ms = collective_time_ms(torch, launch, group=group.device_group)
 
         if rank == 0:
             ag_bytes = m * k * x.element_size()
