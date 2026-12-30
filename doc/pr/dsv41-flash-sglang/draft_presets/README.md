@@ -35,7 +35,12 @@ Measured:
   the model and the text, but the capture's verify width is one row narrower than here;
 - `attn_gpu_memory_gb` 6.0: it gives the 2,908,672 tokens, to one page, that a v0.5.23 server printed on this
   hardware at `--mem-fraction-static 0.86`. SGLang 9d547e19 sizes the pool the same way in its source; no log of
-  it exists.
+  it exists;
+- the acceptance of the six draft positions in `diverse_100_k6_acceptance.csv`, 2.49 tokens per verification.
+  `../compare_with_v0523.py` reads it from PR #128's pass without the profiler: 3871 verifications over 64
+  requests of enwik9 text on v0.5.23, whose own log says 2.50. It is one average for every request, of prompts
+  up to 4096 tokens; a case with prompts of 32K tokens and more gave 3.42. PR #128's simulations assume 4.27,
+  from synthetic prompts.
 
 Approximations:
 - **Engram lookup** (`sglang_triton_anonymous_table`): one GPU reads the whole table from its own process's
@@ -45,9 +50,6 @@ Approximations:
 - launches that only prepare indices or positions are left out.
 
 Free parameters:
-- the acceptance of the six draft positions. The values in `diverse_100_k6_acceptance.csv` come from PR #128's
-  fixed-shape runs on synthetic prompts (1506 verifications), so they are optimistic. No capture of natural text
-  with 6 draft tokens exists. The published diverse_100 trace has five values and cannot run with six;
 - arrival times, `max_concurrency` and `replicas`.
 
 ## Before these become public
@@ -56,5 +58,6 @@ Free parameters:
 2. A decision on the Engram lookup. The public formats have no field for backends, so a public preset would
    price `sglang_triton`, whose rows need the host above. Either those rows are measured, or the formats learn
    to select a backend and to show that it is an approximation.
-3. A capture with 6 draft tokens on natural text, or users who give `accept_rate` themselves.
+3. A published workload with the acceptance of 6 draft tokens: the published diverse_100 trace has five values
+   per request and cannot run with six. Until then users give `accept_rate` themselves.
 4. `tests/golden/arch` is recorded, and the arch presets pass `just test-presets`.
