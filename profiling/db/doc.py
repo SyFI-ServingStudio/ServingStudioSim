@@ -202,8 +202,10 @@ MOE_GRAPH_METHOD = (
     "replay graphs in decode, and in prefill up to 8,192 tokens by default; the "
     "routing kernel then overlaps the first GEMM, which it does not when the host "
     "launches each kernel. Larger prefill steps are launched from the host, but are "
-    "timed the same way here: for NVFP4 on a B200 a replay took 0.4% less to 1.6% more time "
-    "at 15,360 tokens, and the same at 1,048,576."
+    "timed the same way here. On a B200 a replay took 2 to 12% less time at 1 token, "
+    "up to 6% less at 64, and within 1.6% of the time from 384 to 1,048,576 tokens. "
+    "Rows of more than 512 tokens measured before 2026-12-29 were launched from the "
+    "host, and are kept within that 1.6%."
 )
 
 

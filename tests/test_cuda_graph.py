@@ -20,6 +20,7 @@ def _torch(replay):
         stream=lambda stream: contextlib.nullcontext(),
         graph=lambda graph: contextlib.nullcontext(),
         synchronize=lambda: None,
+        empty_cache=lambda: None,
         CUDAGraph=lambda: SimpleNamespace(replay=replay),
     )
     return SimpleNamespace(cuda=cuda, Tensor=torch.Tensor)
@@ -50,16 +51,37 @@ def test_a_replay_that_writes_other_values_fails():
         capture_graph(_torch(lambda: out.fill_(2.0)), lambda: out.fill_(1.0))
 
 
-def test_unwritten_rows_need_partial_output():
-    out = torch.zeros(4, 8)
+def _rows_launch(calls):
+    """Each call writes the values of one of ``calls`` to the rows its order names (-1: none)."""
+    rows, index = torch.zeros(6, 8), torch.empty(5, dtype=torch.int32)
+    calls = iter(calls)
 
     def launch():
-        out[:3] = 1.0
-        return [out, None]
+        order, values = map(torch.tensor, next(calls))
+        kept = order >= 0
+        rows[order[kept]] = values[kept].float().unsqueeze(1).expand(-1, 8)
+        index.copy_(order)
+        return [rows, index]
 
-    with pytest.raises(KernelLaunchFailed, match="wrote 24 of 32"):
+    return launch
+
+
+_CALL = [0, 1, -1, 2, 3], [1, 2, 0, 3, 4]
+
+
+def test_rows_in_another_order_pass_only_by_their_index():
+    calls = [_CALL, _CALL, _CALL, ([5, 1, -1, 0, 2], _CALL[1])]
+    launch = _rows_launch(calls)
+    capture_graph(_torch(launch), launch, rows_from=1)
+    launch = _rows_launch(calls)
+    with pytest.raises(KernelLaunchFailed, match="wrote 32 of 48"):
         capture_graph(_torch(launch), launch)
-    capture_graph(_torch(launch), launch, partial_output=True)
+
+
+def test_a_row_in_the_wrong_place_fails():
+    launch = _rows_launch([_CALL, _CALL, _CALL, (_CALL[0], [2, 1, 0, 3, 4])])
+    with pytest.raises(KernelLaunchFailed, match="differs"):
+        capture_graph(_torch(launch), launch, rows_from=1)
 
 
 def test_a_call_without_output_fails():
