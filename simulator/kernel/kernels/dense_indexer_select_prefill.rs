@@ -58,7 +58,8 @@ impl SweepCoords for DenseIndexerSelectPrefillKernelInput {
 }
 
 const QUERY_ROWS: [u32; 6] = [1, 128, 1024, 2048, 4096, 8192];
-const CONTEXTS: [u32; 7] = [256, 1024, 4096, 16_384, 65_536, 262_144, 1_048_576];
+/// 2,048 tokens: a whole first chunk, whose rows are its context.
+const CONTEXTS: [u32; 8] = [256, 1024, 2048, 4096, 16_384, 65_536, 262_144, 1_048_576];
 
 pub struct DenseIndexerSelectPrefillSpec;
 

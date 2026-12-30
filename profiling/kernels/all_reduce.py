@@ -121,8 +121,10 @@ _BACKEND_DOCS = {
         summary=(
             "GroupCoordinator.all_reduce of an SGLang tensor-parallel group whose custom "
             "all-reduce is off, as it is on GPUs without NVLink: torch.distributed.all_reduce "
-            "in place, with the NCCL of SGLang's image. The row's version note says whether "
-            "the GPUs can access each other's memory."
+            "in place, with the NCCL of SGLang's image. NCCL's own log shows the transport of "
+            "every connection, and a batch has rows only if all of them match: fabric pcie_p2p "
+            "is P2P between the GPUs without NVLink, pcie is SHM through host memory, nvlink "
+            "is P2P over NVLink. The row's version note has the connections."
         ),
         url=(
             "https://github.com/sgl-project/sglang/blob/"
@@ -167,7 +169,10 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
         ),
         list_native=True,
         row_provenance_ref=(
-            RunnerRef(module_name=module_name, function_name="row_provenance")
+            RunnerRef(
+                module_name="profiling.runners.comm._nccl_transport",
+                function_name="row_provenance",
+            )
             if backend == "sglang_nccl"
             else None
         ),
