@@ -130,9 +130,12 @@ file per tensor-parallel rank in rank order. Data-parallel captures are refused.
 - **What is left out.** The command prints, and `captures` in `parsed.json` keeps,
   how many dispatches fell in no iteration and why, and the copies and fills
   recorded as memory operations instead of kernels. An iteration in which some rank
-  has no kernels, other phases than its peers, or no sentinel right after it is left
-  out and named; it is an error if none remains. Module loads are not read, so the
-  `jit_*` fields are absent; the analyzer shows them as 0.
+  has no kernels or other phases than its peers is left out and named, and so is the
+  one before a gap in the sentinel numbers. It is an error if none remains. Module
+  loads are not read, so the `jit_*` fields are absent; the analyzer shows them as 0.
+- **The last sentinel iteration is kept but may be incomplete.** No later sentinel
+  closes it, so it holds whatever ran until the capture stopped. The command prints
+  that it runs to the end of the capture; do not read it as a complete measurement.
 - **Time axis.** Several ranks must state one shared clock: the same rocpd
   `machine_id`, or the same Kineto `baseTimeNanoseconds`. The command refuses ranks
   whose iterations do not overlap in time and warns when collectives do not. It
