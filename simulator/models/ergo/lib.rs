@@ -95,7 +95,11 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
                 config::DecodeKvSplits::FlashinferCount => &["sglang_trtllm_gen_kv_splits_auto"],
                 config::DecodeKvSplits::RaisedTo32 => &["sglang_trtllm_gen_kv_splits32"],
             })
-            .kind::<PagedAttnBatchPrefillSpec>(&["sglang_trtllm_gen"]),
+            .kind::<PagedAttnBatchPrefillSpec>(&["sglang_trtllm_gen"])
+            .call("q_copy", &["torch_strided_copy_vllm"])
+            .call("k_copy", &["torch_strided_copy_vllm"])
+            .call("q_norm", &["sglang_triton"])
+            .call("k_norm", &["sglang_triton"]),
     };
     defaults = match parallel.all_reduce {
         AllReduceKernels::FlashinferThenNccl => {

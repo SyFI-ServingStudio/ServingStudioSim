@@ -18,6 +18,8 @@ pub struct AttentionBlock {
     heads: AttentionHeads,
     attention: TargetAttention,
     pub(super) qkv: Tensor,
+    query_norm: Tensor,
+    key_norm: Tensor,
     pub(super) output: Tensor,
     pub(super) norm: SandwichNorm,
 }
@@ -40,6 +42,8 @@ impl AttentionBlock {
             sliding_window: (!is_global).then_some(model.local_attention_window),
             attention: deployment.attention,
             qkv: weight("wqkv", vec![query_width.clone() + kv_width * 2, hidden.clone()]),
+            query_norm: dsl::parameter(&format!("layers.{layer}.attention.q_norm.weight"), vec![heads.head_dim.clone()], DType::Fp32),
+            key_norm: dsl::parameter(&format!("layers.{layer}.attention.k_norm.weight"), vec![heads.head_dim.clone()], DType::Fp32),
             output: weight("wo", vec![hidden, query_width]),
             norm: SandwichNorm::new(&format!("layers.{layer}.post_attn_norm"), deployment),
             heads,
@@ -50,15 +54,36 @@ impl AttentionBlock {
     pub(super) fn attend_qkv(&self, qkv: Tensor) -> Tensor {
         let query_width = self.heads.query_heads.clone() * self.heads.head_dim.clone();
         let kv_width = self.heads.kv_heads.clone() * self.heads.head_dim.clone();
+        dsl::variant("attention", self.attention, [
+            (TargetAttention::MixedKv, &|| self.attend_mixed_kv(qkv, query_width.clone(), kv_width.clone())),
+            (TargetAttention::PagedFp8, &|| self.attend_paged_fp8(qkv, query_width.clone(), kv_width.clone())),
+        ])
+    }
+
+    fn attend_mixed_kv(&self, qkv: Tensor, query_width: Dim, kv_width: Dim) -> Tensor {
         dsl::define_parts(qkv, &[("query_key", query_width.clone() + kv_width.clone()), ("value", kv_width.clone())]);
         // Q and K norm. Sliding-window layers also apply rope, global layers do not; both are priced at the same bytes.
         let query_key = op::elementwise("qk_norm_rope", &[dsl::part(qkv, "query_key")], vec![query_width.clone() + kv_width.clone()], DType::Bf16);
         dsl::define_parts(query_key, &[("query", query_width), ("key", kv_width)]);
-        let (query, key, value) = (dsl::part(query_key, "query"), dsl::part(query_key, "key"), dsl::part(qkv, "value"));
-        dsl::variant("attention", self.attention, [
-            (TargetAttention::MixedKv, &|| self.mixed_kv(query, key, value)),
-            (TargetAttention::PagedFp8, &|| self.paged_fp8(query, key, value)),
-        ])
+        self.mixed_kv(dsl::part(query_key, "query"), dsl::part(query_key, "key"), dsl::part(qkv, "value"))
+    }
+
+    /// SGLang normalizes q and k apart, each with a copy out of the QKV rows and a norm in place (`srt/models/ergo.py`, `_norm_heads`):
+    /// four launches a layer in its B300 capture. Sliding-window layers then rotate both in one launch.
+    fn attend_paged_fp8(&self, qkv: Tensor, query_width: Dim, kv_width: Dim) -> Tensor {
+        dsl::define_parts(qkv, &[("query", query_width.clone()), ("key", kv_width.clone()), ("value", kv_width.clone())]);
+        let normed = |part: &str, copy: &str, norm: &str, weight: Tensor, width: &Dim| {
+            let rows = op::elementwise(copy, &[dsl::part(qkv, part)], vec![width.clone()], DType::Bf16);
+            op::per_head_rms_norm(norm, rows, weight)
+        };
+        let mut query = normed("query", "q_copy", "q_norm", self.query_norm, &query_width);
+        let mut key = normed("key", "k_copy", "k_norm", self.key_norm, &kv_width);
+        if self.sliding_window.is_some() {
+            let rotated = op::elementwise("qk_rope", &[query, key], vec![query_width.clone() + kv_width.clone()], DType::Bf16);
+            dsl::define_parts(rotated, &[("query", query_width), ("key", kv_width)]);
+            (query, key) = (dsl::part(rotated, "query"), dsl::part(rotated, "key"));
+        }
+        self.paged_fp8(query, key, dsl::part(qkv, "value"))
     }
 
     /// One batch of decode requests (including graph padding). The rows need not be contiguous.
