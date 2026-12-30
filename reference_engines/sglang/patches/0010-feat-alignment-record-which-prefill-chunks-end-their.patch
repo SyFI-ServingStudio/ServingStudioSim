@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kan Zhu <kanzhu@cs.washington.edu>
+Date: Wed, 30 Dec 2026 08:23:42 -0800
+Subject: [PATCH] feat(alignment): record which prefill chunks end their prompt
+
+A speculative step's drafts are of use only to a request that decodes next. The
+iteration record names no request, so a reader could not tell a chunk that ends
+its prompt from one that another chunk follows: a running request can sit at the
+same length. The scheduler knows, by the test its result processor uses
+(`req is batch.chunked_req`), and prefill_chunk_is_last now says so beside each
+pair.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ python/sglang/srt/managers/scheduler.py       |  1 +
+ .../srt/observability/vibesim_alignment.py    | 21 +++++++++++++++----
+ .../observability/test_vibesim_alignment.py   |  8 +++++++
+ 3 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index cf09d8853105a75b2be6ef010bb4ac1470aa9e6b..ed0f06a4417f8336ffcd5d5ca41e89c6ec3ecff7 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -5052,6 +5052,7 @@ class Scheduler(
+                 is_extend=batch.forward_mode.is_extend(),
+                 prefix_lens=batch.prefix_lens,
+                 extend_lens=batch.extend_lens,
++                chunk_is_last=[req is not batch.chunked_req for req in batch.reqs],
+                 seq_lens=batch.seq_lens,
+                 speculative=not batch.spec_algorithm.is_none(),
+             )
+diff --git a/python/sglang/srt/observability/vibesim_alignment.py b/python/sglang/srt/observability/vibesim_alignment.py
+index c3aa215f31ee411ac59d84b416de1aa43b101c73..fc1a7b38a122ed43ef7c4591ed123cde7826f890 100644
+--- a/python/sglang/srt/observability/vibesim_alignment.py
++++ b/python/sglang/srt/observability/vibesim_alignment.py
+@@ -91,6 +91,8 @@ class IterationGeometry(msgspec.Struct, omit_defaults=True):
+ 
+     launch_monotonic_ns: int = 0
+     prefill_chunk_pairs: list[list[int]] = []
++    # Beside each pair: whether the chunk ends its prompt.
++    prefill_chunk_is_last: list[bool] = []
+     decode_kv_lens: list[int] = []
+     # Query tokens each decode request feeds the target. A plain decode's are
+     # known at dispatch; a speculative step's only at its verify forward.
+@@ -106,6 +108,7 @@ def capture_iteration_geometry(
+     is_extend: bool,
+     prefix_lens: Optional[Sequence[int]],
+     extend_lens: Optional[Sequence[int]],
++    chunk_is_last: Sequence[bool],
+     seq_lens: Optional[Sequence[int]],
+     speculative: bool,
+ ) -> IterationGeometry:
+@@ -126,13 +129,17 @@ def capture_iteration_geometry(
+     if is_extend:
+         if prefix_lens is None or extend_lens is None:
+             return IterationGeometry(launch_monotonic_ns=launch_monotonic_ns)
+-        pairs = [
+-            [int(prefix), int(extend)]
+-            for prefix, extend in zip(prefix_lens, extend_lens)
++        chunks = [
++            ([int(prefix), int(extend)], bool(is_last))
++            for prefix, extend, is_last in zip(
++                prefix_lens, extend_lens, chunk_is_last, strict=True
++            )
+             if int(extend) > 0
+         ]
+         return IterationGeometry(
+-            launch_monotonic_ns=launch_monotonic_ns, prefill_chunk_pairs=pairs
++            launch_monotonic_ns=launch_monotonic_ns,
++            prefill_chunk_pairs=[pair for pair, _ in chunks],
++            prefill_chunk_is_last=[is_last for _, is_last in chunks],
+         )
+ 
+     if seq_lens is None:
+@@ -243,6 +250,7 @@ def build_iteration_record(
+     observed_start_monotonic_ns: int,
+     observed_end_monotonic_ns: int,
+     prefill_chunk_pairs: Sequence[Sequence[int]],
++    prefill_chunk_is_last: Sequence[bool],
+     decode_kv_lens: Sequence[int],
+     decode_query_lens: Sequence[int],
+ ) -> dict[str, Any]:
+@@ -254,6 +262,9 @@ def build_iteration_record(
+     rather than the sum because attention cost depends on both the query length
+     and the context it attends over.
+ 
++    `prefill_chunk_is_last` says which of those chunks end their prompt. Only then
++    can the request decode next, and a record names no request to infer it by.
++
+     `decode_kv_lens` is the context length of each decode request, the other axis
+     of that same attention cost, and `decode_query_lens` the tokens it feeds the
+     target: 1 for a plain decode, the anchor plus its drafts for a verify. A
+@@ -277,6 +288,7 @@ def build_iteration_record(
+         "decode_requests": len(decode_lens),
+         "decode_tokens_scheduled": sum(query_lens),
+         "prefill_chunk_pairs": prefill_pairs,
++        "prefill_chunk_is_last": [bool(is_last) for is_last in prefill_chunk_is_last],
+         "decode_kv_lens": decode_lens,
+         "decode_query_lens": query_lens,
+     }
+@@ -360,6 +372,7 @@ def emit_iteration_from_geometry(
+         observed_start_monotonic_ns=geometry.launch_monotonic_ns,
+         observed_end_monotonic_ns=observed_end_monotonic_ns,
+         prefill_chunk_pairs=geometry.prefill_chunk_pairs,
++        prefill_chunk_is_last=geometry.prefill_chunk_is_last,
+         decode_kv_lens=geometry.decode_kv_lens,
+         decode_query_lens=geometry.decode_query_lens,
+     )
+diff --git a/test/registered/unit/observability/test_vibesim_alignment.py b/test/registered/unit/observability/test_vibesim_alignment.py
+index 6ad004992caf87c88bbe09c6b175b29160bd7950..520d07b8bfea78e1eeba69cb9851ed14b6abb6d2 100644
+--- a/test/registered/unit/observability/test_vibesim_alignment.py
++++ b/test/registered/unit/observability/test_vibesim_alignment.py
+@@ -40,6 +40,7 @@ class TestIterationRecord(unittest.TestCase):
+             is_extend=True,
+             prefix_lens=[0, 4096],
+             extend_lens=[512, 128],
++            chunk_is_last=[True, False],
+             seq_lens=[512, 4224],
+             speculative=False,
+         )
+@@ -48,6 +49,7 @@ class TestIterationRecord(unittest.TestCase):
+         # distinction between a fresh 512-token prefill and a 128-token chunk
+         # appended onto 4096 tokens of cached context.
+         self.assertEqual(geometry.prefill_chunk_pairs, [[0, 512], [4096, 128]])
++        self.assertEqual(geometry.prefill_chunk_is_last, [True, False])
+         # An extend batch reports no decode lengths even though seq_lens exists.
+         self.assertEqual(geometry.decode_kv_lens, [])
+ 
+@@ -57,11 +59,13 @@ class TestIterationRecord(unittest.TestCase):
+             is_extend=True,
+             prefix_lens=[0, 100, 200],
+             extend_lens=[16, 0, 32],
++            chunk_is_last=[True, True, False],
+             seq_lens=None,
+             speculative=False,
+         )
+ 
+         self.assertEqual(geometry.prefill_chunk_pairs, [[0, 16], [200, 32]])
++        self.assertEqual(geometry.prefill_chunk_is_last, [True, False])
+ 
+     def test_decode_batch_reports_context_lengths_only(self):
+         geometry = capture_iteration_geometry(
+@@ -69,6 +73,7 @@ class TestIterationRecord(unittest.TestCase):
+             is_extend=False,
+             prefix_lens=None,
+             extend_lens=None,
++            chunk_is_last=[True, True],
+             seq_lens=[128, 4096],
+             speculative=False,
+         )
+@@ -83,6 +88,7 @@ class TestIterationRecord(unittest.TestCase):
+             observed_start_monotonic_ns=1_000_000,
+             observed_end_monotonic_ns=4_000_000,
+             prefill_chunk_pairs=[[0, 512], [4096, 128]],
++            prefill_chunk_is_last=[True, False],
+             decode_kv_lens=[7, 9, 11],
+             decode_query_lens=[1, 6, 3],
+         )
+@@ -91,6 +97,7 @@ class TestIterationRecord(unittest.TestCase):
+         self.assertEqual(record["input_adapter"], INPUT_ADAPTER)
+         self.assertEqual(record["iteration_index"], 42)
+         self.assertEqual(record["prefill_tokens"], 640)
++        self.assertEqual(record["prefill_chunk_is_last"], [True, False])
+         self.assertEqual(record["decode_requests"], 3)
+         self.assertEqual(record["decode_query_lens"], [1, 6, 3])
+         self.assertEqual(record["decode_tokens_scheduled"], 10)
+@@ -103,6 +110,7 @@ class TestIterationRecord(unittest.TestCase):
+             is_extend=False,
+             prefix_lens=None,
+             extend_lens=None,
++            chunk_is_last=[True, True],
+             seq_lens=[364, 90],
+             speculative=True,
+         )

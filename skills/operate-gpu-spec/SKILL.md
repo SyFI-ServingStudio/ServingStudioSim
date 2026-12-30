@@ -122,7 +122,7 @@ tflops, nvlink_one_way = h200["bf16_tflops"], h200["interconnect_bandwidth_gbps"
 
 ## Not in the catalog? Search — and label the answer as searched
 
-The catalog is finite (22 GPUs) and some fields are `null`. If a user asks
+The catalog is finite (23 GPUs) and some fields are `null`. If a user asks
 about a GPU with no row, or a field that is `null`/absent:
 
 1. **Confirm it's really absent** first. A user's loose name may map to an
