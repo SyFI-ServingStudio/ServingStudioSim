@@ -785,12 +785,20 @@ For each step it prints:
 
 - **Kernels without a name**: a `kind/backend` that `alignment/kernel_names.yaml` does not list, or a launch whose candidate backends have different
   names. Pin the backend in the preset for the second.
-- **Counts**: every kernel name the model and the engine launch a different number of times, with the ops that launch it. Names in `any elementwise`
-  are too general to count.
+- **Counts**. Each launch goes to at most one listed kernel whose name it fits, so that as many as possible have a partner. The line gives:
+  - matched: listed kernels with a launch;
+  - optional: launches of kernels the engine may leave out or repeat;
+  - undecided: launches that only a repeated kernel (`* ` below) could take, where the capture does not say which op they belong to. On one
+    stream a repeated kernel takes only launches between the paired kernels around it. On several streams, or when such a neighbour is
+    missing, that place is not known;
+  - not matched: listed kernels without a launch, launches beyond the listed number, and launches that no listed name fits. Each is printed by
+    name with the ops that use it. `any elementwise` is too general to take a launch that a more telling listed name fits.
 - **Order**, when the step ran on one CUDA stream: how many kernels pair up, then those listed but not in the engine, those in the engine but not
   listed, and those in another order. With several streams there is no single order and it is not compared.
 
-The exit code is 0 when every kernel has a name and the counts agree. A difference in order does not change it.
+The exit code is 0 when every kernel has a name, nothing is undecided and nothing is not matched. A difference in order does not change it. Most
+engines also launch small kernels that a model leaves out, such as index arithmetic. They count as not matched, so read the list, not only the
+exit code.
 
 **Add a name.** `alignment/kernel_names.yaml` maps an L1 kind and backend to the CUDA kernels one launch stands for, in order, as regexes over the
 kernel name:
@@ -800,7 +808,7 @@ single_gemm:
   torch_linear: [gemm, '? splitKreduce']
 ```
 
-`? ` marks a kernel the engine may leave out. A plain word such as `gemm` refers to an entry under `shared`. Take the names from the capture, and key
+`? ` marks a kernel the engine may leave out, `* ` one that it runs any number of times, such as once per request. A plain word such as `gemm` refers to an entry under `shared`. Take the names from the capture, and key
 them by kind and backend, never by model. Tests: `tests/test_kernel_order.py`.
 
 ## Campaigns: one phase across many cases
