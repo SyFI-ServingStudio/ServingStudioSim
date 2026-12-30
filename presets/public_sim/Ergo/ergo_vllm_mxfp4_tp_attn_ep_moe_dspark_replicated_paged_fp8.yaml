@@ -1,0 +1,31 @@
+# One B200 NVL8 node, TP8 attention and EP8 experts. The target keeps a
+# replicated residual and stores global and sliding-window KV in FP8 on
+# 64-token pages. The BF16 DSpark draft proposes eight tokens per step.
+# Keep the reference workload's routes and 50 GiB target KV budget per GPU.
+# Its measured vLLM duty-cycle factors apply only to the original layout.
+deployment: unified
+pools:
+  main:
+    groups:
+      - replicas: ${replicas}
+        arch:
+          preset: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
+          max_model_len: 131072
+          target: replicated_paged_fp8
+        worker:
+          type: speculative
+          max_batch_tokens: 8192
+          batch_policy: mix
+          prefill_schedule_mode: ${prefill_schedule_mode}
+          prefill_schedule_interval: ${prefill_schedule_interval}
+          draft_tokens: 8
+          acceptance_seed: 73
+          attn_gpu_memory_gb: 53.687091
+sweep:
+  replicas: [1]
+# By default each step can admit prefill. With after-prefill, the worker
+# reserves the next two steps for decode if there are requests to decode.
+compound:
+  prefill_schedule_mode:
+    periodic: {prefill_schedule_interval: 1}
+    after-prefill: {prefill_schedule_interval: 2}
