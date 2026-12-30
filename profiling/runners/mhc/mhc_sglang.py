@@ -6,6 +6,9 @@
 - ``mhc_combine_rms_norm:sglang_triton`` -- ``hc_combine_norm``
   (``kernels/ops/layernorm/hc_combine_norm.py``): ``_hc_combine_norm``, or
   ``_hc_combine_norm_prefill`` from 4,096 rows.
+- ``mhc_combine_rms_norm:sglang_combine_then_rmsnorm`` -- ``mhc_combine``, then the ``RMSNorm``
+  module, as the target and the draft model end (``srt/models/deepseek_v4.py``,
+  ``deepseek_v4_dspark.py``).
 - ``mhc_post:sglang_auto`` -- ``post`` (``srt/models/deepseek_v4_mhc.py``) for a model that
   carries the pre mix from the previous sub-layer: ``_mhc_post_split_h_kernel`` up to 384
   rows on Blackwell, else ``mhc_post_tilelang``.
@@ -165,23 +168,11 @@ def profile_mhc_mix_stats_sinkhorn_sglang_triton(
     return _guard(backend, run)
 
 
-def profile_mhc_combine_rms_norm_sglang_triton(
-    num_tokens: int, hidden_size: int, hc_mult: int, hidden_dtype: Any
+def _combine_rms_norm(
+    backend: str, num_tokens: int, hidden_size: int, hc_mult: int, make_call: Any
 ) -> ComputeMetrics:
-    backend = "mhc_combine_rms_norm:sglang_triton"
-    validate_args(backend, num_tokens, hidden_size, hc_mult, hidden_dtype)
-    if (hc_mult, hidden_size) != (4, 5120):
-        # Elsewhere SGLang runs norm(mhc_combine(...)), two launches.
-        raise ProfilerNotImplemented(
-            f"{backend}: SGLang's hc_combine_norm exists for hc_mult 4, hidden 5120 only"
-        )
+    """``make_call(streams [m, hc * hidden], pre [m, hc], weight)`` returns the call to time."""
     torch = _torch()
-    try:
-        from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
-    except ImportError as exc:
-        raise ProfilerNotImplemented(
-            f"{backend} requires the SGLang environment (sglang_env)"
-        ) from exc
 
     def run() -> ComputeMetrics:
         g = torch.Generator(device="cuda").manual_seed(0)
@@ -189,10 +180,7 @@ def profile_mhc_combine_rms_norm_sglang_triton(
         x = torch.randn(m, hc_mult * hidden_size, device="cuda", dtype=torch.bfloat16, generator=g)
         pre = torch.rand(m, hc_mult, device="cuda", generator=g)
         weight = (torch.rand(hidden_size, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
-
-        def call() -> Any:
-            return hc_combine_norm(x, pre, weight, _RMS_EPS)
-
+        call = make_call(x, pre, weight)
         y = call()
         torch.cuda.synchronize()
         rows = torch.linspace(0, m - 1, min(m, _CHECK_ROWS), device="cuda").round().long().unique()
@@ -207,6 +195,51 @@ def profile_mhc_combine_rms_norm_sglang_triton(
         return _metrics(time_ms, energy_j, 2 * m * (hc_mult + 1) * hidden_size)
 
     return _guard(backend, run)
+
+
+def profile_mhc_combine_rms_norm_sglang_triton(
+    num_tokens: int, hidden_size: int, hc_mult: int, hidden_dtype: Any
+) -> ComputeMetrics:
+    backend = "mhc_combine_rms_norm:sglang_triton"
+    validate_args(backend, num_tokens, hidden_size, hc_mult, hidden_dtype)
+    if (hc_mult, hidden_size) != (4, 5120):
+        # Elsewhere SGLang runs norm(mhc_combine(...)), two launches.
+        raise ProfilerNotImplemented(
+            f"{backend}: SGLang's hc_combine_norm exists for hc_mult 4, hidden 5120 only"
+        )
+    try:
+        from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
+    except ImportError as exc:
+        raise ProfilerNotImplemented(
+            f"{backend} requires the SGLang environment (sglang_env)"
+        ) from exc
+
+    def make_call(x: Any, pre: Any, weight: Any) -> Any:
+        return lambda: hc_combine_norm(x, pre, weight, _RMS_EPS)
+
+    return _combine_rms_norm(backend, num_tokens, hidden_size, hc_mult, make_call)
+
+
+def profile_mhc_combine_rms_norm_sglang_combine_then_rmsnorm(
+    num_tokens: int, hidden_size: int, hc_mult: int, hidden_dtype: Any
+) -> ComputeMetrics:
+    backend = "mhc_combine_rms_norm:sglang_combine_then_rmsnorm"
+    validate_args(backend, num_tokens, hidden_size, hc_mult, hidden_dtype)
+    torch = _torch()
+    try:
+        from sglang.kernels.ops.layernorm.mhc import mhc_combine
+        from sglang.srt.layers.layernorm import RMSNorm
+    except ImportError as exc:
+        raise ProfilerNotImplemented(
+            f"{backend} requires the SGLang environment (sglang_env)"
+        ) from exc
+
+    def make_call(x: Any, pre: Any, weight: Any) -> Any:
+        norm = RMSNorm(hidden_size, eps=_RMS_EPS, weight_dtype=torch.bfloat16).cuda()
+        norm.weight.data.copy_(weight)
+        return lambda: norm(mhc_combine(x, pre, hc_mult, torch.bfloat16))
+
+    return _combine_rms_norm(backend, num_tokens, hidden_size, hc_mult, make_call)
 
 
 def profile_mhc_post_sglang_auto(
@@ -311,6 +344,7 @@ def profile_mhc_post_combine_rms_norm_sglang_auto(
 
 
 __all__ = [
+    "profile_mhc_combine_rms_norm_sglang_combine_then_rmsnorm",
     "profile_mhc_combine_rms_norm_sglang_triton",
     "profile_mhc_mix_stats_sinkhorn_sglang_triton",
     "profile_mhc_post_combine_rms_norm_sglang_auto",

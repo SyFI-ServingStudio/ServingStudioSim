@@ -18,6 +18,7 @@ from profiling.kernels import (
     batched_gemm,  # noqa: F401
     batched_gemm_static_fp8_quant,  # noqa: F401
     bf16_fused_moe,  # noqa: F401
+    biased_token_select,  # noqa: F401
     block_sparse_gqa_prefill,  # noqa: F401
     candidate_block_mask,  # noqa: F401
     candidate_block_max,  # noqa: F401
@@ -180,9 +181,11 @@ from profiling.kernels import (
     reduce_scatter,  # noqa: F401
     rel_bias_attention,  # noqa: F401
     residual_rms_norm,  # noqa: F401
+    residual_stream_map,  # noqa: F401
     rms_norm,  # noqa: F401
     rms_norm_backward,  # noqa: F401
     rms_norm_mxfp8,  # noqa: F401
+    rope_rotate,  # noqa: F401
     row_all_gather,  # noqa: F401
     row_scatter_gather,  # noqa: F401
     rs_sconv_ag_residual_rms_norm,  # noqa: F401

@@ -54,7 +54,7 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} Three untimed calls and a comparison with the PyTorch "
-        "reference precede capture. Every launch of vLLM's callable is counted."
+        "reference precede capture. Every launch of the engine's callable is counted."
     ),
     caveats=(
         "GB/s counts the two bf16 input halves and one bf16 output, without "
@@ -87,6 +87,27 @@ register(
                 "CUDA silu_and_mul_with_clamp op."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/utils.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_jit",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.clamped_swiglu_sglang",
+            function_name="profile_clamped_swiglu_sglang_jit",
+        ),
+        table_name=KIND,
+        args_schema=ClampedSwigluArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary="SGLang's silu_and_mul_clamp, compiled at run time.",
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/activation/silu_and_mul_clamp.py",
         ),
     )
 )

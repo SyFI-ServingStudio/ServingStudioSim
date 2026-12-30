@@ -53,6 +53,14 @@ def read_cache_rows(torch: Any, cache: Any, slots: Any, page_size: int) -> tuple
     return codes, torch.exp2(exponents.float() - 127.0), rope
 
 
+def cache_values(torch: Any, cache: Any, slots: Any, page_size: int) -> tuple[Any, Any]:
+    """``(values [..., 448], rope [..., 64])`` of the same rows, dequantized."""
+
+    codes, scales, rope = read_cache_rows(torch, cache, slots, page_size)
+    groups = codes.unflatten(-1, (NOPE_DIM // GROUP, GROUP))
+    return (groups * scales.unsqueeze(-1)).flatten(-2), rope
+
+
 def round_query(torch: Any, q_nope: Any) -> Any:
     """The decode kernel's FP8 query, dequantized."""
 
@@ -103,4 +111,4 @@ def attention(
     return torch.cat([nope, out_rope], dim=-1).to(torch.bfloat16)
 
 
-__all__ = ["attention", "read_cache_rows", "round_query"]
+__all__ = ["attention", "cache_values", "read_cache_rows", "round_query"]

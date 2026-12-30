@@ -11,7 +11,11 @@ kernel on an HBM table.
 
 ``torch`` times ``F.embedding`` on an HBM table, the ``cpu_offload=False``
 path (``Qwen4ExpPLEDeviceEmbedding`` -> ``VocabParallelEmbedding`` at TP1 ->
-``F.embedding``); ``residency=device`` only.
+``F.embedding``); ``residency=device`` only. ``torch_sglang`` is the same in SGLang's environment.
+
+``sglang_triton`` times SGLang's ``vocab_parallel_embedding``
+(``kernels/ops/embeddings/vocab_parallel_embedding.py``), which looks tokens of the whole
+vocabulary (``id_rows``) up in one rank's shard and writes zero rows for the others.
 
 The table is ``table_rows`` long, so the random gather sees the production
 footprint (51.2 GB on the 320M-row PLE table). It is filled once per worker
@@ -42,10 +46,20 @@ from profiling.runners.metrics import ComputeMetrics
 
 KIND = "embedding_row_gather"
 _TRITON_KERNEL = "_lookup_ple_embedding_from_pinned_kernel"
-_BACKEND_RESIDENCY = {"vllm_triton": "host_uva", "torch": "device"}
+_BACKEND_RESIDENCY = {
+    "vllm_triton": "host_uva",
+    "torch": "device",
+    "sglang_triton": "device",
+    "torch_sglang": "device",
+}
 # Table element dtype -> (bytes per element, torch dtype attribute).
 _DTYPES = {"fp8_e4m3": (1, "float8_e4m3fn"), "bf16": (2, "bfloat16")}
-_BACKEND_DTYPES = {"vllm_triton": ("fp8_e4m3",), "torch": ("fp8_e4m3", "bf16")}
+_BACKEND_DTYPES = {
+    "vllm_triton": ("fp8_e4m3",),
+    "torch": ("fp8_e4m3", "bf16"),
+    "sglang_triton": ("bf16",),
+    "torch_sglang": ("bf16",),
+}
 _RESIDENCIES = ("host_uva", "device")
 # 400M rows x 160 B = 64 GB: above the 51.2 GB PLE table, inside what one
 # profiling job can pin or keep in HBM.
@@ -65,6 +79,7 @@ def validate_args(
     table_rows: int,
     residency: str,
     weight_dtype: object,
+    id_rows: int | None = None,
 ) -> None:
     for name, value in (
         ("num_tokens", num_tokens),
@@ -87,6 +102,13 @@ def validate_args(
         raise ProfilerNotImplemented(
             f"{KIND}:{backend} runs only with residency={_BACKEND_RESIDENCY[backend]}"
         )
+    if backend == "sglang_triton" and num_heads != 1:
+        raise ProfilerNotImplemented(f"{KIND}:{backend} looks up one id per token")
+    if id_rows is not None:
+        if type(id_rows) is not int or id_rows <= table_rows:
+            raise ValueError(f"id_rows must be an integer above table_rows, got {id_rows!r}")
+        if backend != "sglang_triton":
+            raise ProfilerNotImplemented(f"{KIND}:{backend} has no rows for ids outside the table")
 
 
 def logical_bytes(
@@ -180,10 +202,24 @@ def _pinned_lookup(torch: Any, table: dict, head_dim: int):
     return lookup
 
 
+def _device_lookup(torch: Any, backend: str, weight: Any):
+    """The call that takes ``[tokens, heads]`` ids and returns new rows of an HBM table."""
+    if backend != "sglang_triton":
+        return lambda ids: torch.nn.functional.embedding(ids, weight)
+    try:
+        from sglang.kernels.ops.embeddings.vocab_parallel_embedding import vocab_parallel_embedding
+    except ImportError as exc:
+        raise ProfilerNotImplemented(f"{KIND}:{backend} requires sglang_env") from exc
+    rows = len(weight)
+    # A shard without padding or added tokens, whose first row is token 0.
+    return lambda ids: vocab_parallel_embedding(ids, weight, 0, rows, 0, rows, rows)
+
+
 def check_rows(torch: Any, table: dict, ids: Any, got: Any) -> None:
-    ref = (
-        table["table"].view(torch.uint8).index_select(0, ids.reshape(-1).to(table["table"].device))
-    )
+    flat = ids.reshape(-1).to(table["table"].device)
+    inside = flat < len(table["table"])
+    ref = table["table"].view(torch.uint8).index_select(0, flat.where(inside, 0))
+    ref.mul_(inside.unsqueeze(1))
     got = got.contiguous().view(torch.uint8).reshape(-1, ref.shape[1]).to(ref.device)
     mismatches = int((got != ref).sum().item())
     if mismatches:
@@ -202,7 +238,8 @@ def _profile(backend: str, **args: Any) -> ComputeMetrics:
     try:
         device = torch.device("cuda", torch.cuda.current_device())
         table = _get_table(torch, device, table_rows, head_dim, residency, weight_dtype)
-        pool = build_id_pool(torch, device, num_tokens, num_heads, table_rows)
+        id_rows = args.get("id_rows") or table_rows
+        pool = build_id_pool(torch, device, num_tokens, num_heads, id_rows)
         out = None  # F.embedding allocates its own output
         if backend == "vllm_triton":
             out = torch.empty(
@@ -227,12 +264,12 @@ def _profile(backend: str, **args: Any) -> ComputeMetrics:
                 raise KernelLaunchFailed(f"{KIND}:{backend} out-of-table ids must give zero rows")
             kernel_name = _TRITON_KERNEL
         else:
-            weight = table["table"]
-            torch.nn.functional.embedding(pool[0], weight)  # warm the dispatch
-            check_rows(torch, table, pool[0], torch.nn.functional.embedding(pool[0], weight))
+            embed = _device_lookup(torch, backend, table["table"])
+            embed(pool[0])  # warm the dispatch
+            check_rows(torch, table, pool[0], embed(pool[0]))
 
             def lookup(ids: Any, _out: None) -> None:
-                torch.nn.functional.embedding(ids, weight)
+                embed(ids)
 
             kernel_name = None
         cursor = [0]
@@ -271,11 +308,23 @@ def profile_embedding_row_gather_torch(**args: Any) -> ComputeMetrics:
     return _profile("torch", **args)
 
 
+def profile_embedding_row_gather_sglang_triton(**args: Any) -> ComputeMetrics:
+    """Time SGLang's lookup in one rank's shard of a token embedding."""
+    return _profile("sglang_triton", **args)
+
+
+def profile_embedding_row_gather_torch_sglang(**args: Any) -> ComputeMetrics:
+    """Time one HBM ``F.embedding`` row gather in SGLang's environment."""
+    return _profile("torch_sglang", **args)
+
+
 __all__ = [
     "build_id_pool",
     "head_ranges",
     "logical_bytes",
+    "profile_embedding_row_gather_sglang_triton",
     "profile_embedding_row_gather_torch",
+    "profile_embedding_row_gather_torch_sglang",
     "profile_embedding_row_gather_vllm_triton",
     "validate_args",
 ]

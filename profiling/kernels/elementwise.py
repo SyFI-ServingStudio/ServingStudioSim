@@ -166,11 +166,17 @@ for _backend, _runner_module, _function, _env in (
     ("triton_vllm", "profiling.runners.elementwise.triton", "profile_elementwise", "vllm_env"),
     *((b, m, f, None) for b, m, f in _EAGER),
     *((f"{b}_vllm", m, f, "vllm_env") for b, m, f in _EAGER + _VLLM),
+    *((f"{b}_sglang", m, f, "sglang_env") for b, m, f in _EAGER[:1]),
     *((f"{b}_deepinfer", m, f, "deepinfer_env") for b, m, f in _DEEPINFER),
 ):
-    _summary = _SUMMARIES[_backend.removesuffix("_vllm").removesuffix("_deepinfer")]
+    _operation = _backend
+    for _suffix in ("_vllm", "_sglang", "_deepinfer"):
+        _operation = _operation.removesuffix(_suffix)
+    _summary = _SUMMARIES[_operation]
     if _env == "vllm_env":
         _summary += " Run in vLLM's pinned environment."
+    elif _env == "sglang_env":
+        _summary += " Run in SGLang's environment."
     elif _env is not None:
         _summary += " Run in DeepInfer's environment."
     register(

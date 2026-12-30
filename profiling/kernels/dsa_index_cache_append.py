@@ -23,7 +23,7 @@ class DsaIndexCacheAppendArgs(KernelArgs):
     num_tokens: int = arg(unit="tokens", doc="New index-key tokens written to the cache.")
     index_dim: int = arg(unit="elements", doc="Elements in each index key.")
     block_size: int = arg(unit="tokens", doc="Tokens stored in each cache page.")
-    quant_block_size: int = arg(unit="elements", doc="Key elements sharing one FP8 scale.")
+    quant_block_size: int = arg(unit="elements", doc="Key elements sharing one scale.")
     input_dtype: DType = arg(doc="Element type of the input index keys.")
     cache_dtype: DType = arg(doc="Element type of the cached index keys.")
     scale_format: str = arg(doc="Encoding of each quantization scale.")
@@ -32,13 +32,15 @@ class DsaIndexCacheAppendArgs(KernelArgs):
 
 DOC = KernelDoc(
     title="Indexer key cache append",
-    summary="Quantize new DSA index keys and write them into a paged FP8 cache.",
+    summary="Quantize new DSA index keys and write them into a paged FP8 or FP4 cache.",
     description=(
-        "The DSA indexer stores each new index key in a paged FP8 cache "
+        "The DSA indexer stores each new index key in a paged FP8 or FP4 cache "
         "for later scoring. Within a page, keys and their scales sit in "
         "separate planes, and a slot mapping scatters tokens across pages. "
         "torch and vllm_cuda quantize BF16 keys as given; SGLang's fused call "
-        "also applies LayerNorm and RoPE to the keys before storing them."
+        "also applies LayerNorm and RoPE to the keys before storing them. Its FP4 call applies "
+        "RMSNorm and RoPE and writes a 4-bit key of 68 bytes; with 128 keys on a page, every "
+        "other row belongs to a key that the next row completes, and stores nothing."
     ),
     category="Attention",
     subcategory="DSA",
@@ -47,6 +49,7 @@ DOC = KernelDoc(
         "groups = index_dim / quant_block_size",
         "B = num_tokens · (2 · index_dim + 8 + index_dim + 4 · groups)",
         "GB/s = B / time; SGLang adds 4 · 64 bytes per token of RoPE-table reads",
+        "FP4: GB/s = (2 · index_dim · num_tokens + 68 · stored keys) / time",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
@@ -138,6 +141,30 @@ register(
                 "quantization and page writes in one call."
             ),
             url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/dsa/indexer_k.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_norm_rope_fp4_store",
+        supports=BackendSupport(compute=frozenset({DType.BF16}), kv=frozenset({DType.MXFP4_E2M1})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_index_cache_append_fp4_sglang",
+            function_name="profile_dsa_index_cache_append_sglang_norm_rope_fp4_store",
+        ),
+        table_name=KIND,
+        args_schema=DsaIndexCacheAppendArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's index_k_norm_rope_pack_store: RMSNorm, RoPE, FP4 packing and page writes "
+                "in one launch."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/dsv4/fp4_indexer_rope.py",
         ),
     )
 )
