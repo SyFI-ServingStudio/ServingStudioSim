@@ -584,6 +584,10 @@ class Table:
                     f"{self.name} is a {self.profiler_spec.metric_family.value} metrics table; "
                     f"got {type(row.metrics).__name__}"
                 )
+            if not (math.isfinite(row.metrics.time_ms) and row.metrics.time_ms > 0):
+                raise ValueError(
+                    f"{self.name}/{row.backend}: a time of {row.metrics.time_ms} ms is no measurement"
+                )
             exposed = getattr(row.metrics, "exposed_time_ms", None)
             if self.profiler_spec.reports_exposed_time:
                 if exposed is None or not math.isfinite(exposed) or not 0 <= exposed <= row.metrics.time_ms:

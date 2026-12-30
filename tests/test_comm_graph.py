@@ -11,10 +11,15 @@ import weakref
 
 import pytest
 
+from profiling.db.args import DType
+from profiling.db.registry import find_kernel_profiler_spec
+from profiling.db.table import ProfileRow, Table
+from profiling.exec import local_worker
+from profiling.kernels.all_reduce import AllReduceArgs
 from profiling.profilers import cupti_kernel_profiler
 from profiling.runners.comm import _graph, _launcher
 from profiling.runners.comm._batch import run_comm_batch
-from profiling.runners.metrics import RefusedTime
+from profiling.runners.metrics import CommMetrics, RefusedTime, RunnerResult
 
 _LATE_US, _MEETING_US = 40.0, 17.0
 
@@ -262,3 +267,16 @@ def test_a_failed_rank_lets_go_of_its_graph_before_it_leaves():
         assert alive[0]() is not None
         _launcher._drop_locals(exc)
         assert alive[0]() is None
+
+
+@pytest.mark.parametrize("time_ms", [float("nan"), float("inf"), 0.0, -1.0])
+def test_a_time_that_is_none_is_not_stored(tmp_path, time_ms):
+    """A runner's arithmetic may turn a ``RefusedTime`` into a plain NaN."""
+    metrics = CommMetrics(time_ms=time_ms, algbw_gbps=1.0, busbw_gbps=1.0)
+    payload = local_worker._to_payload(RunnerResult(metrics=metrics), "TestGPU")
+    assert not payload["ok"] and "no measurement" in payload["error"]
+
+    args = AllReduceArgs(message_size_bytes=8, num_gpus=2, dtype=DType.FP32, fabric="nvlink")
+    row = ProfileRow(args=args, metrics=metrics, gpu_name="TestGPU", backend="nccl")
+    with pytest.raises(ValueError, match="no measurement"):
+        Table(find_kernel_profiler_spec("all_reduce", "nccl"), tmp_path / "db").insert([row])
