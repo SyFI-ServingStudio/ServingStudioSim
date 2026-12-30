@@ -69,8 +69,8 @@ pub struct ErgoVllmMxfp4TpAttnEpMoe {
     #[serde(default)]
     #[param(string, choices = ATTENTION, default = "mixed_kv", cache_key)]
     pub attention: crate::config::TargetAttention,
-    /// How many CTAs a `paged_fp8` decode call splits each request's KV over on global-attention layers. `flashinfer_count`:
-    /// FlashInfer's own count, `max(1, SMs / (batch · KV heads))`. `raised_to_32` (its default): 32 where that count
+    /// How many CTAs a `paged_fp8` decode call splits each request's KV over on global-attention layers. `flashinfer_count` (its
+    /// default): FlashInfer's own count, `max(1, SMs / (batch · KV heads))`. `raised_to_32`: 32 where that count
     /// is lower, as SGLang does with `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS=32` and `..._MIN_BS=1`. Refused with `mixed_kv`, which
     /// has no such choice.
     #[serde(default)]

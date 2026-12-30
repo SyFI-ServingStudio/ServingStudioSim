@@ -82,7 +82,7 @@ fn check_reads(
     let mut seen = [false; 2];
     for (config, input) in reads {
         let backend = if kind == "paged_attn_batch_decode" {
-            "sglang_trtllm_gen_kv_splits32"
+            "sglang_trtllm_gen_kv_splits_auto"
         } else {
             "sglang_trtllm_gen"
         };
@@ -262,7 +262,7 @@ fn decode_kv_splits_select_the_paged_fp8_decode_rows() {
     };
     assert_eq!(backends(Some(DecodeKvSplits::FlashinferCount)), json!(["sglang_trtllm_gen_kv_splits_auto"]));
     assert_eq!(backends(Some(DecodeKvSplits::RaisedTo32)), json!(["sglang_trtllm_gen_kv_splits32"]));
-    assert_eq!(backends(None), backends(Some(DecodeKvSplits::RaisedTo32)));
+    assert_eq!(backends(None), backends(Some(DecodeKvSplits::FlashinferCount)));
     for splits in [DecodeKvSplits::FlashinferCount, DecodeKvSplits::RaisedTo32] {
         let refused = built(TargetAttention::MixedKv, Some(splits), ResidualLayout::SequenceParallel, 8).err().unwrap().to_string();
         assert!(refused.contains("decode_kv_splits"), "{refused}");

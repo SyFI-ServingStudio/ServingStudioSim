@@ -213,10 +213,10 @@ impl TargetAttention {
 #[serde(rename_all = "snake_case")]
 pub enum DecodeKvSplits {
     /// FlashInfer's own count, `max(1, SMs / (batch · KV heads))`: SGLang without `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS`.
+    #[default]
     FlashinferCount,
     /// Raised to 32 where FlashInfer's count is lower, as far as SGLang's workspace allows: SGLang with that variable at 32 and
     /// `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS` at 1.
-    #[default]
     #[serde(rename = "raised_to_32")]
     RaisedTo32,
 }
