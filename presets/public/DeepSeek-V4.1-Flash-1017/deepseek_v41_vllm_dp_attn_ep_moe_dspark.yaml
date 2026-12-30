@@ -3,6 +3,8 @@
 # ranks. Two engines:
 # - vllm: the vLLM fork, as the alignment pack presets/alignment/
 #   dsv41_flash_b200_dspark ran it (--max-model-len 131072).
+# - vllm_mega_moe: same vLLM settings with DeepGEMM MegaMoE and no
+#   redundant experts. This comparison reuses the vLLM routing capture.
 # - deepinfer: the DeepInfer engine as its own B200 decode bench ran it
 #   (ServingStudio wt-dsv41-decode-deepinfer/logs/20261120_0_deepinfer_decode_nsys,
 #   job 24554, logs/decode_graph_b4096.24554.log and results/results.jsonl):
@@ -24,7 +26,8 @@ arch:
   draft_tokens: 5
   routing: ${routing}
   token_corpus_file: ${token_corpus_file}
-  engine: ${engine}
+  engine: ${serving_engine}
+  moe_backend: ${moe_backend}
   num_redundant_experts: ${num_redundant_experts}
   draft_num_redundant_experts: ${num_redundant_experts}
   yoco_keep_tokens: ${yoco_keep_tokens}
@@ -36,8 +39,11 @@ arch:
   sampler_top_p: ${deepinfer}
   sampler_top_logprobs: ${sampler_top_logprobs}
 sweep:
-  engine: [vllm, deepinfer]
+  engine: [vllm, deepinfer, vllm_mega_moe]
 derived:
+  serving_engine: "'deepinfer' if engine == 'deepinfer' else 'vllm'"
+  # DeepInfer always runs MegaMoE and requires this vLLM option at its default.
+  moe_backend: "'deep_gemm_mega_moe' if engine == 'vllm_mega_moe' else 'flashinfer_trtllm'"
   # vllm: its own list up to max_cudagraph_capture_size 2048, as the captures' servers logged it. deepinfer: [],
   # its graphs come from deepinfer_graph_interval and max_num_seqs.
   cudagraph_capture_sizes: >-

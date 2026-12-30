@@ -21,7 +21,14 @@ def read(path: Path) -> dict:
 def compared(golden: dict, name: str) -> tuple[str, int]:
     """How a deployment is compared, and the number of batches it runs."""
     answers = golden["answers"]
-    batches = sum(context.startswith(f"{name} ") for context in golden["evaluations"])
+    # A variant can extend the base deployment name with another parameter.
+    # Count each batch only for the most specific matching deployment.
+    prefix = f"{name} "
+    variants = tuple(f"{other} " for other in golden["built"] if other.startswith(prefix))
+    batches = sum(
+        context.startswith(prefix) and not context.startswith(variants)
+        for context in golden["evaluations"]
+    )
     if f"{name} priced" not in answers:
         return "not built", 0
     return "priced" if answers[f"{name} priced"] else "structure only: profile.db lacks rows", batches
