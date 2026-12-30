@@ -1,5 +1,6 @@
 """CPU checks of the SGLang mHC, Engram and CUTLASS MXFP4 MoE backends."""
 
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -79,6 +80,27 @@ def test_lookup_refuses_a_table_without_huge_pages(mode: str, huge_kb: int, refu
             engram_sglang._require_huge_pages("host_shared", mode, 1000, huge_kb)
     else:
         engram_sglang._require_huge_pages("host_shared", mode, 1000, huge_kb)
+
+
+def test_a_built_table_serves_every_smaller_one(monkeypatch) -> None:
+    import types
+
+    built = {"residency": "host_shared", "weight": range(100)}
+    released = []
+    monkeypatch.setattr(engram_sglang, "_TABLE", built)
+    monkeypatch.setattr(engram_sglang, "_release_table", lambda: released.append(1))
+    engram = types.SimpleNamespace(
+        _HostTable=None, _huge_pages_backing=None, _thp_mode=lambda _knob: "never"
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.engram", engram)
+
+    for rows in (100, 99):
+        assert engram_sglang._get_table(None, None, rows, "host_shared") is built
+    assert not released
+    for rows, residency in ((101, "host_shared"), (99, "host_private")):
+        with pytest.raises(ProfilerNotImplemented):  # rebuilt, on a host without huge pages
+            engram_sglang._get_table(None, None, rows, residency)
+    assert released == [1, 1]
 
 
 def test_combine_rejects_the_geometry_sglang_runs_as_two_launches() -> None:

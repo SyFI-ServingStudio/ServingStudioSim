@@ -39,6 +39,17 @@ def test_reference_zeroes_ids_outside_the_rank_slice():
     assert torch.all(out[0, 2].float() == 1.0)
 
 
+def test_reference_zeroes_unowned_ids_without_a_sign():
+    # The kernel writes +0.0; row 0, where an unowned id reads, is negative here.
+    weight = torch.full((2, 32), 0xB8, dtype=torch.uint8)
+    scales = torch.full((2, 1), 127, dtype=torch.uint8)
+
+    out = runner.reference_rows(torch, weight, scales, torch.tensor([[0, 7]]), 32)
+
+    assert (out[0, 0] == -1).all()
+    assert not out[0, 1].view(torch.int16).any()
+
+
 def test_id_pool_stays_inside_each_heads_bucket_range():
     # Defect caught: drawing ids for head h outside its own bucket range, which
     # the kernel would mask as unowned and skip the host read being timed.

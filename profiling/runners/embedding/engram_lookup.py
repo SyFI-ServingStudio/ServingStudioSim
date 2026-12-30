@@ -124,7 +124,8 @@ def reference_rows(torch: Any, weight_u8: Any, scales_u8: Any, ids: Any, quant_b
     exps = scales_u8.index_select(0, local).to(torch.int32)
     scale = (exps << 23).view(torch.float32)
     out = values.view(values.shape[0], -1, quant_block) * scale[:, :, None]
-    out = out.reshape(values.shape) * owned[:, None]
+    # A product with the mask would leave -0.0 where an unowned id meets a negative value.
+    out = torch.where(owned[:, None], out.reshape(values.shape), 0.0)
     return out.to(torch.bfloat16).view(*ids.shape, weight_u8.shape[1])
 
 

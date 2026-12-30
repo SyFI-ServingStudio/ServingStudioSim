@@ -97,8 +97,8 @@ def _require_huge_pages(residency: str, mode: str, mapped_kb: int, huge_kb: int)
 def _get_table(torch: Any, device: Any, table_rows: int, residency: str) -> dict[str, Any]:
     from sglang.srt.layers.engram import _HostTable, _huge_pages_backing, _thp_mode
 
-    key = (residency, table_rows)
-    if _TABLE.get("key") == key:
+    # Ids stay below table_rows, so a larger table serves them from the same pages.
+    if _TABLE.get("residency") == residency and len(_TABLE["weight"]) >= table_rows:
         return _TABLE
     _release_table()
     replication, knob = _RESIDENCIES[residency]
@@ -113,14 +113,14 @@ def _get_table(torch: Any, device: Any, table_rows: int, residency: str) -> dict
     host = _HostTable(replication, nbytes, "engram_table", group)
     raw = host.bytes
     _TABLE.update(
-        key=key,
+        residency=residency,
         host=host,
         weight=raw[:weight_bytes].view(table_rows, _HEAD_DIM),
         scales=raw[weight_bytes:].view(table_rows, _HEAD_DIM // _QUANT_BLOCK),
     )
     _fill_table(torch, device, _TABLE["weight"], _TABLE["scales"])
     host.dirty = True
-    host.finish_load(key[0])
+    host.finish_load(residency)
     mapped_kb, huge_kb = _huge_pages_backing(raw.data_ptr())
     del raw
     try:
@@ -178,9 +178,9 @@ def profile_engram_lookup_sglang_triton(
     try:
         device = torch.device("cuda", torch.cuda.current_device())
         table = _get_table(torch, device, table_rows, residency)
-        weight, scales = table["weight"], table["scales"]
         w_ptr = table["host"].device_ptr
-        s_ptr = w_ptr + weight.numel()
+        s_ptr = w_ptr + table["weight"].numel()
+        weight, scales = table["weight"][:table_rows], table["scales"][:table_rows]
         sort_ids = _sorted_host_reads(device.index)
         # This rank owns the first local_heads columns, whose ids fall in its rows.
         all_rows = table_rows * columns // local_heads
