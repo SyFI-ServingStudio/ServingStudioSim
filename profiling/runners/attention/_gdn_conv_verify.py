@@ -46,6 +46,7 @@ def build_operands(
     kernel_size: int,
     dtype: Any,
     state_dtype: Any,
+    weight_dtype: Any,
     device: Any,
     state_dim_first: bool,
 ) -> VerifyOperands:
@@ -55,7 +56,7 @@ def build_operands(
     x = torch.empty((num_tokens, channels), dtype=dtype, device=device).uniform_(
         -0.25, 0.25, generator=generator
     )
-    weight = torch.empty((channels, kernel_size), dtype=dtype, device=device).uniform_(
+    weight = torch.empty((channels, kernel_size), dtype=weight_dtype, device=device).uniform_(
         -0.125, 0.125, generator=generator
     )
     state = conv_state_pool(

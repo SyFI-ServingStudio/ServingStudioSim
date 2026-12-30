@@ -214,6 +214,20 @@ class KernelProfilerSpec:
     # Reader-facing description of this backend for the Kernel Library. None
     # until the kind is documented; see profiling/db/doc.py.
     doc: BackendDoc | None = None
+    # The profiler also stores each row's incremental device busy time
+    # (``exposed_time_ms``): the launch's duration minus its overlap with
+    # earlier launches on the same device. Composed timing charges it.
+    reports_exposed_time: bool = False
+
+    # Chooses the env for one batch of specs when some specs of this backend
+    # need another image than ``subprocess_env`` (e.g. a derived image with a
+    # patched kernel); returns None for the default. A batch runs in one image,
+    # so it raises for a batch that mixes the two.
+    batch_env: Callable[[list[dict]], str | None] | None = None
+
+    def env_for_specs(self, specs: list[dict]) -> str | None:
+        """The profile env a batch of ``specs`` runs in."""
+        return (self.batch_env and self.batch_env(specs)) or self.subprocess_env
 
     @property
     def runner_module(self) -> str:

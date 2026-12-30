@@ -9,11 +9,10 @@ Two tiers:
   - unmarked (cpu): everything that runs without build artifacts. The pack self
     check, the readiness/plan logic, the metric formulas, and a cross-model
     regression on a schema-1 report set.
-  - ``needs_binary``: the parts that need `deployment_schema.json`, which lives
-    under the gitignored `target/<profile>/` and requires a release build. That
-    is where the arch tag and its parameter set are validated against the
-    schema the Rust side exported — the check that makes "a new model needs no
-    engine change" true rather than hoped.
+  - ``debug_build``: the parts that need `deployment_schema.json`, which a
+    simulator build writes. That is where the arch tag and its parameter set are
+    validated against the schema the Rust side exported — the check that makes
+    "a new model needs no engine change" true rather than hoped.
 """
 
 from __future__ import annotations
@@ -1480,9 +1479,9 @@ def test_compare_without_a_pack_judges_nothing_and_records_nothing():
     assert not comparison.failures
 
 
-# ── needs_binary: the arch registry ──────────────────────────────────────────
+# ── the arch registry ──────────────────────────────────────────
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_build")
 def test_rendered_simulation_preset_passes_the_real_schema(resolved_pack, tmp_path):
     pack = resolved_pack
     from launcher.schema import normalize_params, validate_params
@@ -1501,7 +1500,7 @@ def test_rendered_simulation_preset_passes_the_real_schema(resolved_pack, tmp_pa
         normalize_params(preset, schema)
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_build")
 def test_variant_arch_tag_and_params_exist_in_the_exported_schema(pack):
     """What makes "a new model needs no engine change" true: the pack's arch
     block is validated against the tags and parameters the Rust side exported,

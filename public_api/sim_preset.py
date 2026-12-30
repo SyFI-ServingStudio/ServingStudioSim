@@ -12,7 +12,7 @@ its parameters in the launcher's sweep language (``sweep`` / ``compound`` /
         groups:
           - replicas: ${prefill_replicas}
             arch: {preset: llama3_dense_tp, tp_size: ${prefill_tp}}
-            worker: {type: pd_prefill}
+            worker: {type: pipeline_chunked_prefill, max_batch_tokens: 8192}
       decode: ...
     sweep:
       prefill_tp: [1, 2, 4, 8]

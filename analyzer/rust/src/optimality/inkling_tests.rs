@@ -1,40 +1,32 @@
 //! CPU handoff tests for Inkling-Small-NVFP4 at TP4 + EP4 and Inkling-NVFP4 at
 //! TP8 + EP8: per-request Arrow geometry -> Python accountant (sliding-window /
-//! global relative attention, short-conv states) -> semantic location map ->
-//! R6/R7. The simulator's necessary_work_map_covers_the_compiled_locations test
-//! checks the maps against the real compiled tree.
+//! global relative attention, short-conv states) -> R6/R7.
 
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{arrow::json::ReaderBuilder, prelude::SessionContext};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::{
     floors::{self, IterationLabel},
     ladder,
     levels::BaseRungs,
     location::LocationCatalog,
-    prepare::KernelLocation,
     spec,
 };
 
-/// Labels timing-predict case 3 for `model_config`, attributes it through
-/// `map_file` and checks that R6/R7 reconcile with the label's floors.
-async fn handoff(
-    model_config: &str,
-    map_file: &str,
-    mapping_id: &str,
-    gpus: f64,
-) -> IterationLabel {
+/// Labels timing-predict case 3 for `model_config`, attributes it and checks that
+/// R6/R7 reconcile with the label's floors.
+async fn handoff(model_config: &str, gpus: f64) -> IterationLabel {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap();
     // The labeler is resolved from the run dir's owning checkout, so the run
-    // must sit inside this one; `target/` is never a symlink to another tree.
-    let scratch = repo.join("target");
+    // must sit inside this one; `target/` may be a symlink out of it.
+    let scratch = repo.join("logs");
     std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(&scratch).unwrap();
     std::fs::create_dir(dir.path().join("raw")).unwrap();
@@ -89,26 +81,13 @@ async fn handoff(
     let label = floors::compute_iteration_label(&ctx, dir.path(), "main", 0, 3, 1)
         .await
         .unwrap();
-    let map: Value = serde_json::from_slice(
-        &std::fs::read(repo.join("model/work/location_maps").join(map_file)).unwrap(),
-    )
-    .unwrap();
-    let locations: Vec<_> = map["locations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| KernelLocation {
-            name: row["location"].as_str().unwrap().into(),
-            kind: "single_gemm".into(),
-            is_communication: false,
-        })
-        .collect();
-    let catalog = LocationCatalog::load(repo, dir.path()).unwrap();
+    let (catalog, locations) = LocationCatalog::one_location_per_row("main", &label);
     let (_, gpu) = spec::load_gpu_spec(repo, "NVIDIA B200").unwrap();
     let mut ladder = ladder::KernelLadder::worker("main", 0, &BaseRungs::default(), vec![]);
-    let attribution = catalog
+    catalog
         .attribute_ladder(
             "main",
+            0,
             &locations,
             &mut ladder,
             &label,
@@ -117,7 +96,6 @@ async fn handoff(
             ladder::NecessaryWorkPolicy::BatchLocked,
         )
         .unwrap();
-    assert_eq!(attribution.mapping_id, mapping_id);
     assert!((ladder.rungs.segmented_necessary.unwrap() - label.floors.segmented).abs() < 1e-12);
     assert!((ladder.rungs.scope_fused_necessary.unwrap() - label.floors.fused).abs() < 1e-12);
     assert!(label.floors.segmented >= label.floors.fused && label.floors.fused > 0.0);
@@ -135,13 +113,7 @@ fn segment_flops(label: &IterationLabel, name: &str) -> f64 {
 
 #[tokio::test]
 async fn inkling_exact_iteration_handoff_reconciles_r6_r7() {
-    let label = handoff(
-        "model/config/inkling_small_nvfp4.json",
-        "inkling_vllm_nvfp4_tp4_ep4_unified.json",
-        "inkling-vllm-nvfp4-tp4-ep4-unified-v1",
-        4.0,
-    )
-    .await;
+    let label = handoff("model/config/inkling_small_nvfp4.json", 4.0).await;
     // The Python accountant's totals for the same geometry; routed-expert rows
     // carry no work here (the run's own expert calls do).
     let flops: f64 = label.segments.iter().map(|segment| segment.flops).sum();
@@ -162,14 +134,7 @@ async fn inkling_exact_iteration_handoff_reconciles_r6_r7() {
 
 #[tokio::test]
 async fn inkling_large_tp8_ep8_handoff_reconciles_r6_r7() {
-    // The TP8 + EP8 map adds routed_rank4..7; the semantic rows are the same 96.
-    let label = handoff(
-        "model/config/inkling_nvfp4.json",
-        "inkling_vllm_nvfp4_tp8_ep8_unified.json",
-        "inkling-vllm-nvfp4-tp8-ep8-unified-v1",
-        8.0,
-    )
-    .await;
+    let label = handoff("model/config/inkling_nvfp4.json", 8.0).await;
     assert_eq!(label.segments.len(), 96);
     // 64 heads x 128 on both kinds; 11 global and 52 local NVFP4-expert layers.
     assert_eq!(

@@ -1,0 +1,67 @@
+# MiniMax-M4 study (B300, report deployment): decode_depth/agentx_ideal64_k5chain. Source runs: /home/kanzhu/m4_runs/20261209_depth/b300/runs/agentx_ideal64_k5chain_c* (minimax-m4 5170fbeb basis).
+deployment: unified
+workload:
+  arrival_mode: saturated
+  duration_ms: 1200000
+  input_file_format: text-generation-independent
+  input_file_tags:
+  - speculative
+  request_rate: 10.0
+  run_to_end: false
+  tick_dt_us: 100
+  trace_files:
+  - trace/m4/decode/agentx_full_chain_k5_x16.csv
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/decode_depth/agentx_ideal64_k5chain/c{concurrency}
+  cost_log_mode: stride
+  cost_log_stride_iterations: 71
+  kv_log_stride: 1024
+  log_level: info
+  log_output_token_times: true
+  log_stage_transitions: false
+pools:
+  main:
+    groups:
+    - arch:
+        attention_prologue: fused
+        draft_tokens: 5
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        fp8: true
+        max_model_len: 1048576
+        model_config: model/config/minimax_m4.json
+        routing: popularity
+        tp_size: 1
+        type: minimax_m4_tp_attn_ep_moe_dspark
+        # No engine runs MiniMax-M4, so nothing says which CUDA graphs it would have. [] prices it eager, an
+        # assumption: an engine with graphs pads small decode batches, so they look cheaper here.
+        cudagraph_capture_sizes: []
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        acceptance_seed: 73
+        attn_gpu_memory_gb: 20000000
+        batch_policy: mix
+        draft_tokens: 5
+        gpu_time_multiplier: 0.015625
+        kv_admission_policy: full-footprint
+        kv_overhead: vllm
+        max_batch_tokens: 65536
+        type: speculative
+    placement: least-queued
+sweep:
+  concurrency:
+  - 1
+  - 4
+  - 8
+  - 16
+  - 32
+  - 64
+  - 128
+  - 256
+  - 512
+  - 1024
+  - 1536
+  - 2048
+  - 3072
+  - 4096

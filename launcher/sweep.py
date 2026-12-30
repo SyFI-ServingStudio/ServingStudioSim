@@ -14,6 +14,8 @@ at the top of its section, with its private async machinery below it.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -45,7 +47,8 @@ from .process.leases import LauncherLeases
 from .process.markers import COMPLETE_MARKER, has_marker, mark_complete
 from .schema import build_cli_command, log_dir_of, validate_unique_log_dirs
 from .schema.loader import Registry
-from .workflow import ResourceScheduler, StageKind, simulation_workflow
+from .workflow import ResourceScheduler, StageKind, WorkflowPlan, simulation_workflow
+from .workflow.memory import MemoryGate
 
 # Resume marker (INV-5) — `COMPLETE_MARKER` / `has_marker` / `mark_complete` now
 # live in `process/markers.py` so `alignment-campaign run` skips completed phases
@@ -124,93 +127,85 @@ async def _launch_one(
     workflow = simulation_workflow(analyze=analyze, render=render)
     journal = RunJournal(log_dir)
 
-    async with _run_directory_lease(log_dir, run_directory_lease_held):
-        if not refresh and _is_complete(log_dir):
-            if workflow.contains(StageKind.RENDER) and not _has_plots(log_dir):
-                # Finished with `--no-plot`, resumed without it: draw the PNGs
-                # from the analysis already on disk instead of skipping them.
-                print(f"[render] {log_dir} complete without plots; rendering them")
-                async with scheduler.analysis_slot():
-                    await run_analysis(log_dir, build_type, analyze_subjects, render_only=True)
-                return True
-            print(f"[skip] {log_dir} already complete (use --refresh to re-run)")
-            return True
-        journal.begin_attempts(
-            [
-                node.kind.value
-                for node in workflow.nodes
-                if node.kind != StageKind.ENSURE_CACHE
-            ]
-        )
+    # Every file operation below runs in a worker thread: on a busy disk one
+    # takes seconds, and on the event loop a sweep's writes queue behind each
+    # other, so exited simulators are noticed late and freed slots sit idle.
+    async def record(*args, **kwargs) -> None:
+        await asyncio.to_thread(journal.update, *args, **kwargs)
 
-        write_artifact_kind(log_dir, ArtifactKind.SIMULATION_RUN)
-        binary = binary_path(build_type)
-        # The concrete config the binary reads lives alongside the run's metadata.
-        argv = build_cli_command(
-            params,
-            binary,
-            metadata.raw_dir(log_dir) / "run_config.yaml",
-            subcommand="run",
-            error_json=metadata.raw_dir(log_dir) / ERROR_JSON,
-        )
+    # A finished run is settled without a slot, so a resumed sweep never holds
+    # slots for the runs it skips.
+    if not refresh and await asyncio.to_thread(_is_complete, log_dir):
+        async with _run_directory_lease(log_dir, run_directory_lease_held):
+            if await asyncio.to_thread(_is_complete, log_dir):
+                return await _settle_complete(
+                    log_dir, workflow, scheduler, build_type, analyze_subjects
+                )
 
-        # INV-2: all metadata lands before the subprocess starts (record the bare
-        # run argv, before any perf wrapping).
-        metadata.write_run_metadata(log_dir, params, argv)
-        (log_dir / COMPLETE_MARKER).unlink(missing_ok=True)
-        # Written only on failure; one left by an earlier run here would be read
-        # back as this run's cause.
-        (metadata.raw_dir(log_dir) / ERROR_JSON).unlink(missing_ok=True)
-
-        env = _build_subprocess_env()
-        if profile:
-            perf_data = log_dir.resolve() / "perf.data"
-            argv = wrap_with_perf(argv, perf_data, profile_freq)
-            env = _profile_env()
-
-        simulate_spec = ProcessSpec(
-            argv=argv,
-            cwd=Path(__file__).resolve().parents[1],
-            env=env,
-            log_path=log_dir / "stdout.log",
-            name=StageKind.SIMULATE.value,
-        )
-        journal.update(
-            StageKind.SIMULATE.value,
-            StageState.WAITING_RESOURCE,
-            spec=simulate_spec,
-            resources=["simulation-slot", "profile-db:shared"],
-        )
-        async with scheduler.simulation_slot():
-            async with _LAUNCHER_LEASES.profile_database(write=False):
-                journal.update(
+    async with contextlib.AsyncExitStack() as held:
+        # The slot (and with the memory gate, room for the run) comes first: a
+        # run takes its directory lease, an open file, and writes its setup
+        # only once it can start, so a sweep holds about `parallelism` leases
+        # instead of one per pending run.
+        async with scheduler.simulation_slot(memory_key(params)) as memory_ticket:
+            await held.enter_async_context(
+                _run_directory_lease(log_dir, run_directory_lease_held)
+            )
+            settled = not refresh and await asyncio.to_thread(_is_complete, log_dir)
+            if not settled:
+                argv, env, simulate_spec = await asyncio.to_thread(
+                    _prepare_simulation,
+                    log_dir,
+                    params,
+                    build_type,
+                    workflow,
+                    journal,
+                    profile,
+                    profile_freq,
+                )
+                await record(
                     StageKind.SIMULATE.value,
-                    StageState.RUNNING,
+                    StageState.WAITING_RESOURCE,
                     spec=simulate_spec,
                     resources=["simulation-slot", "profile-db:shared"],
                 )
-                try:
-                    result = await run_logged_process(
-                        argv,
-                        log_dir,
-                        env=env,
-                        name=StageKind.SIMULATE.value,
-                    )
-                except asyncio.CancelledError:
-                    journal.update(
+                async with _LAUNCHER_LEASES.profile_database(write=False):
+                    await record(
                         StageKind.SIMULATE.value,
-                        StageState.CANCELLED,
+                        StageState.RUNNING,
                         spec=simulate_spec,
+                        resources=["simulation-slot", "profile-db:shared"],
                     )
-                    raise
-        journal.update(
+                    try:
+                        result = await run_logged_process(
+                            argv,
+                            log_dir,
+                            env=env,
+                            name=StageKind.SIMULATE.value,
+                            on_start=memory_ticket.started if memory_ticket else None,
+                        )
+                        if memory_ticket is not None:
+                            memory_ticket.succeeded = result.succeeded
+                    except asyncio.CancelledError:
+                        journal.update(
+                            StageKind.SIMULATE.value,
+                            StageState.CANCELLED,
+                            spec=simulate_spec,
+                        )
+                        raise
+        # The slot is free again; the directory lease is held to the end.
+        if settled:
+            return await _settle_complete(
+                log_dir, workflow, scheduler, build_type, analyze_subjects
+            )
+        await record(
             StageKind.SIMULATE.value,
             StageState.EXITED,
             spec=simulate_spec,
             result=result,
         )
         if not result.succeeded:
-            journal.update(
+            await record(
                 StageKind.SIMULATE.value,
                 StageState.FAILED,
                 spec=simulate_spec,
@@ -218,7 +213,7 @@ async def _launch_one(
                 error="simulator failed or left process-group descendants",
             )
             return False
-        journal.update(
+        await record(
             StageKind.SIMULATE.value,
             StageState.SUCCEEDED,
             spec=simulate_spec,
@@ -226,15 +221,15 @@ async def _launch_one(
         )
 
         validation_stage = StageKind.VALIDATE_RAW_ARTIFACTS.value
-        journal.update(validation_stage, StageState.VALIDATING)
+        await record(validation_stage, StageState.VALIDATING)
         try:
-            validation = validate_simulation_artifacts(log_dir)
+            validation = await asyncio.to_thread(validate_simulation_artifacts, log_dir)
         except ArtifactValidationError as error:
-            journal.update(validation_stage, StageState.FAILED, error=str(error))
+            await record(validation_stage, StageState.FAILED, error=str(error))
             with (log_dir / "stdout.log").open("a", encoding="utf-8") as stream:
                 stream.write(f"\n=== artifact validation failed ===\n{error}\n")
             return False
-        journal.update(
+        await record(
             validation_stage,
             StageState.SUCCEEDED,
             artifacts=validation.paths,
@@ -256,13 +251,82 @@ async def _launch_one(
                     render=workflow.contains(StageKind.RENDER),
                 )
 
-        _mark_complete(log_dir)
-        journal.update(
+        await asyncio.to_thread(_mark_complete, log_dir)
+        await record(
             StageKind.FINALIZE.value,
             StageState.SUCCEEDED,
             artifacts=[log_dir / COMPLETE_MARKER],
         )
         return True
+
+
+async def _settle_complete(
+    log_dir: Path,
+    workflow: WorkflowPlan,
+    scheduler: ResourceScheduler,
+    build_type: str,
+    analyze_subjects: list[str] | None,
+) -> bool:
+    """A run already complete, under its directory lease: skip it, or draw the
+    PNGs a `--no-plot` run left out."""
+    if workflow.contains(StageKind.RENDER) and not await asyncio.to_thread(
+        _has_plots, log_dir
+    ):
+        # Finished with `--no-plot`, resumed without it: draw the PNGs from
+        # the analysis already on disk instead of skipping them.
+        print(f"[render] {log_dir} complete without plots; rendering them")
+        async with scheduler.analysis_slot():
+            await run_analysis(log_dir, build_type, analyze_subjects, render_only=True)
+        return True
+    print(f"[skip] {log_dir} already complete (use --refresh to re-run)")
+    return True
+
+
+def _prepare_simulation(
+    log_dir: Path,
+    params: dict,
+    build_type: str,
+    workflow: WorkflowPlan,
+    journal: RunJournal,
+    profile: bool,
+    profile_freq: int,
+) -> tuple[list[str], dict[str, str], ProcessSpec]:
+    """The run's journal attempts, config and metadata, written before it
+    spawns (INV-2): blocking file work, run off the event loop."""
+    journal.begin_attempts(
+        [node.kind.value for node in workflow.nodes if node.kind != StageKind.ENSURE_CACHE]
+    )
+    write_artifact_kind(log_dir, ArtifactKind.SIMULATION_RUN)
+    binary = binary_path(build_type)
+    # The concrete config the binary reads lives alongside the run's metadata.
+    argv = build_cli_command(
+        params,
+        binary,
+        metadata.raw_dir(log_dir) / "run_config.yaml",
+        subcommand="run",
+        error_json=metadata.raw_dir(log_dir) / ERROR_JSON,
+    )
+    # INV-2: all metadata lands before the subprocess starts (record the bare
+    # run argv, before any perf wrapping).
+    metadata.write_run_metadata(log_dir, params, argv)
+    (log_dir / COMPLETE_MARKER).unlink(missing_ok=True)
+    # Written only on failure; one left by an earlier run here would be read
+    # back as this run's cause.
+    (metadata.raw_dir(log_dir) / ERROR_JSON).unlink(missing_ok=True)
+
+    env = _build_subprocess_env()
+    if profile:
+        perf_data = log_dir.resolve() / "perf.data"
+        argv = wrap_with_perf(argv, perf_data, profile_freq)
+        env = _profile_env()
+    simulate_spec = ProcessSpec(
+        argv=argv,
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        log_path=log_dir / "stdout.log",
+        name=StageKind.SIMULATE.value,
+    )
+    return argv, env, simulate_spec
 
 
 # ── single-run flow ──────────────────────────────────────────────────────────
@@ -384,6 +448,7 @@ def run_sweep(
     analyze_subjects: list[str] | None = None,
     *,
     plot: bool = True,
+    order: str = "longest-first",
 ) -> int:
     """Expand-then-launch a full sweep. Returns a process exit code. The caller
     must pass the already-loaded Rust schema from `load_schema()`; the sweep
@@ -391,7 +456,9 @@ def run_sweep(
     `.complete`); `refresh=True` re-runs all. `analyze=True` runs the per-run
     analyzer after each successful run (best-effort); `analyze_subjects` narrows
     which subjects. `plot=False` (`--no-plot`) keeps all of that analysis but
-    renders no PNGs, per run or for the sweep."""
+    renders no PNGs, per run or for the sweep. `order` is the launch order:
+    `longest-first` (`launch_longest_first`) or `given` (expansion order);
+    outputs and the sweep manifest do not depend on it."""
     if schema is None:
         raise TypeError("run_sweep requires a loaded Schema; call load_schema() first")
     return asyncio.run(
@@ -405,6 +472,7 @@ def run_sweep(
             analyze,
             analyze_subjects,
             plot,
+            order,
         )
     )
 
@@ -419,6 +487,7 @@ async def _run_sweep_async(
     analyze: bool = True,
     analyze_subjects: list[str] | None = None,
     plot: bool = True,
+    order: str = "longest-first",
 ) -> int:
     if not validate_unique_log_dirs(param_sets):
         return 2
@@ -463,13 +532,30 @@ async def _run_sweep_async(
                 print("[error] cache prebuild failed; aborting sweep")
                 return 1
 
-            scheduler = ResourceScheduler(parallelism)
-            for params in pending:
-                RunJournal(Path(log_dir_of(params))).update(
-                    StageKind.ENSURE_CACHE.value,
-                    StageState.SUCCEEDED,
-                    resources=["profile-db:exclusive"],
+            if order == "longest-first":
+                pending = launch_longest_first(pending)
+            # Memory-aware admission (`workflow.memory`): --parallelism bounds
+            # the runs in flight, the gate keeps them within the host's RAM.
+            scheduler = ResourceScheduler(parallelism, memory=MemoryGate.from_env())
+            # Each run's journal, metadata and validation file work runs in
+            # this pool (`_launch_one`); sized so a wave of runs finishing
+            # together is set up again at once, not a few at a time.
+            asyncio.get_running_loop().set_default_executor(
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max(32, min(parallelism, 256)),
+                    thread_name_prefix="launcher-io",
                 )
+            )
+
+            def record_caches_ensured() -> None:
+                for params in pending:
+                    RunJournal(Path(log_dir_of(params))).update(
+                        StageKind.ENSURE_CACHE.value,
+                        StageState.SUCCEEDED,
+                        resources=["profile-db:exclusive"],
+                    )
+
+            await asyncio.to_thread(record_caches_ensured)
 
             async def launch_bounded(params: dict) -> bool:
                 return await _launch_one(
@@ -500,6 +586,34 @@ async def _run_sweep_async(
         return 0 if succeeded else 1
     finally:
         experiment_directory_lease.release()
+
+
+def estimated_run_cost(params: dict) -> float:
+    """A run's relative wall-time estimate: simulated duration x concurrency,
+    as sim wall grows about linearly with the requests a run completes; `0.0`
+    when either is unknown. It does not see the deployment's size."""
+    workload = params.get("workload") or {}
+    try:
+        duration = float(workload.get("duration_ms") or 0.0)
+        concurrency = float(workload.get("max_concurrency") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return duration * concurrency
+
+
+def launch_longest_first(pending: list[dict]) -> list[dict]:
+    """`pending` by `estimated_run_cost`, largest first (stable: equal
+    estimates keep their expansion order). With more runs than slots, a batch
+    then ends on short runs instead of on the largest ones started last."""
+    return sorted(pending, key=lambda params: -estimated_run_cost(params))
+
+
+def memory_key(params: dict) -> tuple:
+    """Runs whose memory the gate estimates together: same deployment over the
+    same trace files (the trace's size drives a run's private memory)."""
+    workload = params.get("workload") or {}
+    traces = tuple(str(path) for path in workload.get("trace_files") or ())
+    return (params.get("deployment"), traces)
 
 
 def _experiment_root(param_sets: list[dict]) -> Path:

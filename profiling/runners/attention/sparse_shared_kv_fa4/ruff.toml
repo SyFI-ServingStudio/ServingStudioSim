@@ -1,0 +1,3 @@
+# These source and trace generators are a checksum-pinned, validated package.
+# Format the local runner wrapper, not the vendored generators.
+exclude = ["*.py"]

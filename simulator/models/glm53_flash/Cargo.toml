@@ -1,0 +1,28 @@
+[package]
+name = "model-glm53-flash"
+version = "0.1.0"
+edition = "2021"
+description = "GLM-5.3-Flash, serving and training"
+license-file = "../../../LICENSE"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+common = { path = "../../common" }
+contract = { path = "../../contract" }
+cost-tree = { path = "../../cost-tree" }
+kernel = { path = "../../kernel" }
+language = { path = "../../language" }
+model-shared = { path = "../shared" }
+model-testing = { path = "../../testing" }
+op = { path = "../../op" }
+schema-derive = { path = "../../derive/schema-derive" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+serde_yaml = "0.9"

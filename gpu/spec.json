@@ -221,6 +221,7 @@
       "mem_size_gb": 180,
       "mem_type": "HBM3e",
       "mem_bandwidth_gbps": 8000,
+      "l2_cache_mib": 126.5,
       "fp16_tflops": 2250,
       "fp8_tflops": 4500,
       "bf16_tflops": 2250,
@@ -234,17 +235,19 @@
       "dollar_per_hour": 6.73,
       "sustained": {
         "tflops": {
-          "bf16": 1403,
-          "fp8_e4m3": 2526,
-          "nvfp4_e2m1": 5395
+          "bf16": 1463,
+          "fp8_e4m3": 2816,
+          "mxfp8_e4m3": 2513,
+          "nvfp4_e2m1": 5360
         },
-        "copy_gbps": 6943
+        "copy_gbps": 6984
       }
     },
     {
       "name": "B300-SXM-288GB",
       "aliases": [
         "NVIDIA B300",
+        "NVIDIA B300 SXM6 AC",
         "B300",
         "B300-SXM"
       ],
@@ -266,6 +269,15 @@
       "interconnect_bandwidth_gbps": 1800,
       "nvl_domain_size": 8,
       "dollar_per_hour": 8.63,
+      "sustained": {
+        "tflops": {
+          "bf16": 1431,
+          "fp8_e4m3": 2625,
+          "mxfp8_e4m3": 2537,
+          "nvfp4_e2m1": 5012
+        },
+        "copy_gbps": 6963
+      },
       "notes": "Blackwell Ultra - optimized for FP4 inference, reduced FP64 (1.25 TFLOPS)"
     },
     {
@@ -303,6 +315,7 @@
       "vendor": "NVIDIA",
       "architecture": "Blackwell",
       "compute_capability": "10.0",
+      "sm_count": 152,
       "year": 2024,
       "mem_size_gb": 186,
       "mem_type": "HBM3e",
@@ -318,7 +331,7 @@
       "interconnect_bandwidth_gbps": 1800,
       "nvl_domain_size": 72,
       "dollar_per_hour": 17.85,
-      "notes": "One Blackwell GPU of a GB200 superchip (what nvidia-smi and torch call 'NVIDIA GB200'), per GPU: half of the GB200-Superchip datasheet row (NVIDIA GB200 NVL72 page: superchip 20 PF FP8 sparse, 10 PF FP16/BF16 sparse, NVFP4 20 PF dense, 372 GB HBM3E at 16 TB/s, NVLink 3.6 TB/s). Dense tensor peaks. fp32 halves the superchip row. dollar_per_hour is the superchip row's per-GPU rate. tdp_watts is the per-GPU board-level share, an estimate."
+      "notes": "One Blackwell GPU of a GB200 superchip (what nvidia-smi and torch call 'NVIDIA GB200'), per GPU: half of the GB200-Superchip datasheet row (NVIDIA GB200 NVL72 page: superchip 20 PF FP8 sparse, 10 PF FP16/BF16 sparse, NVFP4 20 PF dense, 372 GB HBM3E at 16 TB/s, NVLink 3.6 TB/s). Dense tensor peaks. fp32 halves the superchip row. dollar_per_hour is the superchip row's per-GPU rate. tdp_watts is the per-GPU board-level share, an estimate. sm_count is read from the measured one-row-per-SM waves of dsa_persistent_topk_decode (NVIDIA GB200, next_n 8, 131072 keys): no step from 1016 to 1064 rows (7 waves, so at least 152 SMs) and a step between 736 and 768 (5 to 6 waves, so fewer than 154)."
     },
     {
       "name": "H800-SXM5-80GB",

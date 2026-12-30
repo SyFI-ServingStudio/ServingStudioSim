@@ -23,16 +23,18 @@ use crate::io::{
 use crate::kernel_query::repo_root;
 use crate::session::{col, collect, require_columns, value_f32_list, value_f64, value_string};
 use crate::trace::manifest::{
-    node_time, BalancedFold, FlatCostNode, Manifest, ManifestDoc, ManifestSection,
+    Attribution, FlatCostNode, Manifest, ManifestDoc, ManifestSection, RankFold, TieBreak,
 };
 
 use super::achievable;
+use super::call_locations;
 use super::compute_dtype::ComputeDtypeFields;
 use super::floors::{self, SemanticWork};
 use super::fold;
 use super::grid_peaks;
-use super::pipeline;
-use super::prepare::{self, is_communication_kind, SectionFoldPlan};
+use super::location::{validate_semantics, LocationMap};
+use cost_tree::is_communication_kind;
+use super::prepare::{self, SectionFoldPlan};
 use super::spec::{load_gpu_spec, GpuSpec};
 use super::{
     FLOORS_TARGET_SAMPLED_ITERS, FLOORS_TARGET_SAMPLED_PREFILL_ITERS, FOLD_RUNGS,
@@ -113,6 +115,8 @@ struct ScopeRow {
     slot_time_ms: Vec<f64>,
     slot_flops: Vec<f64>,
     slot_bytes: Vec<f64>,
+    /// Per-slot routing imbalance; empty when no leaf of the row reports one.
+    slot_routing_imbalance_ms: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -161,20 +165,6 @@ struct ArchParams {
 struct PoolSpec {
     arch_type: String,
     dtype: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct LocationMap {
-    schema_version: u64,
-    mapping_id: String,
-    arch_types: Vec<String>,
-    locations: Vec<LocationRule>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct LocationRule {
-    location: String,
-    semantics: Vec<String>,
 }
 
 /// `[R0, R1, R2, R3, R4a, R4b, R5]`, the whole-run ladder's rungs.
@@ -923,8 +913,9 @@ async fn measure_scope(
         })
         .collect::<Vec<_>>()
         .join(" OR ");
+    let imbalance = fold::routing_imbalance_projection(ctx).await?;
     let sql = format!(
-        "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, CAST(worker_id AS BIGINT) AS worker_id, CAST(section AS VARCHAR) AS section, slot_time_ms, slot_flops, slot_bytes FROM cost_log WHERE {predicates}"
+        "SELECT CAST(pool_tag AS VARCHAR) AS pool_tag, CAST(worker_id AS BIGINT) AS worker_id, CAST(section AS VARCHAR) AS section, slot_time_ms, slot_flops, slot_bytes{imbalance} FROM cost_log WHERE {predicates}"
     );
     let batches = collect(ctx, &sql).await?;
     let mut result = MeasuredScope::default();
@@ -947,6 +938,7 @@ async fn measure_scope(
         let times_column = col(&batch, "slot_time_ms")?;
         let flops_column = col(&batch, "slot_flops")?;
         let bytes_column = col(&batch, "slot_bytes")?;
+        let imbalance_column = batch.column_by_name(fold::ROUTING_IMBALANCE_COLUMN);
         for row in 0..batch.num_rows() {
             let pool = value_string(pool_column, row)?;
             let worker_value = value_f64(worker_column, row)?;
@@ -972,6 +964,10 @@ async fn measure_scope(
                 slot_time_ms: value_f32_list(times_column, row)?,
                 slot_flops: value_f32_list(flops_column, row)?,
                 slot_bytes: value_f32_list(bytes_column, row)?,
+                slot_routing_imbalance_ms: match imbalance_column {
+                    Some(column) => value_f32_list(column, row)?,
+                    None => Vec::new(),
+                },
             };
             validate_row(&fold_plan.manifest, &scope_row)?;
             let gpu_count = hardware
@@ -1008,7 +1004,7 @@ async fn measure_scope(
 
 /// One row's `[R0..R5]` (GPU-seconds) for the selected node: the whole-run
 /// per-leaf substitution ([`fold::leaf_limits`]) folded from the selected
-/// node with the whole-run [`BalancedFold`]. R0 is the node's CostTree wall
+/// node with the whole-run balanced [`Attribution`]. R0 is the node's CostTree wall
 /// fold; R1 equals it, since a subtree runs inside one iteration and holds no
 /// scheduler idle. Also returns the routed-expert leaves' share of R5
 /// ([`fold::RoutedWork`], GPU-seconds).
@@ -1027,13 +1023,19 @@ fn fold_row_rungs(
         .iter()
         .map(|value| (value * 1e6).round() as i64)
         .collect::<Vec<_>>();
-    let r0_ms = ancestor_scale * node_time(manifest, node_idx, &slot_ns) as f64 / 1e6;
+    let r0_ms = ancestor_scale * manifest.node_time_ns(node_idx, &slot_ns) as f64 / 1e6;
     let leaf_limits = (0..manifest.slots.len())
         .map(|slot| {
             fold::leaf_limits(
                 fold_plan,
                 slot,
-                row.slot_time_ms[slot],
+                fold::balanced_time_ms(
+                    row.slot_time_ms[slot],
+                    row.slot_routing_imbalance_ms
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(0.0),
+                ),
                 row.slot_flops[slot],
                 row.slot_bytes[slot],
                 hardware_bandwidth_gbps,
@@ -1042,12 +1044,14 @@ fn fold_row_rungs(
         })
         .collect::<Vec<_>>();
     let mut routed_ms = 0.0;
-    let folded_ms = BalancedFold::<FOLD_RUNGS>::default().fold(
-        manifest,
+    let folded_ms = manifest.attribute(
+        &mut Attribution::<FOLD_RUNGS>::default(),
         node_idx,
+        RankFold::Balanced,
+        TieBreak::Split,
         ancestor_scale,
-        &|slot| leaf_limits[slot].rungs(),
-        &mut |slot, contribution_ms| {
+        |slot| leaf_limits[slot].rungs(),
+        |slot, contribution_ms| {
             if fold_plan.routed_experts_by_slot[slot] {
                 routed_ms += fold::routed_work(
                     contribution_ms[FOLD_RUNGS - 1],
@@ -1138,7 +1142,7 @@ fn ladder_definitions(lock_batch_size: bool) -> [(&'static str, String); LADDER_
     [
         ("r0_measured", "selected CostTree node's wall fold (rank Max = slowest rank) times its worker GPU count"),
         ("r1_busy", "equal to R0: a CostTree subtree runs inside one iteration, so it holds no scheduler idle"),
-        ("r2_balanced", "balanced fold of the observed leaf times (rank Max = mean, stream Parallel = max); R1 - R2 is rank imbalance inside the scope"),
+        ("r2_balanced", "balanced fold of the observed leaf times (rank Max = mean, stream Parallel = max); R1 - R2 is rank imbalance inside the scope plus routed-expert imbalance a fused leaf logs (slot_routing_imbalance_ms)"),
         (
             "r3_per_config_best",
             if lock_batch_size {
@@ -1211,6 +1215,13 @@ fn validate_row(manifest: &Manifest, row: &ScopeRow) -> Result<()> {
             bail!("selected CostTree row has invalid {name} values");
         }
     }
+    let imbalance = &row.slot_routing_imbalance_ms;
+    if !imbalance.is_empty() && imbalance.len() != expected {
+        bail!(
+            "selected CostTree row has slot_routing_imbalance_ms length {}, expected manifest slot count {expected}",
+            imbalance.len()
+        );
+    }
     Ok(())
 }
 
@@ -1247,7 +1258,8 @@ async fn compute_semantic_floors(
         .as_ref()
         .context("raw/params.json is required to prove semantic model.work scope")?;
     let root = repo_root().context("repository root is required for location maps")?;
-    let maps = load_location_maps(&root)?;
+    let mut manifests = manifests.clone();
+    let call_maps = call_locations::name_call_locations(Some(&root), log_dir, &mut manifests);
     // R6/R7 label the same workload the run-level ladder of this mode does:
     // unlocked rungs R3..R5 assume a saturated batch, so the replicated workload
     // (weight reads amortised); locked rungs keep each iteration, so the
@@ -1264,9 +1276,6 @@ async fn compute_semantic_floors(
         floors::compute_saturated_run_labels(ctx, log_dir, UNLOCKED_ITERATION_REPLICATION_FACTOR)
             .await?
     };
-    // A pipeline stage's label is its own share of the model, mapped through its
-    // part of the whole-pipeline map.
-    let stages = pipeline::pipeline_stages(manifests)?;
 
     let mut mapping_ids = BTreeSet::new();
     let mut semantic_names = BTreeSet::new();
@@ -1293,12 +1302,8 @@ async fn compute_semantic_floors(
                 )
             })?;
         let manifest_doc = &manifests[&occurrence.worker];
-        let map = select_location_map(
-            &maps,
-            &pool_spec.arch_type,
-            manifest_doc,
-            stages.contains_key(&occurrence.worker),
-        )?;
+        let (pool_tag, worker_id) = &occurrence.worker;
+        let map = call_maps.get(pool_tag, *worker_id)?;
         mapping_ids.insert(map.mapping_id.clone());
         let hardware_key = (
             pool_spec.arch_type.clone(),
@@ -1337,6 +1342,7 @@ async fn compute_semantic_floors(
             .labels
             .first()
             .context("model.work returned no worker label")?;
+        validate_semantics(map, &label.label.segments)?;
         let (occurrence_segmented_gpu_s, occurrence_compute_s, _) = semantic_floor_values(
             &label.label.segments,
             &selected,
@@ -1389,89 +1395,6 @@ fn pool_spec(params: &ParamsDocument, pool: &str) -> Option<PoolSpec> {
         arch_type: group.arch.arch_type.clone(),
         dtype: if group.arch.fp8 { "fp8" } else { "bf16" }.to_owned(),
     })
-}
-
-fn load_location_maps(root: &Path) -> Result<Vec<LocationMap>> {
-    let directory = root.join("model/work/location_maps");
-    let mut maps = Vec::new();
-    for entry in fs::read_dir(&directory)
-        .with_context(|| format!("read location-map directory {}", directory.display()))?
-    {
-        let path = entry?.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
-        }
-        let map: LocationMap = serde_json::from_slice(&fs::read(&path)?)
-            .with_context(|| format!("parse location map {}", path.display()))?;
-        if map.schema_version != 1 {
-            bail!(
-                "unsupported location-map schema {} in {}",
-                map.schema_version,
-                path.display()
-            );
-        }
-        let mut names = BTreeSet::new();
-        for location in &map.locations {
-            if !names.insert(location.location.as_str()) {
-                bail!(
-                    "location map {:?} contains duplicate location",
-                    map.mapping_id
-                );
-            }
-        }
-        maps.push(map);
-    }
-    Ok(maps)
-}
-
-/// The map whose locations are exactly the worker's; a pipeline stage's map need
-/// only contain its locations (see `location.rs`).
-fn select_location_map<'a>(
-    maps: &'a [LocationMap],
-    arch_type: &str,
-    manifest_doc: &ManifestDoc,
-    pipeline_stage: bool,
-) -> Result<&'a LocationMap> {
-    let expected = manifest_doc
-        .sections
-        .iter()
-        .flat_map(|section| section.manifest.slots.iter())
-        .filter(|leaf| !is_communication_kind(&leaf.kind))
-        .map(|leaf| leaf.name.as_str())
-        .collect::<BTreeSet<_>>();
-    let candidates = maps
-        .iter()
-        .filter(|map| {
-            map.arch_types
-                .iter()
-                .any(|candidate| candidate == arch_type)
-        })
-        .filter(|map| {
-            let mapped = map
-                .locations
-                .iter()
-                .map(|location| location.location.as_str())
-                .collect::<BTreeSet<_>>();
-            if pipeline_stage {
-                mapped.is_superset(&expected)
-            } else {
-                mapped == expected
-            }
-        })
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [map] => Ok(map),
-        [] => bail!(
-            "no exact semantic location map for arch type {arch_type:?} and selected run manifest"
-        ),
-        _ => bail!(
-            "multiple exact semantic location maps for arch type {arch_type:?}: {:?}",
-            candidates
-                .iter()
-                .map(|map| map.mapping_id.as_str())
-                .collect::<Vec<_>>()
-        ),
-    }
 }
 
 fn selected_semantics(
@@ -1587,7 +1510,7 @@ fn semantic_floor_values(
 mod tests {
     use super::super::grid_peaks::GridPeakRates;
     use super::*;
-    use crate::trace::manifest::LeafDesc;
+    use cost_tree::LeafDesc;
 
     fn sample_manifest() -> Manifest {
         Manifest {
@@ -1627,6 +1550,8 @@ mod tests {
                 Some("q".to_owned()),
                 Some("k".to_owned()),
             ],
+            contention_rule: cost_tree::ContentionRule::CURRENT,
+            slot_origins: Vec::new(),
         }
     }
 
@@ -1718,6 +1643,7 @@ mod tests {
             slot_time_ms: vec![1.0, 2.0, 3.0],
             slot_flops: vec![0.0, 0.0, 0.0],
             slot_bytes: vec![0.0, 4.8e9, 9.6e9],
+            slot_routing_imbalance_ms: Vec::new(),
         }
     }
 
@@ -1752,6 +1678,21 @@ mod tests {
         assert_close(rungs[2], 0.020);
         assert_close(rungs[3], rungs[2]);
         assert_close(rungs[6], 0.012);
+        assert!(rungs.windows(2).all(|pair| pair[0] >= pair[1] - 1e-12));
+    }
+
+    /// A leaf's routing imbalance stays in R0 = R1 (the wall fold of logged
+    /// times) and leaves R2 onward, so it reads as part of R1 - R2.
+    #[test]
+    fn scoped_balanced_rung_drops_routing_imbalance() {
+        let plan = plan_with(sample_manifest(), &[]);
+        let bandwidth = test_spec().mem_bandwidth_gbps;
+        let mut row = sample_row();
+        row.slot_routing_imbalance_ms = vec![0.0, 0.0, 1.0];
+        let rungs = fold_row_rungs(&plan, 2, 1.0, &row, 2.0, bandwidth, true).0;
+        assert_close(rungs[0], 0.020);
+        assert_close(rungs[1], 0.020);
+        assert_close(rungs[2], 0.016);
         assert!(rungs.windows(2).all(|pair| pair[0] >= pair[1] - 1e-12));
     }
 

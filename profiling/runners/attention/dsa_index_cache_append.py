@@ -290,7 +290,7 @@ def profile_dsa_index_cache_append_torch(
 
         # This intentionally measures the entire multi-launch Torch semantic
         # composite, not vLLM's production fused implementation.
-        time_ms = Timer.cuda_event(kernel, warmup=5)
+        time_ms = Timer.cupti(kernel, warmup=5)
         energy_j = Energy.perf(
             kernel,
             warmup=5,

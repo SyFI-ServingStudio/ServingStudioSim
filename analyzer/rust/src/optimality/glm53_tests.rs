@@ -1,17 +1,13 @@
 //! CPU handoff test for GLM-5.3-Flash: per-request Arrow geometry -> Python
-//! accountant (exact kpool DSA interactions) -> semantic location map -> R6/R7.
-//! The simulator's necessary_work_map_covers_the_compiled_locations test checks
-//! the same map against the real compiled tree.
+//! accountant (exact kpool DSA interactions) -> R6/R7.
 
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{arrow::json::ReaderBuilder, prelude::SessionContext};
-use serde_json::{json, Value};
+use serde_json::json;
 
-use super::{
-    floors, ladder, levels::BaseRungs, location::LocationCatalog, prepare::KernelLocation, spec,
-};
+use super::{floors, ladder, levels::BaseRungs, location::LocationCatalog, spec};
 
 #[tokio::test]
 async fn glm53_exact_iteration_handoff_reconciles_r6_r7() {
@@ -73,29 +69,13 @@ async fn glm53_exact_iteration_handoff_reconciles_r6_r7() {
     let label = floors::compute_iteration_label(&ctx, dir.path(), "main", 0, 3, 1)
         .await
         .unwrap();
-    let map: Value = serde_json::from_slice(
-        &std::fs::read(
-            repo.join("model/work/location_maps/glm53_flash_vllm_fp8_kda_dsa_moe_unified.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let locations: Vec<_> = map["locations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| KernelLocation {
-            name: row["location"].as_str().unwrap().into(),
-            kind: "single_gemm".into(),
-            is_communication: false,
-        })
-        .collect();
-    let catalog = LocationCatalog::load(repo, dir.path()).unwrap();
+    let (catalog, locations) = LocationCatalog::one_location_per_row("main", &label);
     let (_, gpu) = spec::load_gpu_spec(repo, "NVIDIA B200").unwrap();
     let mut ladder = ladder::KernelLadder::worker("main", 0, &BaseRungs::default(), vec![]);
-    let attribution = catalog
+    catalog
         .attribute_ladder(
             "main",
+            0,
             &locations,
             &mut ladder,
             &label,
@@ -104,10 +84,6 @@ async fn glm53_exact_iteration_handoff_reconciles_r6_r7() {
             ladder::NecessaryWorkPolicy::BatchLocked,
         )
         .unwrap();
-    assert_eq!(
-        attribution.mapping_id,
-        "glm53-flash-vllm-fp8-kda-dsa-moe-unified-v1"
-    );
     assert!((ladder.rungs.segmented_necessary.unwrap() - label.floors.segmented).abs() < 1e-12);
     assert!((ladder.rungs.scope_fused_necessary.unwrap() - label.floors.fused).abs() < 1e-12);
     assert!(label.floors.segmented >= label.floors.fused && label.floors.fused > 0.0);

@@ -3,6 +3,32 @@
   "note": "GLM-5.2 spec-5 rules for the converged v0.28 fork (servingstudio-alignment), ported from rules.json and written against the v0.28 capture of spec5 case 1. The labeler keeps one body per operation, so a reused operation must carry its rules.json body unchanged.",
   "rules": [
     {
+      "operation": "logits.tp_allgather",
+      "name": "ncclDevKernel_AllGather",
+      "phase": "sample",
+      "cross_rank": "synchronizing",
+      "status": "unmapped",
+      "source_experiment": "20260923_1_fork_v028"
+    },
+    {
+      "operation": "mtp.embedding.tp_allreduce",
+      "name": "trtllm_mnnvl_allreduce::twoshotAllreduceKernel",
+      "phase": "draft",
+      "after_name": "vllm::vocab_embedding::vocab_parallel_embedding_kernel",
+      "cross_rank": "synchronizing",
+      "status": "unmapped",
+      "source_experiment": "20260923_1_fork_v028"
+    },
+    {
+      "operation": "mtp.embedding.tp_allreduce",
+      "name": "trtllm_mnnvl_allreduce::oneshotAllreduceFusionKernel",
+      "phase": "draft",
+      "after_name": "vllm::vocab_embedding::vocab_parallel_embedding_kernel",
+      "cross_rank": "synchronizing",
+      "status": "unmapped",
+      "source_experiment": "20260923_1_fork_v028"
+    },
+    {
       "operation": "main.embedding",
       "name": "vllm::vocab_embedding::vocab_parallel_embedding_kernel",
       "phase": "forward",
@@ -10,10 +36,7 @@
       "role": "distributed token embedding lookup",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "main.embedding"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "embedding"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -26,11 +49,8 @@
       "role": "vocabulary-parallel embedding output all-reduce",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "main.embedding.tp_allreduce_fallback",
-        "main.embedding.tp_allreduce"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "embedding_all_reduce_large",
+        "embedding_all_reduce"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -43,11 +63,8 @@
       "role": "vocabulary-parallel embedding output all-reduce",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "main.embedding.tp_allreduce_fallback",
-        "main.embedding.tp_allreduce"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "embedding_all_reduce_large",
+        "embedding_all_reduce"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -60,35 +77,12 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
-    },
-    {
-      "operation": "attention.fused_qkv_a_proj",
-      "name": "nvjet_sm100_tst_",
-      "phase": "forward",
-      "after": "moe.tp_allreduce",
-      "after_name": "trtllm_mnnvl_allreduce::",
-      "type": "model",
-      "role": "fused Q and latent KV projection",
-      "cross_rank": "independent",
-      "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.fused_qkv_a_proj",
@@ -100,15 +94,12 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
+        "attention.fused_qkv_a"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.fused_qkv_a_proj",
@@ -120,16 +111,13 @@
       "role": "fused Q and latent KV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_full_index.attention.fused_qkv_a_proj",
-        "body.sparse_cycle_index_share.attention.fused_qkv_a_proj",
-        "body.sparse_initial_index_share.attention.fused_qkv_a_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "attention.fused_qkv_a"
       ],
       "note": "Index-share layers: no indexer projection follows.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "attention.indexer.wk_weights_proj",
@@ -140,14 +128,13 @@
       "type": "model",
       "role": "DSA indexer key-weight projection",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.wk_weights_proj",
-        "body.sparse_cycle_full_index.attention.indexer.wk_weights_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "indexer.key_and_weights"
       ],
       "note": "Indexer layers run wk_weights_proj on the same hidden state right after the A-projection; its follower keeps it apart from the A-line q_b_proj rule.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "attention.indexer.wk_weights_proj",
@@ -158,14 +145,13 @@
       "type": "model",
       "role": "DSA indexer key-weight projection",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.wk_weights_proj",
-        "body.sparse_cycle_full_index.attention.indexer.wk_weights_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "indexer.key_and_weights"
       ],
       "note": "Indexer layers run wk_weights_proj on the same hidden state right after the A-projection; its follower keeps it apart from the A-line q_b_proj rule.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "attention.indexer.wk_weights_proj",
@@ -176,13 +162,12 @@
       "type": "model",
       "role": "DSA indexer key-weight projection",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.wk_weights_proj",
-        "body.sparse_cycle_full_index.attention.indexer.wk_weights_proj"
+        "indexer.key_and_weights"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.fused_norm_rope",
@@ -192,18 +177,18 @@
       "role": "fused Q-A/KV-A RMSNorm, main RoPE, indexer K LayerNorm, MLA and indexer K cache writes and top-k buffer reset (_fused_norm_rope_kernel)",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "attention.q_a_rms_norm",
-        "attention.kv_a_rms_norm",
-        "attention.main_rope",
-        "attention.indexer.k_layernorm",
-        "attention.indexer.index_cache_append",
-        "attention.indexer.topk_buffer_fill",
-        "attention.sparse_mla.mla_cache_append"
+        "attention.q_a_norm",
+        "attention.kv_a_norm",
+        "attention.rope",
+        "indexer.key_layer_norm",
+        "indexer.cache_append",
+        "indexer.topk_buffer_fill",
+        "attention.mla_cache_append"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.q_b_proj",
@@ -213,15 +198,12 @@
       "type": "model",
       "role": "query up projection",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_b_proj",
-        "body.sparse_cycle_full_index.attention.q_b_proj",
-        "body.sparse_cycle_index_share.attention.q_b_proj",
-        "body.sparse_initial_index_share.attention.q_b_proj"
+        "attention.q_b"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.q_absorb",
@@ -233,15 +215,12 @@
       "role": "MLA query absorb projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_absorb",
-        "body.sparse_cycle_full_index.attention.q_absorb",
-        "body.sparse_cycle_index_share.attention.q_absorb",
-        "body.sparse_initial_index_share.attention.q_absorb"
+        "attention.q_absorb"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.q_absorb",
@@ -253,15 +232,12 @@
       "role": "MLA query absorb projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.q_absorb",
-        "body.sparse_cycle_full_index.attention.q_absorb",
-        "body.sparse_cycle_index_share.attention.q_absorb",
-        "body.sparse_initial_index_share.attention.q_absorb"
+        "attention.q_absorb"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.indexer.q_proj",
@@ -272,14 +248,13 @@
       "type": "model",
       "role": "DSA indexer query projection",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.q_proj",
-        "body.sparse_cycle_full_index.attention.indexer.q_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "indexer.q_proj"
       ],
       "note": "indexer.wq_b runs between q_absorb and fused_q on indexer layers.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "attention.fused_q",
@@ -289,15 +264,15 @@
       "role": "fused indexer Q RoPE, FP8 quant and weight scale, and MLA query assembly (CuTe-DSL fused_q)",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "attention.indexer.rope",
-        "attention.indexer.q_quant",
-        "attention.indexer.weight_scale",
-        "attention.sparse_mla.query_concat"
+        "indexer.rope",
+        "indexer.q_quant",
+        "indexer.weight_scale",
+        "attention.query_concat"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.indexer.prefill_cache_gather",
@@ -308,13 +283,12 @@
       "role": "DSA prefill cache gather",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_cache_gather",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_cache_gather"
+        "indexer.prefill_key_gather"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.indexer.prefill_logits",
@@ -324,13 +298,12 @@
       "role": "DSA prefill index logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_logits",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_logits"
+        "indexer.prefill_logits"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.indexer.prefill_topk",
@@ -341,13 +314,12 @@
       "role": "DSA prefill top-k selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.prefill_topk",
-        "body.sparse_cycle_full_index.attention.indexer.prefill_topk"
+        "indexer.prefill_topk"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.indexer.decode_logits",
@@ -357,13 +329,12 @@
       "role": "DSA decode index logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_logits",
-        "body.sparse_cycle_full_index.attention.indexer.decode_logits"
+        "indexer.decode_logits"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.indexer.decode_topk",
@@ -373,13 +344,12 @@
       "role": "DSA decode top-k selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_topk",
-        "body.sparse_cycle_full_index.attention.indexer.decode_topk"
+        "indexer.decode_topk"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.indexer.decode_topk",
@@ -389,13 +359,12 @@
       "role": "DSA decode top-k selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.indexer.decode_topk",
-        "body.sparse_cycle_full_index.attention.indexer.decode_topk"
+        "indexer.decode_topk"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -406,15 +375,12 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -426,16 +392,13 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "attention.index_remap"
       ],
       "note": "The conversion kernel is named just `kernel`; its fill neighbours identify it.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -447,15 +410,12 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -467,15 +427,12 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -487,15 +444,12 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -507,15 +461,12 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -527,15 +478,12 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla.index_remap",
@@ -547,15 +495,12 @@
       "role": "sparse MLA request-index remap",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_full_index.attention.sparse_mla.index_remap",
-        "body.sparse_cycle_index_share.attention.sparse_mla.index_remap",
-        "body.sparse_initial_index_share.attention.sparse_mla.index_remap"
+        "attention.index_remap"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.sparse_mla",
@@ -566,19 +511,13 @@
       "role": "sparse MLA attention",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.attention.sparse_mla.decode",
-        "body.dense_full_index.attention.sparse_mla.prefill",
-        "body.sparse_cycle_full_index.attention.sparse_mla.decode",
-        "body.sparse_cycle_full_index.attention.sparse_mla.prefill",
-        "body.sparse_cycle_index_share.attention.sparse_mla.decode",
-        "body.sparse_cycle_index_share.attention.sparse_mla.prefill",
-        "body.sparse_initial_index_share.attention.sparse_mla.decode",
-        "body.sparse_initial_index_share.attention.sparse_mla.prefill"
+        "attention.sparse_decode",
+        "attention.sparse_prefill"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.tp_allreduce",
@@ -589,15 +528,12 @@
       "role": "attention TP all-reduce fused with following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.tp_allreduce",
@@ -608,15 +544,12 @@
       "role": "attention TP all-reduce fused with following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "attention.tp_allreduce",
@@ -627,15 +560,12 @@
       "role": "attention TP all-reduce fused with following residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_full_index.attention.tp_allreduce_residual_norm",
-        "body.sparse_cycle_index_share.attention.tp_allreduce_residual_norm",
-        "body.sparse_initial_index_share.attention.tp_allreduce_residual_norm"
+        "attention.all_reduce_residual_norm"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "ffn.down_proj",
@@ -647,10 +577,7 @@
       "role": "dense FFN down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.down_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "dense_ffn.down"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -664,14 +591,12 @@
       "role": "shared-expert down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.down_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.down_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.down_proj"
+        "moe.shared_experts.down"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "moe.shared_expert.down_proj",
@@ -683,14 +608,12 @@
       "role": "shared-expert down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.down_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.down_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.down_proj"
+        "moe.shared_experts.down"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "moe.shared_expert.down_proj",
@@ -702,14 +625,12 @@
       "role": "shared-expert down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.down_proj",
-        "body.sparse_cycle_index_share.moe.shared_expert.down_proj",
-        "body.sparse_initial_index_share.moe.shared_expert.down_proj"
+        "moe.shared_experts.down"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "ffn.silu_and_mul",
@@ -720,40 +641,7 @@
       "role": "dense FFN SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.silu_and_mul"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
-    },
-    {
-      "operation": "ffn.gate_up_proj",
-      "name": "nvjet_sm100_tst_",
-      "phase": "forward",
-      "before": "ffn.silu_and_mul",
-      "type": "model",
-      "role": "dense FFN gate and up projection",
-      "slot_suffixes": [
-        "ffn.gate_up_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
-    },
-    {
-      "operation": "ffn.gate_up_proj",
-      "name": "cublasLt::splitKreduce_kernel",
-      "phase": "forward",
-      "before": "ffn.silu_and_mul",
-      "type": "model",
-      "role": "dense FFN gate and up projection",
-      "slot_suffixes": [
-        "ffn.gate_up_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "dense_ffn.act_and_mul"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -766,10 +654,7 @@
       "type": "model",
       "role": "dense FFN gate and up projection",
       "slot_suffixes": [
-        "ffn.gate_up_proj"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "dense_ffn.gate_up"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -782,14 +667,12 @@
       "role": "shared-expert SiLU and multiply",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.shared_expert.silu_and_mul",
-        "body.sparse_cycle_index_share.moe.shared_expert.silu_and_mul",
-        "body.sparse_initial_index_share.moe.shared_expert.silu_and_mul"
+        "moe.shared_experts.act_and_mul"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "moe.shared_expert.gate_up_proj",
@@ -799,12 +682,12 @@
       "type": "model",
       "role": "shared-expert gate and up projection",
       "slot_suffixes": [
-        "moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "moe.shared_expert.gate_up_proj",
@@ -814,12 +697,12 @@
       "type": "model",
       "role": "shared-expert gate and up projection",
       "slot_suffixes": [
-        "moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "moe.shared_expert.gate_up_proj",
@@ -830,12 +713,12 @@
       "type": "model",
       "role": "shared-expert gate and up projection",
       "slot_suffixes": [
-        "moe.shared_expert.gate_up_proj"
+        "moe.shared_experts.gate_up"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "moe.router",
@@ -845,13 +728,13 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "moe.router.router_gemm_bf16_proxy"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "moe.router"
       ],
       "note": "The router is the only FP32-output GEMM (tss).",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "moe.router",
@@ -862,12 +745,12 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "moe.router",
@@ -877,12 +760,12 @@
       "role": "BF16-to-FP32 router GEMM assembly; vLLM fuses FP32 output conversion into the GEMM",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "moe.router.router_gemm_bf16_proxy"
+        "moe.router"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "ffn.tp_allreduce",
@@ -890,39 +773,36 @@
       "phase": "forward",
       "after": "ffn.down_proj",
       "type": "collective",
-      "role": "dense FFN TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
-      "operation": "moe.tp_allreduce",
+      "operation": "ffn.tp_allreduce",
       "name": "trtllm_mnnvl_allreduce::twoshotAllreduceKernel",
       "phase": "forward",
       "after_name": "vectorized_elementwise_kernel",
       "type": "collective",
-      "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
       "note": "Follows the shared + routed combine add, which has no simulated leaf.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "ffn.tp_allreduce",
@@ -930,39 +810,36 @@
       "phase": "forward",
       "after": "ffn.down_proj",
       "type": "collective",
-      "role": "dense FFN TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
-      "operation": "moe.tp_allreduce",
+      "operation": "ffn.tp_allreduce",
       "name": "trtllm_mnnvl_allreduce::oneshotAllreduceFusionKernel",
       "phase": "forward",
       "after_name": "vectorized_elementwise_kernel",
       "type": "collective",
-      "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
       "note": "Follows the shared + routed combine add, which has no simulated leaf.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "ffn.tp_allreduce",
@@ -970,38 +847,17 @@
       "phase": "forward",
       "after": "ffn.tp_allreduce",
       "type": "collective",
-      "role": "dense FFN TP all-reduce fused with the next block input residual RMSNorm",
+      "role": "dense FFN or MoE TP all-reduce fused with the next residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "body.dense_full_index.ffn.tp_allreduce",
-        "body.dense_full_index.attention.input_add_rms_norm"
+        "ffn.all_reduce",
+        "attention.input_add_rms_norm",
+        "final_norm"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
-    },
-    {
-      "operation": "moe.tp_allreduce",
-      "name": "trtllm_mnnvl_allreduce::rmsNormLamport",
-      "phase": "forward",
-      "after": "moe.tp_allreduce",
-      "type": "collective",
-      "role": "MoE TP all-reduce fused with the next block input residual RMSNorm",
-      "cross_rank": "synchronizing",
-      "slot_suffixes": [
-        "body.sparse_cycle_full_index.moe.tp_allreduce",
-        "body.sparse_cycle_index_share.moe.tp_allreduce",
-        "body.sparse_initial_index_share.moe.tp_allreduce",
-        "body.sparse_cycle_full_index.attention.input_add_rms_norm",
-        "body.sparse_cycle_index_share.attention.input_add_rms_norm",
-        "body.sparse_initial_index_share.attention.input_add_rms_norm",
-        "main.final_residual_rms_norm"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "main.lm_head",
@@ -1012,13 +868,13 @@
       "role": "tensor-parallel language-model head projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "main.lm_head"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "lm_head"
       ],
       "note": "v0.28 runs the LM head in the sample phase, not postprocess.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "main.lm_head",
@@ -1029,13 +885,13 @@
       "role": "tensor-parallel language-model head projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "main.lm_head"
-      ],
-      "excluded_slot_prefixes": [
-        "unified.mtp."
+        "lm_head"
       ],
       "note": "v0.28 runs the LM head in the sample phase, not postprocess.",
-      "source_experiment": "20260923_1_fork_v028"
+      "source_experiment": "20260923_1_fork_v028",
+      "excluded_slot_prefixes": [
+        "unified.mtp."
+      ]
     },
     {
       "operation": "main.lm_head",
@@ -1046,20 +902,12 @@
       "role": "tensor-parallel language-model head projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "main.lm_head"
+        "lm_head"
       ],
+      "source_experiment": "20260923_1_fork_v028",
       "excluded_slot_prefixes": [
         "unified.mtp."
-      ],
-      "source_experiment": "20260923_1_fork_v028"
-    },
-    {
-      "operation": "logits.tp_allgather",
-      "name": "ncclDevKernel_AllGather",
-      "phase": "sample",
-      "cross_rank": "synchronizing",
-      "status": "unmapped",
-      "source_experiment": "20260923_1_fork_v028"
+      ]
     },
     {
       "operation": "mtp.prelude.token_embedding",
@@ -1069,27 +917,8 @@
       "role": "MTP vocabulary-parallel token embedding",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.prelude.token_embedding",
-        "mtp.recurrent.prelude.token_embedding"
+        "mtp.token_embedding"
       ],
-      "source_experiment": "20260923_1_fork_v028"
-    },
-    {
-      "operation": "mtp.embedding.tp_allreduce",
-      "name": "trtllm_mnnvl_allreduce::twoshotAllreduceKernel",
-      "phase": "draft",
-      "after_name": "vllm::vocab_embedding::vocab_parallel_embedding_kernel",
-      "cross_rank": "synchronizing",
-      "status": "unmapped",
-      "source_experiment": "20260923_1_fork_v028"
-    },
-    {
-      "operation": "mtp.embedding.tp_allreduce",
-      "name": "trtllm_mnnvl_allreduce::oneshotAllreduceFusionKernel",
-      "phase": "draft",
-      "after_name": "vllm::vocab_embedding::vocab_parallel_embedding_kernel",
-      "cross_rank": "synchronizing",
-      "status": "unmapped",
       "source_experiment": "20260923_1_fork_v028"
     },
     {
@@ -1100,14 +929,10 @@
       "role": "fused position-0 mask, embedding and hidden RMSNorm and concat (_fused_eh_norm_kernel)",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.prelude.position_zero_mask",
-        "mtp.recurrent.prelude.position_zero_mask",
-        "mtp.step_0.prelude.embedding_rms_norm",
-        "mtp.recurrent.prelude.embedding_rms_norm",
-        "mtp.step_0.prelude.previous_hidden_rms_norm",
-        "mtp.recurrent.prelude.previous_hidden_rms_norm",
-        "mtp.step_0.prelude.concat_embedding_hidden",
-        "mtp.recurrent.prelude.concat_embedding_hidden"
+        "mtp.position_zero_mask",
+        "mtp.embedding_norm",
+        "mtp.previous_hidden_norm",
+        "mtp.concat"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1120,8 +945,7 @@
       "role": "MTP embedding-hidden projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.prelude.eh_proj",
-        "mtp.recurrent.prelude.eh_proj"
+        "mtp.combine"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1135,8 +959,7 @@
       "role": "MTP embedding-hidden projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.prelude.eh_proj",
-        "mtp.recurrent.prelude.eh_proj"
+        "mtp.combine"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1147,8 +970,7 @@
       "type": "model",
       "role": "MTP decoder input RMSNorm",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.input_add_rms_norm",
-        "mtp.recurrent.decoder_sparse.attention.input_add_rms_norm"
+        "mtp.attention.input_add_rms_norm"
       ],
       "note": "First MTP decoder layer: residual is None, so the input norm is a plain RMSNorm.",
       "source_experiment": "20260923_1_fork_v028"
@@ -1162,8 +984,7 @@
       "type": "model",
       "role": "MTP fused Q and latent KV projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.fused_qkv_a_proj",
-        "mtp.recurrent.decoder_sparse.attention.fused_qkv_a_proj"
+        "mtp.attention.fused_qkv_a"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1176,8 +997,7 @@
       "type": "model",
       "role": "MTP fused Q and latent KV projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.fused_qkv_a_proj",
-        "mtp.recurrent.decoder_sparse.attention.fused_qkv_a_proj"
+        "mtp.attention.fused_qkv_a"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1190,8 +1010,7 @@
       "type": "model",
       "role": "MTP fused Q and latent KV projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.fused_qkv_a_proj",
-        "mtp.recurrent.decoder_sparse.attention.fused_qkv_a_proj"
+        "mtp.attention.fused_qkv_a"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1204,8 +1023,7 @@
       "type": "model",
       "role": "MTP indexer key-weight projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.wk_weights_proj",
-        "mtp.recurrent.decoder_sparse.attention.indexer.wk_weights_proj"
+        "mtp.indexer.key_and_weights"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1218,8 +1036,7 @@
       "type": "model",
       "role": "MTP indexer key-weight projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.wk_weights_proj",
-        "mtp.recurrent.decoder_sparse.attention.indexer.wk_weights_proj"
+        "mtp.indexer.key_and_weights"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1232,8 +1049,7 @@
       "type": "model",
       "role": "MTP indexer key-weight projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.wk_weights_proj",
-        "mtp.recurrent.decoder_sparse.attention.indexer.wk_weights_proj"
+        "mtp.indexer.key_and_weights"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1245,20 +1061,13 @@
       "role": "MTP fused Q-A/KV-A RMSNorm, main RoPE, indexer K LayerNorm, cache writes and top-k reset",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.q_a_rms_norm",
-        "mtp.recurrent.decoder_sparse.attention.q_a_rms_norm",
-        "mtp.step_0.decoder_sparse.attention.kv_a_rms_norm",
-        "mtp.recurrent.decoder_sparse.attention.kv_a_rms_norm",
-        "mtp.step_0.decoder_sparse.attention.main_rope",
-        "mtp.recurrent.decoder_sparse.attention.main_rope",
-        "mtp.step_0.decoder_sparse.attention.indexer.k_layernorm",
-        "mtp.recurrent.decoder_sparse.attention.indexer.k_layernorm",
-        "mtp.step_0.decoder_sparse.attention.indexer.index_cache_append",
-        "mtp.recurrent.decoder_sparse.attention.indexer.index_cache_append",
-        "mtp.step_0.decoder_sparse.attention.indexer.topk_buffer_fill",
-        "mtp.recurrent.decoder_sparse.attention.indexer.topk_buffer_fill",
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.mla_cache_append",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.mla_cache_append"
+        "mtp.attention.q_a_norm",
+        "mtp.attention.kv_a_norm",
+        "mtp.attention.rope",
+        "mtp.indexer.key_layer_norm",
+        "mtp.indexer.cache_append",
+        "mtp.indexer.topk_buffer_fill",
+        "mtp.attention.mla_cache_append"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1270,8 +1079,7 @@
       "type": "model",
       "role": "MTP query up projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.q_b_proj",
-        "mtp.recurrent.decoder_sparse.attention.q_b_proj"
+        "mtp.attention.q_b"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1283,8 +1091,7 @@
       "type": "model",
       "role": "MTP decoder query absorb projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.q_absorb",
-        "mtp.recurrent.decoder_sparse.attention.q_absorb"
+        "mtp.attention.q_absorb"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1297,8 +1104,7 @@
       "type": "model",
       "role": "MTP indexer query projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.q_proj",
-        "mtp.recurrent.decoder_sparse.attention.indexer.q_proj"
+        "mtp.indexer.q_proj"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1310,14 +1116,10 @@
       "role": "MTP fused indexer Q RoPE, FP8 quant and weight scale, and MLA query assembly",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.rope",
-        "mtp.recurrent.decoder_sparse.attention.indexer.rope",
-        "mtp.step_0.decoder_sparse.attention.indexer.q_quant",
-        "mtp.recurrent.decoder_sparse.attention.indexer.q_quant",
-        "mtp.step_0.decoder_sparse.attention.indexer.weight_scale",
-        "mtp.recurrent.decoder_sparse.attention.indexer.weight_scale",
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.query_concat",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.query_concat"
+        "mtp.indexer.rope",
+        "mtp.indexer.q_quant",
+        "mtp.indexer.weight_scale",
+        "mtp.attention.query_concat"
       ],
       "note": "Recurrent draft steps skip the indexer (index_share_for_mtp_iteration) but still run fused_q.",
       "source_experiment": "20260923_1_fork_v028"
@@ -1331,8 +1133,7 @@
       "role": "mtp.decoder.indexer.prefill_cache_gather",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.prefill_cache_gather",
-        "mtp.recurrent.decoder_sparse.attention.indexer.prefill_cache_gather"
+        "mtp.indexer.prefill_key_gather"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1344,8 +1145,7 @@
       "role": "mtp.decoder.indexer.prefill_logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.prefill_logits",
-        "mtp.recurrent.decoder_sparse.attention.indexer.prefill_logits"
+        "mtp.indexer.prefill_logits"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1358,8 +1158,7 @@
       "role": "mtp.decoder.indexer.prefill_topk",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.prefill_topk",
-        "mtp.recurrent.decoder_sparse.attention.indexer.prefill_topk"
+        "mtp.indexer.prefill_topk"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1371,8 +1170,7 @@
       "role": "mtp.decoder.indexer.decode_logits",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.decode_logits",
-        "mtp.recurrent.decoder_sparse.attention.indexer.decode_logits"
+        "mtp.indexer.decode_logits"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1384,8 +1182,7 @@
       "role": "mtp.decoder.indexer.decode_topk",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.decode_topk",
-        "mtp.recurrent.decoder_sparse.attention.indexer.decode_topk"
+        "mtp.indexer.decode_topk"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1397,8 +1194,7 @@
       "role": "mtp.decoder.indexer.decode_topk",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.indexer.decode_topk",
-        "mtp.recurrent.decoder_sparse.attention.indexer.decode_topk"
+        "mtp.indexer.decode_topk"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1410,8 +1206,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1424,8 +1219,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1438,8 +1232,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1452,8 +1245,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1466,8 +1258,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1480,8 +1271,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1494,8 +1284,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1508,8 +1297,7 @@
       "type": "model",
       "role": "MTP decoder sparse-MLA request-index remap",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.sparse_mla.index_remap",
-        "mtp.recurrent.decoder_sparse.attention.sparse_mla.index_remap"
+        "mtp.attention.index_remap"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1522,8 +1310,7 @@
       "role": "MTP decoder attention all-reduce fused with residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.tp_allreduce_residual_norm",
-        "mtp.recurrent.decoder_sparse.attention.tp_allreduce_residual_norm"
+        "mtp.attention.all_reduce_residual_norm"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1536,8 +1323,7 @@
       "role": "MTP decoder attention all-reduce fused with residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.tp_allreduce_residual_norm",
-        "mtp.recurrent.decoder_sparse.attention.tp_allreduce_residual_norm"
+        "mtp.attention.all_reduce_residual_norm"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1550,8 +1336,7 @@
       "role": "MTP decoder attention all-reduce fused with residual RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.attention.tp_allreduce_residual_norm",
-        "mtp.recurrent.decoder_sparse.attention.tp_allreduce_residual_norm"
+        "mtp.attention.all_reduce_residual_norm"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1562,8 +1347,7 @@
       "type": "model",
       "role": "MTP decoder shared-expert SiLU and multiply",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.shared_expert.silu_and_mul",
-        "mtp.recurrent.decoder_sparse.moe.shared_expert.silu_and_mul"
+        "mtp.moe.shared_experts.act_and_mul"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1575,8 +1359,7 @@
       "type": "model",
       "role": "MTP decoder shared-expert gate/up projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.shared_expert.gate_up_proj",
-        "mtp.recurrent.decoder_sparse.moe.shared_expert.gate_up_proj"
+        "mtp.moe.shared_experts.gate_up"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1588,8 +1371,7 @@
       "type": "model",
       "role": "MTP decoder shared-expert gate/up projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.shared_expert.gate_up_proj",
-        "mtp.recurrent.decoder_sparse.moe.shared_expert.gate_up_proj"
+        "mtp.moe.shared_experts.gate_up"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1602,8 +1384,7 @@
       "type": "model",
       "role": "MTP decoder shared-expert gate/up projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.shared_expert.gate_up_proj",
-        "mtp.recurrent.decoder_sparse.moe.shared_expert.gate_up_proj"
+        "mtp.moe.shared_experts.gate_up"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1615,8 +1396,7 @@
       "type": "model",
       "role": "MTP decoder shared-expert down projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.shared_expert.down_proj",
-        "mtp.recurrent.decoder_sparse.moe.shared_expert.down_proj"
+        "mtp.moe.shared_experts.down"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1631,8 +1411,7 @@
       "type": "model",
       "role": "MTP decoder routed-expert router projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.router.router_gemm_bf16_proxy",
-        "mtp.recurrent.decoder_sparse.moe.router.router_gemm_bf16_proxy"
+        "mtp.moe.router"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1646,8 +1425,7 @@
       "type": "model",
       "role": "MTP decoder routed-expert router projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.router.router_gemm_bf16_proxy",
-        "mtp.recurrent.decoder_sparse.moe.router.router_gemm_bf16_proxy"
+        "mtp.moe.router"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1662,8 +1440,7 @@
       "type": "model",
       "role": "MTP decoder routed-expert router projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.router.router_gemm_bf16_proxy",
-        "mtp.recurrent.decoder_sparse.moe.router.router_gemm_bf16_proxy"
+        "mtp.moe.router"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1676,8 +1453,7 @@
       "type": "model",
       "role": "MTP decoder routed-expert router projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.router.router_gemm_bf16_proxy",
-        "mtp.recurrent.decoder_sparse.moe.router.router_gemm_bf16_proxy"
+        "mtp.moe.router"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1690,8 +1466,7 @@
       "type": "model",
       "role": "MTP decoder routed-expert router projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.router.router_gemm_bf16_proxy",
-        "mtp.recurrent.decoder_sparse.moe.router.router_gemm_bf16_proxy"
+        "mtp.moe.router"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1705,8 +1480,7 @@
       "type": "model",
       "role": "MTP decoder routed-expert router projection",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.router.router_gemm_bf16_proxy",
-        "mtp.recurrent.decoder_sparse.moe.router.router_gemm_bf16_proxy"
+        "mtp.moe.router"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1718,8 +1492,7 @@
       "type": "model",
       "role": "MTP decoder BF16 fused routed-expert MoE",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.routed_experts.fused_moe",
-        "mtp.recurrent.decoder_sparse.moe.routed_experts.fused_moe"
+        "mtp.moe.routed_experts"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1731,8 +1504,7 @@
       "type": "model",
       "role": "MTP decoder BF16 fused routed-expert MoE",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.routed_experts.fused_moe",
-        "mtp.recurrent.decoder_sparse.moe.routed_experts.fused_moe"
+        "mtp.moe.routed_experts"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1744,8 +1516,7 @@
       "type": "model",
       "role": "MTP decoder BF16 fused routed-expert MoE",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.routed_experts.fused_moe",
-        "mtp.recurrent.decoder_sparse.moe.routed_experts.fused_moe"
+        "mtp.moe.routed_experts"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1758,12 +1529,9 @@
       "role": "MTP MoE TP all-reduce fused with the head residual add and shared-head RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.tp_allreduce",
-        "mtp.recurrent.decoder_sparse.moe.tp_allreduce",
-        "mtp.step_0.head.residual_add",
-        "mtp.recurrent.head.residual_add",
-        "mtp.step_0.head.shared_head_rms_norm",
-        "mtp.recurrent.head.shared_head_rms_norm"
+        "mtp.ffn.all_reduce",
+        "mtp.residual_add",
+        "mtp.head_norm"
       ],
       "note": "fused_allreduce_rms_norm(hidden, residual, shared_head.norm) in DeepseekV32 MTP.",
       "source_experiment": "20260923_1_fork_v028"
@@ -1777,12 +1545,9 @@
       "role": "MTP MoE TP all-reduce fused with the head residual add and shared-head RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.tp_allreduce",
-        "mtp.recurrent.decoder_sparse.moe.tp_allreduce",
-        "mtp.step_0.head.residual_add",
-        "mtp.recurrent.head.residual_add",
-        "mtp.step_0.head.shared_head_rms_norm",
-        "mtp.recurrent.head.shared_head_rms_norm"
+        "mtp.ffn.all_reduce",
+        "mtp.residual_add",
+        "mtp.head_norm"
       ],
       "note": "fused_allreduce_rms_norm(hidden, residual, shared_head.norm) in DeepseekV32 MTP.",
       "source_experiment": "20260923_1_fork_v028"
@@ -1796,12 +1561,9 @@
       "role": "MTP MoE TP all-reduce fused with the head residual add and shared-head RMSNorm",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "mtp.step_0.decoder_sparse.moe.tp_allreduce",
-        "mtp.recurrent.decoder_sparse.moe.tp_allreduce",
-        "mtp.step_0.head.residual_add",
-        "mtp.recurrent.head.residual_add",
-        "mtp.step_0.head.shared_head_rms_norm",
-        "mtp.recurrent.head.shared_head_rms_norm"
+        "mtp.ffn.all_reduce",
+        "mtp.residual_add",
+        "mtp.head_norm"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1815,8 +1577,7 @@
       "role": "MTP shared language-model head",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.head.lm_head",
-        "mtp.recurrent.head.lm_head"
+        "mtp.lm_head"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1830,8 +1591,7 @@
       "role": "MTP shared language-model head",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.head.lm_head",
-        "mtp.recurrent.head.lm_head"
+        "mtp.lm_head"
       ],
       "note": "Draft steps that keep only some rows gather them before the LM head.",
       "source_experiment": "20260923_1_fork_v028"
@@ -1846,8 +1606,7 @@
       "role": "MTP shared language-model head",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.head.lm_head",
-        "mtp.recurrent.head.lm_head"
+        "mtp.lm_head"
       ],
       "note": "Draft steps that keep only some rows gather them before the LM head.",
       "source_experiment": "20260923_1_fork_v028"
@@ -1862,8 +1621,7 @@
       "role": "MTP shared language-model head",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.head.lm_head",
-        "mtp.recurrent.head.lm_head"
+        "mtp.lm_head"
       ],
       "source_experiment": "20260923_1_fork_v028"
     },
@@ -1877,8 +1635,7 @@
       "role": "MTP shared language-model head",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.head.lm_head",
-        "mtp.recurrent.head.lm_head"
+        "mtp.lm_head"
       ],
       "note": "Draft steps that keep only some rows gather them before the LM head.",
       "source_experiment": "20260923_1_fork_v028"
@@ -1893,8 +1650,7 @@
       "role": "MTP shared language-model head",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "mtp.step_0.head.lm_head",
-        "mtp.recurrent.head.lm_head"
+        "mtp.lm_head"
       ],
       "note": "Draft steps that keep only some rows gather them before the LM head.",
       "source_experiment": "20260923_1_fork_v028"

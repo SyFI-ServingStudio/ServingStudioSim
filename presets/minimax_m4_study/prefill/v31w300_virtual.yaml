@@ -1,0 +1,67 @@
+# MiniMax-M4 study (B300, report deployment): prefill/v31w300_virtual. Source runs: /home/kanzhu/m4_runs/20261209_norm/b300/prefill/runs/v31w300_virtual_c* (minimax-m4 5170fbeb basis).
+deployment: pp
+workload:
+  arrival_mode: saturated
+  duration_ms: 14400000
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: []
+  request_rate: 1.0
+  run_to_end: false
+  system_idle_cap_s: 10.0
+  tick_dt_us: 100
+  trace_files:
+  - trace/m4/v31w300r10.csv
+  tree_idle_cap_s: 300.0
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/prefill/v31w300_virtual/c{concurrency}
+  cost_log_mode: full
+  kv_log_stride: 256
+  log_level: warn
+  log_output_token_times: true
+  log_stage_transitions: false
+pools:
+  stage:
+    groups:
+    - arch:
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        fp8: true
+        model_config: model/config/minimax_m4.json
+        pp_size: 1
+        routing: popularity
+        type: minimax_m4_pp
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        attn_gpu_memory_gb: 20000000
+        external_decode: true
+        force_schedule_after_ms: 10000.0
+        gpu_time_multiplier: 0.125
+        kv_block_tokens: 16
+        load_budget_backlog_hi_tokens: 0
+        load_budget_backlog_lo_tokens: 0
+        load_budget_low_tokens: 0
+        max_batch_tokens: 65536
+        microbatch_split: greedy
+        min_microbatch_tokens: 0
+        pending_order: shortest-prefill-first
+        srpt: true
+        type: pipeline_chunked_prefill
+    placement: least-queued
+sweep:
+  concurrency:
+  - 64
+  - 96
+  - 128
+  - 192
+  - 256
+  - 320
+  - 384
+  - 448
+  - 512
+  - 640
+  - 768
+  - 1024
+  - 1536
+  - 2048
+  - 3072

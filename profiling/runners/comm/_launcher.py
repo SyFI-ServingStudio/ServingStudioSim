@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import socket
+import traceback
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
@@ -22,6 +24,20 @@ class MultiGpuLauncher(ABC):
         if num_gpus < 1:
             raise ValueError("num_gpus must be >= 1")
         self.num_gpus = num_gpus
+
+    def _reserve_port(self) -> int:
+        """Pick a free rendezvous port and keep it for this launcher's lifetime.
+
+        Ranks take seconds to start, and a port that is only looked up can go to
+        another process meanwhile. A socket bound here, never listening, keeps
+        the kernel from handing the port out; rank 0's TCPStore can still listen
+        on it because both sockets set SO_REUSEADDR.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        weakref.finalize(self, sock.close)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", 0))
+        return int(sock.getsockname()[1])
 
     @abstractmethod
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
@@ -42,7 +58,7 @@ class TorchMpLauncher(MultiGpuLauncher):
         super().__init__(num_gpus)
         self.backend = backend
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         try:
@@ -93,7 +109,7 @@ class NvshmemLauncher(MultiGpuLauncher):
     ):
         super().__init__(num_gpus)
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         try:
@@ -129,7 +145,7 @@ class VllmLauncher(MultiGpuLauncher):
     ):
         super().__init__(num_gpus)
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         return _spawn_vllm_ranks(self, _vllm_mp_entry, "vLLM rank group", per_rank_fn, kwargs)
@@ -157,7 +173,7 @@ class VllmTpGroupLauncher(MultiGpuLauncher):
     ):
         super().__init__(num_gpus)
         self.master_addr = master_addr
-        self.master_port = master_port or _find_free_port()
+        self.master_port = master_port or self._reserve_port()
 
     def run(self, per_rank_fn: Callable[..., Any], **kwargs) -> Any:
         return _spawn_vllm_ranks(
@@ -239,6 +255,14 @@ def _spawn_and_collect(
     return received, None
 
 
+def _drop_locals(exc: BaseException | None) -> None:
+    """Free what a failed runner's frames hold before its rank leaves the group: with a
+    captured graph of collectives still alive, ``destroy_process_group`` never returns."""
+    while exc is not None:
+        traceback.clear_frames(exc.__traceback__)
+        exc = exc.__cause__ or exc.__context__
+
+
 def _vllm_tp_group_entry(
     rank: int,
     world_size: int,
@@ -284,6 +308,7 @@ def _vllm_tp_group_entry(
     except Exception as exc:
         error_kind = "OOMError" if type(exc).__name__ == "OutOfMemoryError" else type(exc).__name__
         result_queue.put((False, error_kind, str(exc)))
+        _drop_locals(exc)
         raise
     finally:
         if initialized:
@@ -329,6 +354,9 @@ def _torch_mp_entry(
         dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
         try:
             result = per_rank_fn(rank=rank, world_size=world_size, **fn_kwargs)
+        except Exception as exc:
+            _drop_locals(exc)
+            raise
         finally:
             dist.destroy_process_group()
     except Exception as exc:
@@ -381,6 +409,9 @@ def _nvshmem_mp_entry(
             )
             try:
                 result = per_rank_fn(rank=rank, world_size=world_size, **fn_kwargs)
+            except Exception as exc:
+                _drop_locals(exc)
+                raise
             finally:
                 nc.finalize()
         finally:
@@ -436,6 +467,7 @@ def _vllm_mp_entry(
     except Exception as exc:
         error_kind = "OOMError" if type(exc).__name__ == "OutOfMemoryError" else type(exc).__name__
         result_queue.put((False, error_kind, str(exc)))
+        _drop_locals(exc)
         raise
     finally:
         if communicator is not None:
@@ -461,9 +493,3 @@ def _raise_remote_error(error_kind: str, message: str) -> None:
     if error_kind == "ValueError":
         raise ValueError(message)
     raise KernelLaunchFailed(message)
-
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])

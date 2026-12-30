@@ -226,7 +226,7 @@ def profile_gdn_recurrent_decode_gated_norm_vllm_cuda(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops, logical_bytes = _metrics(args)
     elapsed_s = time_ms / 1000.0

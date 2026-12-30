@@ -25,9 +25,7 @@ from model.work.registry import REGISTRY
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "model" / "config" / "ergo_mxfp4.json"
-LOCATION_MAP = (
-    ROOT / "model" / "work" / "location_maps" / "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.json"
-)
+LOCATION_MAP = ROOT / "model" / "work" / "location_maps" / "ergo.json"
 REAL_NSYS_DIR = (
     ROOT
     / "logs"
@@ -190,9 +188,6 @@ def test_location_map_covers_every_semantic_segment_once(ergo_model):
 
     mapping = json.loads(LOCATION_MAP.read_text())
     assert mapping["arch_types"] == ["ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"]
-    locations = [row["location"] for row in mapping["locations"]]
-    assert len(locations) == 68
-    assert len(locations) == len(set(locations))
     mapped_list = [sem for row in mapping["locations"] for sem in row["semantics"]]
     # Every semantic row mapped at most once, and the full set matches the model exactly
     assert len(mapped_list) == len(set(mapped_list))

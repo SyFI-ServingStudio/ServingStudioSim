@@ -410,7 +410,7 @@ _ROUTING_VERSIONS = {"popularity": (2, 3, 4), "corpus": (1,)}
 def _check_expert_popularity(pack: Pack) -> list[Finding]:
     findings: list[Finding] = []
     for name, variant in pack.variants.items():
-        routing = variant.arch.get("routing", "uniform")
+        routing = variant.arch.get("routing")
         expected_key = ROUTING_FILES.get(routing)
         versions = _ROUTING_VERSIONS.get(routing, ())
         for key in ROUTING_FILES.values():

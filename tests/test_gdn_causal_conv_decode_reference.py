@@ -125,7 +125,16 @@ def test_supported_width_parameterization(kernel_size: int) -> None:
     torch.testing.assert_close(returned_state, expected_state, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("name", ["x", "weight", "state"])
+def test_fp32_weight_matches_the_same_values_in_bf16() -> None:
+    # GLM-5.3-Flash and Kimi-K3.1 hold the filter in fp32.
+    inputs = [value.clone() for value in _inputs()]
+    expected = gdn_causal_conv_decode_reference(*[value.clone() for value in inputs])
+    inputs[1] = inputs[1].float()
+    for actual, reference in zip(gdn_causal_conv_decode_reference(*inputs), expected, strict=True):
+        assert torch.equal(actual, reference)
+
+
+@pytest.mark.parametrize("name", ["x", "state"])
 def test_rejects_non_bf16_data(name: str) -> None:
     inputs = list(_inputs())
     index = ("x", "weight", "state").index(name)

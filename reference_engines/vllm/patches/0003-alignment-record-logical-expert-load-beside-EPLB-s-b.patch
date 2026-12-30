@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kan Zhu <kanzhu@cs.washington.edu>
+Date: Tue, 29 Dec 2026 00:07:50 -0800
+Subject: [PATCH] alignment: record logical expert load beside EPLB's
+ balancedness
+
+With --eplb-config log_balancedness, rank 0 writes one
+VibeSimAlignmentExpertLoad JSON line per logged step and model: the tokens
+routed to each logical expert of each MoE layer, whether the model is the
+target or the drafter, and how often it runs per step. The counts reach the
+host with the balancedness copy. A run that must not move experts uses
+upstream's `rebalance: false`.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ vllm/distributed/eplb/eplb_state.py | 78 +++++++++++++++++++++++++++--
+ vllm/v1/worker/gpu/eplb_utils.py    |  2 +
+ 2 files changed, 76 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/distributed/eplb/eplb_state.py b/vllm/distributed/eplb/eplb_state.py
+index b3469ee122a44d73de5850fdae3de3fa3982199f..4120cda5980ca1559637ed5143e82845112db340 100644
+--- a/vllm/distributed/eplb/eplb_state.py
++++ b/vllm/distributed/eplb/eplb_state.py
+@@ -25,6 +25,7 @@ MoE layer. If we have 32 EP ranks, then each GPU will hold 288 / 32 = 9 local
+ physical experts.
+ """
+ 
++import json
+ import threading
+ import time
+ from collections import deque
+@@ -281,6 +282,10 @@ class EplbModelState:
+     pointers remain stable across CUDA-graph replays.  The router kernel
+     indexes this list with `dbo_current_ubatch_id()`.
+     """
++    model_role: str = "target"
++    """Stable alignment role: ``target`` or ``draft``."""
++    max_forwards_per_step: int = 1
++    """Maximum executions of this model per EngineCore step."""
+ 
+     def _commit_eplb_maps_for_layer(
+         self,
+@@ -436,10 +441,16 @@ class EplbState:
+         self._should_record_value: bool | None = None
+         """Last value written to `should_record_tensor`."""
+         self._pending_balancedness: deque[
+-            tuple[int, torch.Event, list[tuple[str, str, torch.Tensor]]]
++            tuple[
++                int,
++                torch.Event,
++                list[tuple[str, str, torch.Tensor]],
++                list[tuple[dict, torch.Tensor]],
++            ]
+         ] = deque()
+         """Balancedness stats whose copies to the host are in flight, oldest
+-        first."""
++        first. The last element holds alignment expert-load records and their
++        in-flight logical expert counts."""
+         self.is_async: bool = False
+         """
+         The flag indicates whether the EPLB is running in async mode.
+@@ -528,8 +539,15 @@ class EplbState:
+         model: MixtureOfExperts,
+         model_config: ModelConfig,
+         model_name: str | None = None,
++        *,
++        model_role: str = "target",
++        max_forwards_per_step: int = 1,
+     ):
+         """Build the initial EPLB state."""
++        if model_role not in {"target", "draft"}:
++            raise ValueError(f"unsupported EPLB model role: {model_role!r}")
++        if max_forwards_per_step <= 0:
++            raise ValueError("max_forwards_per_step must be positive")
+         eplb_config = self.parallel_config.eplb_config
+         self.is_async = eplb_config.use_async and eplb_config.rebalance
+         initial_map = _initial_physical_to_logical_map(model)
+@@ -718,6 +736,8 @@ class EplbState:
+                 device=self.device,
+             ),
+             model_name=model_name or model_config.model,
++            model_role=model_role,
++            max_forwards_per_step=max_forwards_per_step,
+             model=model,
+             expert_buffer=expert_buffer,
+             rebalanced=False,
+@@ -817,6 +837,7 @@ class EplbState:
+                     - self.expert_rearrangement_step
+                 )
+                 stats: list[tuple[str, str, torch.Tensor]] = []
++                alignment_records: list[tuple[dict, torch.Tensor]] = []
+                 for expert_load_pass, eplb_model_state in zip(
+                     expert_load_pass_list, self.model_states.values()
+                 ):
+@@ -856,10 +877,53 @@ class EplbState:
+                             tokens.to("cpu", non_blocking=True),
+                         )
+                     )
++                    # Fold physical loads onto logical expert ids now, before
++                    # the mapping can change. The counts reach the host with
++                    # the balancedness copy.
++                    physical_to_logical = eplb_model_state.physical_to_logical_map
++                    num_logical = eplb_model_state.model.num_logical_experts
++                    logical_expert_load = torch.zeros(
++                        (expert_load_pass.shape[0], num_logical + 1),
++                        dtype=expert_load_pass.dtype,
++                        device=expert_load_pass.device,
++                    ).scatter_add_(
++                        1,
++                        physical_to_logical.masked_fill(
++                            physical_to_logical < 0, num_logical
++                        ).long(),
++                        expert_load_pass,
++                    )[:, :-1]
++                    top_ks = {
++                        layer.moe_config.experts_per_token
++                        for layer in eplb_model_state.model.moe_layers
++                    }
++                    if len(top_ks) != 1:
++                        raise ValueError(
++                            "an expert-load record holds one experts_per_token, "
++                            f"the MoE layers have {sorted(top_ks)}"
++                        )
++                    (experts_per_token,) = top_ks
++                    alignment_records.append(
++                        (
++                            {
++                                "schema_version": 3,
++                                "model": eplb_model_state.model_name,
++                                "model_role": eplb_model_state.model_role,
++                                "max_forwards_per_step": (
++                                    eplb_model_state.max_forwards_per_step
++                                ),
++                                "observed_monotonic_ns": time.monotonic_ns(),
++                                "eplb_step": self.expert_rearrangement_step,
++                                "expert_parallel_size": ep_group.size(),
++                                "experts_per_token": experts_per_token,
++                            },
++                            logical_expert_load.to("cpu", non_blocking=True),
++                        )
++                    )
+                 copied = torch.Event()
+                 copied.record()
+                 self._pending_balancedness.append(
+-                    (self.expert_rearrangement_step, copied, stats)
++                    (self.expert_rearrangement_step, copied, stats, alignment_records)
+                 )
+ 
+         # Update the expert load sliding window
+@@ -958,7 +1022,7 @@ class EplbState:
+     def _maybe_log_balancedness(self) -> None:
+         pending = self._pending_balancedness
+         while pending:
+-            step, copied, stats = pending[0]
++            step, copied, stats, alignment_records = pending[0]
+             if not copied.query():
+                 break
+             pending.popleft()
+@@ -975,6 +1039,12 @@ class EplbState:
+                     balancedness,
+                     rearrangement_status,
+                 )
++            for alignment_record, logical_expert_load in alignment_records:
++                alignment_record["logical_expert_counts"] = logical_expert_load.tolist()
++                logger.info(
++                    "VibeSimAlignmentExpertLoad %s",
++                    json.dumps(alignment_record, separators=(",", ":")),
++                )
+ 
+     def _should_record_current_step(self, log_stats: bool = False) -> bool:
+         """Return whether expert-load recording should be enabled this step.
+diff --git a/vllm/v1/worker/gpu/eplb_utils.py b/vllm/v1/worker/gpu/eplb_utils.py
+index c30ba20f4a12792877fa5406efe9466d682eb55e..c8de1b2a36c7aad402ff4b74f532ed23270af7c8 100644
+--- a/vllm/v1/worker/gpu/eplb_utils.py
++++ b/vllm/v1/worker/gpu/eplb_utils.py
+@@ -135,6 +135,8 @@ class EPLBController:
+             draft_moe_model,
+             draft_model_config,
+             model_name=eplb_draft_model_name(draft_model_config),
++            model_role="draft",
++            max_forwards_per_step=speculative_config.num_speculative_tokens,
+         )
+         speculator.set_eplb_state(self.state)
+         self._has_registered_models = True

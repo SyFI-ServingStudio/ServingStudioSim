@@ -108,7 +108,7 @@ register(
         subprocess_env="vllm_env",
         doc=BackendDoc(
             summary=(
-                "vLLM's fused_indexer_q_rope_quant_fp8_cutedsl call combines "
+                "vLLM's IndexerQFp8Kernel call combines "
                 "RoPE, per-head FP8 quantization and weight scaling."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/models/deepseek_v4/nvidia/ops/fused_indexer_q_cutedsl.py",

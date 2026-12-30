@@ -1,8 +1,7 @@
-"""Profile the gated hyper-connection (HC) Triton custom ops of the pinned vLLM fork.
+"""Profile the gated hyper-connection (HC) Triton ops of vLLM.
 
 Each entry times one public op from ``vllm/models/qwen4_exp/nvidia/ops/hc.py``
-(fork 892da082) through its ``torch.ops.vllm`` registration, as
-``hyperconnection.py`` calls it. Every op is one Triton launch; CUPTI counts every
+as ``hyperconnection.py`` calls it. Every op is one Triton launch; CUPTI counts every
 launch of the call. Inputs are seeded bf16 tensors in the production layout: the
 residual is ``[tokens, hc_mult * hidden_size]`` stream-outer, the block output is
 ``[tokens, hidden_size]``, the norm weight is per stream (``[hc_mult * hidden_size]``,
@@ -22,6 +21,7 @@ from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerN
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.mhc import hc_reference as ref
 from profiling.runners.norm.gemma_rms_norm_reference import gemma_rms_norm_reference
+from profiling.runners.row_slices import row_slices
 
 # eps is a constexpr scalar of the launch; its value does not change the time.
 _EPS = 1e-6
@@ -80,6 +80,20 @@ def _measure(
     )
 
 
+def _block_output(
+    hc_ops: Any, randn: Callable[..., Any], num_tokens: int, hidden_size: int, gated_addend: bool
+) -> tuple[Any, Any]:
+    """The op's block operand, and the same block as one tensor for the reference."""
+    block = randn(num_tokens, hidden_size)
+    if not gated_addend:
+        return block, block
+    second, gate = randn(num_tokens, hidden_size), randn(num_tokens, 1)
+    return (
+        hc_ops.GatedSharedMoEOutput(block, second, gate),
+        ref.gated_sum_reference(block, second, gate),
+    )
+
+
 def profile_grouped_rms_norm_vllm_triton(
     num_tokens: int, hidden_size: int, num_groups: int, hidden_dtype: DType | str
 ) -> ComputeMetrics:
@@ -92,18 +106,21 @@ def profile_grouped_rms_norm_vllm_triton(
 
     def build(torch: Any, hc_ops: Any, randn: Callable[..., Any]) -> Callable[[], Any]:
         x, weight = randn(num_tokens, width), randn(width, scale=0.1)
-        torch.testing.assert_close(
-            hc_ops.grouped_gemma_rmsnorm(x, weight, _EPS, num_groups),
-            gemma_rms_norm_reference(torch, x, weight, _EPS, num_groups),
-            **_TOL,
-        )
+        actual = hc_ops.grouped_gemma_rmsnorm(x, weight, _EPS, num_groups)
+        for rows in row_slices(num_tokens):
+            torch.testing.assert_close(
+                actual[rows],
+                gemma_rms_norm_reference(torch, x[rows], weight, _EPS, num_groups),
+                **_TOL,
+            )
+        del actual
         return lambda: hc_ops.grouped_gemma_rmsnorm(x, weight, _EPS, num_groups)
 
     return _measure(backend, build, _BF16 * (2 * num_tokens * width + width))
 
 
 def profile_hc_combine_vllm_triton(
-    num_tokens: int, hidden_size: int, hc_mult: int, hidden_dtype: DType | str
+    num_tokens: int, hidden_size: int, hc_mult: int, gated_addend: bool, hidden_dtype: DType | str
 ) -> ComputeMetrics:
     """``hc_combine`` with learned injection logits."""
     backend = "hc_combine:vllm_triton"
@@ -113,20 +130,22 @@ def profile_hc_combine_vllm_triton(
     width = hc_mult * hidden_size
 
     def build(torch: Any, hc_ops: Any, randn: Callable[..., Any]) -> Callable[[], Any]:
-        residual, block = randn(num_tokens, width), randn(num_tokens, hidden_size)
+        residual = randn(num_tokens, width)
+        block, plain_block = _block_output(hc_ops, randn, num_tokens, hidden_size, gated_addend)
         injection = randn(num_tokens, hc_mult)
         torch.testing.assert_close(
             hc_ops.hc_combine(residual, block, injection, hc_mult),
-            ref.hc_combine_reference(torch, residual, block, injection, hc_mult),
+            ref.hc_combine_reference(torch, residual, plain_block, injection, hc_mult),
             **_TOL,
         )
         return lambda: hc_ops.hc_combine(residual, block, injection, hc_mult)
 
-    return _measure(backend, build, _BF16 * num_tokens * (2 * width + hidden_size + hc_mult))
+    row = 2 * width + hidden_size + hc_mult + gated_addend * (hidden_size + 1)
+    return _measure(backend, build, _BF16 * num_tokens * row)
 
 
 def profile_hc_combine_norm_vllm_triton(
-    num_tokens: int, hidden_size: int, hc_mult: int, hidden_dtype: DType | str
+    num_tokens: int, hidden_size: int, hc_mult: int, gated_addend: bool, hidden_dtype: DType | str
 ) -> ComputeMetrics:
     """``hc_combine_norm`` with learned injection logits."""
     backend = "hc_combine_norm:vllm_triton"
@@ -136,41 +155,21 @@ def profile_hc_combine_norm_vllm_triton(
     width = hc_mult * hidden_size
 
     def build(torch: Any, hc_ops: Any, randn: Callable[..., Any]) -> Callable[[], Any]:
-        residual, block = randn(num_tokens, width), randn(num_tokens, hidden_size)
+        residual = randn(num_tokens, width)
+        block, plain_block = _block_output(hc_ops, randn, num_tokens, hidden_size, gated_addend)
         injection, weight = randn(num_tokens, hc_mult), randn(width, scale=0.1)
         actual = hc_ops.hc_combine_norm(residual, block, injection, weight, _EPS, hc_mult)
         expected = ref.hc_combine_norm_reference(
-            torch, residual, block, injection, weight, _EPS, hc_mult
+            torch, residual, plain_block, injection, weight, _EPS, hc_mult
         )
         for actual_plane, expected_plane in zip(actual, expected, strict=True):
             torch.testing.assert_close(actual_plane, expected_plane, **_TOL)
         return lambda: hc_ops.hc_combine_norm(residual, block, injection, weight, _EPS, hc_mult)
 
     # Read residual, block, logits and weight; write the combined and normed streams.
-    logical_bytes = _BF16 * (num_tokens * (3 * width + hidden_size + hc_mult) + width)
+    row = 3 * width + hidden_size + hc_mult + gated_addend * (hidden_size + 1)
+    logical_bytes = _BF16 * (num_tokens * row + width)
     return _measure(backend, build, logical_bytes)
-
-
-def profile_hc_gate_mix_vllm_triton(
-    num_tokens: int, hidden_size: int, hc_mult: int, hidden_dtype: DType | str
-) -> ComputeMetrics:
-    """``hc_gate_mix``: the block input from the normed streams and the up-projected gate."""
-    backend = "hc_gate_mix:vllm_triton"
-    _validate(
-        backend, hidden_dtype, num_tokens=num_tokens, hidden_size=hidden_size, hc_mult=hc_mult
-    )
-    width = hc_mult * hidden_size
-
-    def build(torch: Any, hc_ops: Any, randn: Callable[..., Any]) -> Callable[[], Any]:
-        x, gate = randn(num_tokens, width), randn(num_tokens, width)
-        torch.testing.assert_close(
-            hc_ops.hc_gate_mix(x, gate, hc_mult),
-            ref.hc_gate_mix_reference(torch, x, gate, hc_mult),
-            **_TOL,
-        )
-        return lambda: hc_ops.hc_gate_mix(x, gate, hc_mult)
-
-    return _measure(backend, build, _BF16 * num_tokens * (2 * width + hidden_size))
 
 
 def profile_scaled_silu_vllm_triton(
@@ -198,6 +197,5 @@ __all__ = [
     "profile_grouped_rms_norm_vllm_triton",
     "profile_hc_combine_norm_vllm_triton",
     "profile_hc_combine_vllm_triton",
-    "profile_hc_gate_mix_vllm_triton",
     "profile_scaled_silu_vllm_triton",
 ]

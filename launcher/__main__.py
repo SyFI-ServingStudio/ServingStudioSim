@@ -9,6 +9,7 @@ Modes:
     python -m launcher alignment {sim,profile,timing-predict,analyze} ...
     python -m launcher alignment-campaign {check,render,run,label,extract,compare} ...
     python -m launcher list-params [--human] [--build-type PROFILE]
+    python -m launcher analyzer view RESULT_DIR [...] [--port N] [--background] | --stop
 
 The default mode runs or sweeps deployment simulations. Its run options also
 expose validation-only (`--dry-run`), cache coverage (`--cache-report`), backend
@@ -33,6 +34,7 @@ Sweep expansion belongs to `launcher.schema`. No `--web` / `--tui` / `--gui`
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -129,6 +131,20 @@ def _build_argparse():
         help="As --kv-report, as one JSON document (`raw/kv_cache.json` per run).",
     )
     parser.add_argument(
+        "--weight-report",
+        action="store_true",
+        help="Print each pool group's weights per layer and component (params, "
+        "bytes at the served precision, active params, attention, per-GPU bytes, "
+        "decode weight-read inputs) for every distinct candidate — then exit. "
+        "Structure only: no profile.db, GPU or run.",
+    )
+    parser.add_argument(
+        "--weight-report-json",
+        action="store_true",
+        help="As --weight-report, as one JSON document "
+        "(`{schema_version, reports: [{log_dirs, weights}]}`).",
+    )
+    parser.add_argument(
         "--refresh",
         action="store_true",
         help="Re-run every run, ignoring `.complete` markers (default: resume — "
@@ -139,8 +155,26 @@ def _build_argparse():
         type=_positive_int,
         default=None,
         metavar="N",
-        help="Most runs of a sweep in flight at once (default: 200). Lower it when "
-        "each run needs a lot of memory.",
+        help="Most runs of a sweep in flight at once (default: 200). Runs also wait "
+        "for memory: one starts only if the host keeps a reserve after it "
+        "(VIBESIM_MEM_GATE=off disables; launcher/README.md 'Memory gate').",
+    )
+    parser.add_argument(
+        "--order",
+        choices=("longest-first", "given"),
+        default="longest-first",
+        help="Launch order of a sweep's runs: longest-first by estimated cost "
+        "(duration_ms x max_concurrency; default), so the biggest runs do not "
+        "start last and form the batch's tail, or as expanded (given). "
+        "Outputs and the sweep manifest are the same either way.",
+    )
+    parser.add_argument(
+        "--rebuild-trace-cache",
+        action="store_true",
+        help="Rewrite each trace's parsed-trace cache before the runs, even when "
+        "a matching one exists (simulator build-trace-cache --rebuild). Delete a "
+        "config's caches with `simulator clear-trace-cache <config>`; turn the "
+        "cache off with VIBESIM_TRACE_CACHE=off.",
     )
     parser.add_argument(
         "--build-type",
@@ -559,7 +593,26 @@ def list_params(argv: list[str]) -> int:
     return 0
 
 
+def _raise_open_file_limit() -> None:
+    """Lift the soft RLIMIT_NOFILE to the hard limit. A sweep holds a lease
+    file, logs and pipes per run in flight; at --parallelism 200+ the common
+    1024 soft limit runs out ("Too many open files") and kills the launcher
+    mid-sweep."""
+    try:
+        import resource
+    except ImportError:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = hard if hard != resource.RLIM_INFINITY else 1 << 20
+    if soft != resource.RLIM_INFINITY and soft < want:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _raise_open_file_limit()
     return dispatch(list(sys.argv[1:] if argv is None else argv), simulation=run_simulation)
 
 
@@ -582,6 +635,10 @@ def _built_schema(args) -> Registry:
     # which still validates/expands against the schema).
     from .exec import cargo_build
 
+    if args.rebuild_trace_cache:
+        from .cache_build import TRACE_CACHE_REBUILD_ENV
+
+        os.environ[TRACE_CACHE_REBUILD_ENV] = "1"
     if not cargo_build(args.build_type, build_analyzer=not args.no_analyze):
         sys.exit("launcher preparation failed (see stage-specific error above)")
 
@@ -661,7 +718,11 @@ def plan_simulation(args) -> SimulationPlan | int:
         return 2
 
     # A JSON report owns stdout; the plan line is a diagnostic there.
-    plan_stream = sys.stderr if getattr(args, "kv_report_json", False) else sys.stdout
+    plan_stream = (
+        sys.stderr
+        if getattr(args, "kv_report_json", False) or getattr(args, "weight_report_json", False)
+        else sys.stdout
+    )
     print(
         f"[plan] {len(all_candidates)} run(s) across {len(args.presets)} preset(s)",
         file=plan_stream,
@@ -745,6 +806,11 @@ def run_simulation(argv: list[str]) -> int:
 
         return report_kv_cache(all_candidates, args.build_type, as_json=args.kv_report_json)
 
+    if args.weight_report or args.weight_report_json:
+        from .weight_report import report_weights
+
+        return report_weights(all_candidates, args.build_type, as_json=args.weight_report_json)
+
     if args.profile:
         from .exec import perf_available
 
@@ -778,6 +844,7 @@ def run_simulation(argv: list[str]) -> int:
         analyze=not args.no_analyze,
         analyze_subjects=analyze_subjects,
         plot=not args.no_plot,
+        order=args.order,
     )
 
 

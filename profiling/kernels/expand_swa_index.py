@@ -4,7 +4,7 @@ Wire string: ``"expand_swa_index"``.
 
 One ``_expand_swa_index_kernel`` launch turns each row's four pivots (cached
 start, cached count, new start, new count) into its [window] SWA key indices.
-DeepSeek-V4.1 prefill builds ``kv_swa_full_index`` once per row set: at the
+Prefill builds ``kv_swa_full_index`` once per row set: at the
 first layer and again at the YOCO cut on the compact rows.
 
 Why a new kind: no existing kind expands these pivots.

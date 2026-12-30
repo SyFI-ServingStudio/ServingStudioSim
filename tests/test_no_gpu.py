@@ -170,8 +170,9 @@ def test_a_warm_cache_prebuild_runs_beside_a_running_simulation(no_gpu, monkeypa
     assert ok is True
 
 
-@pytest.mark.needs_binary
-def test_a_cold_timing_predict_collects_every_miss_before_it_builds(no_gpu, tmp_path, sim_bin):
+def test_a_cold_timing_predict_collects_every_miss_before_it_builds(
+    no_gpu, tmp_path, debug_sim_bin
+):
     """A cold prediction measures its misses in one collect pass before the real
     build. Under `--no-gpu` it therefore fails in `issue_collected`, after the
     whole model's plan is printed, rather than on the first kernel that a
@@ -192,7 +193,7 @@ def test_a_cold_timing_predict_collects_every_miss_before_it_builds(no_gpu, tmp_
     environment["VIBESIM_PROFILE_DB"] = str(tmp_path / "empty.db")
 
     result = subprocess.run(
-        [str(sim_bin), "timing-predict", str(config_path), "--error-json", str(error_path)],
+        [str(debug_sim_bin), "timing-predict", str(config_path), "--error-json", str(error_path)],
         cwd=REPO_ROOT,
         env=environment,
         capture_output=True,

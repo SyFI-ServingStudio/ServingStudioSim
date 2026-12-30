@@ -184,11 +184,18 @@ def build(raw_config: dict) -> Model:
                 )
             )
         layers.append(
-            LayerStack(attn=attention, ffn=moe, count=count, tag=tag, extra_matmuls=extra)
+            LayerStack(
+                attn=attention,
+                ffn=moe,
+                count=count,
+                tag=tag,
+                extra_matmuls=extra,
+                layers=stack_layers,
+            )
         )
 
         def weight(name: str, elements: int, **kwargs) -> LearnedWeightGroup:
-            return LearnedWeightGroup(f"{tag}.{name}", elements, count, **kwargs)
+            return LearnedWeightGroup(f"{tag}.{name}", elements, count, stack=tag, **kwargs)
 
         weights.extend(
             [

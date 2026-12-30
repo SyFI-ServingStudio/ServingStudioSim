@@ -1,29 +1,27 @@
 ---
 name: impl-validate-kernel-cache
-description: "Use when implementing the cache-fidelity validation leaf for a ServingStudio Sim L1 kernel Rust cost cache. Measure or compare INTERPOLATION / EXTRAPOLATION / QUANTIZATION fidelity against perf_api ground truth at off-grid, extrapolated, or bucket-boundary shapes. Covers any registered KernelSpec. NOT for profiling existing rows or batch-aggregation fidelity."
+description: "Use when implementing the cache-fidelity validation leaf for a ServingStudio Sim L1 kernel Rust cost cache. Measure or compare INTERPOLATION / EXTRAPOLATION fidelity against perf_api ground truth at off-grid or extrapolated shapes. Covers any registered KernelSpec. NOT for profiling existing rows or batch-aggregation fidelity."
 ---
 
 # Impl Validate Kernel Cache Fidelity
 
 Measure how faithfully a kernel's **cache** reproduces true kernel time:
-`Cache2DLinear` / `Cache1DLinear` interpolation at off-grid shapes,
-direct/bucketed caches such as `Cache1DDirect` at bucket boundaries, or fitted
-cache variants if the codebase provides one. This is the cache's
-*interpolation/extrapolation/quantization* fidelity, distinct from:
+`Cache1DLinear`, `Cache2DLinear` or `Cache3DLinear` at off-grid shapes. This is
+the cache's *interpolation/extrapolation* fidelity, distinct from:
 
 - **`operate-profile-existing-kernel`** — queries/fills the profiled grid rows
   themselves. Use that to populate `profile.db`; use THIS to check cache
-  behavior between rows, beyond rows, or at bucket boundaries.
-- **batch-aggregation fidelity** (`agent-trace/attention_cache_fidelity.md`) — how
+  behavior between rows or beyond them.
+- **batch-aggregation fidelity** — how
   an L2 op collapses a heterogeneous batch into one shape. Separate concern.
 
 ## Keep the effort proportional to the kernel's share
 
 Validation effort follows the kernel's measured share of iteration time, from
-the real-engine capture (`top-add-new-arch` Phase 0). A kernel that dominates an
+the real-engine capture (`top-add-new-arch`, step 1). A kernel that dominates an
 engine phase deserves a full probe set and a remediation attempt; a minor kernel
 needs one pass. Either way, when the bar still fails, record the failing regions
-and move on. Phase 5 alignment shows whether the error matters end to end, and
+and move on. Alignment (its step 8) shows whether the error matters end to end, and
 that evidence is what justifies more cache work.
 
 ## Architecture (why it can't drift)
@@ -96,8 +94,8 @@ uv run python tools/cache-fidelity-analyzer/cache_fidelity.py \
 
 ### Recipe B — domain / re-axis kernel (grid ≠ query space)
 
-When the cache is built over re-axed coordinates (e.g. `flashinfer_attn_prefill`
-caches over `(A=k+q/2, B=q)` but queries are physical `(prefix_len, append_len)`),
+When the cache is built over re-axed coordinates (e.g. `mega_moe` caches over
+the busiest rank's rows and two fill ratios but queries are physical row counts),
 `grid_axes` are NOT physical, so generic probe placement would emit wrong shapes.
 Write a thin caller (copy `flashinfer_attn_fidelity.py`):
 
@@ -134,12 +132,10 @@ failure before changing code:
 
 - interior interpolation error → consider a denser sweep grid, a different
   built-in cache kind, or an existing fitted variant;
-- extrapolation error → give the spec an `off_grid` policy (hold the edge's
-  TFLOPS or bandwidth, whichever the largest measured shapes keep flat, or split
-  independent launches), or widen the profiled grid. Do not narrow the supported
+- extrapolation error → widen the profiled grid, or give the spec its own rule
+  with `PastGrid::ByInput` (hold the edge's bandwidth where the largest measured
+  shapes keep it flat, or split independent launches). Do not narrow the supported
   domain for a shape the production kernel runs;
-- direct-cache quantization error → add bucket-boundary probes, then consider
-  denser buckets or a non-direct cache;
 - re-axis/domain error → verify probes are physical query points and revise the
   re-axis if the projection is wrong;
 - noisy backend measurements → rerun the failing probes once before treating
@@ -185,12 +181,12 @@ longer uses.
 - **`grid_axes` may be a re-axis space**, not the query space (see Recipe B).
   `input_fields` always labels the *query* keys; if the cache re-axes internally,
   do NOT place probes off `grid_axes` — use a physical reference grid.
-- **Dimensionality**: `generic_probes` handles 1D/2D/3D; a hand-written caller
+- **Dimensionality**: `generic_probes` handles 1D/2D/3D; a custom caller
   must emit coords matching `len(input_fields)`.
 
 ## Reference
 
-- Worked example + the `(A,B)` re-axis story:
-  `agent-trace/flashinfer_attn_prefill_reaxis.md`.
-- Kernel-query implementation: `simulator/src/introspect/mod.rs`; the registry +
-  `infeasible_mask` / blanket `CacheProbe`: `simulator/src/timing/kernels/engine.rs`.
+- Worked example of a re-axis: `simulator/kernel/kernels/mega_moe.rs`
+  (`cache_coords`).
+- Kernel-query implementation: `simulator/commands/introspect.rs`; the registry +
+  `infeasible_mask` / blanket `CacheProbe`: `simulator/kernel/kernels/engine.rs`.

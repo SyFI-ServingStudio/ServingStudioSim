@@ -1,6 +1,8 @@
 ---
 name: operate-gpu-spec
-description: Use when reading, querying, verifying, or extending the GPU spec catalog at `gpu/spec.json` — the per-GPU datacenter hardware table (mem/BW, dense TFLOPS by dtype, interconnect, nvl_domain_size, dollar_per_hour). Covers how to INTERPRET each field (TFLOPS are DENSE not sparse, interconnect BW is BIDIRECTIONAL, fp32 is CUDA-core not tensor, dollar_per_hour is the getdeploying on-demand "medium" rate, nvl_domain_size is a deployment param), how to SEARCH for a value (jq/python), how to VERIFY a value is right (sparse-doubling trap, one-way vs bidir, SXM vs PCIe vs NVL form-factor distinction, GB200 combined-for-2-GPU), what to do when a GPU/field is NOT in the table (web-search the fallback and clearly tell the user it is a searched result, not catalog-backed), and how to ADD/refresh a GPU. Only `compute_capability` reaches the simulator timing path (capability-keyed rules such as the FlashInfer all-reduce budget); modeled kernel timings come from measured kernels in profile.db, not from these peaks.
+description: >-
+  Read, query, verify, or extend the GPU hardware catalog `gpu/spec.json`: what each field
+  means, how to check a value, and what to do when a GPU is missing.
 ---
 
 # The GPU spec catalog — `gpu/spec.json`
@@ -16,7 +18,7 @@ Editing a peak, bandwidth, or price here does **not** change any simulated run.
 The simulator's kernel timings come from **measured rows in
 `profiling/profile_db/`**, keyed by the GPU **name string** a preset carries
 (`gpu: "NVIDIA H200"`), not from these peak-TFLOPS figures. The exception is
-`compute_capability`: the simulator compiles it in (`simulator/src/common/gpu.rs`)
+`compute_capability`: the simulator compiles it in (`simulator/common/gpu.rs`)
 and uses it for capability-keyed rules, such as vLLM's FlashInfer all-reduce
 workspace budget (which bounds the token counts that take the fused kernel), and
 the profiler uses it to gate backends. `sm_count` is read the same way, as the
@@ -35,7 +37,7 @@ wave size of kernels that run one CTA per row. Changing either can change a run.
 | `name` | Catalog label incl. form factor + memory (`H100-SXM5-80GB`) | Distinct from a preset's `gpu:` string |
 | `vendor` / `architecture` / `year` | NVIDIA/AMD/Intel; uarch; launch year | — |
 | `compute_capability` | CUDA `"major.minor"` (H200 `"9.0"`, B300 `"10.3"`) | `null` off NVIDIA. Backend validation reads it (`BackendSupport` sm targets / minimum), and so does the simulator for capability-keyed rules, so a wrong value rejects or admits backends and can change a run |
-| `sm_count` | Streaming multiprocessors (H100/H200 `132`, B200 `148`) | Optional. The simulator reads it as the wave size of a kernel that runs one CTA per row; absent means such a kernel is priced as one wave |
+| `sm_count` | Streaming multiprocessors (H100/H200 `132`, B200 `148`) | Optional. The simulator reads it as the wave size of a kernel that runs one CTA per row, and as the split and wave rule of the FA4, FlashInfer paged-batch and FlashMLA mega attention kernels. Absent, those attention kernels refuse the GPU and the others are priced as one wave |
 | `mem_size_gb` | HBM/GDDR capacity, GB | Per **GPU** (except GB200, see below) |
 | `mem_type` | HBM2/HBM3/HBM3e/GDDR6 | — |
 | `mem_bandwidth_gbps` | Memory bandwidth, **GB/s** (bytes) | GB/s not Gb/s; H200 = 4.8 TB/s = `4800` |
@@ -120,7 +122,7 @@ tflops, nvlink_one_way = h200["bf16_tflops"], h200["interconnect_bandwidth_gbps"
 
 ## Not in the catalog? Search — and label the answer as searched
 
-The catalog is finite (~21 GPUs) and some fields are `null`. If a user asks
+The catalog is finite (22 GPUs) and some fields are `null`. If a user asks
 about a GPU with no row, or a field that is `null`/absent:
 
 1. **Confirm it's really absent** first. A user's loose name may map to an
@@ -188,14 +190,13 @@ Run these checks before trusting or editing a number:
 ```bash
 python3 -c "import json; d=json.load(open('gpu/spec.json')); \
 print('ok', len(d['gpus']), 'gpus'); \
-req={'name','vendor','architecture','year','mem_size_gb','mem_type','mem_bandwidth_gbps','fp16_tflops','fp8_tflops','bf16_tflops','fp32_tflops','int8_tops','tdp_watts','interconnect','interconnect_bandwidth_gbps','nvl_domain_size','dollar_per_hour'}; \
+req={'name','vendor','architecture','year','aliases','compute_capability','mem_size_gb','mem_type','mem_bandwidth_gbps','fp16_tflops','fp8_tflops','bf16_tflops','fp32_tflops','int8_tops','tdp_watts','interconnect','interconnect_bandwidth_gbps','nvl_domain_size','dollar_per_hour'}; \
 miss={g['name']:sorted(req-set(g)) for g in d['gpus'] if req-set(g)}; \
 print('missing keys:', miss or 'none')"
 ```
 
 ## Provenance
 
-- **Specs:** NVIDIA datacenter docs, AMD Instinct docs, Intel Gaudi docs
-  (seeded from `ref/GPU/datacenter_gpus.json`).
+- **Specs:** NVIDIA datacenter docs, AMD Instinct docs, Intel Gaudi docs.
 - **Pricing:** `getdeploying.com/gpus` per-model On-demand average, `as_of`
   2026-07-02.

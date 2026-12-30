@@ -1,0 +1,272 @@
+//! vLLM's way: every attention-DP rank schedules on its own.
+//!
+//! A request is placed on one rank when it arrives (a retained prefix or a
+//! sticky session first, then the `LoadBalance` policy) and its KV stays
+//! there. Each rank has its own queue, started prompts and decodes, and its
+//! own `max_batch_tokens` budget and budget rule in every microbatch, so a
+//! microbatch carries one group per rank and the stage's ranks run them side
+//! by side. A rank takes its ready decodes, one query row each, then started
+//! prompts, then fresh ones, under that budget.
+//!
+//! Fresh requests wait in the pending policy behind a force-schedule
+//! `Deadline`, a pass-through unless a bound is set. Under
+//! hits-first-when-at-risk the deadline's cost-class split is on while
+//! serving the overdue misses oldest first would evict a queued request's
+//! held tier context ([`KvCacheStore::tier_sessions_at_risk`]). A prompt
+//! that has started and still has unscheduled prefill tokens stays in
+//! `started`, in start order, and keeps priority over fresh prompts unless the
+//! started order is shortest-remaining (`started_order.rs`).
+//!
+//! With host tiers behind HBM (`KvCacheStore`), a fresh request whose
+//! context a tier holds beyond HBM is read back before admission, as under
+//! vLLM's KV connector, or through loading areas under staged loading; the
+//! reading -> landed steps are shared with the whole-iteration chunked prefill
+//! (`fresh_reads.rs`).
+
+use crate::worker::kv::KvCacheStore;
+
+use crate::worker::admission::fresh_reads::{FreshSource, HeadPass};
+use crate::worker::admission::placement::SessionPlacement;
+use crate::worker::admission::policy::Queued;
+use crate::worker::admission::request_steps::{refresh_queue, RankPrompts};
+use crate::worker::admission::started_order::{Admitted, FillPrefillBudget, FreshGate, StartedOrder};
+use crate::worker::admission::{
+    AdmissionCandidate, Deadline, EnqueueSequence, LoadBalance, PendingOrder, PendingOrderPolicy,
+};
+use crate::worker::shared::advance_scope::PartitionId;
+use crate::worker::shared::context::WorkerContext;
+use common::Time;
+
+use super::{remaining_tokens, Arrival, MicrobatchPlanner, MicrobatchSizing, PipelineLifecycle};
+
+pub(crate) struct PerRankQueues {
+    ranks: Vec<RankPrompts>,
+    pub(super) sizing: MicrobatchSizing,
+    /// Order of started prompts against queued ones.
+    started_order: StartedOrder,
+    placement: SessionPlacement,
+    enqueue_sequence: EnqueueSequence,
+}
+
+impl PerRankQueues {
+    /// `ranks` holds each rank's queue; `balance` places new requests.
+    pub(in crate::worker) fn new(
+        ranks: Vec<RankPrompts>,
+        sizing: MicrobatchSizing,
+        started_order: StartedOrder,
+        balance: LoadBalance,
+    ) -> Self {
+        assert!(!ranks.is_empty(), "a pipeline head needs a rank");
+        Self {
+            ranks,
+            sizing,
+            started_order,
+            placement: SessionPlacement::new(balance),
+            enqueue_sequence: EnqueueSequence::default(),
+        }
+    }
+
+    /// See [`SessionPlacement::set_sticky_sessions`].
+    pub(crate) fn with_sticky_sessions(mut self) -> Self {
+        self.placement.set_sticky_sessions();
+        self
+    }
+
+    /// Bring every rank up to `now`: requests past the force-schedule bound
+    /// become overdue, and hits whose copies landed join the started prompts.
+    pub(super) fn refresh(
+        &mut self,
+        lifecycle: &mut PipelineLifecycle,
+        kv_store: &KvCacheStore,
+        now: Time,
+    ) {
+        for (rank, prompts) in self.ranks.iter_mut().enumerate() {
+            refresh_queue(&mut prompts.queue, kv_store, rank as PartitionId, now);
+        }
+        for (rank, candidate) in lifecycle.land_copies(now) {
+            self.ranks[usize::from(rank)].started.push(candidate);
+        }
+    }
+
+    /// Schedule every rank's prefill out of the tokens its budget has `left`.
+    pub(super) fn schedule_prefill(
+        &mut self,
+        lifecycle: &mut PipelineLifecycle,
+        kv_store: &mut KvCacheStore,
+        context: &WorkerContext,
+        left: &[u32],
+        now: Time,
+    ) {
+        for (rank, &left) in left.iter().enumerate() {
+            let RankPrompts { queue, started } = &self.ranks[rank];
+            let rank = rank as PartitionId;
+            let round = || {
+                remaining_tokens(kv_store, started)
+                    // Balanced retention is one-partition only.
+                    + lifecycle.copying_tokens(kv_store)
+                    + queue.queued_prompt_tokens()
+                    + lifecycle.in_flight_prefill_tokens(rank)
+            };
+            let budget = self
+                .sizing
+                .prefill_budget(left, round, queue.has_late(), now);
+            self.fill_prefill(
+                self.started_order,
+                kv_store,
+                context,
+                rank,
+                lifecycle,
+                budget,
+                now,
+            );
+        }
+    }
+}
+
+impl MicrobatchPlanner for PerRankQueues {
+    fn accept(&mut self, kv_store: &KvCacheStore, arrival: Arrival) {
+        debug_assert_eq!(kv_store.num_partitions(), self.ranks.len());
+        // Placement is frozen when the request enters the head.
+        let ranks = &self.ranks;
+        let rank = self.placement.place(
+            kv_store,
+            arrival.session_input,
+            |_| unreachable!("a pipeline head has no soft cross affinity"),
+            |rank| u32::try_from(ranks[rank].queue.len()).expect("pending queue exceeds u32"),
+        );
+        let candidate = self.enqueue_sequence.freeze(
+            arrival.request,
+            arrival.fresh_prompt_tokens,
+            arrival.output_tokens,
+            arrival.session_input,
+            arrival.conversation_start_time,
+            kv_store.reusable_prefix_tokens(
+                rank as PartitionId,
+                arrival.fresh_prompt_tokens,
+                arrival.session_input,
+            ),
+        );
+        let prompts = &mut self.ranks[rank];
+        debug_assert!(!prompts.queue.contains(arrival.request));
+        prompts.queue.push_arrived(candidate, arrival.arrival_time);
+    }
+
+    fn form(
+        &mut self,
+        lifecycle: &mut PipelineLifecycle,
+        kv_store: &mut KvCacheStore,
+        context: &WorkerContext,
+        now: Time,
+    ) {
+        self.refresh(lifecycle, kv_store, now);
+        // Running decodes first, as vLLM schedules its running queue before
+        // waiting prompts.
+        let left = self.sizing.schedule_decodes(lifecycle, kv_store);
+        self.schedule_prefill(lifecycle, kv_store, context, &left, now);
+    }
+
+    fn queued(&self) -> usize {
+        self.ranks.iter().map(|prompts| prompts.queue.len()).sum()
+    }
+
+    fn prefill_waiting(&self) -> bool {
+        self.ranks
+            .iter()
+            .any(|prompts| !prompts.started.is_empty() || prompts.queue.len() > 0)
+    }
+}
+
+impl FillPrefillBudget for PerRankQueues {
+    type Step = PipelineLifecycle;
+
+    fn queue(&self, rank: u16) -> &Deadline<PendingOrder> {
+        &self.ranks[usize::from(rank)].queue
+    }
+
+    fn started_prefills_mut(&mut self, rank: u16) -> &mut Vec<AdmissionCandidate> {
+        &mut self.ranks[usize::from(rank)].started
+    }
+
+    fn admit_fresh_prompts(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        context: &WorkerContext,
+        rank: u16,
+        lifecycle: &mut PipelineLifecycle,
+        budget: u32,
+        now: Time,
+        gate: FreshGate,
+    ) -> Admitted {
+        let RankPrompts { queue, started } = &mut self.ranks[usize::from(rank)];
+        if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
+            lifecycle
+                .reads
+                .start_staged_reads(rank, queue, kv_store, now);
+        }
+        let mut finished = 0;
+        let mut remaining_budget = budget;
+        let mut pass = HeadPass::new(gate.queues);
+        while remaining_budget > 0 && lifecycle.starts_left(kv_store, rank) > 0 {
+            let Some((source, candidate)) = lifecycle
+                .reads
+                .next_admissible(rank, queue, kv_store, &mut pass, now)
+            else {
+                break;
+            };
+            let resolved = kv_store.preview_prefill_context(
+                rank,
+                candidate.fresh_prompt_tokens,
+                candidate.session_input,
+            );
+            let remaining = resolved.remaining_prefill_tokens();
+            let head_rank = source.rank_in(queue);
+            let pending = source == FreshSource::Queued(Queued::Pending);
+            let chunk = gate.first_chunk(pending, remaining, head_rank, finished, || {
+                self.sizing.chunk_tokens(resolved, remaining_budget)
+            });
+            let Some(chunk_tokens) = chunk else {
+                break;
+            };
+            let footprint = kv_store.footprint(
+                candidate.request_id,
+                resolved.post_prefill_context_tokens(),
+                candidate.remaining_output_tokens,
+            );
+            if !kv_store.fits(rank, &footprint) {
+                break;
+            }
+            lifecycle.reads.take(rank, queue, source, candidate);
+            if !lifecycle.admit(kv_store, context, rank, candidate, resolved, footprint, now) {
+                // Its copies come back first; it takes no budget now.
+                continue;
+            }
+            kv_store.schedule_prefill_chunk(candidate.request_id, rank, chunk_tokens);
+            remaining_budget -= chunk_tokens;
+            if chunk_tokens < remaining {
+                started.push(candidate);
+            } else {
+                finished += 1;
+            }
+        }
+        pass.end(queue);
+        Admitted {
+            taken: budget - remaining_budget,
+            finished,
+        }
+    }
+
+    fn schedule_started_chunk(
+        &mut self,
+        kv_store: &mut KvCacheStore,
+        rank: u16,
+        candidate: AdmissionCandidate,
+        budget: u32,
+    ) -> (u32, u32) {
+        let resolved = kv_store.resolved_prefill_context(candidate.request_id);
+        let chunk_tokens = self.sizing.chunk_tokens(resolved, budget);
+        if chunk_tokens > 0 {
+            kv_store.schedule_prefill_chunk(candidate.request_id, rank, chunk_tokens);
+        }
+        (chunk_tokens, chunk_tokens)
+    }
+}

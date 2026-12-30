@@ -12,6 +12,7 @@ pools:
         worker:
           type: speculative
           max_batch_tokens: 2048
+          max_num_seqs: 64
           batch_policy: mix
           draft_tokens: 5
           acceptance_seed: 73

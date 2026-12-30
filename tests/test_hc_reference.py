@@ -49,16 +49,46 @@ def test_combine_norm_matches_a_per_stream_loop() -> None:
         )
 
 
-def test_gate_mix_averages_the_gated_streams() -> None:
+def test_gated_sum_scales_each_row_of_the_second_output() -> None:
+    gen = torch.Generator().manual_seed(2)
+    first, second = torch.randn(2, TOKENS, HIDDEN, generator=gen).bfloat16()
+    gate = torch.randn(TOKENS, 1, generator=gen).bfloat16()
+    total = ref.gated_sum_reference(first, second, gate)
+    for row in range(TOKENS):
+        scale = 1.0 / (1.0 + torch.exp(-gate[row].float()))
+        torch.testing.assert_close(total[row], first[row].float() + scale * second[row].float())
+
+
+def test_down_silu_activates_only_the_low_rank_columns() -> None:
     gen = torch.Generator().manual_seed(1)
+    rank = 6
     x = torch.randn(TOKENS, STREAMS * HIDDEN, generator=gen).bfloat16()
-    gate = torch.randn(TOKENS, STREAMS * HIDDEN, generator=gen).bfloat16()
+    weight = torch.randn(16, STREAMS * HIDDEN, generator=gen).bfloat16()  # 10 rows and padding
+    low, injection = ref.hc_down_silu_reference(torch, x, weight, rank, STREAMS)
+    assert (low.shape, injection.shape) == ((TOKENS, rank), (TOKENS, STREAMS))
+    for column in range(rank + STREAMS):
+        z = (x.float() * weight[column].float()).sum(-1)
+        if column < rank:
+            z = z / STREAMS
+            torch.testing.assert_close(
+                low[:, column].float(), z * torch.sigmoid(z), rtol=2e-2, atol=2e-2
+            )
+        else:
+            torch.testing.assert_close(injection[:, column - rank].float(), z, rtol=1e-2, atol=1e-2)
+
+
+def test_up_gate_mix_averages_the_gated_streams() -> None:
+    gen = torch.Generator().manual_seed(2)
+    low = torch.randn(TOKENS, 6, generator=gen).bfloat16()
+    x = torch.randn(TOKENS, STREAMS * HIDDEN, generator=gen).bfloat16()
+    weight = torch.randn(STREAMS * HIDDEN, 6, generator=gen).bfloat16()
+    gate = low.float() @ weight.float().T
     expected = (
         sum(torch.sigmoid(g) * s for g, s in zip(_streams(gate), _streams(x), strict=True))
         / STREAMS
     )
     torch.testing.assert_close(
-        ref.hc_gate_mix_reference(torch, x, gate, STREAMS).float(),
+        ref.hc_up_gate_mix_reference(torch, low, x, weight, STREAMS).float(),
         expected,
         rtol=1e-2,
         atol=1e-2,

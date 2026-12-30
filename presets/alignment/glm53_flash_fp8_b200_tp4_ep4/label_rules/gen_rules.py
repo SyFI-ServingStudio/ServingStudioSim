@@ -1,9 +1,8 @@
 """Generate the GLM-5.3-Flash FP8 TP4/EP4 label rules (one order-free set).
 
-Operations are named after the simulated slot suffix they own; one slot suffix
-covers every layer tag (first_kda_dense, kda_dense, dsa_moe, kda_moe) and every
-EP rank's routed leaf, so a measured kernel is compared with its slot summed
-over all layers of the iteration.
+Operations are named after the simulated slot suffix they own. A slot name carries
+no layer kind and a routed-expert suffix covers every EP rank, so a measured kernel
+is compared with its slot summed over all layers of the iteration.
 """
 import json, sys
 
@@ -53,6 +52,8 @@ op("mhc.boundary", "mHC boundary: mhc_post, tf32 hc_prenorm GEMM and fused pre/R
 op("hc_contract_mean", "hyper-connection contract x.mean(dim=1)", ["hc_contract_mean"])
 op("final_norm", "final RMSNorm", ["final_norm"])
 op("lm_head", "tensor-parallel language-model head projection", ["lm_head"])
+op("logits_all_gather", "vocab-parallel logits all-gather", ["logits_all_gather"], "collective")
+op("logits_layout_copy", "strided copy of the gathered logits into row-major order (absent at one row)", ["logits_layout_copy"])
 
 M("embedding", "vocab_parallel_embedding_kernel", phase="forward")
 # NCCL ring: the diverse_100 8k-budget capture (20260925_0) falls back to it at large T.
@@ -65,10 +66,8 @@ M("hc_contract_mean", "at::native::reduce_kernel", phase="forward", after="mhc.b
 M("final_norm", "vllm::rms_norm_kernel", phase="forward")
 M("lm_head", NVJ, phase="sample")
 M("lm_head", SKR, phase="sample", after="lm_head")
-rules.append({"operation": "sample.logits.tp_allgather", "name": "ncclDevKernel_AllGather_RING_LL",
-              "status": "unmapped", "cross_rank": "synchronizing", "phase": "sample",
-              "note": "vocab-parallel logits all-gather before sampling; the unified CostTree has no sampling leaf",
-              "source_experiment": SRC})
+M("logits_all_gather", "ncclDevKernel_AllGather_RING_LL", phase="sample")
+M("logits_layout_copy", EW, phase="sample", after="logits_all_gather")
 
 # ---------------- KDA ----------------
 K = "kda."
@@ -84,7 +83,7 @@ for s, role in [("in_proj", "KDA in_proj_qkvbfg_a BF16 projection"),
                 ("state_scatter", "KDA prefill SSM state scatter"),
                 ("gated_norm", "KDA sigmoid-gated RMSNorm"),
                 ("o_proj", "KDA output projection")]:
-    op(K + s, role, [K + s])
+    op(K + s, role, [K + s.replace("short_conv_", "short_conv.")])
 
 for nxt in GEMMS:
     M(K + "in_proj", NVJ, after_name=BIGFUSE, before_name=nxt)
@@ -127,6 +126,34 @@ M(K + "prefill_glue", COPY, after=K + "prefill_glue")
 
 # ---------------- DSA ----------------
 D = "dsa."
+# Slots the simulator lists apart whose kernels the capture labels with another operation.
+SAME_KERNEL = {
+    "indexer.head_weights": ["glue.hidden_fp32_cast"],
+    "indexer.mqa_logits_prefill": ["prefill_glue.pool_key_gather"],
+    "indexer.expand_pools": ["indexer.prefill_expand_pools"],
+}
+DSA_GLUE_SLOTS = [
+    "prefill_glue.row_arange",
+    "prefill_glue.pool_mask_compares",
+    "prefill_glue.pool_mask_and",
+    "prefill_glue.pool_offsets_arange",
+    "prefill_glue.pool_first_row",
+    "prefill_glue.pool_rows",
+    "glue.topk_buffer_fill",
+    "prefill_glue.row_pool_counts",
+    "prefill_glue.row_starts",
+    "prefill_glue.pool_ids_to_int64",
+    "prefill_glue.positions_to_int32",
+    "prefill_glue.seq_lens_plus_one",
+    "prefill_glue.topk_buffer_copy",
+    "prefill_glue.short_positions_to_int32",
+    "prefill_glue.short_causal_fill",
+    "glue.positions_to_int32",
+    "glue.pool_ids_to_int64",
+    "glue.seq_lens_plus_one",
+    "glue.topk_buffer_copy",
+    "glue.short_decode_causal_fill",
+]
 for s, role in [("fused_qkv_a", "DSA fused Q and latent KV projection"),
                 ("q_kv_a_norm", "DSA fused q/kv RMSNorm"),
                 ("q_b_proj", "DSA query up projection"),
@@ -155,12 +182,12 @@ for s, role in [("fused_qkv_a", "DSA fused Q and latent KV projection"),
                 ("v_up", "MLA W_UV value up bmm"),
                 ("o_proj", "DSA output projection"),
 ]:
-    op(D + s, role, [D + s])
+    op(D + s, role, [D + s] + [D + extra for extra in SAME_KERNEL.get(s, ())])
 # one attention launch per iteration: the prefill-bearing variant runs every row
 op(D + "sparse_mla", "token-sparse MLA attention (one launch per iteration)",
    [D + "sparse_mla.prefill", D + "sparse_mla.decode"])
 op(D + "glue", "DSA index/mask plumbing (fills, aranges, compares, copies), with the prefill [rows, selected_k] index plumbing",
-   [D + "glue", D + "prefill_glue"])
+   [D + s for s in DSA_GLUE_SLOTS])
 
 # fused_qkv_a: plain GEMM straight into the norm, or split-K GEMM + reduce into the norm
 M(D + "fused_qkv_a", NVJ, after_name=BIGFUSE, before_name="_fused_q_kv_rmsnorm")
@@ -231,7 +258,7 @@ for s, role in [("gate_up_input_quant", "shared-expert gate/up input FP8 group q
     op(S + s, role, [S + s])
 op("moe.router", "MoE router gate GEMM (fp32 out), computed twice by the fork", ["moe.router.gate", "moe.router.gate_recompute"])
 op("moe.routed.input_quant", "routed-expert FP8 input group quant", ["input_quant"])
-op("moe.input_glue", "routed-expert input copy", ["moe.input_glue"])
+op("moe.routed.scale_transpose", "transpose of the routed input quant's fp32 scales (a1q_scale.t().contiguous())", ["moe.routed_scale_transpose"])
 op("moe.routed.fused_moe", "TRT-LLM FP8 block-scale fused MoE: routing, FC1, activation, FC2, finalize", ["fused_moe"])
 op("moe.combine_glue", "shared + routed add", ["moe.combine_glue"])
 
@@ -248,7 +275,7 @@ ffn_chain(S, [dict(after="moe.router"), dict(after_name="<none>")])
 M("moe.router", TSS)
 M("moe.router", "linearcute_dsl_ll_bf16")
 M("moe.routed.input_quant", ROUTEQ)
-M("moe.input_glue", EW, after="moe.routed.input_quant")
+M("moe.routed.scale_transpose", EW, after="moe.routed.input_quant")
 for n in ("moe::dev::routing::", "bmm_E4m3_E4m3E4m3", "bmm_Bfloat16_E4m3E4m3", "activationDeepSeekKernel",
           "moe::dev::finalize::"):
     M("moe.routed.fused_moe", n)

@@ -128,11 +128,23 @@ def _check_output(torch: Any, launch: _Launch) -> None:
     launch.run()
     torch.cuda.synchronize()
     actual_ids = launch.expert_ids.cpu().long()
-    # CUDA and Torch may order experts differently when corrected scores tie.
-    # The routed expert set is the semantic result; weights follow the returned
-    # IDs, so recompute them in the production order below.
-    if not torch.equal(actual_ids.sort(dim=1).values, selected_ids.sort(dim=1).values):
-        raise AssertionError("expert IDs differ from the independent routing reference")
+    if launch.hash_table is None:
+        # Two experts may tie for the last place (a few rows in 500,000 do), and
+        # then either one is right: each row must hold distinct experts with the
+        # reference's scores. CUDA and Torch round softplus and sqrt apart.
+        ranked = scores + launch.correction_bias.cpu()
+        torch.testing.assert_close(
+            ranked.gather(1, actual_ids).sort(dim=1).values,
+            ranked.gather(1, selected_ids).sort(dim=1).values,
+            atol=1e-6,
+            rtol=0.0,
+        )
+        ids = actual_ids.sort(dim=1).values
+        if (ids[:, 1:] == ids[:, :-1]).any():
+            raise AssertionError("a row was routed to one expert twice")
+    elif not torch.equal(actual_ids.sort(dim=1).values, selected_ids.sort(dim=1).values):
+        raise AssertionError("expert IDs differ from the hash table")
+    # Weights follow the returned IDs, in the kernel's own order.
     selected_weights = scores.gather(1, actual_ids)
     expected_weights = selected_weights / selected_weights.sum(dim=1, keepdim=True)
     torch.testing.assert_close(
@@ -181,7 +193,7 @@ def profile_moe_topk_softplus_sqrt_vllm_cuda(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     return ComputeMetrics(

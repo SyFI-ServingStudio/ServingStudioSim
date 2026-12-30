@@ -278,9 +278,11 @@ class ApplyReport:
 def label_body(rule: Rule, slots: list[tuple[str, str]]) -> dict:
     """The label a rule writes, with its slot suffixes resolved against the run.
 
-    Every kernel of one operation gets a byte-identical body — the labeled
-    inventory loader rejects an operation whose kernels disagree, and it reports
-    only the operation name, never which two labels differed.
+    Every kernel of one operation gets the same type, role and slots — the
+    labeled inventory loader rejects an operation whose kernels disagree, and it
+    reports only the operation name, never which two labels differed.
+    `cross_rank` describes one kernel, so an operation that owns a collective and
+    the norm after it carries both values.
     """
     if rule.status == "unmapped":
         return {
@@ -324,7 +326,10 @@ def apply_rules(document: dict, rules: list[Rule], slots: list[tuple[str, str]])
                 else None
             )
             fired.add(index)
-            if position.label == bodies[rule.operation]:
+            body = bodies[rule.operation]
+            if body["status"] == "mapped":
+                body = {**body, "cross_rank": rule.cross_rank}
+            if position.label == body:
                 report.confirmed[rule.operation] += 1
                 break
             if mapped_operation is not None and not rule.overwrite:
@@ -337,7 +342,7 @@ def apply_rules(document: dict, rules: list[Rule], slots: list[tuple[str, str]])
                     )
                 break
             position.label.clear()
-            position.label.update(bodies[rule.operation])
+            position.label.update(body)
             report.applied[rule.operation] += 1
             break
 
@@ -368,7 +373,7 @@ def evidence_of(position) -> tuple:
 
 
 def disagreements(document: dict, rules: list[Rule]) -> list[str]:
-    """Positions where two rules match and claim different operations.
+    """Positions where two rules match and claim different operations or cross-rank classes.
 
     This is the whole of what "first matching rule wins" decides. An empty result
     means no position has a contested reading, so which rule is tried first
@@ -389,7 +394,7 @@ def disagreements(document: dict, rules: list[Rule]) -> list[str]:
         if evidence in seen:
             continue
         seen.add(evidence)
-        claims = {rule.operation for rule in rules if rule.matches(position)}
+        claims = {(rule.operation, rule.cross_rank) for rule in rules if rule.matches(position)}
         if len(claims) > 1:
             findings.append(f"{position.coordinate}: {position.name} claimed by {sorted(claims)}")
     return findings
@@ -440,7 +445,7 @@ def _subsumes(wide: Rule, narrow: Rule) -> bool:
 def subsumptions(rules: list[Rule]) -> list[str]:
     """Rule pairs whose labels are decided by which one is tried first.
 
-    When a wider rule claims a different operation than a narrower one it fully
+    When a wider rule claims a different operation or cross-rank class than a narrower one it fully
     contains, every position the narrow rule was written for is also claimed by
     the wide one, so the outcome is whichever the applier reaches first. That is
     order-dependence provable from the rule file alone — no capture needed, which
@@ -453,7 +458,7 @@ def subsumptions(rules: list[Rule]) -> list[str]:
     findings: list[str] = []
     for i, wide in enumerate(rules):
         for narrow in rules[i + 1:]:
-            if wide.operation == narrow.operation:
+            if (wide.operation, wide.cross_rank) == (narrow.operation, narrow.cross_rank):
                 continue
             if _subsumes(wide, narrow):
                 first, second = wide, narrow

@@ -20,13 +20,13 @@ open shared object file`. The launcher's `launcher.exec._build_subprocess_env`
 sets `PYO3_PYTHON`, `LD_LIBRARY_PATH`, `PYTHONHOME`, and `PYTHONPATH` correctly.
 Always run the binary under that env. The `--profile` launcher flag (Step 2)
 does this for you: it reuses the launcher's preset expansion + env and wraps the
-run with `perf record`. The inline `python -c` recipe below it is the manual
-fallback for ad-hoc argv that no preset expresses.
+run with `perf record`. The inline `python -c` recipe below it runs the
+binary by hand on an existing run config.
 
 ## Step 1 — build a symbol-rich release binary
 
 Profile `release`, not `dev` (dev is ~100× slower and unrepresentative). The
-workspace `[profile.release]` already sets `debug = true`, so release carries
+workspace `[profile.release]` already sets `debug = "line-tables-only"`, so release carries
 DWARF for inline attribution — no separate `profiling` profile needed.
 
 ```bash
@@ -34,15 +34,14 @@ cd "$(git rev-parse --show-toplevel)"
 uv run cargo build --release -p simulator
 ```
 
-`uv run` is mandatory (pins PyO3 to the 3.12 venv). See memory
-`vibesim_pyo3_build_python_pin`.
+`uv run` is mandatory (pins PyO3 to the 3.12 venv).
 
 ## Step 2 — capture a representative run under perf
 
 Two rules for representativeness:
 
 - **Isolate the steady state from the one-time build.** The L4 build (profile.db
-  queries + JIT + MoE cost-curve build) shows as `python_build` /
+  queries + JIT + MoE cost-curve build) shows as
   `_PyEval_EvalFrameDefault` / `__memcmp` / `for_each_routed_token` /
   `simulate_once` in the profile, all front-loaded at startup. Two ways to keep it
   out of the numbers:
@@ -73,9 +72,9 @@ record -F 499 --call-graph dwarf` under a single-threaded BLAS/OMP env. The
 `perf.data` lands in that run's own `log_dir/perf.data`.
 
 ```bash
-uv run python -m launcher preset/unified_aime_perf.json --profile
+uv run python -m launcher presets/unified_aime.yaml --profile
 # custom sampling Hz (499/999 to avoid lock-step with timers):
-uv run python -m launcher preset/unified_aime_perf.json --profile --profile-freq 999
+uv run python -m launcher presets/unified_aime.yaml --profile --profile-freq 999
 ```
 
 `--profile` **requires the preset to expand to exactly one run** (perf on a
@@ -83,9 +82,11 @@ parallel sweep is meaningless) — narrow a sweep with `--override` if needed. T
 flag enforces this and exits early. `<log_dir>/perf.data` is **binary** — read it
 with `perf report`, never `cat`/Read.
 
-### Fallback: inline `perf` for ad-hoc argv
+### Fallback: inline `perf` on a run config
 
-When no preset expresses the argv you want, wrap the binary directly. `-F 499`
+`simulator run` takes one argument, a run config. The launcher writes one for every run at
+`<log_dir>/raw/run_config.yaml`. Copy it, change its `io.log_dir`, and wrap the binary
+directly. `-F 499`
 (sampling Hz), `--call-graph dwarf` (release omits frame pointers); the grep
 keeps the end-of-run summary (wall seconds + `x real-time`) and perf's
 sample/byte count.
@@ -96,7 +97,7 @@ import os
 from launcher.exec import _build_subprocess_env
 env=_build_subprocess_env(); env['OPENBLAS_NUM_THREADS']='1'; env['OMP_NUM_THREADS']='1'
 b='target/release/simulator'
-args=['run','unified','--cp-plan','no-cp','--duration-ms','20000000','--request-rate','150.0','--log-dir','logs/unified_aime_perf','--attn-gpu-memory-gb','80.0','--model-config','model/config/llama3_8b.json','--trace-files','trace/aime_long.csv']
+args=['run','logs/perf_aime/run_config.yaml']
 argv=['perf','record','-F','499','--call-graph','dwarf','-o','logs/perf_aime.data','--',b]+args
 os.execvpe('perf',argv,env)
 " 2>&1 | grep -E 'time:|finished|prefill:|decode:|total:|samples'
@@ -187,10 +188,9 @@ Do NOT present a literal nested call tree from it. Two consequences:
   *logically grouping* those self-time symbols (see Presenting), not by reading
   perf's `-g graph` output.
 - **Self-time absorbs inlined callees.** A fat self-time on an outer function is
-  often inlined work, not the function's own body. Example: `run_sim` showed 35%
-  self — most of it was the **inlined** stuck-watchdog `progress_signature` O(n)
-  store scan, not loop overhead. **Confirm inlining by absence:** if a function
-  you expect (`progress_signature`, `state_entry`, `drain_due`) does NOT appear as
+  often inlined work, not the function's own body. **Confirm
+  inlining by absence:** if a function
+  you expect (`drain_due`, `projected_peak_units`) does NOT appear as
   its own symbol in the flat list, it was inlined into its caller's self-time.
   Then read the *source* of the hot outer function to find what it inlines.
 
@@ -201,7 +201,7 @@ or a targeted code-level count (tick count × per-iter cost).
 ## Step 4 — attribute allocations with dhat (when alloc symbols dominate)
 
 When `_int_malloc`/`_int_free`/`realloc`/`memmove`/`from_iter` are a big slice
-(they were ~14% of the sim thread once the watchdog was fixed), perf tells you
+of the sim thread, perf tells you
 *allocation is costly* but not *which call sites*. dhat gives exact Rust
 allocation call stacks. It is wired behind an **opt-in cargo feature** so normal
 builds are byte-identical (zero cost): `dhat` is an `optional` dep and both the
@@ -222,7 +222,7 @@ import subprocess, os
 from launcher.exec import _build_subprocess_env
 env=_build_subprocess_env(); env['OPENBLAS_NUM_THREADS']='1'; env['OMP_NUM_THREADS']='1'
 b='target/release/simulator'
-args=['run','unified','--cp-plan','no-cp','--duration-ms','300000','--request-rate','150.0','--log-dir','logs/dhat_run','--attn-gpu-memory-gb','80.0','--model-config','model/config/llama3_8b.json','--trace-files','trace/aime_long.csv']
+args=['run','logs/dhat_run/run_config.yaml']  # a copy with a short workload.duration_ms
 r=subprocess.run([b]+args, env=env); print('exit', r.returncode)
 "
 ```
@@ -248,9 +248,9 @@ for tbk,tb,fr in sorted(rows, reverse=True)[:18]:
 
 `tbk` (blocks) ≈ malloc/free calls = the churn that shows as `_int_*` in perf;
 `tb` (bytes) flags large transient buffers. The recurring ServingStudio Sim finding is
-**per-iteration scratch `Vec`s** (`build_arch_input`, `complete_iter`,
-`CostTree::aggregate`, `projected_peak`) that should be reused buffers held on the
-worker (the `cost_slots` pattern), plus stray `.clone()`s (`eval_buf`).
+**per-iteration scratch `Vec`s** that should be reused buffers held on the
+worker (the `CostBuffers` pattern, `simulator/worker/cost_buffers.rs`), plus stray
+`.clone()`s.
 
 ## Presenting results
 
@@ -273,7 +273,7 @@ Optional: export a flamegraph SVG from an existing `perf.data` with the
 
 ## Interpreting — known cost centers and what they mean
 
-- `sim::run::run_sim`, `SimpleDpFlow::tick`, `BareboneWorker::tick` — the real
+- `sim::run::run_sim`, `SimpleDpFlow::tick`, `WholePromptWorker::tick` — the real
   per-tick simulation loop. If these dominate, the lever is the loop itself
   (e.g. event-driven next-event advance instead of fixed 100µs ticks), not I/O.
 - `vibesim-logger` thread / `parquet::*` / `Interner::intern` /
@@ -282,59 +282,36 @@ Optional: export a flamegraph SVG from an existing `perf.data` with the
   or per-row allocations.
 - `_int_malloc` / `_int_free` / `realloc` / `memmove` / `Vec::from_iter` —
   allocation. perf can't name the call sites (broken DWARF); use **dhat** (Step 4)
-  to attribute. The recurring driver is per-iteration scratch `Vec`s in
-  `build_arch_input` / `complete_iter` / `CostTree::aggregate` / `projected_peak`.
-  Past win: `final_phase` per-row `String` → `#[repr(u8)]` enum killed ~30M allocs.
-- `_PyEval_EvalFrameDefault` / `python_build` — the one-time L4 build. Should be
+  to attribute. The recurring driver is per-iteration scratch `Vec`s.
+- `CompiledProgram::eval` and the ops' `BuiltOp::eval` — pricing one iteration's batch. If
+  this is large, look for slots that evaluate many kernel inputs per iteration.
+- `_PyEval_EvalFrameDefault` — the one-time L4 build. Should be
   small at 20000s; if large, you ran too short.
-- `slice::sort` — the per-batch-formation `projected_peak_kv` decode sort
-  (`admission_helpers.rs`). The TPOT per-token-gap sort was moved OFF the sim
-  thread to the writer thread (`log::rows::tpot_stats_ms`); if you see TPOT
-  sorting on `simulator`, that regressed. Check `--comm` to see which thread.
+- `slice::sort` — the projected-peak decode sort
+  (`ResidentPartitionState::projected_peak_units`, once per step). The TPOT sort
+  (`log::rows::tpot_stats_ms`) belongs on the writer thread; on `simulator` it is a regression.
+  Check `--comm` to see which thread.
 
-## Reference: optimizations already landed (don't re-discover)
+## Rules that keep the sim fast
 
-History (50s sim 37s→0.19s ≈ 195×; aime_long 20000s wall **~12.3s ≈ 1620×
-real-time** after the watchdog fix below):
+A change that breaks one of these shows up as a new hot symbol.
 
-1. `RequestStore` `HashMap`→dense `Vec` + O(1) in-flight counters (was an O(n)
-   per-tick scan = ~87%).
-2. Cost model `cost_whole_iter_time` fast path (no `LookupResult` tree alloc);
-   `cost_verbose` config keeps the full tree opt-in.
-3. Background `vibesim-logger` thread (bounded `sync_channel`, `CHANNEL_CAP=64` so
-   a dense-snapshot burst queues without stalling the sim).
-4. 100µs tick (was 1µs).
-5. Dense snapshot logs only the **admitted** prefix (`RequestStore::iter_admitted`),
-   not the never-served pending tail; `final_phase` String→enum.
-6. **Stuck-watchdog made O(1)** (biggest recent win: 18.6s→12.3s, −34%). The old
-   `progress_signature` summed token counts over *all* requests every 1s of sim
-   once the trace drained (~19k scans × 150k reqs) — inlined into `run_sim`, it
-   was ~30pp of `run_sim`'s self-time. Now it compares `completed +
-   RequestStore::admitted_watermark()` (two monotonic O(1) counters) every 100s.
-7. **TPOT percentile sort moved sim-thread → writer thread** (`slo_entry` no
-   longer calls `tpot_stats`; `log::rows::tpot_stats_ms` derives it in
-   `slo_to_record_batch` from the already-logged `output_token_times`). Removed
-   ~6pp of sim-thread sort.
-8. **`cost_log` size −31%**: dropped the redundant `wall_end_ms` column (=
-   `wall_start_ms + total_time_ms`, derivable; it was a high-entropy f64 that
-   barely compressed, 6 MiB of a 19 MiB file).
-
-9. **KV decode advance in one jump**: `KvCacheStore::advance(scope, steps)` used
-   to loop `steps` times over the partition; a speculative decode accepts several
-   tokens per iteration, so this was per-token work. It now grows each decode by
-   its accepted tokens once (charges telescope; tests compare against stepwise).
-10. **`io.cost_log_mode`**: capturing and writing the per-iteration `cost_log`
-   can be a large share of sim wall on a high-concurrency run whose cost tree
-   has many slots (PR "Sim speed: one-step KV decode advance, and a per-run
-   cost_log mode" measured about a third on a DP8 speculative c256 point).
-   `stride` (`cost_log_stride_iterations: 16`) or `"off"` removes it without
-   changing any simulated number. Before profiling sim speed, check which mode
-   the run used — a `full` run's writer thread and slot capture dominate.
-
-After 6–8 the top sim-thread cost is `SimpleDpFlow::tick` (~29%, the 200M-tick
-orchestration) and per-iteration allocation (~14%, see dhat Step 4). The next
-structural lever is the fixed-tick count itself (coarser `tick_dt` / event-driven
-next-event advance).
+- **No O(n) work per tick.** In-flight, admitted and completed counts are O(1) counters. The
+  stuck watchdog scans the store, so it runs only once the trace is drained, every 100 s of
+  sim time.
+- **Snapshots cover admitted requests only** (`RequestStore::iter_admitted`), one aggregate
+  row per snapshot.
+- **Row building and encoding stay on the writer threads**, behind a bounded channel
+  (`CHANNEL_CAP`).
+- **A speculative decode advances the KV once per step**: `KvCacheStore::advance(scope, steps)`,
+  not once per accepted token.
+- **The projected KV peak is computed once per step, not per request.** Entry, exit and
+  advance only invalidate it. If `held_while_running`, `slice::sort` or `projected_peak_units` climb with batch
+  size, something reads the peak between two changes to the decodes.
+- **`io.cost_log_mode` changes the wall time, not the results.** With many cost-tree slots at
+  high concurrency, a `full` run's slot capture and writer thread can dominate. `stride`
+  (`cost_log_stride_iterations: 16`) or `"off"` removes most of it. Check which mode the run
+  used before profiling.
 
 ## Cleanup
 
@@ -345,12 +322,8 @@ written to CWD — move it into the run's `<log_dir>/dhat/` (or `rm`). The
 `dhat-heap` feature stays in the tree (off by default, zero cost); don't rip it
 out — it's the canonical alloc-attribution path.
 
-## The `--profile` launcher flag
+## How `--profile` is wired
 
-Implemented. `python -m launcher <preset>.json --profile [--profile-freq HZ]`
-wraps the single expanded run with `perf record` using the launcher's own preset
-expansion + PyO3 env, writing `<log_dir>/perf.data`. Wiring:
 `launcher.exec.wrap_with_perf` / `_profile_env` / `perf_available`, threaded
 through `launcher.sweep._launch_one` → `run_single`, gated in
-`launcher.__main__` (requires exactly one run; checks `perf` is on PATH). Use it
-in preference to the inline `python -c` recipe whenever a preset expresses the run.
+`launcher.__main__` (requires exactly one run; checks `perf` is on PATH).

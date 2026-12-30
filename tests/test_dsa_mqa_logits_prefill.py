@@ -58,6 +58,7 @@ def test_args_field_order_and_dtype_coercion():
         "output_dtype",
         "span_mode",
         "clean_logits",
+        "queries_per_key",
     ]
     args = coerce_args(DsaMqaLogitsPrefillArgs, _BASE_SPEC)
     assert args == DsaMqaLogitsPrefillArgs(
@@ -80,7 +81,7 @@ def test_registration_support_and_facades():
     spec = find_kernel_profiler_spec(KIND, _BACKEND)
 
     assert KIND == "dsa_mqa_logits_prefill"
-    assert known_backends(KIND) == [_BACKEND, _DEEPGEMM_BACKEND]
+    assert known_backends(KIND) == [_BACKEND, _DEEPGEMM_BACKEND, "cudnn_dsa"]
     assert spec.kernel_kind == spec.table_name == KIND
     assert spec.args_schema is DsaMqaLogitsPrefillArgs
     assert spec.metric_family is MetricFamily.COMPUTE
@@ -611,6 +612,19 @@ def test_logical_scheduled_bytes(num_queries, num_keys, expected_bytes):
         )
         == expected_bytes
     )
+
+
+def test_pooled_span_counts_the_pairs_of_a_kpool_indexer():
+    # GLM-5.3-Flash: the row at position t sees (t + 1) // 4 pools.
+    from profiling.runners.attention._dsa_causal_tail import causal_ends, check_causal_tail
+
+    for prefix, rows in ((0, 4096), (2048, 2048), (8, 1), (100, 28)):
+        ends = causal_ends(rows, (prefix + rows) // 4, 4)
+        assert ends == [(prefix + row + 1) // 4 for row in range(rows)]
+    assert sum(causal_ends(4096, 1024, 4)) == 2_096_128
+    assert causal_ends(5, 8) == [4, 5, 6, 7, 8]
+    with pytest.raises(ValueError, match="must be <= num_keys"):
+        check_causal_tail(8, 1, 4)
 
 
 def test_scheduled_work_rejects_invalid_dimensions():

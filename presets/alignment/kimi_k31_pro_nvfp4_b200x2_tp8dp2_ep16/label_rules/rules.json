@@ -1738,9 +1738,7 @@
    "type": "collective",
    "role": "sequence-parallel reduce-scatter after the attention o_proj / embedding",
    "slot_suffixes": [
-    "kda_dense.sp_reduce_scatter",
-    "kda_moe.sp_reduce_scatter",
-    "mla_moe.sp_reduce_scatter"
+    "attention.sp_reduce_scatter"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -1755,9 +1753,7 @@
    "type": "collective",
    "role": "sequence-parallel reduce-scatter after the attention o_proj / embedding",
    "slot_suffixes": [
-    "kda_dense.sp_reduce_scatter",
-    "kda_moe.sp_reduce_scatter",
-    "mla_moe.sp_reduce_scatter"
+    "attention.sp_reduce_scatter"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -1772,9 +1768,7 @@
    "type": "collective",
    "role": "sequence-parallel reduce-scatter after the attention o_proj / embedding",
    "slot_suffixes": [
-    "kda_dense.sp_reduce_scatter",
-    "kda_moe.sp_reduce_scatter",
-    "mla_moe.sp_reduce_scatter"
+    "attention.sp_reduce_scatter"
    ],
    "phase": "forward",
    "cross_rank": "independent",
@@ -1790,9 +1784,7 @@
    "type": "collective",
    "role": "sequence-parallel reduce-scatter after the attention o_proj / embedding",
    "slot_suffixes": [
-    "kda_dense.sp_reduce_scatter",
-    "kda_moe.sp_reduce_scatter",
-    "mla_moe.sp_reduce_scatter"
+    "attention.sp_reduce_scatter"
    ],
    "phase": "forward",
    "cross_rank": "independent",

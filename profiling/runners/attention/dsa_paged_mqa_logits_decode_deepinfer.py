@@ -162,6 +162,22 @@ def scheduled_keys(batch_size: int, context_len: int, block_size: int) -> int:
     return batch_size * paged.pages_per_request(context_len, block_size) * block_size
 
 
+def moved_bytes(**args: Any) -> int:
+    """The bytes the call moves, from its args alone."""
+    batch_size, context_len, next_n, _, num_heads, head_dim, block_size = validate(**args)
+    rows = batch_size * next_n
+    keys = scheduled_keys(batch_size, context_len, block_size)
+    pages = paged.pages_per_request(context_len, block_size)
+    return (
+        rows * num_heads * (head_dim // 2 + 4)  # FP4 Q + packed scales
+        + 2 * rows * num_heads  # bf16 weights
+        + keys * (head_dim // 2 + 4)  # FP4 keys + scales, once per request
+        + 4 * rows * pages  # per-row block table
+        + 8 * rows  # context lens + indices
+        + 2 * next_n * keys  # bf16 logits
+    )
+
+
 def profile_dsa_paged_mqa_logits_decode_deepgemm_fp4(**kwargs: Any) -> ComputeMetrics:
     batch_size, context_len, next_n, max_model_len, num_heads, head_dim, block_size = validate(
         **kwargs
@@ -203,19 +219,9 @@ def profile_dsa_paged_mqa_logits_decode_deepgemm_fp4(**kwargs: Any) -> ComputeMe
     except Exception as exc:
         raise _failed(exc, "dsa_paged_mqa_logits_decode") from exc
 
-    rows = batch_size * next_n
-    keys = scheduled_keys(batch_size, context_len, block_size)
-    cells = next_n * keys
+    cells = next_n * scheduled_keys(batch_size, context_len, block_size)
     flops = 2 * cells * num_heads * head_dim
-    pages = paged.pages_per_request(context_len, block_size)
-    bytes_accessed = (
-        rows * num_heads * (head_dim // 2 + 4)  # FP4 Q + packed scales
-        + 2 * rows * num_heads  # bf16 weights
-        + keys * (head_dim // 2 + 4)  # FP4 keys + scales, once per request
-        + 4 * rows * pages  # per-row block table
-        + 8 * rows  # context lens + indices
-        + 2 * cells  # bf16 logits
-    )
+    bytes_accessed = moved_bytes(**kwargs)
     elapsed_s = time_ms / 1000.0
     return ComputeMetrics(
         time_ms=float(time_ms),

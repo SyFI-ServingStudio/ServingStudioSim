@@ -1,0 +1,465 @@
+//! mHC (several residual streams) → L1 `mhc_pre_rms_norm`, `mhc_fused_post_pre_rms_norm`, `mhc_fused_sum_post_pre_rms_norm`, `mhc_post`,
+//! `mhc_sum_post`, `mhc_shifted_pre`, `mhc_terminal_head`, `mega_mhc`.
+//!
+//! The residual stream is [rows, hc_mult, hidden]. pre mixes the sublayer input from the streams and applies RMSNorm. fused first
+//! writes the previous sublayer's output back to the streams (post), then mixes the next sublayer's input (pre).
+
+use common::gpu::sm_count;
+use kernel::bridge::DType;
+use kernel::kernels::{MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormSpec, MhcRmsNormKernelConfig, MhcRmsNormKernelInput};
+use kernel::kernels::{MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec, MhcFusedPostPreRmsNormSpec, MhcPostSpec, MhcPreRmsNormSpec, MhcShiftedPreSpec, MhcSumPostSpec, MhcTerminalHeadSpec};
+use kernel::Dim;
+use language::batch::{IterationBatch, RowCountSource};
+use language::config_constants::ConfigConstants;
+use language::dsl::{self, Extent, NewOutput, Stash, Tensor};
+use language::math::{MhcMath, OpMath, MHC_POST_MULTIPLIER};
+use crate::{OpDescription, OperandNames, SingleKernelOp};
+use language::workspace::{Workspace, WorkspaceQuery};
+
+/// Where post writes the new streams when it adds the sublayer output to the residual stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamUpdate {
+    /// Overwrites the old streams (`reuse_residual=True` in vLLM's tilelang kernel).
+    InPlace,
+    /// Allocates new streams and leaves the old ones unchanged (`reuse_residual=False`, and `mhc_post_tilelang`).
+    NewTensor,
+}
+
+impl StreamUpdate {
+    /// (new outputs, tensors written in place).
+    fn outputs(self, name: &str, residual_stream: Tensor) -> (Vec<NewOutput>, Vec<Tensor>) {
+        let info = dsl::tensor_info(residual_stream);
+        match self {
+            StreamUpdate::InPlace => (vec![], vec![residual_stream]),
+            StreamUpdate::NewTensor => (vec![NewOutput { name: format!("{name}.residual_stream"), shape: info.shape, dtype: info.dtype }], vec![]),
+        }
+    }
+}
+
+/// The weights and constants that pre reads at one sublayer boundary, and how post writes the streams.
+#[derive(Clone, Copy, Debug)]
+pub struct MhcBoundary {
+    /// The projection for the mix coefficients [hc·(2 + hc), hc·hidden] fp32.
+    pub projection: Tensor,
+    /// [3] fp32.
+    pub scale: Tensor,
+    /// [hc·(2 + hc)] fp32.
+    pub base: Tensor,
+    /// Weight of the sublayer input's RMSNorm [hidden].
+    pub norm: Tensor,
+    pub math: MhcMath,
+    pub stream_update: StreamUpdate,
+}
+
+impl MhcBoundary {
+    /// Declares `{layer_prefix}.hc_{sublayer}_{fn,scale,base}` and `{layer_prefix}.{norm_name}.weight`. projection_checkpoint_dtype is the
+    /// projection's dtype in the checkpoint (fp32 in the engine); pass None if it has not been checked.
+    pub fn declare(layer_prefix: &str, sublayer: &str, norm_name: &str, hc_mult: &Dim, hidden: &Dim, projection_checkpoint_dtype: Option<DType>, constants: &ConfigConstants, stream_update: StreamUpdate) -> Self {
+        let mix_width = hc_mult.clone() * (hc_mult.clone() + 2);
+        let name = |local: &str| format!("{layer_prefix}.hc_{sublayer}_{local}");
+        MhcBoundary {
+            projection: dsl::parameter_converted_from(&name("fn"), vec![mix_width.clone(), hc_mult.clone() * hidden.clone()], DType::Fp32, projection_checkpoint_dtype),
+            scale: dsl::parameter(&name("scale"), vec![Dim::lit(3)], DType::Fp32),
+            base: dsl::parameter(&name("base"), vec![mix_width], DType::Fp32),
+            norm: dsl::parameter(&format!("{layer_prefix}.{norm_name}.weight"), vec![hidden.clone()], DType::Bf16),
+            math: MhcMath {
+                mixing_norm_eps: constants.rms_norm_eps,
+                pre_eps: constants.hc_eps,
+                sinkhorn_eps: constants.hc_eps,
+                sinkhorn_iterations: constants.hc_sinkhorn_iterations,
+                post_multiplier: MHC_POST_MULTIPLIER,
+                output_norm_eps: constants.rms_norm_eps,
+            },
+            stream_update,
+        }
+    }
+
+    fn weights(&self) -> [Tensor; 4] {
+        [self.projection, self.scale, self.base, self.norm]
+    }
+}
+
+/// The fp32 mix coefficients that one boundary's pre computes for the next boundary's post: post [rows, hc, 1], comb [rows, hc,
+/// hc]. They travel with the residual stream.
+#[derive(Clone, Copy, Debug, Stash)]
+pub struct MhcMix {
+    pub post: Tensor,
+    pub comb: Tensor,
+}
+
+impl MhcMix {
+    /// Shapes per row: [post, comb].
+    fn row_shapes(hc_mult: &Dim) -> [Vec<Dim>; 2] {
+        [vec![hc_mult.clone(), Dim::lit(1)], vec![hc_mult.clone(), hc_mult.clone()]]
+    }
+
+    /// The program's input ports `post_mix` and `comb_mix`, for a program that starts at a middle layer.
+    pub fn input_ports(row_count_source: RowCountSource, hc_mult: &Dim) -> Self {
+        let [post, comb] = Self::row_shapes(hc_mult).map(|row| [Extent::BatchRows(row_count_source)].into_iter().chain(row.into_iter().map(Extent::Fixed)).collect::<Vec<_>>());
+        MhcMix { post: dsl::input_port("post_mix", post, DType::Fp32, false), comb: dsl::input_port("comb_mix", comb, DType::Fp32, false) }
+    }
+
+    /// Passes them to the next program, with the port names of [`Self::input_ports`].
+    pub fn output_ports(self) {
+        dsl::output_port("post_mix", vec![self.post]);
+        dsl::output_port("comb_mix", vec![self.comb]);
+    }
+}
+
+/// The config for streams [rows, hc_mult, hidden]. backends stays empty; the build fills in the deployment default by kind.
+fn config(residual_stream: Tensor) -> (MhcRmsNormKernelConfig, RowCountSource) {
+    let residual_stream_info = dsl::tensor_info(residual_stream);
+    let [row_extent, hc_mult, hidden] = residual_stream_info.shape.as_slice() else { panic!("{} must be [rows, hc_mult, hidden]", residual_stream_info.name) };
+    let config = MhcRmsNormKernelConfig {
+        backends: Vec::new(),
+        gpu_name: dsl::gpu_name(),
+        hidden_size: hidden.fixed().clone(),
+        hc_mult: hc_mult.fixed().get(),
+        hidden_dtype: residual_stream_info.dtype,
+    };
+    (config, row_extent.row_count_source())
+}
+
+fn sublayer_input(name: &str, residual_stream: Tensor) -> NewOutput {
+    let residual_stream_info = dsl::tensor_info(residual_stream);
+    NewOutput { name: format!("{name}.output"), shape: vec![residual_stream_info.shape[0].clone(), residual_stream_info.shape[2].clone()], dtype: residual_stream_info.dtype }
+}
+
+/// pre's new outputs: the sublayer input and the two mix coefficients for the next post.
+fn pre_outputs(name: &str, residual_stream: Tensor) -> Vec<NewOutput> {
+    let stream_shape = residual_stream.shape();
+    let [post, comb] = MhcMix::row_shapes(stream_shape[1].fixed());
+    let mix = |local: &str, row: Vec<Dim>| NewOutput {
+        name: format!("{name}.{local}"),
+        shape: [stream_shape[0].clone()].into_iter().chain(row.into_iter().map(Extent::Fixed)).collect(),
+        dtype: DType::Fp32,
+    };
+    vec![sublayer_input(name, residual_stream), mix("post_mix", post), mix("comb_mix", comb)]
+}
+
+/// Before the first sublayer: mixes the sublayer input from the streams and applies RMSNorm. Returns ([rows, hidden], mix coefficients).
+pub fn mhc_pre_rms_norm(name: &str, residual_stream: Tensor, boundary: &MhcBoundary) -> (Tensor, MhcMix) {
+    let (config, row_count_source) = config(residual_stream);
+    let reads = [residual_stream].into_iter().chain(boundary.weights()).collect();
+    let description = MhcPreRmsNorm { config, row_count_source, has_weights: true };
+    let outputs = dsl::record_op_with_math(name, Box::new(description), OpMath::Mhc(boundary.math), reads, pre_outputs(name, residual_stream), vec![]);
+    (outputs[0], MhcMix { post: outputs[1], comb: outputs[2] })
+}
+
+/// [`mhc_pre_rms_norm`] for the training forward: same price, without listing weights and mix coefficients. The training backward
+/// does not write these weights' gradients yet, so declaring the parameters would make `report::check` report missing gradients
+/// and change resident memory.
+pub fn mhc_pre_rms_norm_without_weights(name: &str, residual_stream: Tensor) -> Tensor {
+    let (config, row_count_source) = config(residual_stream);
+    let output = sublayer_input(name, residual_stream);
+    dsl::record_op(name, Box::new(MhcPreRmsNorm { config, row_count_source, has_weights: false }), vec![residual_stream], vec![output], vec![])[0]
+}
+
+/// Between sublayers: writes sublayer_output back to the streams with the previous boundary's mix (see [`StreamUpdate`]), then
+/// mixes the next sublayer's input. Returns (streams, next sublayer input, new mix coefficients).
+pub fn mhc_fused_post_pre_rms_norm(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, boundary: &MhcBoundary) -> (Tensor, Tensor, MhcMix) {
+    let (config, row_count_source) = config(residual_stream);
+    assert_eq!(dsl::tensor_info(sublayer_output).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: the sublayer output must be hidden wide");
+    let reads = [sublayer_output, residual_stream, mix.post, mix.comb].into_iter().chain(boundary.weights()).collect();
+    record_post_pre(name, Box::new(MhcFusedPostPreRmsNorm { config, row_count_source }), reads, residual_stream, boundary)
+}
+
+/// [`mhc_fused_post_pre_rms_norm`] when the previous sublayer's output is not summed yet: post also sums the partials and shared.
+pub fn mhc_fused_sum_post_pre_rms_norm(name: &str, partials: &[Tensor], shared: Tensor, residual_stream: Tensor, mix: MhcMix, boundary: &MhcBoundary)
+    -> (Tensor, Tensor, MhcMix) {
+    let (config, row_count_source) = config(residual_stream);
+    let op_description = MhcFusedSumPostPreRmsNorm { config: sum_config(name, config, partials, shared, residual_stream), row_count_source };
+    let reads = partials.iter().copied().chain([shared, residual_stream, mix.post, mix.comb]).chain(boundary.weights()).collect();
+    record_post_pre(name, Box::new(op_description), reads, residual_stream, boundary)
+}
+
+fn record_post_pre(name: &str, op_description: Box<dyn OpDescription>, reads: Vec<Tensor>, residual_stream: Tensor, boundary: &MhcBoundary) -> (Tensor, Tensor, MhcMix) {
+    let (new_stream, in_place) = boundary.stream_update.outputs(name, residual_stream);
+    let new_outputs = pre_outputs(name, residual_stream).into_iter().chain(new_stream).collect();
+    let outputs = dsl::record_op_with_math(name, op_description, OpMath::Mhc(boundary.math), reads, new_outputs, in_place);
+    (outputs.get(3).copied().unwrap_or(residual_stream), outputs[0], MhcMix { post: outputs[1], comb: outputs[2] })
+}
+
+fn sum_config(name: &str, mhc: MhcRmsNormKernelConfig, partials: &[Tensor], shared: Tensor, residual_stream: Tensor) -> MhcFusedSumKernelConfig {
+    for &addend in partials.iter().chain([&shared]) {
+        assert_eq!(dsl::tensor_info(addend).shape[1], dsl::tensor_info(residual_stream).shape[2], "{name}: every addend must be hidden wide");
+    }
+    MhcFusedSumKernelConfig {
+        backends: Vec::new(),
+        gpu_name: mhc.gpu_name,
+        hidden_size: mhc.hidden_size,
+        hc_mult: mhc.hc_mult,
+        hidden_dtype: mhc.hidden_dtype,
+        num_partials: partials.len() as u32,
+        shared_addend: true,
+    }
+}
+
+/// post as its own launch, where no pre follows directly: writes sublayer_output back to the streams with the last pre's
+/// coefficients → L1 `mhc_post`. It launches with the residual stream's rows. Returns the streams.
+pub fn mhc_post(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
+    let (config, row_count_source) = config(residual_stream);
+    record_post(name, Box::new(MhcPost { config, row_count_source }), vec![sublayer_output, residual_stream, mix.post, mix.comb], residual_stream, stream_update)
+}
+
+/// [`mhc_post`] that also sums the addends of the sublayer output (see [`mhc_fused_sum_post_pre_rms_norm`]) → L1 `mhc_sum_post`.
+pub fn mhc_sum_post(name: &str, partials: &[Tensor], shared: Tensor, residual_stream: Tensor, mix: MhcMix, stream_update: StreamUpdate) -> Tensor {
+    let (config, row_count_source) = config(residual_stream);
+    let op_description = MhcSumPost { config: sum_config(name, config, partials, shared, residual_stream), row_count_source };
+    let reads = partials.iter().copied().chain([shared, residual_stream, mix.post, mix.comb]).collect();
+    record_post(name, Box::new(op_description), reads, residual_stream, stream_update)
+}
+
+fn record_post(name: &str, op_description: Box<dyn OpDescription>, reads: Vec<Tensor>, residual_stream: Tensor, stream_update: StreamUpdate) -> Tensor {
+    let (new_stream, in_place) = stream_update.outputs(name, residual_stream);
+    let outputs = dsl::record_op_with_math(name, op_description, OpMath::MhcPost, reads, new_stream, in_place);
+    outputs.first().copied().unwrap_or(residual_stream)
+}
+
+/// The weights [`mhc_terminal_head`] reads: projection [hc, hc·hidden], scale [1] and base [hc] in fp32, and norm [hidden].
+#[derive(Clone, Copy, Debug)]
+pub struct MhcHeadWeights {
+    pub projection: Tensor,
+    pub scale: Tensor,
+    pub base: Tensor,
+    pub norm: Tensor,
+}
+
+/// After the last layer: post, mixing the streams into one (the hc head) and RMSNorm in one launch → L1 `mhc_terminal_head`.
+/// Returns [rows, hidden].
+pub fn mhc_terminal_head(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mix: MhcMix, weights: &MhcHeadWeights, constants: &ConfigConstants) -> Tensor {
+    let (config, row_count_source) = config(residual_stream);
+    let output = sublayer_input(name, residual_stream);
+    let description = MhcTerminalHead { config, row_count_source };
+    let math = OpMath::MhcHead { mixing_norm_eps: constants.rms_norm_eps, pre_eps: constants.hc_eps, output_norm_eps: constants.rms_norm_eps };
+    let reads = vec![sublayer_output, residual_stream, mix.post, mix.comb, weights.projection, weights.scale, weights.base, weights.norm];
+    dsl::record_op_with_math(name, Box::new(description), math, reads, vec![output], vec![])[0]
+}
+
+#[derive(Clone, Debug)]
+struct MhcTerminalHead {
+    config: MhcRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcTerminalHead {
+    type Spec = MhcTerminalHeadSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+}
+
+/// The shape of the streams: [rows, hc_mult, hidden].
+pub fn residual_stream_shape(row_count_source: RowCountSource, hc_mult: kernel::Dim, hidden: kernel::Dim) -> Vec<Extent> {
+    vec![Extent::BatchRows(row_count_source), Extent::Fixed(hc_mult), Extent::Fixed(hidden)]
+}
+
+#[derive(Clone, Debug)]
+struct MhcPreRmsNorm {
+    config: MhcRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+    /// Only affects operand names.
+    has_weights: bool,
+}
+
+impl SingleKernelOp for MhcPreRmsNorm {
+    type Spec = MhcPreRmsNormSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn operand_names(&self) -> OperandNames {
+        if !self.has_weights {
+            return OperandNames { reads: &["residual_stream"], writes: &["output"] };
+        }
+        OperandNames { reads: &["residual_stream", "fn", "scale", "base", "norm"], writes: &["output", "next_post_mix", "next_comb_mix"] }
+    }
+    /// See [`split_k_workspace`].
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let rows = query.batch.resolve_row_count(self.row_count_source);
+        (query.backend == "vllm_tilelang").then(|| split_k_workspace(&self.config, rows)).flatten()
+    }
+}
+
+/// vLLM `model_executor/kernels/mhc/tilelang.py`, `_hc_prenorm_gemm_outputs`: per split of the inner dimension, the mixing
+/// logits [rows, hc·(hc+2)] and the sum of squares [rows], fp32. The splits spread the kernel over the GPU's SMs
+/// (`compute_num_split(64, hc·hidden, ceil(rows / 64))`).
+pub(super) fn split_k_workspace(config: &MhcRmsNormKernelConfig, rows: u32) -> Option<Vec<Workspace>> {
+    let inner = u64::from(config.hc_mult) * u64::from(config.hidden_size.get());
+    let most_splits = (inner.div_ceil(64) / 4).max(1);
+    let splits = (u64::from(sm_count(&config.gpu_name)?) / u64::from(rows.div_ceil(64).max(1))).clamp(1, most_splits);
+    let outputs = u64::from(config.hc_mult * (config.hc_mult + 2));
+    Some(vec![Workspace::during_launch("split_k", splits * u64::from(rows) * (outputs + 1) * 4)])
+}
+
+#[derive(Clone, Debug)]
+struct MhcFusedPostPreRmsNorm {
+    config: MhcRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcFusedPostPreRmsNorm {
+    type Spec = MhcFusedPostPreRmsNormSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames {
+            reads: &["sublayer_output", "residual_stream", "post_mix", "comb_mix", "fn", "scale", "base", "norm"],
+            writes: &["output", "next_post_mix", "next_comb_mix", "residual_stream"],
+        }
+    }
+    /// See [`split_k_workspace`]. Up to 32 rows vLLM runs another kernel, which is not read yet.
+    fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
+        let rows = query.batch.resolve_row_count(self.row_count_source);
+        (query.backend == "vllm_tilelang" && rows > 32).then(|| split_k_workspace(&self.config, rows)).flatten()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MhcFusedSumPostPreRmsNorm {
+    config: MhcFusedSumKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcFusedSumPostPreRmsNorm {
+    type Spec = MhcFusedSumPostPreRmsNormSpec;
+
+    fn config(&self) -> &MhcFusedSumKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn operand_names(&self) -> OperandNames {
+        // The number of partials varies; the operands have names only when there is one.
+        if self.config.num_partials != 1 {
+            return OperandNames::default();
+        }
+        OperandNames {
+            reads: &["routed_output", "shared_output", "residual_stream", "post_mix", "comb_mix", "fn", "scale", "base", "norm"],
+            writes: &["output", "next_post_mix", "next_comb_mix", "residual_stream"],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MhcPost {
+    config: MhcRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcPost {
+    type Spec = MhcPostSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["sublayer_output", "residual_stream", "post_mix", "comb_mix"], writes: &["residual_stream"] }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MhcSumPost {
+    config: MhcFusedSumKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcSumPost {
+    type Spec = MhcSumPostSpec;
+
+    fn config(&self) -> &MhcFusedSumKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn operand_names(&self) -> OperandNames {
+        // As for [`MhcFusedSumPostPreRmsNorm`]: names only when there is one partial.
+        if self.config.num_partials != 1 {
+            return OperandNames::default();
+        }
+        OperandNames { reads: &["routed_output", "shared_output", "residual_stream", "post_mix", "comb_mix"], writes: &["residual_stream"] }
+    }
+}
+
+// ───────────────────────── pre without the norm, and the fused kernel with quantized output ─────────────────────────
+
+/// pre as its own launch, without the norm: mixes the sublayer input [rows, hidden] from the streams → L1 `mhc_shifted_pre`. It
+/// mixes with the previous pre coefficients in mixes, then writes this launch's coefficients there in place.
+pub fn mhc_shifted_pre(name: &str, residual_stream: Tensor, mixes: Tensor) -> Tensor {
+    let (config, row_count_source) = config(residual_stream);
+    let output = sublayer_input(name, residual_stream);
+    dsl::record_op(name, Box::new(MhcShiftedPre { config, row_count_source }), vec![residual_stream, mixes], vec![output], vec![mixes])[0]
+}
+
+#[derive(Clone, Debug)]
+struct MhcShiftedPre {
+    config: MhcRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MhcShiftedPre {
+    type Spec = MhcShiftedPreSpec;
+
+    fn config(&self) -> &MhcRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MhcRmsNormKernelInput {
+        MhcRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+}
+
+/// post + pre + norm, plus an MXFP8 copy of the next sublayer's input (scales laid out by scale_layout) → L1 `mega_mhc`. Returns
+/// (bf16, MXFP8). Reads the previous coefficients in mixes and replaces them in place with the new ones.
+pub fn mega_mhc(name: &str, sublayer_output: Tensor, residual_stream: Tensor, mixes: Tensor, scale_layout: &str) -> (Tensor, Tensor) {
+    let (mhc, row_count_source) = config(residual_stream);
+    let description = MegaMhc {
+        config: MegaMhcKernelConfig {
+            backends: Vec::new(),
+            gpu_name: mhc.gpu_name,
+            hidden_size: mhc.hidden_size,
+            hc_mult: mhc.hc_mult,
+            hidden_dtype: mhc.hidden_dtype,
+            sf_layout: scale_layout.to_string(),
+        },
+        row_count_source,
+    };
+    let bf16 = sublayer_input(name, residual_stream);
+    let quantized = NewOutput { name: format!("{name}.mxfp8"), shape: bf16.shape.clone(), dtype: DType::Mxfp8E4m3 };
+    let written = dsl::record_op(name, Box::new(description), vec![sublayer_output, residual_stream, mixes], vec![bf16, quantized], vec![residual_stream, mixes]);
+    (written[0], written[1])
+}
+
+#[derive(Clone, Debug)]
+struct MegaMhc {
+    config: MegaMhcKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for MegaMhc {
+    type Spec = MegaMhcSpec;
+
+    fn config(&self) -> &MegaMhcKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MegaMhcKernelInput {
+        MegaMhcKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+}
+

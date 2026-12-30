@@ -1,7 +1,7 @@
 """DeepGEMM's non-gated ReLU² + post-expert RMSNorm fused EP MoE layer.
 
 Wire string: ``"mega_moe_relu2_postnorm"`` -- matches Rust ``KernelSpec::KIND``
-in ``simulator/src/timing/kernels/mega_moe_relu2_postnorm.rs``.
+in ``simulator/kernel/kernels/mega_moe_relu2_postnorm.rs``.
 
 One launch of ``sm100_fp8_fp4_mega_moe_impl`` (via
 ``deep_gemm.fp8_fp4_mega_moe(..., activation="relu2",
@@ -34,7 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import BackendDoc, KernelDoc, arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -44,6 +44,7 @@ from profiling.db.registry import (
     register,
 )
 from profiling.db.work import KernelWork, ep_exchange_bytes, mxfp8_row_bytes
+from profiling.kernels._collective import WEIGHTS_METHOD
 
 KIND = "mega_moe_relu2_postnorm"
 
@@ -90,9 +91,7 @@ class MegaMoeRelu2PostnormArgs(KernelArgs):
     weight_dtype: DType = arg(
         doc="Routed expert weight format: mxfp4_e2m1 (one UE8M0 scale per 32)."
     )
-    shared_weight_dtype: DType = arg(
-        doc="Fused shared expert weight and activation format: bf16."
-    )
+    shared_weight_dtype: DType = arg(doc="Fused shared expert weight and activation format: bf16.")
     per_slot_rows: tuple[int, ...] = arg(
         unit="rows",
         doc=(
@@ -127,12 +126,7 @@ DOC = KernelDoc(
         "bytes per GPU = touched local FP4 routed weights + FP32 post-norm scales + routed activations + BF16 shared weights and activations",
     ),
     default_metric="time_ms",
-    method=(
-        CUPTI_METHOD + " All GPUs launch together: each launch follows a GPU sleep "
-        "and a one-element NCCL all-reduce, so no GPU waits on another's late "
-        "launch. The time is the median over launches of the slowest GPU's kernel "
-        "time in that launch."
-    ),
+    method=WEIGHTS_METHOD,
     caveats=(
         "Which source GPU a routed row comes from is not an input: the runner "
         "spreads each slot's rows over the source GPUs with a fixed-seed shuffle.",

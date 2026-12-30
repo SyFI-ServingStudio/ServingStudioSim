@@ -1,7 +1,7 @@
 """DeepInfer's candidate block scores (``candidate_block_max``).
 
 Wire string: ``"candidate_block_max"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/candidate_block_max.rs``.
+``simulator/kernel/kernels/candidate_block_max.rs``.
 
 On the candidate source layer DeepInfer (``index_attn.py``
 ``_topk_candidate_block``) reduces each row's dense bf16 logits to one score
@@ -14,7 +14,9 @@ Why a new kind: a strided block max over a ragged logits matrix, with its
 task-list launch, matches no existing reduction kind.
 
 Key: one request's causal-tail chunk (as ``mqa_logits_prefill_chunk``) and
-the block size.
+the block size: 8 or 16 keys (DeepInfer's wrapper), or 4 (the same TileLang
+kernel called directly: a 4:1-compressed index scored per 16-token block, the
+block score of a sparse-attention indexer).
 """
 
 from __future__ import annotations
@@ -39,7 +41,8 @@ KIND = "candidate_block_max"
 class CandidateBlockMaxArgs(KernelArgs):
     num_queries: int = arg(unit="tokens", doc="Logits rows of the chunk.")
     context_len: int = arg(
-        unit="tokens", doc="Context of the request, the rows included; the rows are its last tokens."
+        unit="tokens",
+        doc="Context of the request, the rows included; the rows are its last tokens.",
     )
     compress_ratio: int = arg(unit="tokens", doc="Context tokens per compressed index key.")
     block_size: int = arg(unit="tokens", doc="Keys per scored block.")
@@ -58,7 +61,8 @@ DOC = KernelDoc(
     subcategory="DSA",
     formula=("bytes = 2 · P + 2 · P / block_size + 8 · num_queries, P = valid logits",),
     default_metric="time_ms",
-    method=CUPTI_METHOD + " Both launches count. Checked against DeepInfer's candidate_block_max_ref first.",
+    method=CUPTI_METHOD
+    + " Both launches count. Checked against DeepInfer's candidate_block_max_ref first.",
 )
 
 

@@ -4,7 +4,7 @@
 Wire string: ``"candidate_compact_lens"``.
 
 One ``_get_candidate_compact_lens_kernel`` launch counts, per row, the valid
-key tokens inside its candidate blocks. DeepSeek-V4.1 prefill runs it once per
+key tokens inside its candidate blocks. Prefill runs it once per
 step on the first candidate consumer (``index_attn.py``
 ``_get_candidate_metadata``).
 

@@ -1,7 +1,7 @@
 """DeepGEMM's fused mHC boundary with the FP8 cast, as DeepInfer calls it (``deep_gemm.mega_mhc``).
 
 Wire string: ``"mega_mhc"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/mega_mhc.rs``.
+``simulator/kernel/kernels/mega_mhc.rs``.
 
 One ``sm100_mega_mhc_impl`` launch per sub-layer entry and GPU: the previous
 sub-layer's mHC post (``post_mix * x + comb_res_mixᵀ @ residual``), this

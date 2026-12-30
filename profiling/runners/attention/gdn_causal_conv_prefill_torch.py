@@ -14,6 +14,7 @@ from typing import Any
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention._gdn_common import reject_other_weight_dtype
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
@@ -156,6 +157,7 @@ def _logical_bytes(
     kernel_size: int,
     dtype: DType,
     state_dtype: DType,
+    weight_dtype: DType | None = None,
 ) -> float:
     """Logical boundary traffic, excluding Torch composite intermediates.
 
@@ -163,11 +165,12 @@ def _logical_bytes(
     and fixed-int32 slot indices. Prior state is not read for fresh prefill.
     """
     activation_elements = 2 * batch_size * sequence_length * channels
-    weight_elements = channels * kernel_size
+    weight_bytes = channels * kernel_size * (weight_dtype or dtype).size_bytes()
     state_write_elements = batch_size * channels * (kernel_size - 1)
     slot_index_bytes = batch_size * 4
     return (
-        (activation_elements + weight_elements) * dtype.size_bytes()
+        activation_elements * dtype.size_bytes()
+        + weight_bytes
         + state_write_elements * state_dtype.size_bytes()
         + slot_index_bytes
     )
@@ -180,8 +183,10 @@ def profile_gdn_causal_conv_prefill(
     kernel_size: int,
     dtype: DType | str,
     state_dtype: DType | str,
+    weight_dtype: DType | str | None = None,
 ) -> ComputeMetrics:
     """Profile the complete multi-launch Torch fresh-prefill reference."""
+    reject_other_weight_dtype("gdn_causal_conv_prefill:torch", dtype, weight_dtype)
     args = _validate_args(
         batch_size=batch_size,
         sequence_length=sequence_length,
