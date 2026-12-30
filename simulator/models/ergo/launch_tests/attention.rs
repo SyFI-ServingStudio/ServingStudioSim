@@ -2,14 +2,24 @@
 //! that touches those pages, independently of projections and the draft.
 
 use super::*;
-use config::{ResidualLayout, TargetAttention};
+use config::{DecodeKvSplits, ResidualLayout, TargetAttention};
 use contract::kv_layout::{KvPrecision, PartStorage};
 use serde_json::{json, Value};
 
 pub(super) fn target(layout: ResidualLayout, draft_tokens: u32) -> UnisonErgoModel {
+    built(TargetAttention::PagedFp8, None, layout, draft_tokens).unwrap()
+}
+
+fn built(
+    attention: TargetAttention,
+    decode_kv_splits: Option<DecodeKvSplits>,
+    layout: ResidualLayout,
+    draft_tokens: u32,
+) -> Result<UnisonErgoModel, BuildError> {
     let model = load_target();
     let deployment = ErgoParallel {
-        attention: TargetAttention::PagedFp8,
+        attention,
+        decode_kv_splits,
         residual: layout,
         graphs: CudaGraphs::from_split_sizes(&[64, 256], &[4, 8], draft_tokens + 1),
         ..parallel(8, 1, draft_tokens)
@@ -24,7 +34,6 @@ pub(super) fn target(layout: ResidualLayout, draft_tokens: u32) -> UnisonErgoMod
         LayerFolding::AllIdentical,
         &PerfApiBridge::structure_only(),
     )
-    .unwrap()
 }
 
 /// A folded layer group shares one slot. Compare every group, including
@@ -73,7 +82,7 @@ fn check_reads(
     let mut seen = [false; 2];
     for (config, input) in reads {
         let backend = if kind == "paged_attn_batch_decode" {
-            "sglang_trtllm_gen_kv_splits32"
+            "sglang_trtllm_gen_kv_splits_auto"
         } else {
             "sglang_trtllm_gen"
         };
@@ -238,4 +247,24 @@ fn ordinary_decode_uses_one_query_per_request_and_no_draft_pool() {
         json!({"batch_size":4, "max_kv_len":1024, "total_kv_len":4096}),
         None,
     );
+}
+
+/// The split count picks the measured decode call of every target layer, and only `paged_fp8` has it.
+#[test]
+fn decode_kv_splits_select_the_paged_fp8_decode_rows() {
+    let backends = |splits| {
+        let model = built(TargetAttention::PagedFp8, splits, ResidualLayout::Replicated, 8).unwrap();
+        let slots = &model.forward_program().tree().slots;
+        let decodes = slots.iter().filter(|slot| slot.kind == "paged_attn_batch_decode");
+        let backends: Vec<_> = decodes.map(|slot| slot.kernel_config["backends"].clone()).collect();
+        assert!(backends.len() >= 2 && backends.iter().all(|backend| *backend == backends[0]), "{backends:?}");
+        backends[0].clone()
+    };
+    assert_eq!(backends(Some(DecodeKvSplits::FlashinferCount)), json!(["sglang_trtllm_gen_kv_splits_auto"]));
+    assert_eq!(backends(Some(DecodeKvSplits::RaisedTo32)), json!(["sglang_trtllm_gen_kv_splits32"]));
+    assert_eq!(backends(None), backends(Some(DecodeKvSplits::FlashinferCount)));
+    for splits in [DecodeKvSplits::FlashinferCount, DecodeKvSplits::RaisedTo32] {
+        let refused = built(TargetAttention::MixedKv, Some(splits), ResidualLayout::SequenceParallel, 8).err().unwrap().to_string();
+        assert!(refused.contains("decode_kv_splits"), "{refused}");
+    }
 }

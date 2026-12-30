@@ -92,7 +92,10 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
             .kind::<PagedAttnBatchPrefillSpec>(&backends.trtllm_attn),
         TargetAttention::PagedFp8 => defaults
             .kind::<FusedFp8QkvKvCacheSpec>(&["sglang"])
-            .kind::<PagedAttnBatchDecodeSpec>(&["sglang_trtllm_gen_kv_splits32"])
+            .kind::<PagedAttnBatchDecodeSpec>(match parallel.decode_kv_splits.unwrap_or_default() {
+                config::DecodeKvSplits::FlashinferCount => &["sglang_trtllm_gen_kv_splits_auto"],
+                config::DecodeKvSplits::RaisedTo32 => &["sglang_trtllm_gen_kv_splits32"],
+            })
             .kind::<PagedAttnBatchPrefillSpec>(&["sglang_trtllm_gen"]),
     };
     if !backends.draft_ar_fusion.is_empty() {
@@ -163,6 +166,9 @@ fn check_deployment(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel
     let (tp, dp) = (u32::from(parallel.tp_size), u32::from(parallel.dp_size));
     if tp == 0 || dp == 0 {
         return Err(format!("tp_size ({tp}) and dp_size ({dp}) must be >= 1"));
+    }
+    if parallel.decode_kv_splits.is_some() && parallel.attention != TargetAttention::PagedFp8 {
+        return Err("decode_kv_splits is a choice of attention: paged_fp8; leave it out otherwise".into());
     }
     if parallel.residual == config::ResidualLayout::Replicated && dp != 1 {
         return Err("replicated residual requires dp_size = 1".into());

@@ -185,4 +185,37 @@ register(
     )
 )
 
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_trtllm_gen_kv_splits_auto",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_sglang_paged_attn_batch_decode_auto_kv_splits",
+        ),
+        table_name=KIND,
+        args_schema=PagedAttnBatchDecodeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            kv=frozenset({DType.FP8_E4M3}),
+            sm_targets=_SUPPORT.sm_targets,
+        ),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang trtllm_mha FP8 paged decode with separate K/V pools, "
+                "64-token pages, persistent counters and BF16 output. FlashInfer "
+                "chooses the KV splits, max(1, SMs // (batch * KV heads)), as SGLang "
+                "does unless SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS is set. On a B200, 14 "
+                "full-attention rows of at least 5 requests measured again in another "
+                "process were off by a median of 0.8% and at most 7.5%. A sliding-window "
+                "layer makes the same call under both SGLang backends, so their B200 rows "
+                "differ there only by noise: 74 of 2,286 by more than 5%, at most 17%."
+            ),
+        ),
+    )
+)
+
 __all__ = ["KIND", "PagedAttnBatchDecodeArgs"]

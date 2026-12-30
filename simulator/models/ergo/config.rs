@@ -228,6 +228,20 @@ impl TargetAttention {
     }
 }
 
+/// How many CTAs a `paged_fp8` decode call splits the KV of one (request, KV head) over on global-attention layers. Sliding-window
+/// layers always take FlashInfer's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodeKvSplits {
+    /// FlashInfer's own count, `max(1, SMs / (batch · KV heads))`: SGLang without `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS`.
+    #[default]
+    FlashinferCount,
+    /// Raised to 32 where FlashInfer's count is lower, as far as SGLang's workspace allows: SGLang with that variable at 32 and
+    /// `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS` at 1.
+    #[serde(rename = "raised_to_32")]
+    RaisedTo32,
+}
+
 /// How each TP rank stores the residual between sublayers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -267,6 +281,8 @@ pub struct ErgoParallel {
     /// Only a replicated residual has this choice; None is its default.
     pub expert_exchange: Option<ExpertExchange>,
     pub attention: TargetAttention,
+    /// Only `paged_fp8` has this choice; None is its default.
+    pub decode_kv_splits: Option<DecodeKvSplits>,
     pub backends: ErgoBackends,
 }
 
