@@ -345,7 +345,7 @@ batch's, so prefill rows in the case raise it. A fraction outside 0 to 1, or
 the field on a member that does not draft, answers 400, by `GET` or `POST`.
 
 ```bash
-curl -s "$API/predict?preset=Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark&max_model_len=131072&workload=diverse_100&decode_count=8&average_decode_length=4096&accepted_draft_fraction=0.5" \
+curl -s "$API/predict?preset=Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark&gpu=NVIDIA%20B200&max_model_len=131072&target=sequence_parallel_mixed_kv&workload=diverse_100&decode_count=8&average_decode_length=4096&accepted_draft_fraction=0.5" \
   | jq '.cases[0].speculative'
 ```
 
