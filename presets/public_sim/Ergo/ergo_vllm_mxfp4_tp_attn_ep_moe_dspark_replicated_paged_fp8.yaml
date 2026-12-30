@@ -1,8 +1,11 @@
-# One B200 NVL8 node, TP8 attention and EP8 experts. The target keeps a
-# replicated residual and stores global and sliding-window KV in FP8 on
-# 64-token pages. The BF16 DSpark draft proposes eight tokens per step.
-# Keep the reference workload's routes and 50 GiB target KV budget per GPU.
-# Its measured vLLM duty-cycle factors apply only to the original layout.
+# SGLang's Ergo MXFP4 on one HGX NVL8 node, TP8 attention and EP8 experts. The
+# target keeps a replicated residual and stores global and sliding-window KV in
+# FP8 on 64-token pages. The BF16 DSpark draft proposes eight tokens per step.
+# B200: the reference workload's routes and 50 GiB target KV budget per GPU. Its
+# measured vLLM duty-cycle factors apply only to the original layout.
+# B300: the settings of SGLang's own capture (2026-12-02). A step is prefill or
+# decode, never both, of at most 16384 tokens and 64 requests; 92 GB of target KV
+# per GPU is the server log's pool (22,450,816 tokens of the 16 global layers).
 deployment: unified
 pools:
   main:
@@ -10,23 +13,28 @@ pools:
       - replicas: ${replicas}
         arch:
           preset: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
-          gpu: NVIDIA B200
-          max_model_len: 131072
+          gpu: ${gpu}
+          max_model_len: ${max_model_len}
           target: replicated_paged_fp8
         worker:
           type: speculative
-          max_batch_tokens: 8192
-          batch_policy: mix
+          max_batch_tokens: ${max_batch_tokens}
+          batch_policy: ${batch_policy}
           prefill_schedule_mode: ${prefill_schedule_mode}
           prefill_schedule_interval: ${prefill_schedule_interval}
           draft_tokens: 8
           acceptance_seed: 73
-          attn_gpu_memory_gb: 53.687091
+          max_num_seqs: ${max_num_seqs}
+          attn_gpu_memory_gb: ${attn_gpu_memory_gb}
 sweep:
   replicas: [1]
-# By default each step can admit prefill. With after-prefill, the worker
+# On B200, by default each step can admit prefill. With after-prefill, the worker
 # reserves the next two steps for decode if there are requests to decode.
 compound:
   prefill_schedule_mode:
     periodic: {prefill_schedule_interval: 1}
     after-prefill: {prefill_schedule_interval: 2}
+  gpu:
+    NVIDIA B200: {max_model_len: 131072, max_batch_tokens: 8192, batch_policy: mix, max_num_seqs: null, attn_gpu_memory_gb: 53.687091}
+    NVIDIA B300: {max_model_len: 262144, max_batch_tokens: 16384, batch_policy: separate-prefill-priority, max_num_seqs: 64, attn_gpu_memory_gb: 92.0}
+constraints: [gpu == "NVIDIA B200" or prefill_schedule_mode == "periodic"]

@@ -2,21 +2,18 @@
 # on one HGX NVL8 node of B200 or B300: TP8 attention, the routed experts EP8
 # over NVLink with deep_gemm_mega_moe (presets/alignment/ergo_mxfp4_b200_tp8_ep8
 # and ergo_mxfp4_b300_tp8_ep8). The MoE rows are measured for this capture's
-# routes on each GPU. max_model_len 131072 is the capture's --max-model-len.
+# routes on each GPU. max_model_len is each capture's own limit: 131072 for vLLM, 262144 for SGLang on B300.
 checkpoint: Amazon-FMR/Ergo
 gpu: ${gpu}
 arch:
   type: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
-  # The capture's server log is lost. These lists come from B300 server logs of the same engine commit with the
-  # same two limits (max_prefill_cudagraph_capture_tokens 8192, max_decode_cudagraph_capture_requests 64); the
-  # engine's grid functions (vllm/config/compilation.py) give the same.
-  prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224,
-    256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840,
-    4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 8192]
-  decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56,
-    64]
+  prefill_cudagraph_capture_token_sizes: ${prefill_cudagraph_capture_token_sizes}
+  decode_cudagraph_capture_request_sizes: ${decode_cudagraph_capture_request_sizes}
   residual: ${residual}
   attention: ${attention}
+  expert_exchange: ${expert_exchange}
+  all_reduce: ${all_reduce}
+  decode_kv_splits: ${decode_kv_splits}
   draft_tokens: 8
   tp_size: 8
   dp_size: 1
@@ -25,15 +22,34 @@ arch:
   token_corpus_file: ${token_corpus_file}
 sweep:
   gpu: [NVIDIA B200, NVIDIA B300]
-  max_model_len: [131072]
-  # Both targets replay the same routes with the same CUDA graph sizes.
-  # The first reproduces the original capture. The second changes only the
-  # residual layout and target attention. DSpark retains its BF16 draft.
+  max_model_len: [131072, 262144]
+  # Both targets replay the same routes. The first is vLLM's. The second is SGLang's: a replicated residual and FP8 KV on
+  # 64-token pages; DSpark keeps its BF16 draft. On B300 it is the deployment of SGLang's own capture (2026-12-02, image
+  # lmsysorg/sglang@sha256:0fc59d2f, `--moe-a2a-backend megamoe`), with that server log's CUDA graph sizes. There SGLang
+  # also raises the decode KV splits to 32, which it does not do on B200.
   target: [sequence_parallel_mixed_kv, replicated_paged_fp8]
 derived:
   residual: "'replicated' if target == 'replicated_paged_fp8' else 'sequence_parallel'"
   attention: "'paged_fp8' if target == 'replicated_paged_fp8' else 'mixed_kv'"
-constraints: [gpu == "NVIDIA B200" or target == "sequence_parallel_mixed_kv"]
+  sglang_b300: "gpu == 'NVIDIA B300' and target == 'replicated_paged_fp8'"
+  expert_exchange: "'in_moe_kernel' if sglang_b300 else None"
+  all_reduce: "'sglang_communicator' if sglang_b300 else 'flashinfer_then_nccl'"
+  decode_kv_splits: "'raised_to_32' if sglang_b300 else None"
+  # The vLLM capture's B200 server log is lost. Its lists come from B300 server logs of the same engine commit with the
+  # same two limits (max_prefill_cudagraph_capture_tokens 8192, max_decode_cudagraph_capture_requests 64); the
+  # engine's grid functions (vllm/config/compilation.py) give the same.
+  prefill_cudagraph_capture_token_sizes: >-
+    [4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384,
+    416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328,
+    3584, 3840, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192, 8704, 9216, 9728, 10240, 10752, 11264, 11776, 12288,
+    12800, 13312, 13824, 14336, 14848, 15360, 15872, 16384] if sglang_b300 else
+    [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896,
+    1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4352, 4608, 4864, 5120, 5376, 5632,
+    5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 8192]
+  decode_cudagraph_capture_request_sizes: >-
+    [8, 16, 24, 32, 40, 48, 56, 64] if sglang_b300 else
+    [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64]
+constraints: [(max_model_len == 262144) == (gpu == "NVIDIA B300" and target == "replicated_paged_fp8")]
 compound:
   workload:
     diverse_100:
