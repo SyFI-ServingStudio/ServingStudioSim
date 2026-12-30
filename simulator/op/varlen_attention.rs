@@ -1,14 +1,14 @@
 //! vLLM's variable-length paged attention, one launch for all of an iteration's requests (prefill chunks and decode together) → L1
-//! `fa4_varlen_attention`, `rel_bias_attention` (with relative position bias); and the KV write as its own launch → L1 `kv_cache_append`.
+//! `fa3_varlen_attention`, `fa4_varlen_attention`, `rel_bias_attention` (with relative position bias); and the KV write as its own launch → L1 `kv_cache_append`.
 
 use kernel::bridge::DType;
 use kernel::kernels::{
-    Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput, Fa4VarlenAttentionSpec, KvCacheAppendKernelConfig, KvCacheAppendKernelInput, KvCacheAppendSpec, RelBiasAttentionKernelConfig, RelBiasAttentionKernelInput, RelBiasAttentionSpec,
+    Fa3VarlenAttentionKernelConfig, Fa3VarlenAttentionKernelInput, Fa3VarlenAttentionSpec, Fa4VarlenAttentionKernelConfig, Fa4VarlenAttentionKernelInput, Fa4VarlenAttentionSpec, KvCacheAppendKernelConfig, KvCacheAppendKernelInput, KvCacheAppendSpec, RelBiasAttentionKernelConfig, RelBiasAttentionKernelInput, RelBiasAttentionSpec,
 };
 use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Extent, NewOutput, Tensor};
-use crate::{PagedKvCache, SingleKernelOp};
+use crate::{AttentionHeads, PagedKvCache, SingleKernelOp};
 
 /// The heads on one rank of an attention whose value head may be as wide as query/key's or not.
 #[derive(Clone, Debug)]
@@ -52,6 +52,28 @@ pub struct VarlenKvCache {
     pub page_size: u32,
     pub layout: String,
     pub max_model_len: u32,
+}
+
+/// FA3's variable-length causal attention, bf16 out. page_size is the tokens of a KV page; graph_tokens is the longest step the
+/// deployment replays as a CUDA graph, which decides the split count the engine passes.
+pub fn fa3_varlen_attention(name: &str, query: Tensor, heads: &AttentionHeads, kv_dtype: DType, page_size: u32, graph_tokens: u32) -> Tensor {
+    let query_info = dsl::tensor_info(query);
+    assert_eq!(query_info.last_fixed_dimension().get(), heads.query_heads.get() * heads.head_dim.get(), "{name}: query must be query_heads·head_dim wide");
+    let op_description = Fa3VarlenAttention {
+        config: Fa3VarlenAttentionKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_qo_heads: heads.query_heads.clone(),
+            num_kv_heads: heads.kv_heads.clone(),
+            head_dim: heads.head_dim.clone(),
+            page_size,
+            q_dtype: query_info.dtype,
+            kv_dtype,
+            graph_tokens,
+        },
+    };
+    let output = NewOutput { name: format!("{name}.output"), shape: query_info.shape.clone(), dtype: DType::Bf16 };
+    dsl::record_op(name, Box::new(op_description), vec![query], vec![output], vec![])[0]
 }
 
 /// FA4's variable-length attention. window 0 is global attention; sinks means a sliding window with attention sinks; cuda_graph
@@ -135,6 +157,25 @@ impl SingleKernelOp for KvCacheAppend {
     fn input(&self, batch: &IterationBatch) -> KvCacheAppendKernelInput {
         let rows = batch.resolve_row_count(self.row_count_source);
         KvCacheAppendKernelInput { num_tokens: rows }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Fa3VarlenAttention {
+    config: Fa3VarlenAttentionKernelConfig,
+}
+
+impl SingleKernelOp for Fa3VarlenAttention {
+    type Spec = Fa3VarlenAttentionSpec;
+
+    fn config(&self) -> &Fa3VarlenAttentionKernelConfig {
+        &self.config
+    }
+    /// FA3 takes its tiles in batch order. The running decodes come before the prompts admitted after them.
+    fn input(&self, batch: &IterationBatch) -> Fa3VarlenAttentionKernelInput {
+        let mut query_context_pairs = query_context_pairs(batch);
+        query_context_pairs.rotate_left(batch.prefill_chunk_pairs.len());
+        Fa3VarlenAttentionKernelInput { query_context_pairs }
     }
 }
 

@@ -1,5 +1,6 @@
 //! Qwen3.8-27B-NVFP4 on vLLM, one GPU: Gated DeltaNet (GDN) layers alternate with output-gated GQA layers; every FFN is a dense MLP.
-//! Follows the vLLM fork of its captures, 892da082.
+//! Follows the vLLM fork of its captures, 892da082 on SM100 and e1423a4d on SM90. The GPU decides which kernels run the fp8 and NVFP4
+//! linears and the attention ([`KernelPath`]).
 //!
 //! Each norm kernel also adds up the pending terms (residual, attention output, MLP output), so layers pass on the terms not yet added.
 //! The GDN recurrence takes one of three paths: a pure decode batch is one packed launch; prefill runs the chunk delta rule; in a mixed
@@ -10,9 +11,10 @@ pub mod config;
 
 use crate::config::{Qwen35LinearPrecision, Qwen35Mixer, Qwen35ModelCfg, Qwen35Precisions};
 use crate::config::{Qwen35VllmParallel, kv_cache_layout};
+use common::gpu::compute_capability;
 use kernel::bridge::DType;
 use kernel::kernels::{
-    ElementwiseSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeSpec,
+    ElementwiseSpec, Fa3VarlenAttentionSpec, GdnCausalConvDecodeSpec, GdnCausalConvPrefillSpec, GdnChunkDeltaRuleSpec, GdnGatedRmsNormSpec, GdnPrefillPostConvSpec, GdnRecurrentDecodeSpec,
     IndexedRowCopySpec, KvCacheAppendSpec, MultiAddRmsNormSpec, Nvfp4QuantSpec, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillSpec, QkRmsNormRopeGateSpec,
     SiluAndMulSpec, SingleGemmSpec, StaticFp8QuantSpec,
 };
@@ -28,6 +30,9 @@ const KV_DTYPE: DType = DType::Fp8E4m3;
 const KV_BLOCK_SIZE: u32 = 16;
 /// Row numbers and token indices are int64.
 const INDEX_BYTES: u32 = 8;
+
+/// The arch, in build errors.
+const MODEL_KIND: &str = "qwen35_vllm_nvfp4_gdn_dense";
 
 /// The linear layer precisions this model is written for; other combinations have no kernels.
 const PRECISIONS: Qwen35Precisions = Qwen35Precisions {
@@ -59,16 +64,52 @@ const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
 ];
 const IS_MIXED: &str = "mixed";
 
+/// The kernels vLLM picks by the GPU's compute capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KernelPath {
+    /// FlashInfer runs the fp8 and NVFP4 linears and the attention, prefill and decode requests in a launch each.
+    Sm100,
+    /// CUTLASS runs the fp8 linears, Marlin the NVFP4 ones on the bf16 activation, and FlashAttention 3 the attention, one launch for
+    /// the whole batch.
+    Sm90,
+}
+
+impl KernelPath {
+    fn of(gpu_name: &str) -> Result<Self, BuildError> {
+        match compute_capability(gpu_name) {
+            Some((10, _)) => Ok(KernelPath::Sm100),
+            Some((9, 0)) => Ok(KernelPath::Sm90),
+            capability => Err(BuildError::FitFailed {
+                kind: MODEL_KIND,
+                reason: format!("{gpu_name} has compute capability {capability:?}; this model is written for 9.0 and 10.x"),
+            }),
+        }
+    }
+
+    /// Backends of the kernels that differ between the paths.
+    fn backend_defaults(self, defaults: BackendDefaults) -> BackendDefaults {
+        match self {
+            KernelPath::Sm100 => defaults
+                .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["flashinfer_fp8_tensor"])
+                .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["flashinfer_cutedsl"])
+                .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
+                .kind::<PagedAttnBatchPrefillSpec>(&["flashinfer_trtllm_gen"])
+                .kind::<PagedAttnBatchDecodeSpec>(&["flashinfer_trtllm_gen"]),
+            KernelPath::Sm90 => defaults
+                .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["vllm_cutlass_fp8_tensor"])
+                .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["vllm_marlin_nvfp4"])
+                .kind::<Fa3VarlenAttentionSpec>(&["vllm_fa3"]),
+        }
+    }
+}
+
 /// Default candidate backends of every kernel.
-fn backend_defaults(model: &Qwen35ModelCfg) -> BackendDefaults {
-    let mut defaults = BackendDefaults::new()
+fn backend_defaults(model: &Qwen35ModelCfg, path: KernelPath) -> BackendDefaults {
+    let mut defaults = path.backend_defaults(BackendDefaults::new())
         .kind::<MultiAddRmsNormSpec>(&["vllm_inductor"])
         .kind::<StaticFp8QuantSpec>(&["vllm_inductor"])
         .kind::<SiluAndMulSpec>(&["vllm_inductor"])
-        .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["flashinfer_fp8_tensor"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear_vllm"])
-        .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["flashinfer_cutedsl"])
-        .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
         .kind::<ElementwiseSpec>(&["torch"])
         .kind::<IndexedRowCopySpec>(&["torch"])
         .kind::<GdnCausalConvPrefillSpec>(&["vllm_triton"])
@@ -78,9 +119,7 @@ fn backend_defaults(model: &Qwen35ModelCfg) -> BackendDefaults {
         .kind::<GdnRecurrentDecodeSpec>(&["vllm_triton"])
         .kind::<GdnGatedRmsNormSpec>(&["vllm_triton"])
         .kind::<QkRmsNormRopeGateSpec>(&["vllm_triton"])
-        .kind::<KvCacheAppendSpec>(&["vllm_cuda"])
-        .kind::<PagedAttnBatchPrefillSpec>(&["flashinfer_trtllm_gen"])
-        .kind::<PagedAttnBatchDecodeSpec>(&["flashinfer_trtllm_gen"]);
+        .kind::<KvCacheAppendSpec>(&["vllm_cuda"]);
     if model.mixers.contains(&Qwen35Mixer::Gdn) {
         for (call, backend) in [
             ("gdn.core_output_zero", "triton"),
@@ -103,6 +142,7 @@ struct Qwen35 {
     layers: Vec<Layer>,
     final_norm: Tensor,
     lm_head: Tensor,
+    path: KernelPath,
 }
 
 struct Layer {
@@ -226,10 +266,15 @@ struct GatedAttention {
     heads: AttentionHeads,
     rotary_dim: u32,
     mrope: bool,
+    path: KernelPath,
+    /// Tokens of a KV page: the hybrid allocator grows it until one page holds a GDN layer's state.
+    page_tokens: u32,
+    /// Tokens of the longest step the deployment replays as a CUDA graph.
+    graph_tokens: u32,
 }
 
 impl GatedAttention {
-    fn new(layer: usize, model: &Qwen35ModelCfg, hidden: &Dim) -> Self {
+    fn new(layer: usize, model: &Qwen35ModelCfg, hidden: &Dim, path: KernelPath, graph_tokens: u32) -> Self {
         let heads = AttentionHeads { query_heads: model.gqa_heads.into(), kv_heads: model.gqa_kv_heads.into(), head_dim: model.gqa_head_dim.into() };
         let weight = |name: &str, rows: Dim, columns: Dim| dsl::parameter(&format!("layers.{layer}.gqa.{name}.weight"), vec![rows, columns], DType::Fp8E4m3);
         let query_width = heads.query_heads.clone() * heads.head_dim.clone();
@@ -239,6 +284,9 @@ impl GatedAttention {
             heads,
             rotary_dim: model.rotary_dim,
             mrope: model.mrope,
+            path,
+            page_tokens: kv_cache_layout(model).engine.block_tokens.unwrap_or(KV_BLOCK_SIZE),
+            graph_tokens,
         }
     }
 
@@ -254,12 +302,20 @@ impl GatedAttention {
         let append_heads = VarlenAttentionHeads { query_heads, kv_heads, head_dim: head_dim.clone(), value_head_dim: head_dim };
         op::kv_cache_append("gqa.kv_append", key, value, &append_heads,
             &PagedKvCache { dtype: KV_DTYPE, block_size: KV_BLOCK_SIZE, layout: "NHD".to_string(), scale_granularity: "tensor".to_string() });
-        // The two launches each write the rows of their own requests into one output.
+        let attention = dsl::variant("gqa.attention", self.path, [
+            (KernelPath::Sm100, &|| self.split_attention(query)),
+            (KernelPath::Sm90, &|| op::fa3_varlen_attention("gqa.attention", query, &self.heads, KV_DTYPE, self.page_tokens, self.graph_tokens)),
+        ]);
+        let gated = op::gated_static_fp8_quant("gqa.gate_quant", attention, dsl::part(rotated, "gate"));
+        op::gemm("gqa.o_proj", gated, self.o_proj.transposed(), GemmOutput::New)
+    }
+
+    /// The two launches each write the rows of their own requests into one output.
+    fn split_attention(&self, query: Tensor) -> Tensor {
         let attention = dsl::uninitialized_activation("gqa.attention_output", query.shape(), ACTIVATION, false);
         op::paged_batch_prefill("gqa.prefill_attention", query, KV_DTYPE, attention, None, &self.heads);
         op::paged_batch_decode("gqa.decode_attention", query, KV_DTYPE, attention, 1, None, Some(DECODE_ATTENTION_ROWS), &self.heads);
-        let gated = op::gated_static_fp8_quant("gqa.gate_quant", attention, dsl::part(rotated, "gate"));
-        op::gemm("gqa.o_proj", gated, self.o_proj.transposed(), GemmOutput::New)
+        attention
     }
 }
 
@@ -268,22 +324,29 @@ struct DenseMlp {
     gate_up: Tensor,
     down: Tensor,
     intermediate: Dim,
+    path: KernelPath,
 }
 
 impl DenseMlp {
     fn forward(&self, normed: Tensor) -> Tensor {
-        let gate_up = nvfp4_linear("mlp.gate_up", normed, self.gate_up);
-        nvfp4_linear("mlp.down", op::silu_and_mul("mlp.silu_and_mul", gate_up, self.intermediate.clone()), self.down)
+        let gate_up = nvfp4_linear("mlp.gate_up", normed, self.gate_up, self.path);
+        nvfp4_linear("mlp.down", op::silu_and_mul("mlp.silu_and_mul", gate_up, self.intermediate.clone()), self.down, self.path)
     }
 }
 
-fn nvfp4_linear(name: &str, input: Tensor, weight: Tensor) -> Tensor {
-    let quantized = op::nvfp4_quant(&format!("{name}_input_quant"), input, 16, "swizzled_e4m3");
-    op::gemm(name, quantized, weight.transposed(), GemmOutput::New)
+/// SM90 has no NVFP4 arithmetic: Marlin takes the bf16 activation and unpacks the weight.
+fn nvfp4_linear(name: &str, input: Tensor, weight: Tensor, path: KernelPath) -> Tensor {
+    dsl::variant("nvfp4_linear", path, [
+        (KernelPath::Sm100, &|| {
+            let quantized = op::nvfp4_quant(&format!("{name}_input_quant"), input, 16, "swizzled_e4m3");
+            op::gemm(name, quantized, weight.transposed(), GemmOutput::New)
+        }),
+        (KernelPath::Sm90, &|| op::gemm_with_quantized_weight(name, input, weight)),
+    ])
 }
 
 impl Qwen35 {
-    fn new(model: &Qwen35ModelCfg) -> Self {
+    fn new(model: &Qwen35ModelCfg, path: KernelPath, graph_tokens: u32) -> Self {
         let hidden = Dim::param("hidden", model.hidden);
         let intermediate = Dim::param("intermediate", model.intermediate);
         let norm = |name: String| dsl::parameter(&name, vec![hidden.clone()], ACTIVATION);
@@ -293,18 +356,20 @@ impl Qwen35 {
                 input_norm: norm(format!("layers.{layer}.input_norm.weight")),
                 mixer: match mixer {
                     Qwen35Mixer::Gdn => Mixer::Gdn(GatedDeltaNet::new(layer, model, &hidden)),
-                    Qwen35Mixer::Gqa => Mixer::Gqa(GatedAttention::new(layer, model, &hidden)),
+                    Qwen35Mixer::Gqa => Mixer::Gqa(GatedAttention::new(layer, model, &hidden, path, graph_tokens)),
                 },
                 post_attention_norm: norm(format!("layers.{layer}.post_attention_norm.weight")),
                 mlp: DenseMlp {
                     gate_up: mlp_weight(layer, "gate_up", 2 * intermediate.clone(), hidden.clone()),
                     down: mlp_weight(layer, "down", hidden.clone(), intermediate.clone()),
                     intermediate: intermediate.clone(),
+                    path,
                 },
             }).collect(),
             final_norm: norm("final_norm.weight".to_string()),
             lm_head: dsl::parameter("lm_head.weight", vec![model.vocab_size.into(), hidden.clone()], DType::Nvfp4E2m1),
             hidden,
+            path,
         }
     }
 
@@ -336,7 +401,7 @@ impl Qwen35 {
         let stores = MultiAddNormStores { sum: false, normed: true, fp8: false };
         let normed = op::multi_add_rms_norm("final_norm", &addends, self.final_norm, stores).normed.expect("the bf16 output was requested");
         let last_tokens = op::indexed_row_copy("logits_select", normed, RowCountSource::Requests, "index_select", RowCopyOutput::New);
-        dsl::output_port("logits", vec![nvfp4_linear("lm_head", last_tokens, self.lm_head)]);
+        dsl::output_port("logits", vec![nvfp4_linear("lm_head", last_tokens, self.lm_head, self.path)]);
     }
 }
 
@@ -359,14 +424,17 @@ fn deployment_batch(batch: IterationBatch, capture_sizes: &[u32]) -> IterationBa
 
 pub fn build(model_name: String, model: &Qwen35ModelCfg, parallel: &Qwen35VllmParallel, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
     if model.precisions != PRECISIONS {
-        return Err(BuildError::FitFailed { kind: "qwen35_vllm_nvfp4_gdn_dense", reason: format!("linear layer precisions {:?} are not the modeled combination {PRECISIONS:?}", model.precisions) });
+        return Err(BuildError::FitFailed { kind: MODEL_KIND, reason: format!("linear layer precisions {:?} are not the modeled combination {PRECISIONS:?}", model.precisions) });
     }
+    let path = KernelPath::of(&parallel.gpu_name)?;
+    let capture_sizes = sorted_capture_sizes(&parallel.cudagraph_capture_sizes);
+    let graph_tokens = capture_sizes.last().copied().unwrap_or(0);
     let recording = dsl::record(&parallel.gpu_name, || {
         dsl::provide_row_counts(PROVIDED_ROW_COUNTS);
-        Qwen35::new(model).forward();
+        Qwen35::new(model, path, graph_tokens).forward();
     });
-    let forward = CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AllIdentical, &backend_defaults(model), bridge)?;
-    let (capture_sizes, max_model_len) = (sorted_capture_sizes(&parallel.cudagraph_capture_sizes), parallel.max_model_len);
+    let forward = CompiledProgram::build(&recording, "forward", &model_name, LayerFolding::AllIdentical, &backend_defaults(model, path), bridge)?;
+    let max_model_len = parallel.max_model_len;
     Ok(UnisonIterwiseModel {
         name: model_name,
         forward,
@@ -394,7 +462,11 @@ mod tests {
 
     /// The public preset's deployment of a checkpoint.
     fn build_config(config: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
-        let parallel = Qwen35VllmParallel { max_model_len: MAX_MODEL_LEN, gpu_name: "NVIDIA B200".into(), cudagraph_capture_sizes: capture_sizes() };
+        build_on("NVIDIA B200", config, bridge)
+    }
+
+    fn build_on(gpu: &str, config: &str, bridge: &PerfApiBridge) -> Result<UnisonIterwiseModel, BuildError> {
+        let parallel = Qwen35VllmParallel { max_model_len: MAX_MODEL_LEN, gpu_name: gpu.into(), cudagraph_capture_sizes: capture_sizes() };
         build("qwen35".into(), &Qwen35ModelCfg::from_json(&config_file(config)).unwrap(), &parallel, bridge)
     }
 
@@ -483,6 +555,38 @@ mod tests {
             };
             assert_eq!(launched("gqa.prefill_attention"), BTreeSet::from([!prefills.is_empty()]), "{prefills:?} {decodes:?}");
             assert_eq!(launched("gqa.decode_attention"), BTreeSet::from([!decodes.is_empty()]), "{prefills:?} {decodes:?}");
+        }
+    }
+
+    /// Hopper has no NVFP4 arithmetic and no trtllm-gen attention: a linear takes the bf16 activation as it is, and one FlashAttention 3
+    /// call covers the prompt chunk and the decode requests, decodes first.
+    #[test]
+    fn sm90_runs_marlin_cutlass_and_one_attention_call_per_step() {
+        let calls = |model: &UnisonIterwiseModel| model.forward.tree().slots.iter().map(|slot| slot.name.trim_start_matches("qwen35.").to_string()).collect::<BTreeSet<_>>();
+        let sm100 = calls(&build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap());
+        for gpu in ["NVIDIA H100", "NVIDIA H200"] {
+            let model = build_on(gpu, "qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only().answering_misses()).unwrap();
+            let sm90 = calls(&model);
+            let only = |left: &BTreeSet<String>, right: &BTreeSet<String>| left.difference(right).cloned().collect::<Vec<_>>();
+            assert_eq!(only(&sm90, &sm100), ["gqa.attention"]);
+            assert_eq!(only(&sm100, &sm90), ["gqa.decode_attention", "gqa.prefill_attention", "lm_head_input_quant", "mlp.down_input_quant", "mlp.gate_up_input_quant"]);
+            let backends = |call: &str| call_configs(model.forward.tree(), call, &["backends"]);
+            assert_eq!(backends("gqa.o_proj"), json!([[["vllm_cutlass_fp8_tensor"]]]));
+            for call in ["mlp.gate_up", "mlp.down", "lm_head"] {
+                assert_eq!(backends(call), json!([[["vllm_marlin_nvfp4"]]]), "{call}");
+            }
+            // One page holds a GDN layer's state: 1568 tokens, as the engine logs.
+            assert_eq!(call_configs(model.forward.tree(), "gqa.attention", &["page_size", "graph_tokens", "q_dtype"]), json!([[1568, 2048, "fp8_e4m3"]]));
+            let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &iteration(1, &[group(&[(0, 629)], &[400, 500])]));
+            assert_eq!(call_inputs(&evaluated, "gqa.attention", "query_context_pairs")[0], json!([[1, 400], [1, 500], [629, 629]]));
+        }
+    }
+
+    #[test]
+    fn a_gpu_without_a_kernel_path_is_refused() {
+        for gpu in ["NVIDIA A100", "NVIDIA RTX PRO 9000", "no such GPU"] {
+            let built = build_on(gpu, "qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only());
+            assert!(matches!(built, Err(BuildError::FitFailed { .. })), "{gpu}");
         }
     }
 
