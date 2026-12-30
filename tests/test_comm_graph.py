@@ -324,16 +324,22 @@ def test_the_trace_tells_how_far_apart_the_ranks_start(monkeypatch):
 def test_a_gpu_whose_clock_is_late_is_put_right(monkeypatch):
     """Its records are 3 us late, and so are those of the kernels its host launches."""
     late = _edited(lambda turn: _graph._Turn(*(at + 3000 for at in turn)))
-    other = lambda mine: late(mine)._replace(start_latency=mine.start_latency + 3000)  # noqa: E731
+    other = lambda mine: late(mine)._replace(clock_late=mine.clock_late + 3000)  # noqa: E731
     time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other)
     assert time == pytest.approx(25.0)
     assert time.trace["ranks_leave_the_meeting_within_us"] == pytest.approx([0.0, 0.0])
-    assert time.trace["launch_to_start_by_rank_us"] == pytest.approx([7.0, 10.0])
+    assert time.trace["clock_late_by_rank_us"] == pytest.approx([-1.5, 1.5])
 
 
-def test_a_launch_that_is_held_up_moves_no_clock():
-    records = [{"start_ns": 100 * i + 7 + 50 * (i % 2)} for i in range(100)]
-    assert _graph._start_latency(records, [100 * i for i in range(100)]) == 7
+@pytest.mark.parametrize("late, slow", [(0, 0), (3, 0), (0, 2), (3, 2)])
+def test_a_slow_path_to_a_gpu_is_not_a_late_clock(late, slow):
+    """Every other launch is held up, and that moves no clock either."""
+    records, launched = [], []
+    for at in range(0, 10000, 100):
+        start = at + 7 + slow + 50 * (at // 100 % 2)
+        records.append({"start_ns": start + late, "end_ns": start + 2 + late})
+        launched.append((at, start + 2 + 7 + slow))
+    assert _graph._clock_late(records, launched) == late
 
 
 def test_clocks_that_disagree_have_no_row(monkeypatch):
