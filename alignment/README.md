@@ -80,6 +80,7 @@ alignment/
   load_generator/           thin req-frontend invocation adapter
   profiler/                 vLLM/SGLang lifecycle and NSYS capture
   nsys/                     shared NSYS evidence; serving iteration normalization
+  rocm/                     offline ROCm captures -> the same normalized files
   timing_predict_input/     measured iteration → generic predictor inputs
 
 launcher/
@@ -106,6 +107,58 @@ widths still fail validation.
 ranges, CUDA runtime correlation, kernel classification, and interval arithmetic.
 The serving-specific `alignment/nsys/parse.py` builds iteration semantics on top
 of that shared evidence rather than maintaining a second parser.
+
+## ROCm captures
+
+`parse-rocm` turns captures that already exist into the files `parse` writes
+(`parsed.json`, `parsed.kernels.parquet`, `kernel_sequences.json`). Labeling and
+kernel-align then run unchanged. No phase command takes a ROCm capture.
+
+```bash
+uv run python -m alignment parse-rocm --captures rank0.db rank1.db rank2.db rank3.db \
+  --metrics iterations.jsonl --output parsed.json --sequences-output kernel_sequences.json
+```
+
+It reads rocprofv3 `rocpd` databases (schema 3) and PyTorch profiler traces, one
+file per tensor-parallel rank in rank order. Data-parallel captures are refused.
+
+- **Iterations.** A kernel belongs to the iteration it was launched in, whenever it
+  ran. The capture needs `vllm_iteration(N): phase` host ranges together with the
+  HIP API calls, or a `vibesim_sentinel` kernel launched before each forward with
+  `N + 1` work-groups along y. A PyTorch trace without the launch grid (ROCm 6.2)
+  numbers its sentinel iterations from 0 and cannot be joined with `--metrics`.
+- **Recording with rocprofv3.** For host ranges use `--kernel-trace
+  --marker-trace --hip-runtime-trace --output-format rocpd`. Do not use
+  `--hip-trace`: it also records the HIP compiler API, and importing torch alone
+  adds about 108,000 `__hipRegisterFunction` regions. A small torch script gave a
+  220 MB database that way, a similar one about 14 MB with `--hip-runtime-trace`.
+- **Ranges or sentinels.** `torch.cuda.nvtx` ranges were recorded with torch 2.10
+  and the rocprofv3 of ROCm 7.1.0. PR #69 reports none recorded in a torch process
+  with ROCm 7.2 and rocprofv3 1.3.2. If a capture has no ranges, use the sentinel;
+  it needs only `--kernel-trace`.
+- **What is left out.** The command prints, and `captures` in `parsed.json` keeps,
+  how many dispatches fell in no iteration and why, and the copies and fills
+  recorded as memory operations instead of kernels. An iteration in which some rank
+  has no kernels or other phases than its peers is left out and named, and so is the
+  one before a gap in the sentinel numbers. It is an error if none remains. Module
+  loads are not read, so the `jit_*` fields are absent; the analyzer shows them as 0.
+- **The last sentinel iteration is kept but may be incomplete.** No later sentinel
+  closes it, so it holds whatever ran until the capture stopped. The command prints
+  that it runs to the end of the capture; do not read it as a complete measurement.
+- **Time axis.** Several ranks must state one shared clock: the same rocpd
+  `machine_id`, or the same Kineto `baseTimeNanoseconds`. The command refuses ranks
+  whose iterations do not overlap in time and warns when collectives do not. It
+  cannot tell whether every rank of the engine was given.
+- **Not supported.** HIP graphs in PyTorch traces, where one call launches many
+  kernels; several nodes; one process driving several GPUs.
+
+The tests read one real PyTorch trace (MI250). Everything else in them is
+constructed, including every rocpd database, iteration marker and multi-rank
+case. By hand, the readers were also checked on real MI210 captures with iteration
+markers (rocprofv3 of ROCm 7.1.0, 7.2.0 and 10.2, and a PyTorch 2.10 trace), and the
+rocpd reader on public MI300X captures without markers
+(`tests/fixtures/rocm/README.md`). Captures with markers from an MI300X, several
+ranks or a serving run have not been read yet.
 
 ## Phase configs
 
