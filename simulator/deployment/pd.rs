@@ -475,6 +475,42 @@ mod tests {
         assert!(context_parallel.unwrap().contains("dsa_cp"));
     }
 
+    /// SGLang runs a step of prefills or of decodes, so its decode pool must not mix them either: the whole deployment is built up to
+    /// the decode pool, which refuses the policy and accepts the other one.
+    #[test]
+    fn a_decode_pool_that_never_mixes_refuses_the_mix_policy() {
+        let build = |batch_policy: &str| {
+            let cfg: PdConfig = serde_yaml::from_str(&format!(
+                "workload: {{ trace_files: [t.csv], input_file_format: text-generation-independent, arrival_mode: trace_timed, \
+                 duration_ms: 1000.0, run_to_end: true, request_rate: 1.0, input_file_tags: [speculative] }}
+io: {{ log_dir: logs, log_level: info, log_output_token_times: false }}
+pools:
+  prefill:
+    placement: least-queued
+    groups:
+      - gpu: NVIDIA RTX PRO 6000 Blackwell Server Edition
+        replicas: 1
+        arch: {{ type: deepseek_v41_vllm_pp, model_config: m.json, fp8: true, routing: uniform, pp_size: 4, cudagraph_capture_sizes: [] }}
+        worker: {{ type: pipeline_chunked_prefill, attn_gpu_memory_gb: 80, max_batch_tokens: 2048, max_num_seqs: 16 }}
+  decode:
+    placement: least-queued
+    groups:
+      - gpu: NVIDIA RTX PRO 6000 Blackwell Server Edition
+        replicas: 1
+        arch: {{ type: deepseek_v41_sglang_dspark, model_config: m.json, fp8: true, routing: corpus, draft_routing: popularity, \
+                 draft_tokens: 3, engram_placement: host_shared, fabric: pcie }}
+        worker: {{ type: speculative, attn_gpu_memory_gb: 80, draft_tokens: 3, max_batch_tokens: 2048, max_num_seqs: 16, \
+                   batch_policy: {batch_policy} }}
+"
+            ))
+            .expect("the config parses");
+            let flow = PdDeployment::build(&cfg, &PerfApiBridge::structure_only(), SharedRequests::default());
+            flow.err().expect("m.json does not exist").to_string()
+        };
+        assert!(build("mix").contains("pd decode: this arch's engine never mixes"), "{}", build("mix"));
+        assert!(build("separate-prefill-priority").contains("loading exact DeepSeek-V4.1-Flash model config"), "{}", build("separate-prefill-priority"));
+    }
+
     /// Catches a stage of several GPUs (attention DP or TP) counted as one,
     /// which refuses the deployment's own `nvl_domains` list.
     #[test]
