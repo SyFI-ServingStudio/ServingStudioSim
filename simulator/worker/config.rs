@@ -1321,6 +1321,10 @@ fn default_gpu_time_multiplier() -> f64 {
     1.0
 }
 
+const fn default_prefill_schedule_interval() -> u32 {
+    1
+}
+
 /// serde fallback for the speculative selector's `batch_policy`.
 const fn default_batch_policy() -> BatchPolicy {
     BatchPolicy::Mix
@@ -1405,6 +1409,13 @@ pub enum IterWorkerSel {
         /// prefill batch can run.
         #[param(string, default = "mix", choices = BATCH_POLICY_CHOICES)]
         batch_policy: BatchPolicy,
+        /// Allow prefill every N executed batches while decoding, starting
+        /// with the first. A rank that left requests queued may retry sooner.
+        /// Combine with separate-prefill-priority to explore a policy
+        /// that the reference engine does not offer.
+        #[serde(default = "default_prefill_schedule_interval")]
+        #[param(default = 1)]
+        prefill_schedule_interval: u32,
         /// KV capacity and decode-retraction policy, flattened for YAML
         /// compatibility but kept as one typed selector component.
         #[serde(flatten)]
@@ -1552,6 +1563,13 @@ pub enum IterWorkerSel {
         #[serde(default = "default_batch_policy")]
         #[param(string, default = "mix", choices = BATCH_POLICY_CHOICES)]
         batch_policy: BatchPolicy,
+        /// Allow prefill every N executed batches while decoding, starting
+        /// with the first. A rank that left requests queued may retry sooner.
+        /// Combine with separate-prefill-priority to explore a policy
+        /// that the reference engine does not offer.
+        #[serde(default = "default_prefill_schedule_interval")]
+        #[param(default = 1)]
+        prefill_schedule_interval: u32,
         /// KV capacity and decode-retraction policy. See
         /// [`IterWorkerSel::ChunkedPrefill`]; bounded-future sizes each decode's
         /// next-step headroom at the verify width.
@@ -1958,6 +1976,21 @@ impl IterWorkerSel {
         };
         config.microbatch_budget =
             microbatch_budget.resolve(owner, *max_batch_tokens, pipelined)?;
+        if let Self::ChunkedPrefill {
+            prefill_schedule_interval,
+            ..
+        }
+        | Self::Speculative {
+            prefill_schedule_interval,
+            ..
+        } = self
+        {
+            ensure!(
+                *prefill_schedule_interval > 0,
+                "{owner}: worker.prefill_schedule_interval must be at least 1"
+            );
+            config.prefill_schedule_interval = *prefill_schedule_interval;
+        }
         if let Self::Speculative { dsa_cp, .. } = self {
             config.dsa_cp = dsa_cp.resolve(owner)?;
         }
@@ -2128,6 +2161,25 @@ mod tests {
         let mut config = WorkerConfig::default();
         worker.apply_chunked_scheduling("t", &mut config)?;
         Ok(config)
+    }
+
+    #[test]
+    fn prefill_schedule_interval_defaults_to_one_and_rejects_zero() {
+        for (kind, keys) in [
+            ("chunked_prefill", ""),
+            ("speculative", "draft_tokens: 3\n"),
+        ] {
+            let resolve = |extra: &str| chunked_scheduling(kind, &format!("{keys}{extra}"));
+            assert_eq!(resolve("").unwrap().prefill_schedule_interval, 1);
+            assert_eq!(
+                resolve("prefill_schedule_interval: 4")
+                    .unwrap()
+                    .prefill_schedule_interval,
+                4
+            );
+            let err = resolve("prefill_schedule_interval: 0").err().unwrap();
+            assert!(err.to_string().contains("prefill_schedule_interval"));
+        }
     }
 
     #[test]

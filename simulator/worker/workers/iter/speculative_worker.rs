@@ -95,6 +95,7 @@ pub(super) struct SpeculativeFlow<M: SpeculativeUnifiedModel> {
     pub(super) placement: SessionPlacement,
     pub(super) enqueue_sequence: EnqueueSequence,
     pub(super) batch_policy: BatchPolicy,
+    pub(super) prefill_schedule: super::prefill_schedule::PrefillSchedule,
     pub(super) decode: SpeculativeDecodeCompletion,
     /// The most requests one rank runs at once, started prompts included
     /// (`WorkerConfig::max_num_seqs`).
@@ -155,6 +156,20 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
         );
         for (rank, budget) in (0..ranks).zip(budgets) {
             let mut slots = self.start_slots(rank, !retracted);
+            if self
+                .prefill_schedule
+                .defer(self.iterations, rank, &self.kv_store)
+            {
+                let can_admit = self.prompts.can_try_fresh(&slots, budget);
+                self.prompts.reads.start_reads_only(
+                    rank,
+                    &mut self.prompts.ranks[usize::from(rank)].queue,
+                    &mut self.kv_store,
+                    can_admit,
+                    now,
+                );
+                continue;
+            }
             self.prompts.fill_prefill(
                 self.prompts.started_order,
                 &mut self.kv_store,
@@ -164,6 +179,11 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
                 budget,
                 now,
             );
+            // Retraction puts a request back without trying fresh admission.
+            if !retracted {
+                self.prefill_schedule
+                    .after_fill(rank, &self.prompts.ranks[usize::from(rank)]);
+            }
         }
         self.prompts
             .place_context_parallel(&mut self.kv_store, &mut self.batch_plan, now);
@@ -375,6 +395,11 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
 }
 
 impl Prompts {
+    /// Verify capacity depends on the candidate and is checked after the read.
+    fn can_try_fresh(&self, slots: &StartSlots, budget: u32) -> bool {
+        slots.admits && budget > self.drafting_slots && slots.running != Some(0)
+    }
+
     fn note_scheduled(&mut self, rank: u16, candidate: AdmissionCandidate) {
         if let Some(dsa_cp) = &mut self.dsa_cp {
             dsa_cp.note_scheduled(rank, candidate);
@@ -434,7 +459,7 @@ impl FillPrefillBudget for Prompts {
         let mut pass = HeadPass::new(gate.queues);
         let mut finished = 0;
         let mut left = budget;
-        while slots.admits && left > self.drafting_slots && slots.running != Some(0) {
+        while self.can_try_fresh(slots, left) {
             let queue = &mut self.ranks[usize::from(rank)].queue;
             let Some((source, candidate)) = self
                 .reads
@@ -567,6 +592,9 @@ impl<M: SpeculativeUnifiedModel> SpeculativeWorker<M> {
                 external_decode.hand_back(&mut self.flow.kv_store, rank, now);
             }
         }
+        if self.flow.prefill_schedule.wave_ended(|| self.status()) {
+            self.flow.prefill_schedule.start_wave(self.flow.iterations);
+        }
     }
 }
 
@@ -645,6 +673,10 @@ impl<M: SpeculativeUnifiedModel> PdSpeculativeDecodeWorker<M> {
                 });
             }
             self.flow.kv_store.sample_submit(rank, now);
+        }
+
+        if self.flow.prefill_schedule.wave_ended(|| self.status()) {
+            self.flow.prefill_schedule.start_wave(self.flow.iterations);
         }
     }
 }

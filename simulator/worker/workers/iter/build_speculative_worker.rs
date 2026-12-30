@@ -212,6 +212,10 @@ pub(super) fn speculative_parts<M: SpeculativeUnifiedModel>(
         placement: session_placement(config, num_partitions),
         enqueue_sequence: EnqueueSequence::default(),
         batch_policy: config.batch_policy,
+        prefill_schedule: super::prefill_schedule::PrefillSchedule::new(
+            config.prefill_schedule_interval,
+            num_partitions,
+        ),
         decode,
         max_running_requests,
         tally: config
@@ -319,6 +323,30 @@ mod tests {
             "test-gpu",
             test_cluster(),
         )
+    }
+
+    #[test]
+    fn speculative_prefill_counts_batches_instead_of_draft_tokens() {
+        for interval in [1, 3] {
+            let store = shared_with(&[(0, 10, 100), (1, 10, 2)]);
+            for id in [RequestId(0), RequestId(1)] {
+                store.borrow_mut()[id].request.definition.decoding =
+                    DecodingStrategy::Speculative {
+                        accept_rate: AcceptanceProfile::Uniform(1.0),
+                    };
+            }
+            let mut cfg = config(KvAdmissionConfig::FullFootprint);
+            cfg.prefill_schedule_interval = interval;
+            let mut worker = build(cfg, store);
+            let mut events = Vec::new();
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+            worker.tick(Time::from_ms(0.0), &mut events);
+            worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+            for step in 1..=interval {
+                worker.tick(Time::from_ms(f64::from(step)), &mut events);
+                assert_eq!(worker.status().queued_requests, u32::from(step < interval));
+            }
+        }
     }
 
     /// One request at `accept_rate`, run to completion. Returns the number of

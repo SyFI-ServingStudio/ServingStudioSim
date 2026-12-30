@@ -73,6 +73,44 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    #[test]
+    fn local_prompts_on_a_pd_decode_worker_restart_the_interval_after_idle() {
+        use crate::test_helpers::{shared_with, test_cluster};
+
+        let store = shared_with(&[(0, 4, 1), (1, 4, 10), (2, 4, 1), (3, 4, 1)]);
+        let mut worker = build_pd_decode_worker(
+            WorkerId(0),
+            "decode",
+            Arc::new(FakeModel::with_dp_groups(1.0, 2)),
+            Rc::clone(&store),
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                prefill_schedule_interval: 2,
+                ..WorkerConfig::default()
+            },
+            None,
+            PoolId(1),
+            "test-gpu",
+            test_cluster(),
+        );
+        let mut events = Vec::new();
+        worker.enqueue(PdDecodeMsg::Request(RequestId(0)));
+        worker.tick(Time::ZERO, &mut events);
+        worker.tick(Time::from_ms(1.0), &mut events);
+        assert!(store.borrow()[RequestId(0)].lifecycle.completed);
+
+        // Round-robin places 1 and 3 on the same rank. The first wave ran
+        // just once, so lifetime step 2 is step 1 of the second wave.
+        worker.enqueue(PdDecodeMsg::Request(RequestId(1)));
+        worker.tick(Time::from_ms(5.0), &mut events);
+        worker.enqueue(PdDecodeMsg::Request(RequestId(2)));
+        worker.enqueue(PdDecodeMsg::Request(RequestId(3)));
+        worker.tick(Time::from_ms(6.0), &mut events);
+        assert_eq!(worker.status().queued_requests, 1);
+        worker.tick(Time::from_ms(7.0), &mut events);
+        assert_eq!(worker.status().queued_requests, 0);
+    }
+
     /// Catches a decode rank that pulls in more requests than its step's token
     /// budget holds: every resident decode takes one token of every step.
     #[test]

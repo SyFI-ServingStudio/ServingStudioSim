@@ -326,6 +326,27 @@ impl FreshReads {
         true
     }
 
+    /// Start transfers while local prefill compute is deferred. Stop at the
+    /// first runnable prompt without taking it or restoring a landed prefix.
+    pub(in crate::worker) fn start_reads_only<P: PendingOrderPolicy>(
+        &mut self,
+        rank: PartitionId,
+        queue: &mut Deadline<P>,
+        kv_store: &mut KvCacheStore,
+        can_admit: bool,
+        now: Time,
+    ) {
+        if kv_store.stages_tier_reads() {
+            // The loading area has its own capacity, independent of
+            // whether another request could start computing this step.
+            self.start_staged_reads(rank, queue, kv_store, now);
+        } else if can_admit && self.landed[usize::from(rank)].is_empty() {
+            let mut pass = HeadPass::new(QueueAccess::All);
+            let _ = self.next_admissible(rank, queue, kv_store, &mut pass, now);
+            pass.end(queue);
+        }
+    }
+
     /// The next request of `pass` whose context is all in HBM, still at the
     /// head of its source: starts the reads of those before it that need one,
     /// or goes past them. `None`: the pass ends here.

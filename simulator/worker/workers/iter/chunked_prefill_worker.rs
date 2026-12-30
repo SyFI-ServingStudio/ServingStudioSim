@@ -81,6 +81,7 @@ pub struct ChunkedPrefillWorker<M: IterwiseUnifiedModel> {
     pub(super) placement: SessionPlacement,
     pub(super) enqueue_sequence: EnqueueSequence,
     pub(super) batch_policy: BatchPolicy,
+    pub(super) prefill_schedule: super::prefill_schedule::PrefillSchedule,
     /// Per-minute share of full-cap budgets, kept when the budget varies.
     pub(super) tally: Option<BudgetTally>,
     pub(super) external_decode: Option<ExternalDecode>,
@@ -131,15 +132,37 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
             now,
         );
         for (rank, budget) in budgets.into_iter().enumerate() {
+            let rank = rank as u16;
+            if self
+                .prefill_schedule
+                .defer(self.iterations, rank, &self.kv_store)
+            {
+                let can_admit =
+                    self.prompts
+                        .can_try_fresh(&self.kv_store, rank, !retracted, budget);
+                self.prompts.reads.start_reads_only(
+                    rank,
+                    &mut self.prompts.ranks[usize::from(rank)].queue,
+                    &mut self.kv_store,
+                    can_admit,
+                    now,
+                );
+                continue;
+            }
             self.prompts.fill_prefill(
                 self.prompts.started_order,
                 &mut self.kv_store,
                 &self.context,
-                rank as u16,
+                rank,
                 &mut !retracted,
                 budget,
                 now,
             );
+            // Retraction puts a request back without trying fresh admission.
+            if !retracted {
+                self.prefill_schedule
+                    .after_fill(rank, &self.prompts.ranks[usize::from(rank)]);
+            }
         }
 
         let mut has_prefill = false;
@@ -211,6 +234,9 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
             if let Some(external_decode) = &mut self.external_decode {
                 external_decode.hand_back(&mut self.kv_store, rank, now);
             }
+        }
+        if self.prefill_schedule.wave_ended(|| self.status()) {
+            self.prefill_schedule.start_wave(self.iterations);
         }
     }
 
@@ -355,6 +381,11 @@ impl<M: IterwiseUnifiedModel> IterWorker for ChunkedPrefillWorker<M> {
 }
 
 impl Prompts {
+    /// Both direct reads and fresh admission need room for a new request.
+    fn can_try_fresh(&self, kv_store: &KvCacheStore, rank: u16, admits: bool, budget: u32) -> bool {
+        admits && budget > 0 && starts_left(self.max_running_requests, kv_store, rank) > 0
+    }
+
     /// Take in the reads landed by `now` and bring every queue up to it.
     fn refresh(&mut self, kv_store: &mut KvCacheStore, now: Time) {
         self.reads.land(kv_store, now);
@@ -393,14 +424,15 @@ impl FillPrefillBudget for Prompts {
         now: Time,
         gate: FreshGate,
     ) -> Admitted {
-        let RankPrompts { queue, started } = &mut self.ranks[usize::from(rank)];
         if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
+            let queue = &mut self.ranks[usize::from(rank)].queue;
             self.reads.start_staged_reads(rank, queue, kv_store, now);
         }
         let mut pass = HeadPass::new(gate.queues);
         let mut finished = 0;
         let mut left = budget;
-        while *admits && left > 0 && starts_left(self.max_running_requests, kv_store, rank) > 0 {
+        while self.can_try_fresh(kv_store, rank, *admits, left) {
+            let RankPrompts { queue, started } = &mut self.ranks[usize::from(rank)];
             let Some((source, candidate)) = self
                 .reads
                 .next_admissible(rank, queue, kv_store, &mut pass, now)
@@ -462,7 +494,7 @@ impl FillPrefillBudget for Prompts {
                 finished += 1;
             }
         }
-        pass.end(queue);
+        pass.end(&mut self.ranks[usize::from(rank)].queue);
         Admitted {
             taken: budget - left,
             finished,
@@ -527,6 +559,12 @@ impl<M: IterwiseUnifiedModel> PdDecodeWorker<M> {
                 });
             }
             self.engine.kv_store.sample_submit(rank, now);
+        }
+
+        if self.engine.prefill_schedule.wave_ended(|| self.status()) {
+            self.engine
+                .prefill_schedule
+                .start_wave(self.engine.iterations);
         }
     }
 }
@@ -725,6 +763,198 @@ mod tests {
     fn run_iteration(worker: &mut ChunkedPrefillWorker<FakeModel>, now: Time) {
         assert!(worker.form_batch(now));
         worker.settle(&mut Vec::new(), now + Time::from_ms(1.0));
+    }
+
+    // ---- prefill schedule interval (vLLM --prefill-schedule-interval) ------
+
+    fn interval_worker(
+        store: SharedRequests,
+        max_batch_tokens: u32,
+    ) -> ChunkedPrefillWorker<FakeModel> {
+        chunked_worker_with(
+            store,
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(max_batch_tokens),
+                prefill_schedule_interval: 4,
+                ..WorkerConfig::default()
+            },
+        )
+    }
+
+    fn dp_interval_step(
+        worker: &mut ChunkedPrefillWorker<FakeModel>,
+        ms: f64,
+    ) -> Vec<Vec<(u32, u32)>> {
+        let pairs = formed_chunk_pairs(worker, Time::from_ms(ms));
+        worker.settle(&mut Vec::new(), Time::from_ms(ms + 1.0));
+        pairs
+    }
+
+    /// Run one iteration at `ms` and return the single group's prefill chunks.
+    fn interval_step(worker: &mut ChunkedPrefillWorker<FakeModel>, ms: f64) -> Vec<(u32, u32)> {
+        dp_interval_step(worker, ms).into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_new_prompt_waits_for_the_next_prefill_step_while_a_decode_runs() {
+        let store = shared_with(&[(0, 10, 100), (1, 10, 2)]);
+        let mut worker = interval_worker(Rc::clone(&store), 64);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        // Steps 1-3 decode request 0 alone.
+        for ms in [1.0, 2.0, 3.0] {
+            assert_eq!(interval_step(&mut worker, ms), [], "step at {ms} ms");
+        }
+        assert_eq!(interval_step(&mut worker, 4.0), [(0, 10)]);
+    }
+
+    #[test]
+    fn with_nothing_decoding_a_prompt_is_not_throttled() {
+        let store = shared_with(&[(0, 10, 1), (1, 10, 1)]);
+        let mut worker = interval_worker(Rc::clone(&store), 64);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        // Request 0 finished at its first token: step 1 has no decode.
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        assert_eq!(interval_step(&mut worker, 1.0), [(0, 10)]);
+    }
+
+    #[test]
+    fn a_waiting_request_lifts_the_throttle_and_a_started_prompt_is_throttled() {
+        let store = shared_with(&[(0, 10, 100), (1, 10, 100), (2, 10, 100)]);
+        // 11 tokens: one decode row plus one 10-token prompt fill a step.
+        let mut worker = interval_worker(Rc::clone(&store), 11);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(interval_step(&mut worker, 0.0), [(0, 10)]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        for ms in [1.0, 2.0, 3.0] {
+            assert_eq!(interval_step(&mut worker, ms), []);
+        }
+        // Step 4 admits request 1; request 2 is left waiting...
+        assert_eq!(interval_step(&mut worker, 4.0), [(0, 10)]);
+        // ...so step 5 is not throttled and starts it with what two decodes leave.
+        assert_eq!(interval_step(&mut worker, 5.0), [(0, 9)]);
+        // Nothing waits now: its last token waits for step 8.
+        for ms in [6.0, 7.0] {
+            assert_eq!(interval_step(&mut worker, ms), []);
+        }
+        assert_eq!(interval_step(&mut worker, 8.0), [(9, 1)]);
+    }
+
+    #[test]
+    fn a_dp_engine_restarts_the_prefill_cadence_after_going_idle() {
+        // Round-robin over two ranks: A -> 0, B -> 1, C -> 0, D -> 1.
+        let store = shared_with(&[(0, 10, 3), (1, 10, 100), (2, 10, 1), (3, 10, 2)]);
+        let mut worker = chunked_worker_with(
+            Rc::clone(&store),
+            FakeModel::with_dp_groups(1.0, 2),
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                prefill_schedule_interval: 4,
+                dp_placement: DpPlacement::RoundRobin,
+                ..WorkerConfig::default()
+            },
+        );
+        // First wave: A prefills, decodes twice and finishes; three steps ran.
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(dp_interval_step(&mut worker, 0.0), [vec![(0, 10)], vec![]]);
+        dp_interval_step(&mut worker, 1.0);
+        dp_interval_step(&mut worker, 2.0);
+        assert!(store.borrow()[RequestId(0)].lifecycle.completed);
+
+        // Second wave starts at step 0: B and C prefill at once.
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert_eq!(
+            dp_interval_step(&mut worker, 10.0),
+            [vec![(0, 10)], vec![(0, 10)]]
+        );
+        // D lands on B's rank while B decodes: it waits for the wave's step 4,
+        // not the lifetime step 4 (which would be the very next step).
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(3)));
+        for ms in [11.0, 12.0, 13.0] {
+            assert_eq!(
+                dp_interval_step(&mut worker, ms),
+                [vec![], vec![]],
+                "step at {ms} ms"
+            );
+        }
+        assert_eq!(dp_interval_step(&mut worker, 14.0), [vec![], vec![(0, 10)]]);
+    }
+
+    #[test]
+    fn retraction_alone_does_not_lift_the_prefill_interval() {
+        // Two decodes fill the 24-token store after eight decode steps.
+        // On step 9 one is retracted before the queue gets a chance to run.
+        let store = shared_with(&[(0, 4, 20), (1, 4, 20)]);
+        let mut worker = chunked_worker_with(
+            store,
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                batch_policy: BatchPolicy::Mix,
+                prefill_schedule_interval: 3,
+                ..bounded_future_config(64, 24)
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        for step in 0..=9 {
+            run_iteration(&mut worker, Time::from_ms(f64::from(step)));
+        }
+        assert_eq!(worker.status().queued_requests, 1);
+        assert!(worker
+            .prefill_schedule
+            .defer(worker.iterations, 0, &worker.kv_store));
+    }
+
+    #[test]
+    fn separate_prefill_priority_suspends_decode_only_on_prefill_steps() {
+        let mut worker = chunked_worker_with(
+            shared_with(&[(0, 4, 10), (1, 4, 1)]),
+            FakeModel::for_ms(1.0),
+            WorkerConfig {
+                max_batch_tokens: Some(8),
+                batch_policy: BatchPolicy::SeparatePrefillPriority,
+                prefill_schedule_interval: 2,
+                ..WorkerConfig::default()
+            },
+        );
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        run_iteration(&mut worker, Time::ZERO);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        let decode = form_chunked_input(&mut worker, Time::from_ms(1.0));
+        assert_eq!(decode.groups[0].decode_tokens, 1);
+        assert!(decode.groups[0].prefill_chunk_pairs.is_empty());
+        worker.settle(&mut Vec::new(), Time::from_ms(2.0));
+        let prefill = form_chunked_input(&mut worker, Time::from_ms(2.0));
+        assert_eq!(prefill.groups[0].decode_tokens, 0);
+        assert_eq!(prefill.groups[0].prefill_chunk_pairs, [(0, 4)]);
+    }
+
+    #[test]
+    fn only_the_rank_with_a_decode_defers_prefill() {
+        let store = shared_with(&[(0, 10, 100), (1, 10, 2), (2, 10, 2)]);
+        let mut worker = chunked_worker_with(
+            store,
+            FakeModel::with_dp_groups(1.0, 2),
+            WorkerConfig {
+                max_batch_tokens: Some(64),
+                prefill_schedule_interval: 2,
+                dp_placement: DpPlacement::RoundRobin,
+                ..WorkerConfig::default()
+            },
+        );
+        assert!(!worker.form_batch(Time::from_ms(0.0)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(0)));
+        assert_eq!(dp_interval_step(&mut worker, 1.0), [vec![(0, 10)], vec![]]);
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(1)));
+        worker.enqueue(WorkerMsgCommon::Request(RequestId(2)));
+        assert_eq!(dp_interval_step(&mut worker, 2.0), [vec![], vec![(0, 10)]]);
+        assert_eq!(dp_interval_step(&mut worker, 3.0), [vec![(0, 10)], vec![]]);
     }
 
     /// Form one iteration at `now`; returns each DP group's prefill chunks.
@@ -1709,6 +1939,43 @@ mod tests {
             first_token_behind_a_read_past_the_bound(ReadWaitPolicy::Block),
             Time::from_ms(1.3)
         );
+    }
+
+    #[test]
+    fn a_deferred_prefill_starts_its_read_before_its_compute_step() {
+        // Request 1 evicts session 7. Request 2 keeps decoding while the
+        // next turn of session 7 starts a read on deferred step 3.
+        // Staged reads can fill the loading area even when request 2
+        // occupies the only running slot. It releases the slot on step 5.
+        for (capacity, loading_area, cap, outputs) in [(120, 0.0, None, 10), (200, 0.4, Some(1), 3)]
+        {
+            let store = shared_with(&[(0, 50, 1), (1, 100, 1), (2, 4, outputs), (3, 4, 1)]);
+            as_session(&store, 0, 7, 0, 0.0);
+            as_session(&store, 3, 7, 51, 3.0);
+            let mut worker = chunked_worker_with(
+                Rc::clone(&store),
+                FakeModel::for_ms(1.0),
+                WorkerConfig {
+                    prefill_schedule_interval: 5,
+                    attn_kv_bytes: capacity,
+                    prefix_tier_loading_area: loading_area,
+                    max_num_seqs: cap,
+                    ..rank_tiers_config()
+                },
+            );
+            let mut events = Vec::new();
+            for step in 0..=3 {
+                worker.enqueue(WorkerMsgCommon::Request(RequestId(step)));
+                worker.tick(Time::from_ms(f64::from(step)), &mut events);
+            }
+            assert_eq!(worker.prompts.reads.reading(), 1);
+            worker.tick(Time::from_ms(4.0), &mut events);
+            assert_eq!(worker.prompts.reads.reading(), 0);
+            assert_eq!(worker.status().queued_requests, 1);
+            worker.tick(Time::from_ms(5.0), &mut events);
+            assert_eq!(worker.status().queued_requests, 0);
+            assert_eq!(hit(&store, 3), Some(50));
+        }
     }
 
     #[test]
