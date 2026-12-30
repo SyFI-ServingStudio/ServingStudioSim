@@ -172,12 +172,19 @@ DOC = KernelDoc(
         "0.4% elsewhere, and at 0.5-1 ms the middle eight in ten lay between -3.2 and +1.6%. "
         "The 267 rows of deepgemm_nvfp4_sm100 measured by d10ac778f come from a check with a "
         "median of -1.5% at 0.5-2 ms. The cause is not known.",
-        "Six B200 rows past the 2% that CUPTI may change a call by are stored, because "
-        "deployments need them. deepgemm_nvfp4_sm100, 4 GPUs, 256 experts, 2,048 tokens on the "
-        "fullest GPU: 588.3 us, four readings 2.4 to 4.1% below the time without CUPTI. "
-        "deepgemm_sm100, 4 GPUs, 416 experts, 1,024 to 3,072 tokens on the fullest GPU, five "
-        "rows of 594 to 720 us: each the median of two readings, 2.4 to 18.3% off. Two readings "
-        "of the 700.5 us row, 3,072 tokens, are 17% apart. The cause is not known.",
+        "Six B200 rows at the board's power limit were measured five times each and hold the first "
+        "reading that passed the check that CUPTI changes a call by at most 2%. All are on 4 GPUs; "
+        "tokens are those of the fullest GPU. deepgemm_nvfp4_sm100, 256 experts, 2,048 tokens: "
+        "571.8 us, readings 560-576, none refused. deepgemm_sm100, 416 experts: 1,024 tokens, 133 "
+        "on the emptiest GPU: 706.8 us, readings 692-714, one refused; 2,048 tokens: 596.6 us, "
+        "572-599, two refused; 1,024 tokens, 25 on the emptiest: 690.0 us, 668-718, three refused; "
+        "3,072 tokens, token_layout padded: 720.3 us, 634-892, three refused; 3,072 tokens, no "
+        "token_layout: 637.2 us, 620-659, four refused.",
+        "By the span of their readings the last three of those rows are uncertain by about 4%, by "
+        "-12 to +24%, and by 3%. The last passed once in five: it is not a stable time, so do not "
+        "set a performance regression threshold by it. The refusals agree with the clock seen at "
+        "the power limit, which moved between 0.5 and 1.7 GHz on the slowest GPU at 3,072 tokens; "
+        "that this is the only cause is not shown.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_reference",
