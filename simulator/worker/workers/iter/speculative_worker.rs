@@ -160,9 +160,7 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
                 .prefill_schedule
                 .defer(self.iterations, rank, &self.kv_store)
             {
-                let can_admit = slots.admits
-                    && budget > self.prompts.drafting_slots
-                    && slots.running != Some(0);
+                let can_admit = self.prompts.can_try_fresh(&slots, budget);
                 self.prompts.reads.start_reads_only(
                     rank,
                     &mut self.prompts.ranks[usize::from(rank)].queue,
@@ -397,6 +395,11 @@ impl<M: SpeculativeUnifiedModel> SpeculativeFlow<M> {
 }
 
 impl Prompts {
+    /// Verify capacity depends on the candidate and is checked after the read.
+    fn can_try_fresh(&self, slots: &StartSlots, budget: u32) -> bool {
+        slots.admits && budget > self.drafting_slots && slots.running != Some(0)
+    }
+
     fn note_scheduled(&mut self, rank: u16, candidate: AdmissionCandidate) {
         if let Some(dsa_cp) = &mut self.dsa_cp {
             dsa_cp.note_scheduled(rank, candidate);
@@ -456,7 +459,7 @@ impl FillPrefillBudget for Prompts {
         let mut pass = HeadPass::new(gate.queues);
         let mut finished = 0;
         let mut left = budget;
-        while slots.admits && left > self.drafting_slots && slots.running != Some(0) {
+        while self.can_try_fresh(slots, left) {
             let queue = &mut self.ranks[usize::from(rank)].queue;
             let Some((source, candidate)) = self
                 .reads

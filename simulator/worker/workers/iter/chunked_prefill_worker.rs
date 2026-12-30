@@ -137,9 +137,9 @@ impl<M: IterwiseUnifiedModel> ChunkedPrefillWorker<M> {
                 .prefill_schedule
                 .defer(self.iterations, rank, &self.kv_store)
             {
-                let can_admit = !retracted
-                    && budget > 0
-                    && starts_left(self.prompts.max_running_requests, &self.kv_store, rank) > 0;
+                let can_admit =
+                    self.prompts
+                        .can_try_fresh(&self.kv_store, rank, !retracted, budget);
                 self.prompts.reads.start_reads_only(
                     rank,
                     &mut self.prompts.ranks[usize::from(rank)].queue,
@@ -381,6 +381,11 @@ impl<M: IterwiseUnifiedModel> IterWorker for ChunkedPrefillWorker<M> {
 }
 
 impl Prompts {
+    /// Both direct reads and fresh admission need room for a new request.
+    fn can_try_fresh(&self, kv_store: &KvCacheStore, rank: u16, admits: bool, budget: u32) -> bool {
+        admits && budget > 0 && starts_left(self.max_running_requests, kv_store, rank) > 0
+    }
+
     /// Take in the reads landed by `now` and bring every queue up to it.
     fn refresh(&mut self, kv_store: &mut KvCacheStore, now: Time) {
         self.reads.land(kv_store, now);
@@ -419,14 +424,15 @@ impl FillPrefillBudget for Prompts {
         now: Time,
         gate: FreshGate,
     ) -> Admitted {
-        let RankPrompts { queue, started } = &mut self.ranks[usize::from(rank)];
         if kv_store.stages_tier_reads() && gate.queues.takes_pending() {
+            let queue = &mut self.ranks[usize::from(rank)].queue;
             self.reads.start_staged_reads(rank, queue, kv_store, now);
         }
         let mut pass = HeadPass::new(gate.queues);
         let mut finished = 0;
         let mut left = budget;
-        while *admits && left > 0 && starts_left(self.max_running_requests, kv_store, rank) > 0 {
+        while self.can_try_fresh(kv_store, rank, *admits, left) {
+            let RankPrompts { queue, started } = &mut self.ranks[usize::from(rank)];
             let Some((source, candidate)) = self
                 .reads
                 .next_admissible(rank, queue, kv_store, &mut pass, now)
@@ -488,7 +494,7 @@ impl FillPrefillBudget for Prompts {
                 finished += 1;
             }
         }
-        pass.end(queue);
+        pass.end(&mut self.ranks[usize::from(rank)].queue);
         Admitted {
             taken: budget - left,
             finished,
