@@ -123,6 +123,9 @@ DOC = KernelDoc(
         "The fp8 path needs fp8 queries and KV with a non-fp8 output, so bf16 "
         "queries over fp8 KV are not measured.",
         "cudnn measures no fp8.",
+        "18 B200 rows of fa2 that deployments read keep the times of an earlier timer. 751 "
+        "pairs of an old and a new time in the same ranges of duration differ by at most 0.9% "
+        "in a range's median; the largest single difference is 13%.",
     ),
     # No separate PyTorch reference implementation exists for this attention kind.
     reference=None,

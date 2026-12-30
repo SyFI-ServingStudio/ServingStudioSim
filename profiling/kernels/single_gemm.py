@@ -102,6 +102,10 @@ DOC = KernelDoc(
         "clears took 15 to 26% longer at 512 to 4,608 tokens, 11% at 6,784 tokens, and 4 to 11% "
         "with a 16,384 x 5,120 weight, from a sample of 18 shapes. The other backends were not "
         "compared this way.",
+        "38 B200 rows of flashinfer_cutedsl of 20 us and more that deployments read keep the "
+        "times of an earlier timer. 162 pairs of an old and a new time in the same ranges of "
+        "duration differ by at most 2.9% in a range's median; the largest single difference is "
+        "21%.",
     ),
     method=(
         f"{CUPTI_METHOD} The torch and SGLang backends count overlapping launches "

@@ -99,6 +99,9 @@ DOC = KernelDoc(
         "vllm_cuda_graph passes that.",
         "GB/s counts the valid FP32 logits, one int32 length and top_k int32 "
         "outputs per row, not padding, scratch space or physical transactions.",
+        "578 B200 rows of vllm_cuda of 20 us and more that deployments read keep the times of "
+        "an earlier timer. 10 pairs of an old and a new time in the same ranges of duration "
+        "differ by at most 0.1% in a range's median; the largest single difference is 6%.",
     ),
     reference="profiling.runners.attention.dsa_persistent_topk_decode_reference",
 )

@@ -92,6 +92,9 @@ DOC = KernelDoc(
         "starts; those calls need vllm_cuda.",
         "GB/s counts valid scores, row bounds and output indices, not padding "
         "or torch intermediates; SGLang also counts its page-table output.",
+        "562 B200 rows of deep_select that deployments read keep the times of an earlier timer. "
+        "151 pairs of an old and a new time in the same ranges of duration differ by at most "
+        "0.9% in a range's median; the largest single difference is 14%.",
     ),
     reference="profiling.runners.attention.dsa_topk_prefill_reference",
 )
