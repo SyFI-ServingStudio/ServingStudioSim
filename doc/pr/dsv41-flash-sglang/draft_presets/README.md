@@ -35,6 +35,9 @@ stay unpublished until then. No public format gets a field for it.
 | Pages of the shared Engram table | huge (100%) | 4 KiB (`shmem_enabled` is `never`) |
 
 - Both hosts ran v0.5.23 with patches, not 9d547e19. The comparison is history and accepts nothing.
+- Both cases ran with `--context-length 16384`; the presets here have the model's 1,048,576. The decode index selection
+  works on a table as wide as that length, so the script prices our side at the capture's length. That needs 72 more
+  `dense_indexer_select_decode` rows.
 - For `pcie_p2p` there is no measured TTFT or TPOT.
 - The two hosts differ in more than the fabric, so the difference between them is not the effect of P2P alone.
 - On the 4 KiB host the engine warns of lookups about ten times slower. The capture does not show that: 370 us in a

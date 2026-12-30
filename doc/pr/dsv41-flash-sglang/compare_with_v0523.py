@@ -40,7 +40,7 @@ PRESET = Path(__file__).with_name("draft_presets") / "rtxpro6000_sglang_tp4_ep4_
 QUANTILES = (50, 90, 99)
 #: A step with this many times its kind's median launches is not one step of serving.
 OUTLIER_LAUNCHES = 2.0
-#: A step this long (ms) is the server's first compilation.
+#: A step this long (ms) also records CUDA graphs of the tail layers.
 STALL_MS = 1000.0
 
 
@@ -319,12 +319,18 @@ def launcher(*arguments: str) -> None:
         raise SystemExit(f"stopped: {' '.join(command[1:])} failed; see its message above")
 
 
-def our_deployment(fabric: str) -> dict:
-    """The draft preset on one fabric, its paths absolute."""
+def context_length(case: Path, run: str) -> int:
+    """The case's `--context-length`. The decode index selection works on that many columns."""
+    arguments = yaml.safe_load((case / f"{run}.yaml").read_text())["server"]["extra_args"]
+    return int(arguments[arguments.index("--context-length") + 1])
+
+
+def our_deployment(fabric: str, max_model_len: int) -> dict:
+    """The draft preset on one fabric and context length, its paths absolute."""
     preset = yaml.safe_load(PRESET.read_text())
     del preset["sweep"]
     preset["backends_file"] = str(PRESET.parent / preset["backends_file"])
-    preset["pools"]["main"]["groups"][0]["arch"]["fabric"] = fabric
+    preset["pools"]["main"]["groups"][0]["arch"].update(fabric=fabric, max_model_len=max_model_len)
     return preset
 
 
@@ -377,7 +383,7 @@ class Served:
 
     #: TTFT and TPOT (ms) at the client, by request
     times: dict[str, tuple[float, float]]
-    #: the requests that no compilation touched
+    #: the requests that no graph recording touched
     clear: set[str]
     verifications: int
     accept_rate: list[float]
@@ -523,7 +529,7 @@ def kernel_table(steps: list[Step], apart: dict[str, str]) -> list[dict]:
 
 def request_table(served: Served, ours: dict | None) -> list[dict]:
     rows = []
-    for scope, wanted in (("all", set(served.times)), ("after compilation", served.clear)):
+    for scope, wanted in (("all", set(served.times)), ("after the recording", served.clear)):
         for index, metric in enumerate(("TTFT", "TPOT")):
             for percent in QUANTILES:
                 measured, simulated = (
@@ -568,8 +574,8 @@ def render(
         "",
         *(f"- {note}" for note in NOTES),
         *(
-            f"- Step {step.iteration} ({step.kind}) is left out: {step.launches} launches, the "
-            "server's first compilation."
+            f"- Step {step.iteration} ({step.kind}) is left out: {step.launches} launches. "
+            "The server recorded its CUDA graphs of the tail layers in it."
             for step in left_out
         ),
     ]
@@ -599,7 +605,7 @@ def render(
         "## Requests",
         "",
         f"A pass without the profiler, {served.concurrency} requests at a time. TTFT and TPOT are",
-        f"the client's. The server compiled in its first steps (longer than {STALL_MS:.0f} ms),",
+        f"the client's. The server recorded graphs in its first steps (over {STALL_MS:.0f} ms),",
         "which ours does not have, so read the requests after them; with so few, p99 is close to",
         "the slowest one. Our acceptance is what this pass measured,",
         f"{served.accept_rate} by draft position over {served.verifications} verifications.",
@@ -641,7 +647,7 @@ def main() -> None:
     out = options.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    preset = our_deployment(options.kernels_fabric)
+    preset = our_deployment(options.kernels_fabric, context_length(options.kernels, "profile_nsys"))
     draft_tokens = preset["pools"]["main"]["groups"][0]["arch"]["draft_tokens"]
     parsed = complete(read_parsed(options.kernels / "profile_nsys/parsed.json"), draft_tokens)
     steps, left_out = measured_steps(parsed, draft_tokens)
@@ -649,7 +655,14 @@ def main() -> None:
     ours = None
     if not options.measured_only:
         predict(steps, preset, out)
-        ours = simulate(our_deployment(options.requests_fabric), options.requests, served, out)
+        ours = simulate(
+            our_deployment(
+                options.requests_fabric, context_length(options.requests, "profile_workload")
+            ),
+            options.requests,
+            served,
+            out,
+        )
         if set(ours) != set(served.times):
             raise SystemExit("the replay and the pass have different requests")
     apart = not_comparable(options.kernels)

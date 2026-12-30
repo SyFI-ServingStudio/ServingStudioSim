@@ -92,3 +92,12 @@ def test_the_engram_lookup_is_comparable_when_the_capture_used_huge_pages(
         f"engram host table layer 1: layout=shared, 9 MiB resident, 9 MiB in huge pages ({share}%)"
     )
     assert (script.ENGRAM in script.not_comparable(tmp_path)) == apart
+
+
+def test_our_side_takes_the_context_length_of_the_capture(script, tmp_path):
+    (tmp_path / "profile_nsys.yaml").write_text(
+        "server: {extra_args: [--max-running-requests, '16', --context-length, '16384']}"
+    )
+    length = script.context_length(tmp_path, "profile_nsys")
+    (group,) = script.our_deployment("pcie", length)["pools"]["main"]["groups"]
+    assert (group["arch"]["max_model_len"], group["arch"]["fabric"]) == (16384, "pcie")
