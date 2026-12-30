@@ -84,7 +84,8 @@ DOC = KernelDoc(
         "formula, for zero-mean normal scores of a scale drawn evenly over one "
         "octave, the rescan happens at 0% of scales up to 131,072 keys, 7% at "
         "262,144, 20% at 524,288 and 33% at 1,048,576; scores with a mean far "
-        "from 0 rescan more often.",
+        "from 0 rescan more often. These rows are that one chosen case: at a served load "
+        "they do not rank sglang_cuda against the other backends.",
         "deep_select takes no row start, so it fits a span whose rows all "
         "begin at key 0: one request, or a query slice of one. vLLM's prefill "
         "indexer packs several short requests into one call with nonzero row "

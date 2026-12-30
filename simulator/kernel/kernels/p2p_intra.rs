@@ -58,7 +58,7 @@ impl KernelSpec for P2pIntraSpec {
     type Input = P2pIntraKernelInput;
 
     const KIND: KernelKind = "p2p_intra";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // 288 MiB: between 256 and 288 MiB `nccl` gets faster by 7% on B200.

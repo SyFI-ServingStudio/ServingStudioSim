@@ -31,7 +31,9 @@ class DsaPersistentTopkDecodeArgs(KernelArgs):
     context_mode: str = arg(
         doc="Pattern of valid prefix lengths across requests: uniform_random gives all one "
         "length, ragged_random_<shape>_fill<NN> unequal ones, the longest context_len, and "
-        "max_ragged one logit less per request. The scores are standard normal draws."
+        "max_ragged one logit less per request. The scores are standard normal draws. "
+        "uniform_measured is uniform_random with the scores drawn from a live indexer's; only "
+        "old GB200 rows have it, and it cannot be measured any more."
     )
 
 
@@ -43,8 +45,8 @@ DOC = KernelDoc(
         "of each query row; sparse MLA attention then reads only those. Each "
         "request has next_n rows. With context_mode uniform_random, a request's rows "
         "have valid lengths context_len − next_n + 1 to context_len; with "
-        "max_ragged, next_n is 1 and request b has max(0, context_len − b) "
-        "valid logits. "
+        "max_ragged, request b has max(0, context_len − b) logits, and its rows are "
+        "shortened by next_n in the same way. "
         "In ragged_random_<shape>_fill<NN> the longest request has context_len and "
         "all requests together NN% of batch_size · context_len: power rises to the "
         "last request, exp falls from the first, one_long is the first long and the "
@@ -58,7 +60,7 @@ DOC = KernelDoc(
     formula=(
         "uniform_random: "
         "length[j] = context_len − next_n + 1 + (j mod next_n); "
-        "max_ragged: length[b] = max(0, context_len − b); "
+        "max_ragged: request b's row j has max(0, max(0, context_len − b) − next_n + 1 + j); "
         "ragged_random: as uniform_random, from each request's own context",
         "output[j] = top_k positions from logits[j, :length[j]], or natural positions "
         "when length[j] ≤ top_k",
@@ -70,7 +72,8 @@ DOC = KernelDoc(
     method=(
         "CUPTI kernel time with the L2 cache flushed before each call, over every launch of "
         "the call: for vllm_cuda and vllm_fork_cuda the workspace memset and the persistent "
-        "kernel, for torch its separate launches, after five warm-up calls. A vllm_cuda, vllm_cuda_graph or vllm_cuda_cooperative time is the "
+        "kernel, for torch its separate launches, after five warm-up calls. A vllm_cuda, "
+        "vllm_cuda_graph or vllm_cuda_cooperative time is the "
         "mean over 32 draws of the scores, launched equally often; deep_select and flashinfer_gvr2 "
         "are timed over every launch of their call with one draw. Operand construction and "
         "the output checks run "

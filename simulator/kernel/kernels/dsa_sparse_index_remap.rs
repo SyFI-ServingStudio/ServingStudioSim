@@ -190,7 +190,7 @@ impl KernelSpec for DsaSparseIndexRemapSpec {
     type Input = DsaSparseIndexRemapKernelInput;
 
     const KIND: KernelKind = "dsa_sparse_index_remap";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(

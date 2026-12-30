@@ -143,8 +143,8 @@ input past the profiled grid, and what that rests on.
   points. `Basis::HeldOut`: nine of ten predictions on every axis side are within
   1.5x. `Basis::Rough`: some side is worse. `Basis::Untested`: no table has enough
   points to try. The errors are in `tests/golden/arch/past_grid.json`; the test is
-  `just test-arch-golden past_grid`. Write `Basis::Untested` for a new kernel, add
-  its config to `past_grid_configs.json.zst`, and the test says what to put.
+  `just test-arch-golden past_grid`. Write `Basis::Untested` for a new kernel, record
+  its goldens, run `tests/golden/arch/past_grid_configs.py`, and the test says what to put.
 - **`PastGrid::UpperBand(basis)`** fits a least-squares slope for each metric
   when building a one-dimensional backend cache. It uses measured points from
   one quarter of the largest measured coordinate through that coordinate.

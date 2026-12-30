@@ -682,6 +682,26 @@ impl PerfApiBridge {
         })
     }
 
+    /// Which of `payloads` profile.db has (`profiling.perf_api.rows_present`). Never recorded as work, unlike a [`Self::count_missing`] miss.
+    pub fn rows_present(
+        &self,
+        payloads: Vec<ArgsPayload>,
+        kind: KernelKind,
+        backend: &str,
+        gpu_name: &str,
+    ) -> Result<Vec<bool>, PerfApiError> {
+        ensure_payload_backends_match(&payloads, backend)?;
+        Python::with_gil(|py| {
+            let perf_api = PyModule::import(py, "profiling.perf_api").py_err()?;
+            let py_specs = payloads_to_py_list(py, &payloads)?;
+            perf_api
+                .getattr("rows_present")
+                .and_then(|func| func.call1((kind.to_string(), py_specs, backend, gpu_name)))
+                .and_then(|value| value.extract::<Vec<bool>>())
+                .py_err()
+        })
+    }
+
     /// Resolve the current CUDA device's DB `gpu_name` key via the Python
     /// facade. Source of truth for the `gpu_name` threaded through model / op
     /// / kernel inputs (L3 INV-13); callers targeting a non-current or remote

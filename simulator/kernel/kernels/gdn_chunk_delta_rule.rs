@@ -82,7 +82,7 @@ impl KernelSpec for GdnChunkDeltaRuleSpec {
     type Input = GdnChunkDeltaRuleKernelInput;
 
     const KIND: KernelKind = "gdn_chunk_delta_rule";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // L from one chunk (64) to the 16,384-token chunked-prefill budget;

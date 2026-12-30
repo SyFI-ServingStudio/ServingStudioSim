@@ -49,7 +49,7 @@ impl KernelSpec for RowAllGatherSpec {
     type Input = MoeEpCollectiveKernelInput;
 
     const KIND: KernelKind = "row_all_gather";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         collective_grid(config.num_gpus, config.max_total_tokens, &config.extra_total_tokens)

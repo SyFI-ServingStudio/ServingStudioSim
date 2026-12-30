@@ -26,6 +26,9 @@ rank's last kernel. The row is the median over the calls and the replays.
 * CUPTI may slow a call. The graph is therefore replayed without it as well, timed by two
   events in it, and so is one without the calls. What CUPTI adds to a turn, less what it adds
   to a turn without the call, may be 2.5 us or 2% of the row; past that the row is refused.
+  A turn without CUPTI is the mean of one timed before the window and one after it, because
+  a call at the power limit does not hold still: over 4 B200s a mega MoE of 1.08 ms took
+  1,174, 1,197 and 1,181 us a turn without CUPTI, and 1,173 and 1,188 in the windows between.
   The KDA state exchange over 4 B200s takes 9-18 us longer under CUPTI. On another machine
   with 8 B200s it added 3-4 us to a turn with a mega MoE of 4 or 24 tokens, and as much to
   the meetings and the L2 clear alone. The row itself is CUPTI's, with nothing taken off.
@@ -36,20 +39,25 @@ Nothing else that spans several GPUs may run on the machine. With two groups of 
 side on 8 B200s, 10 of the rows left the limits below that each group kept when alone, 9 were
 refused, and some calls stood still for milliseconds. The cause is not known.
 
-CUPTI gives the records of all GPUs on one clock, the host's. Its error between two GPUs was
-not measured by itself, but it is in the row, and a time that needs one GPU's clock only
-bounds it: (call, call, meeting) less (call, meeting), by events and without CUPTI, for
-calls in which every rank holds the same amount. On 8 B200s 21 such calls of 4-970 us came
-to the row within 1.0 us or 0.5%. ``all_reduce/nccl`` came out 4-6 us longer at two of three
-sizes, on 4 B200s as well. Its second call follows a call instead of a meeting, which
-lengthens the meeting, an NCCL all-reduce too, by as much.
+CUPTI gives the records of all GPUs on one clock, the host's, but on 8 B200s one GPU drifted off
+it by 1 us a row, to 3 us, and in one row was 6 us late. The host therefore launches kernels one
+by one at the end of the window. From the launch to the kernel's start, and from its end to the
+host's seeing it, a late clock lengthens the first and shortens the second. Half the difference,
+less its mean over the GPUs, is taken off that GPU's records. In 16 all-reduces of 3-70 us on 4
+and 8 B200s that left the ends on the GPUs 0.2-0.8 us apart; without it seven were 0.1-0.4 apart
+and nine 0.5-4.7. A time that needs one GPU's clock only bounds the error too: (call, call,
+meeting) less (call, meeting), by events and without CUPTI, for calls in which every rank holds
+the same amount. On 8 B200s 21 such calls of 4-970 us came to the row within 1.0 us or 0.5%.
+``all_reduce/nccl`` came out 4-6 us longer at two of three sizes, on 4 B200s as well. Its second
+call follows a call instead of a meeting, which lengthens the meeting, an NCCL all-reduce too,
+by as much.
 
 A call that only moves data finds its buffers in L2, as in a step, where the exchange reads
 what the kernel before it just wrote. One that also computes with a layer's weights
 (``reads_weights``) finds nothing there, because a step uses each layer's weights once. L2 is
 then cleared after the ranks have met, as the one-GPU timer clears it, and they meet again:
 the clear is in no call's time and disturbs no rank that is still at work. With its weights
-in L2, a mega MoE over 8 B200s read 52.3 us at 4 tokens instead of 60.4.
+in L2, a turn with a mega MoE of 4 tokens over 8 B200s took 52.3 us instead of 60.4.
 
 Every rank must capture the same number of calls or the group deadlocks, so the count
 is a constant. A captured call also fixes which buffer set it uses, and some collectives
@@ -60,6 +68,7 @@ that every replay ends where the next one starts.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 from functools import lru_cache
 from statistics import median
@@ -70,12 +79,18 @@ from profiling.runners.metrics import RefusedTime, TracedTime
 
 GRAPH_CALLS = 24
 _EAGER_CALLS = 6  # JIT, connection setup and allocator warmup.
-_REPLAYS = 5  # Without CUPTI, and as many with it.
+# Replays of a phase, as many with CUPTI as without. A call at the power limit is up to 3%
+# longer or shorter from one replay to the next, so a phase lasts 0.1 s where 50 do.
+_REPLAYS = 5
+_PHASE_US = 100_000
+_MAX_REPLAYS = 50
 _DROPPED_REPLAYS = 2  # The first ones under CUPTI.
 # A call that also computes may run into the power limit, 40 to 210 ms after it starts
 # (``profiling.profilers.timer``): replayed that long before it is timed.
 _LEAD_US = 300_000
 _MAX_LEAD = 500
+# Kernels the host launches one by one at the end of the window, to compare the GPUs' clocks.
+_CLOCK_KERNELS = 100
 # What CUPTI may add to a call: the larger of the two.
 _SLOWED_US = 2.5
 _SLOWED_SHARE = 0.02
@@ -180,20 +195,32 @@ def collective_time_ms(
     profiler.stop()
     turn_us = max(gather(turns(graph, 2)[-1]))
     lead = min(_MAX_LEAD, math.ceil(_LEAD_US / (turn_us * GRAPH_CALLS)))
+    phase = math.ceil(_PHASE_US / (turn_us * GRAPH_CALLS)) if reads_weights else 0
+    count = min(_MAX_REPLAYS, max(_REPLAYS, phase))
     replay(graph, lead)
-    without = turns(graph, _REPLAYS)
+    before = turns(graph, count)
     # One window for all replays: to open or close one takes long enough for the clock to
     # recover, so a call that computes gets its lead again inside.
     dropped = max(_DROPPED_REPLAYS, lead) if reads_weights else _DROPPED_REPLAYS
     profiler.start()
-    slowed = turns(graph, dropped + _REPLAYS)
-    replays = _replays(profiler.stop(), len(slowed), *sizes)
+    slowed = turns(graph, dropped + count)
+    launched = []
+    for _ in range(_CLOCK_KERNELS):
+        at = time.clock_gettime_ns(time.CLOCK_REALTIME)
+        token.add_(0)
+        torch.cuda.synchronize()
+        launched.append((at, time.clock_gettime_ns(time.CLOCK_REALTIME)))
+    records = sorted(profiler.stop(), key=lambda item: item["start_ns"])
+    replays = _replays(records[:-_CLOCK_KERNELS], len(slowed), *sizes)
+    replay(graph, dropped)
+    after = turns(graph, count)
     mine = _Rank(
         run_once is not None,
-        (idle_without, idle_slowed, without, slowed[dropped:]),
+        (idle_without, idle_slowed, before, slowed[dropped:], after),
         replays[dropped:],
+        _clock_late(records[-_CLOCK_KERNELS:], launched),
     )
-    return _row_ms(gather(mine))
+    return _row_ms(_on_one_clock(gather(mine)))
 
 
 class _Turn(NamedTuple):
@@ -210,9 +237,38 @@ class _Rank(NamedTuple):
     """What one rank measured."""
 
     calls: bool  # False: it only meets.
-    # Microseconds a turn, of each replay: without a call and with it, each without CUPTI and with.
-    turns_us: tuple[list[float], list[float], list[float], list[float]]
+    # Microseconds a turn, of each replay: without a call, without CUPTI and with it; then with
+    # the call, before CUPTI, with it and after it.
+    turns_us: tuple[list[float], list[float], list[float], list[float], list[float]]
     replays: list[list[_Turn] | str]  # Or what is wrong with a replay's records.
+    clock_late: int  # ns by which this GPU's records are late, plus what all GPUs share.
+
+
+def _clock_late(records: list[dict], launched: list[tuple[int, int]]) -> int:
+    """From the host's launch of a kernel to its start, and from its end to the host's seeing it:
+    a late clock lengthens the first and shortens the second, a slow path to the GPU lengthens
+    both. Of each the lower quartile: either may be held up, neither comes early."""
+    pairs = list(zip(records, launched, strict=True))
+    to_start = sorted(item["start_ns"] - at for item, (at, _) in pairs)
+    to_seen = sorted(seen - item["end_ns"] for item, (_, seen) in pairs)
+    return (to_start[len(pairs) // 4] - to_seen[len(pairs) // 4]) // 2
+
+
+def _on_one_clock(ranks: list[_Rank]) -> list[_Rank]:
+    """Each rank's times, less what its clock is later than the ranks' mean."""
+    mean = sum(rank.clock_late for rank in ranks) / len(ranks)
+
+    def moved(rank: _Rank) -> _Rank:
+        by = round(rank.clock_late - mean)
+        replays = [
+            replay
+            if isinstance(replay, str)
+            else [_Turn(*(at if at is None else at - by for at in turn)) for turn in replay]
+            for replay in rank.replays
+        ]
+        return rank._replace(replays=replays)
+
+    return [moved(rank) for rank in ranks]
 
 
 def _replays(
@@ -229,6 +285,8 @@ def _replays(
 def _turns(records: list[dict], between: int, meeting: int) -> list[_Turn] | str:
     """The turns of one replay on this rank, or what is wrong with its records. ``between``
     records lie between two calls, the last ``meeting`` of them the meeting."""
+    # A GPU by itself has no meeting: its call follows the end of the clears.
+    meeting = meeting or between
     turn, rest = divmod(len(records) - between, GRAPH_CALLS)
     if rest or not 0 < meeting <= between <= turn:
         return f"{len(records)} records in {GRAPH_CALLS} turns, {between} between two calls"
@@ -252,7 +310,12 @@ def _turns(records: list[dict], between: int, meeting: int) -> list[_Turn] | str
 
 def _row_ms(ranks: list[_Rank]) -> TracedTime:
     """The row, or why there is none, and what else the ranks' records say about it."""
-    trace: dict[str, Any] = {"timer": "collective", "ranks": len(ranks)}
+    late = [rank.clock_late / 1e3 for rank in ranks]
+    trace: dict[str, Any] = {
+        "timer": "collective",
+        "ranks": len(ranks),
+        "clock_late_by_rank_us": [us - sum(late) / len(late) for us in late],
+    }
     if not any(rank.calls for rank in ranks):
         return RefusedTime("no rank has a call", trace)
     times, held, left, started = [], [], [], []
@@ -282,14 +345,15 @@ def _row_ms(ranks: list[_Rank]) -> TracedTime:
         return RefusedTime(f"a call of {min(times):.1f} us", trace)
     row = median(times)
     # The ranks end a replay together: its slowest rank's turn is the turn.
-    idle, idle_slowed, turn, turn_slowed = (
+    idle, idle_slowed, before, turn_slowed, after = (
         median(max(us) for us in zip(*(rank.turns_us[i] for rank in ranks), strict=True))
-        for i in range(4)
+        for i in range(5)
     )
-    whole, alone = turn_slowed - turn, idle_slowed - idle
+    whole, alone = turn_slowed - (before + after) / 2, idle_slowed - idle
     limit = max(_SLOWED_US, _SLOWED_SHARE * row)
     trace |= {
         "row_us": row,
+        "a_turn_before_and_after_cupti_us": [before, after],
         "cupti_adds_to_a_turn_us": whole,
         "cupti_adds_to_a_turn_without_the_call_us": alone,
         "cupti_adds_to_the_call_us": whole - alone,
