@@ -50,10 +50,11 @@ class Fa3VarlenAttentionArgs(KernelArgs):
     q_dtype: DType = arg(doc="Query element type; the output is bf16.")
     kv_dtype: DType = arg(doc="Key and value cache element type.")
     num_splits: int = arg(
+        unit="splits",
         doc=(
             "Most ways one request's KV range is split, as passed to the call; "
             "0 lets FA3 choose from the longest query and context."
-        )
+        ),
     )
     query_context_pairs: tuple[tuple[int, int], ...] = arg(
         doc=(
