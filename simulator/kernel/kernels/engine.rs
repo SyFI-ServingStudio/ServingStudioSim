@@ -184,8 +184,9 @@ pub trait KernelSpec: 'static {
     /// coordinates. By default the launch is one point, `coords`
     /// ([`KernelSpec::cache_coords`] of `input`). A kernel whose launch does
     /// unlike work side by side, which no single point stands for, reads a
-    /// point per piece and combines them here as its scheduler does. Past the
-    /// grid, [`KernelSpec::PAST_GRID`] is asked about the whole `input`.
+    /// point per piece and combines them here as its scheduler does; the engine
+    /// adds the coverage of every point read. Past the grid,
+    /// [`KernelSpec::PAST_GRID`] is asked about the whole `input`.
     fn price(
         _config: &Self::Config,
         _input: &Self::Input,
@@ -562,7 +563,7 @@ impl<S: KernelSpec> Kernel<S> {
         let leaf =
             self.caches.best_of(|index, backend_cache| {
                 let mut beyond_backend = false;
-                let leaf = S::price(&self.config, input, &coords, &mut |point| {
+                let leaf = price_of_points::<S>(&self.config, input, &coords, &mut |point| {
                     let (leaf, beyond) = self.eval_backend(index, backend_cache, input, point);
                     beyond_backend |= beyond;
                     leaf
@@ -665,6 +666,24 @@ impl<S: KernelSpec> Kernel<S> {
     pub fn peak_rates(&self) -> PeakRates {
         self.caches.peak_rates()
     }
+}
+
+/// [`KernelSpec::price`], with the coverage of every point it read: a price that
+/// weighs or subtracts times alone would lose a point's miss and count it as 0 ms.
+pub(super) fn price_of_points<S: KernelSpec>(
+    config: &S::Config,
+    input: &S::Input,
+    coords: &Coords,
+    point: &mut impl FnMut(&Coords) -> LeafMetrics,
+) -> LeafMetrics {
+    let mut coverage = CoverageFlags::EMPTY;
+    let mut leaf = S::price(config, input, coords, &mut |at| {
+        let leaf = point(at);
+        coverage |= leaf.coverage;
+        leaf
+    });
+    leaf.coverage |= coverage;
+    leaf
 }
 
 impl KernelCaches {

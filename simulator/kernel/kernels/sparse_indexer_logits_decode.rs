@@ -187,6 +187,8 @@ register_kernel!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::interp::CoverageFlags;
+    use crate::kernels::engine::price_of_points;
 
     fn config() -> SparseIndexerLogitsDecodeKernelConfig {
         SparseIndexerLogitsDecodeKernelConfig {
@@ -224,6 +226,25 @@ mod tests {
         // A profiled width, and keys the narrower width cannot hold, read one point.
         assert_eq!(read(24, 1024, 32768).0, [(24.0, 32768.0)]);
         assert_eq!(read(24, 40960, 49152).0, [(24.0, 49152.0)]);
+    }
+
+    /// One request with 2048 columns weighs two requests of the narrower width with
+    /// one of the wider: a miss of either is a miss of the price, not 0 ms.
+    #[test]
+    fn price_keeps_a_miss_of_either_width() {
+        let input = SparseIndexerLogitsDecodeKernelInput { batch_size: 1, num_keys: 1, logits_width: 2048 };
+        let price = |missing: Option<usize>| {
+            let mut read = 0;
+            price_of_points::<SparseIndexerLogitsDecodeSpec>(&config(), &input, &input.coords(), &mut |_| {
+                read += 1;
+                if missing == Some(read) { LeafMetrics::MISS } else { LeafMetrics::ZERO }
+            })
+            .coverage
+        };
+        assert!(price(None).is_empty());
+        for missing in [1, 2] {
+            assert!(price(Some(missing)).contains(CoverageFlags::NO_COVERAGE));
+        }
     }
 
     #[test]
