@@ -73,7 +73,11 @@ from profiling.runners.metrics import RefusedTime, TracedTime
 
 GRAPH_CALLS = 24
 _EAGER_CALLS = 6  # JIT, connection setup and allocator warmup.
-_REPLAYS = 5  # Without CUPTI, and as many with it.
+# Replays of a phase, as many with CUPTI as without. A call at the power limit is up to 3%
+# longer or shorter from one replay to the next, so a phase lasts 0.1 s where 50 do.
+_REPLAYS = 5
+_PHASE_US = 100_000
+_MAX_REPLAYS = 50
 _DROPPED_REPLAYS = 2  # The first ones under CUPTI.
 # A call that also computes may run into the power limit, 40 to 210 ms after it starts
 # (``profiling.profilers.timer``): replayed that long before it is timed.
@@ -183,16 +187,18 @@ def collective_time_ms(
     profiler.stop()
     turn_us = max(gather(turns(graph, 2)[-1]))
     lead = min(_MAX_LEAD, math.ceil(_LEAD_US / (turn_us * GRAPH_CALLS)))
+    phase = math.ceil(_PHASE_US / (turn_us * GRAPH_CALLS)) if reads_weights else 0
+    count = min(_MAX_REPLAYS, max(_REPLAYS, phase))
     replay(graph, lead)
-    before = turns(graph, _REPLAYS)
+    before = turns(graph, count)
     # One window for all replays: to open or close one takes long enough for the clock to
     # recover, so a call that computes gets its lead again inside.
     dropped = max(_DROPPED_REPLAYS, lead) if reads_weights else _DROPPED_REPLAYS
     profiler.start()
-    slowed = turns(graph, dropped + _REPLAYS)
+    slowed = turns(graph, dropped + count)
     replays = _replays(profiler.stop(), len(slowed), *sizes)
     replay(graph, dropped)
-    after = turns(graph, _REPLAYS)
+    after = turns(graph, count)
     mine = _Rank(
         run_once is not None,
         (idle_without, idle_slowed, before, slowed[dropped:], after),
