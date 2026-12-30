@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from profiling.db.batch import check_reserved_gpus
+from profiling.db.batch import check_reserved_gpus, check_same_gpu
 from profiling.db.kind import KernelKind
 from profiling.db.registry import (
     MetricFamily,
@@ -86,8 +86,8 @@ def measure_kernel(
     if not idle_gpus:
         raise MeasureError("no idle GPU found for measure")
     gpu_index = idle_gpus[0]
-    check_reserved_gpus(
-        kernel_kind, resolved_backend, gpu_name, LocalGpuChunk([gpu_index]).gpu_names()
+    expected_gpu = check_reserved_gpus(
+        kernel_kind, resolved_backend, gpu_name, [LocalGpuChunk([gpu_index])], 1
     )
 
     profiler_env = resolve_profile_env(profiler_spec.env_for_specs([spec]))
@@ -124,6 +124,8 @@ def measure_kernel(
     results = response.get("results") or []
     first = results[0] if results else {}
     runner_ok = bool(first.get("ok"))
+    if runner_ok:
+        check_same_gpu(expected_gpu, [first["gpu_name"]] if first.get("gpu_name") else [])
     return {
         "kernel_kind": kernel_kind,
         "backend": resolved_backend,

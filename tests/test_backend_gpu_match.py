@@ -60,8 +60,9 @@ def _compute(time_ms: float = 1.0) -> ComputeMetrics:
 
 
 class _Chunk(GpuChunk):
-    def __init__(self, cards: list[str]):
+    def __init__(self, cards: list[str], worker_sees: str | None = None):
         self.cards = cards
+        self.worker_sees = worker_sees or cards[0]
         self.runs = 0
 
     def gpu_names(self) -> list[str]:
@@ -69,12 +70,12 @@ class _Chunk(GpuChunk):
 
     def run(self, kernel_kind, specs):
         self.runs += 1
-        return [ChunkResult(metrics=_compute(), observed_gpu_name=self.cards[0]) for _ in specs]
+        return [ChunkResult(metrics=_compute(), observed_gpu_name=self.worker_sees) for _ in specs]
 
 
 class _Pool(GpuPool):
-    def __init__(self, *chunks: list[str]):
-        self.chunks = [_Chunk(cards) for cards in chunks]
+    def __init__(self, *chunks: list[str], worker_sees: str | None = None):
+        self.chunks = [_Chunk(cards, worker_sees) for cards in chunks]
 
     def acquire_chunks(self, k, max_concurrent):
         yield from self.chunks
@@ -181,7 +182,6 @@ def test_a_stored_amd_row_is_read_without_a_gpu(tmp_path, monkeypatch, amd_gemm)
     "chunks",
     [
         pytest.param([["NVIDIA B200"]], id="wrong-card"),
-        pytest.param([["MI300X", "NVIDIA B200"]], id="wrong-second-card"),
         pytest.param([["MI300X"], ["NVIDIA B200"]], id="wrong-card-in-another-chunk"),
         pytest.param([["Some Future GPU"]], id="unknown-card"),
     ],
@@ -199,6 +199,65 @@ def test_a_wrong_card_starts_no_worker_and_stores_no_row(tmp_path, amd_gemm, chu
     assert pool.runs == 0
     table = Table(find_kernel_profiler_spec("single_gemm", amd_gemm), tmp_path)
     assert table.metadata().row_count == 0
+
+
+@pytest.mark.parametrize(
+    ("cards", "error"),
+    [
+        (["NVIDIA B200", "NVIDIA H200"], "different physical GPU SKUs"),
+        (["NVIDIA B200"], "reserved 2 GPU"),  # the second card is not named
+    ],
+)
+def test_every_card_of_a_multi_gpu_chunk_is_checked(tmp_path, cards, error) -> None:
+    pool = _Pool(cards)
+    with pytest.raises((ValueError, RuntimeError), match=error):
+        execute_profile_batch(
+            "single_gemm",
+            [GEMM | {"backend": "torch"}],
+            pool=pool,
+            db_path=tmp_path,
+            gpu_count_fn=lambda _spec: 2,
+        )
+    assert pool.runs == 0
+
+
+@pytest.mark.parametrize("requested", [None, "B200-SXM-180GB"])
+@pytest.mark.parametrize("worker_sees", ["NVIDIA H200", "MI300X"])
+def test_a_worker_on_another_gpu_than_reserved_stores_no_row(
+    tmp_path, requested, worker_sees
+) -> None:
+    pool = _Pool(["NVIDIA B200"], worker_sees=worker_sees)
+    with pytest.raises(ValueError, match="do not resolve to the same canonical SKU"):
+        execute_profile_batch(
+            "single_gemm",
+            [GEMM | {"backend": "torch"}],
+            pool=pool,
+            db_path=tmp_path,
+            gpu_name=requested,
+        )
+    assert pool.runs == 1
+    table = Table(find_kernel_profiler_spec("single_gemm", "torch"), tmp_path)
+    assert table.metadata().row_count == 0
+
+
+@pytest.mark.parametrize("requested", [None, "B200-SXM-180GB"])
+def test_aliases_of_the_reserved_gpu_agree_and_the_key_is_unchanged(tmp_path, requested) -> None:
+    """The row's key is the requested name, or the worker's own when none was requested."""
+    pool = _Pool(["B200-SXM-180GB"], worker_sees="NVIDIA B200")
+    outcome = execute_profile_batch(
+        "single_gemm",
+        [GEMM | {"backend": "torch"}],
+        pool=pool,
+        db_path=tmp_path,
+        gpu_name=requested,
+    )
+    key = requested or "NVIDIA B200"
+    assert outcome.provenance.requested_gpu_name == key
+    assert outcome.provenance.observed_gpu_name == "NVIDIA B200"
+    profiler_spec = find_kernel_profiler_spec("single_gemm", "torch")
+    args = coerce_args(profiler_spec.args_schema, GEMM)
+    (row,) = Table(profiler_spec, tmp_path).query([args], backend="torch", gpu_name=key)
+    assert row.time_ms == 1.0
 
 
 def test_a_batch_for_an_impossible_gpu_reserves_no_card(tmp_path) -> None:
@@ -234,6 +293,35 @@ def test_measure_starts_no_worker_on_another_gpu(tmp_path, monkeypatch) -> None:
         measure.measure_kernel(
             "single_gemm", GEMM, backend="torch", gpu_name="NVIDIA H200", output_dir=tmp_path
         )
+
+
+@pytest.mark.parametrize("requested", [None, "NVIDIA B200"])
+def test_measure_refuses_a_worker_on_another_gpu(tmp_path, monkeypatch, requested) -> None:
+    from profiling import measure
+
+    monkeypatch.delenv(NO_GPU_ENV, raising=False)
+    monkeypatch.setattr(measure, "find_idle_gpus", lambda: [0])
+    monkeypatch.setattr(measure.LocalGpuChunk, "gpu_names", lambda _self: ["NVIDIA B200"])
+    monkeypatch.setattr(
+        measure,
+        "resolve_profile_env",
+        lambda _name: measure.ProfileEnv("default_env", sys.executable),
+    )
+    worker = {"ok": True, "gpu_name": "NVIDIA H200", "metrics": {}}
+    monkeypatch.setattr(
+        measure, "_run_worker", lambda **_: {"measure": {"consumed": True}, "results": [worker]}
+    )
+
+    def run():
+        return measure.measure_kernel(
+            "single_gemm", GEMM, backend="torch", gpu_name=requested, output_dir=tmp_path
+        )
+
+    with pytest.raises(ValueError, match="do not resolve to the same canonical SKU"):
+        run()
+    # A failed runner keeps its own error.
+    worker.update(ok=False, error="boom")
+    assert run()["runner_error"] == "boom"
 
 
 def test_a_rocm_device_is_not_taken_for_the_cuda_capability_it_reports(monkeypatch) -> None:

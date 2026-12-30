@@ -18,11 +18,12 @@ def _spec(m: int) -> dict:
 
 
 class _ResultChunk(GpuChunk):
-    def __init__(self, results: list[ChunkResult]):
+    def __init__(self, results: list[ChunkResult], num_gpus: int = 1):
         self.results = results
+        self.num_gpus = num_gpus
 
     def gpu_names(self) -> list[str]:
-        return ["NVIDIA H200"]
+        return ["NVIDIA H200"] * self.num_gpus
 
     def run(self, kernel_kind: str, specs: list[dict]) -> list[ChunkResult]:
         assert kernel_kind == "single_gemm"
@@ -44,9 +45,13 @@ class _VariableGpuPool(GpuPool):
     def acquire_chunks(self, k: int, max_concurrent: int):
         assert max_concurrent == 1
         if k == 2:
-            yield _ResultChunk([ChunkResult(metrics=_metrics(), observed_gpu_name="NVIDIA H200")])
+            yield _ResultChunk(
+                [ChunkResult(metrics=_metrics(), observed_gpu_name="NVIDIA H200")], num_gpus=k
+            )
         elif k == 4:
-            yield _ResultChunk([ChunkResult(metrics=None, error="collective failed")])
+            yield _ResultChunk(
+                [ChunkResult(metrics=None, error="collective failed")], num_gpus=k
+            )
         else:
             raise AssertionError(f"unexpected GPU count: {k}")
 
