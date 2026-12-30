@@ -128,3 +128,30 @@ def test_sglangs_all_reduce_is_timed_only_where_its_graphs_take_the_same_kernel(
         assert isinstance(time_ms, RefusedTime)
     else:
         assert time_ms == 0.25
+
+
+def test_sglang_nccl_runs_in_the_sglang_image():
+    # A rented pod runs one image; a default_env row would be refused there.
+    from profiling.db.registry import find_kernel_profiler_spec
+
+    spec = find_kernel_profiler_spec(KIND, "sglang_nccl")
+    assert spec.subprocess_env == "sglang_env"
+    assert spec.gpu_count_fn({"num_gpus": 4}) == 4
+    assert spec.row_provenance_ref is not None
+
+
+def test_sglang_nccl_refuses_a_size_it_would_round():
+    from profiling.runners.comm.sglang_nccl import element_count
+
+    assert element_count(4096, 2) == 2048
+    for size in (0, 1, 4097):
+        with pytest.raises(ValueError, match="whole number"):
+            element_count(size, 2)
+
+
+def test_sglang_nccl_needs_two_gpus():
+    from profiling.runners.comm.sglang_nccl import profile_all_reduce_batch
+
+    spec = {"num_gpus": 1, "message_size_bytes": 4096, "dtype": "bf16", "fabric": "pcie"}
+    (result,) = profile_all_reduce_batch([spec])
+    assert "at least 2 GPUs" in result.error
