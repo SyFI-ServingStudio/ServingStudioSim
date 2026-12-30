@@ -26,6 +26,7 @@ def test_sglang_registry_rows_reuse_existing_schemas_and_env() -> None:
         ("single_gemm", "sglang_bf16_auto"): SingleGemmArgs,
         ("single_gemm", "sglang_fused_a_auto"): SingleGemmArgs,
         ("gemm_fp32_output", "sglang_router_auto"): GemmFp32OutputArgs,
+        ("gemm_fp32_output", "sglang_linear_bf16_fp32"): GemmFp32OutputArgs,
         ("moe_finalize_fuse_shared", "sglang_cuda"): MoeFinalizeFuseSharedArgs,
     }
     for (kind, backend), schema in expected.items():
@@ -37,7 +38,7 @@ def test_sglang_registry_rows_reuse_existing_schemas_and_env() -> None:
         compute = DType.NVFP4_E2M1 if kind == "nvfp4_fused_moe" else DType.BF16
         assert spec.supports.compute == frozenset({compute})
         # The TRT-LLM-gen MoE and SGLang's cutedsl bf16 GEMM exist for the SM10x
-        # family only; the router GEMM and the finalize run on any CUDA GPU.
+        # family only; the fp32-output GEMMs and the finalize run on any CUDA GPU.
         sm10x_only = kind in ("nvfp4_fused_moe", "single_gemm")
         assert spec.supports.sm_targets == (frozenset({"sm_100f"}) if sm10x_only else None)
 
@@ -154,6 +155,46 @@ def test_sglang_gemm_rejects_invalid_shapes_before_framework_import(entry, shape
         entry(*shape, dtype="bf16")
 
 
+@pytest.fixture
+def fp32_gemms(monkeypatch):
+    """The FP32-output runners on the CPU, with SGLang's functions recorded."""
+    import types
+
+    import torch
+
+    from profiling.runners.gemm import gemm_fp32_output_sglang_router as runners
+
+    seen = types.SimpleNamespace(runners=runners, asked=[], launched=set(), threshold=4)
+
+    def tiny_router_gemm_max_tokens(**kwargs):
+        seen.asked.append(kwargs)
+        return seen.threshold
+
+    def gemm(name):
+        def call(hidden, weight, out_dtype=torch.float32):
+            seen.launched.add(name)
+            return (hidden.float() @ weight.float().T).to(out_dtype)
+
+        return call
+
+    modules = {
+        "sglang.kernels.ops.gemm.bf16_fp32": {"linear_bf16_fp32": gemm("linear")},
+        "sglang.kernels.ops.gemm.tiny_gemm": {"tiny_gemm_bf16": gemm("tiny")},
+        "sglang.srt.models.deepseek_common.utils": {
+            "tiny_router_gemm_max_tokens": tiny_router_gemm_max_tokens
+        },
+    }
+    for name, attrs in modules.items():
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**attrs))
+    # No device, timer or energy counter needed.
+    cpu = torch.device("cpu")
+    monkeypatch.setattr(torch, "device", lambda *_args: cpu)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(runners.Timer, "cupti", lambda launch, **_: (launch(), 1.0)[1])
+    monkeypatch.setattr(runners.Energy, "perf", lambda *_args, **_kwargs: 0.0)
+    return seen
+
+
 @pytest.mark.parametrize(
     ("m", "threshold", "kernel"),
     [
@@ -162,46 +203,66 @@ def test_sglang_gemm_rejects_invalid_shapes_before_framework_import(entry, shape
         (1, -1, "linear"),  # SGLang's "never tiny" on a GPU without the kernel
     ],
 )
-def test_sglang_router_follows_sglangs_own_threshold(monkeypatch, m, threshold, kernel) -> None:
-    import types
-
+def test_sglang_router_follows_sglangs_own_threshold(fp32_gemms, m, threshold, kernel) -> None:
     import torch
 
-    from profiling.runners.gemm import gemm_fp32_output_sglang_router as router
+    fp32_gemms.threshold = threshold
+    fp32_gemms.runners.profile_gemm_fp32_output_sglang_router(m, 8, 16, "bf16")
 
-    asked = []
-    launched = []
+    assert fp32_gemms.asked == [
+        {"num_experts": 8, "hidden_size": 16, "weight_dtype": torch.bfloat16}
+    ]
+    assert fp32_gemms.launched == {kernel}
 
-    def tiny_router_gemm_max_tokens(**kwargs):
-        asked.append(kwargs)
-        return threshold
 
-    def tiny_gemm_bf16(hidden, weight, out_dtype):
-        launched.append("tiny")
-        return (hidden @ weight.T).to(out_dtype)
+@pytest.mark.parametrize("m", [1, 4, 16, 300])
+def test_sglang_linear_bf16_fp32_never_takes_the_routers_kernel(fp32_gemms, m) -> None:
+    fp32_gemms.runners.profile_gemm_fp32_output_sglang_linear(m, 8, 16, "bf16")
 
-    def linear_bf16_fp32(hidden, weight):
-        launched.append("linear")
-        return (hidden @ weight.T).float()
+    assert fp32_gemms.launched == {"linear"}
+    assert fp32_gemms.asked == []
 
-    modules = {
-        "sglang.kernels.ops.gemm.bf16_fp32": {"linear_bf16_fp32": linear_bf16_fp32},
-        "sglang.kernels.ops.gemm.tiny_gemm": {"tiny_gemm_bf16": tiny_gemm_bf16},
-        "sglang.srt.models.deepseek_common.utils": {
-            "tiny_router_gemm_max_tokens": tiny_router_gemm_max_tokens
-        },
-    }
-    for name, attrs in modules.items():
-        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**attrs))
-    # The dispatch on the CPU: no device, timer or energy counter needed.
-    cpu = torch.device("cpu")
-    monkeypatch.setattr(torch, "device", lambda *_args: cpu)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    monkeypatch.setattr(router.Timer, "cupti", lambda launch, **_: (launch(), 1.0)[1])
-    monkeypatch.setattr(router.Energy, "perf", lambda *_args, **_kwargs: 0.0)
 
-    router.profile_gemm_fp32_output_sglang_router(m, 8, 16, "bf16")
+def test_sglang_fp32_output_refuses_a_wrong_product(fp32_gemms, monkeypatch) -> None:
+    import torch
 
-    assert asked == [{"num_experts": 8, "hidden_size": 16, "weight_dtype": torch.bfloat16}]
-    assert set(launched) == {kernel}
+    from profiling.runners.exceptions import KernelLaunchFailed
+
+    wrong = type(sys)("bf16_fp32")
+    wrong.linear_bf16_fp32 = lambda hidden, weight: torch.zeros(len(hidden), len(weight))
+    monkeypatch.setitem(sys.modules, "sglang.kernels.ops.gemm.bf16_fp32", wrong)
+    with pytest.raises(KernelLaunchFailed, match="Tensor-likes are not close"):
+        fp32_gemms.runners.profile_gemm_fp32_output_sglang_linear(8, 8, 16, "bf16")
+
+
+@pytest.mark.parametrize(
+    ("ratio", "backend"),
+    [
+        (1, ("single_gemm", "torch_linear_sglang")),
+        (2, ("gemm_fp32_output", "sglang_linear_bf16_fp32")),
+    ],
+)
+def test_the_engines_compressor_makes_the_call_its_backend_measures(
+    monkeypatch, ratio, backend
+) -> None:
+    """Runs in the SGLang environment: DeepSeek V4.1's own compressor, one per compress ratio."""
+    pytest.importorskip("sglang")
+    import torch
+    from sglang.srt.layers.attention.dsv4 import dsv41_sparse
+
+    calls = []
+    linear, fp32 = torch.nn.functional.linear, dsv41_sparse.linear_bf16_fp32
+    monkeypatch.setattr(
+        torch.nn.functional,
+        "linear",
+        lambda *a: (calls.append(("single_gemm", "torch_linear_sglang")), linear(*a))[1],
+    )
+    monkeypatch.setattr(
+        dsv41_sparse,
+        "linear_bf16_fp32",
+        lambda *a: (calls.append(("gemm_fp32_output", "sglang_linear_bf16_fp32")), fp32(*a))[1],
+    )
+    compressor = dsv41_sparse.DeepseekV41Compressor(64, 32, ratio, 1e-6, fused_compress=True)
+    compressor.project(torch.ones(4, 64, dtype=torch.bfloat16))
+
+    assert calls == [backend]
