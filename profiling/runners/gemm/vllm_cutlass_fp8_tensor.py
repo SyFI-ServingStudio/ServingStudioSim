@@ -16,6 +16,7 @@ this row. Runs in ``vllm_env``.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from profiling.db.args import DType
@@ -28,6 +29,8 @@ ALIGNMENT = 16
 REL_FROBENIUS_TOL = 1e-2
 _A_SCALE = 0.73
 _W_SCALE = 1.13
+# Rows the check multiplies at once in float32.
+_CHECK_ROWS = 65536
 
 
 def _validate(m: int, n: int, k: int, dtype: DType | str) -> tuple[int, int, int]:
@@ -73,14 +76,20 @@ def profile_single_gemm_vllm_cutlass_fp8_tensor(
 
         out = run_once()
         torch.cuda.synchronize()
-        ref = (a.float() * _A_SCALE) @ (weight.float() * _W_SCALE).t()
-        err = ((out.float() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+        ref_weight_t = (weight.float() * _W_SCALE).t()
+        diff_sq = ref_sq = 0.0
+        for start in range(0, m, _CHECK_ROWS):
+            rows = slice(start, start + _CHECK_ROWS)
+            ref = (a[rows].float() * _A_SCALE) @ ref_weight_t
+            diff_sq += (out[rows].float() - ref).square().sum(dtype=torch.float64).item()
+            ref_sq += ref.square().sum(dtype=torch.float64).item()
+        err = math.sqrt(diff_sq / max(ref_sq, 1e-60))
         if not err <= REL_FROBENIUS_TOL:
             raise KernelLaunchFailed(
                 f"vllm_cutlass_fp8_tensor output mismatch: relative Frobenius error {err:.3e} "
                 f"> {REL_FROBENIUS_TOL:.0e}"
             )
-        del out, ref
+        del out, ref, ref_weight_t
         time_ms = Timer.cupti(run_once, warmup=3)
         energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
     except (ProfilerNotImplemented, KernelLaunchFailed):
