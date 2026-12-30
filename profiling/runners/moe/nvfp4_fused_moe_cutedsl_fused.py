@@ -402,7 +402,7 @@ def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
         out_cos=_cos(F, out, oref),
     )
     graph, _ = capture_graph(torch, chain)
-    time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
+    time_ms = Timer.cupti(graph.replay, captured_call=chain, warmup=3, interval_union=True)
     out.fill_(1.0)
     torch.cuda.synchronize()
     graph.replay()

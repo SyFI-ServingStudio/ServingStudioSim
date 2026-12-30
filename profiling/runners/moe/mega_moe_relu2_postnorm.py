@@ -17,10 +17,7 @@ one symmetric buffer and one set of weights; the buffer capacity
 (``num_max_tokens_per_rank``) is the largest token count of the group unless a
 caller pins it.
 
-Timing matches ``mega_moe_deepgemm.py``: each timed launch follows a GPU sleep
-and a one-element NCCL all-reduce so all ranks launch together; every rank
-records its own CUPTI kernel duration per launch, and the row keeps the median
-over launches of the per-launch maximum across ranks.
+``_graph`` times the call, as for ``mega_moe_deepgemm.py``.
 """
 
 from __future__ import annotations
@@ -29,21 +26,15 @@ from collections import OrderedDict
 from typing import Any
 
 from profiling.db.args import DType
-from profiling.profilers.board import wait_for_full_clock
 from profiling.runners.comm._batch import all_error
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
-from profiling.runners.metrics import ComputeMetrics, RunnerResult
+from profiling.runners.metrics import ComputeMetrics, RefusedTime, RunnerResult
 
-KERNEL_NAME = "mega_moe"
 MMA_TYPE = "fp8xfp4"
 ACTIVATION = "relu2"
 POST_EXPERT_NORM_EPS = 1e-12
-_WARMUP = 3
-_ITERS = 20
-# GPU-side sleep before each timed launch (~5 ms on B200): longer than the host
-# needs to queue the all-reduce and the kernel behind it.
-_SLEEP_CYCLES = 10_000_000
 # Tokens per rank for the one correctness check per geometry.
 _CHECK_TOKENS = 256
 # calc_diff (1 - cosine-like similarity) bound between kernel and Torch reference.
@@ -80,8 +71,8 @@ def run_batch(kwargs_list: list[dict], capacities: list[int] | None = None) -> l
     if payloads is None or len(payloads) != len(kwargs_list):
         return all_error(len(kwargs_list), "mega_moe_relu2_postnorm rank group returned no payloads")
     return [
-        RunnerResult(
-            metrics=ComputeMetrics(
+        RunnerResult.of(
+            ComputeMetrics(
                 time_ms=p["time_ms"],
                 tflops=p["tflops"],
                 memory_bandwidth_gbps=p["memory_bandwidth_gbps"],
@@ -474,12 +465,6 @@ class _Layer:
 
     # ---- timing --------------------------------------------------------
     def measure(self, num_tokens: int, per_slot_rows: Any) -> dict:
-        import torch.distributed as dist
-
-        from profiling.profilers.cupti_kernel_profiler import (
-            CuptiKernelProfiler,
-            match_kernel_records,
-        )
         from profiling.profilers.energy import energy_enabled
 
         torch = self.torch
@@ -488,55 +473,22 @@ class _Layer:
         block_m = self._block_m(num_tokens)
         inputs = self._inputs(num_tokens, per_slot_rows)
         y = torch.empty((num_tokens, self.hidden), device="cuda", dtype=torch.bfloat16)
-        token = torch.zeros((1,), device="cuda")
+        self._write_inputs(inputs, num_tokens)
 
         def launch() -> None:
-            torch.cuda._sleep(_SLEEP_CYCLES)
-            dist.all_reduce(token)
             self._call(y, inputs["x_bf16"])
 
-        # The first call JIT-compiles the kernel for this tile config.
-        for _ in range(_WARMUP):
-            self._write_inputs(inputs, num_tokens)
-            launch()
-            torch.cuda.synchronize()
-        wait_for_full_clock()
-        dist.barrier()
+        time_ms = collective_time_ms(torch, launch, reads_weights=True)
 
-        profiler = CuptiKernelProfiler(device=torch.device("cuda", torch.cuda.current_device()))
-        per_launch_ms = []
-        for _ in range(_ITERS):
-            self._write_inputs(inputs, num_tokens)
-            records = profiler.capture_once(launch, clear_l2_before_run=True)
-            matched = match_kernel_records(
-                records,
-                kernel_name_contains=KERNEL_NAME,
-                other_kernels_left_out="a delay and an all-reduce start the ranks together",
-            )
-            if len(matched) != 1:
-                raise KernelLaunchFailed(
-                    f"expected one mega_moe launch, got {len(matched)}"
-                )
-            per_launch_ms.append(matched[0].duration_ns / 1e6)
-
-        local = torch.tensor(per_launch_ms, device="cuda", dtype=torch.float64)
-        ranks = [torch.empty_like(local) for _ in range(self.world_size)]
-        dist.all_gather(ranks, local)
-        table = torch.stack(ranks)  # [rank, launch]
-        time_ms = float(table.max(dim=0).values.median())
-
-        energy_j = (
-            self._energy(time_ms, inputs, num_tokens, y) if energy_enabled() else 0.0
-        )
+        energy_j = 0.0
+        if energy_enabled() and not isinstance(time_ms, RefusedTime):
+            energy_j = self._energy(time_ms, inputs, num_tokens, y)
         flops, nbytes = self._work(inputs["topk_idx"], num_tokens)
         return {
             "time_ms": time_ms,
             "tflops": flops / (time_ms * 1e-3) / 1e12,
             "memory_bandwidth_gbps": nbytes / (time_ms * 1e-3) / 1e9,
             "energy_j": energy_j,
-            "rank_median_ms": [float(r.median()) for r in table],
-            "launch_min_ms": float(table.min()),
-            "launch_max_ms": float(table.max()),
             "block_m": block_m,
             "capacity": int(self.buffer.num_max_tokens_per_rank),
         }

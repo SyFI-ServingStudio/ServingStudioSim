@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -166,6 +167,9 @@ def _to_payload(
     ``chunk_result_from_payload`` consumes (unchanged from the single-spec loop)."""
     if result.error is not None or result.metrics is None:
         return {"ok": False, "error": result.error}
+    time_ms = result.metrics.time_ms
+    if not (math.isfinite(time_ms) and time_ms > 0):
+        return {"ok": False, "error": f"a time of {time_ms} ms is no measurement"}
     return {
         "ok": True,
         "metrics": metrics_to_payload(result.metrics),

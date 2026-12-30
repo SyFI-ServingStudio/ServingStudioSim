@@ -141,6 +141,7 @@ class Timer:
         interval_union: bool = False,
         copies: Copies | None = None,
         other_kernels_left_out: str | None = None,
+        captured_call: Callable[[], object] | None = None,
     ) -> float:
         """Return average kernel-only runtime in milliseconds using CUPTI.
 
@@ -169,6 +170,10 @@ class Timer:
         Every kernel of the callable counts. ``kernel_name`` says which one it launches, and
         another beside it is an error unless ``other_kernels_left_out`` gives the reason.
 
+        ``captured_call``: ``fn`` replays a CUDA graph of this call. A window in which the GPU
+        idled too much is then taken again with several calls, the L2 clears between them, in
+        one graph (``CuptiKernelProfiler.capture_series``).
+
         When a ``MeasureContext`` is active (only ever set by ``python -m profiling
         measure``), this call is diverted to a sustained trend+telemetry capture
         that writes CSV / summary / plots into the context's output dir and returns
@@ -196,6 +201,9 @@ class Timer:
         if other_kernels_left_out is not None:
             duration_kwargs["other_kernels_left_out"] = other_kernels_left_out
 
+        if captured_call is not None and (rep is not None or cycle != 1):
+            raise ValueError("Timer.cupti: captured_call excludes rep and cycle")
+
         if rep is not None:
             if rep <= 0:
                 raise ValueError("Timer.cupti rep must be >= 1")
@@ -220,7 +228,7 @@ class Timer:
         if min_duration_ms is not None and min_duration_ms < 0:
             raise ValueError("Timer.cupti min_duration_ms must be >= 0")
 
-        def capture_for_duration(duration_ms: int) -> Any:
+        def capture_for_duration(duration_ms: int, series_of: Any = None) -> Any:
             return cupti.profile_kernel_for_duration(
                 fn,
                 num_warmup=warmup,
@@ -232,10 +240,11 @@ class Timer:
                 clear_l2_before_run=clear_l2,
                 clear_l2_between_launches=clear_l2,
                 kernel_name_contains=kernel_name,
+                captured_call=series_of,
                 **duration_kwargs,
             )
 
-        def capture_for_count(num_iter: int) -> Any:
+        def capture_for_count(num_iter: int, series_of: Any = None) -> Any:
             # Same entry point as the budget-sized capture, with the count
             # supplied instead of estimated -- NOT ``profile_kernel``, which
             # opens one CUPTI window per launch. Those restarts let the board
@@ -254,12 +263,13 @@ class Timer:
                 clear_l2_before_run=clear_l2,
                 clear_l2_between_launches=clear_l2,
                 kernel_name_contains=kernel_name,
+                captured_call=series_of,
                 **duration_kwargs,
             )
 
-        def capture_loaded(capture: Callable[[], Any]) -> Any:
-            for _ in range(_CUPTI_TRIES):
-                summary = capture()
+        def capture_loaded(capture: Callable[[Any], Any]) -> Any:
+            for attempt in range(_CUPTI_TRIES):
+                summary = capture(captured_call if attempt else None)
                 if not _starved(summary):
                     return summary
             if summary.full_queue_w is None:
@@ -274,7 +284,7 @@ class Timer:
         if min_duration_ms is not None:
             # An explicit budget is an instruction, not a starting point.
             fixed_started_at = time.perf_counter()
-            fixed = capture_loaded(lambda: capture_for_duration(min_duration_ms))
+            fixed = capture_loaded(lambda call: capture_for_duration(min_duration_ms, call))
             # Traced too, even though no verdict was made: the launch count a
             # budget actually bought is the thing you need to compare two
             # budgets, and for a microsecond kernel it saturates at the cap
@@ -326,7 +336,7 @@ class Timer:
         # away from it.
         reps = _reps_from_probe(probe_launches)
         full_started_at = time.perf_counter()
-        full = capture_loaded(lambda: capture_for_count(reps))
+        full = capture_loaded(lambda call: capture_for_count(reps, call))
         mean_ms = float(full.mean_ms)
         trace |= _window_trace(full)
         _emit_trace(trace, reps, mean_ms, time.perf_counter() - full_started_at)

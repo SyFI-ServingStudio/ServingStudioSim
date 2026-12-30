@@ -75,6 +75,10 @@ class KernelRecord:
 # Copies between host and device are issued by the host, not by the operation's kernels.
 _ON_DEVICE_COPIES = ("memcpy_DtoD", "memcpy_PtoP", "memset_Device")
 
+# What the GPU idles between two graph replays, at most: 3.6-6.1 us a kernel, the L2 clear
+# being the second one (B200, one-kernel graphs).
+_REPLAY_GAP_US = 12
+
 
 def _is_copy(record: KernelRecord) -> bool:
     return record.name.startswith(("memcpy_", "memset_"))
@@ -127,6 +131,8 @@ class _LaunchPattern:
 
     callable_kernel_names: tuple[str, ...]
     clear_kernel_names: tuple[str, ...]
+    #: Kernel time of the two together.
+    launch_us: float = 0.0
 
 
 def _require_torch() -> Any:
@@ -216,6 +222,12 @@ def _get_extension() -> Any:
     return _CUPTI_EXT
 
 
+def kernel_activity_profiler() -> Any:
+    """CUPTI's own records of what runs between ``start()`` and ``stop()``: one dict for each
+    kernel, copy and fill, on one clock for all GPUs of the host."""
+    return _get_extension().CuptiKernelActivityProfiler()
+
+
 def default_l2_flush_bytes(device: int | str | Any = 0) -> int:
     torch_mod = _require_torch()
     props = torch_mod.cuda.get_device_properties(device)
@@ -223,6 +235,13 @@ def default_l2_flush_bytes(device: int | str | Any = 0) -> int:
     # lookup always missed, so rows profiled earlier used the 64 MiB floor.
     l2_size = getattr(props, "L2_cache_size", 0) or 0
     return max(64 * 1024 * 1024, 2 * int(l2_size))
+
+
+def l2_clear_buffer(device: int | str | Any = 0, clear_bytes: int | None = None) -> Any:
+    """The buffer whose ``sum()`` displaces what the last kernel left in L2."""
+    torch_mod = _require_torch()
+    size = default_l2_flush_bytes(device) if clear_bytes is None else clear_bytes
+    return torch_mod.ones(size // 4, device=device, dtype=torch_mod.float32)
 
 
 def clear_l2_cache(buffer: Any) -> None:
@@ -390,6 +409,7 @@ def _prepare_launch_pattern(
     return _LaunchPattern(
         callable_kernel_names=tuple(record.name for record in callable_records),
         clear_kernel_names=tuple(record.name for record in clear_records),
+        launch_us=sum(record.duration_ns for record in callable_records + clear_records) / 1e3,
     )
 
 
@@ -587,6 +607,7 @@ class CuptiKernelProfiler:
         clear_l2_bytes: int | None = None,
         copies: Copies | None = None,
         other_kernels_left_out: str | None = None,
+        captured_call: Callable[[], object] | None = None,
     ) -> None:
         torch_mod = _require_torch()
         if not torch_mod.cuda.is_available():
@@ -596,17 +617,16 @@ class CuptiKernelProfiler:
         if self.device.type != "cuda":
             raise ValueError(f"Expected a CUDA device, got {self.device}")
 
-        self._profiler = _get_extension().CuptiKernelActivityProfiler()
+        self._profiler = kernel_activity_profiler()
         self.copies = copies
         self.other_kernels_left_out = other_kernels_left_out
+        self.captured_call = captured_call
+        self._series: Any | None = None
+        self._series_calls = 1
         self.clear_l2_bytes = (
             default_l2_flush_bytes(self.device) if clear_l2_bytes is None else clear_l2_bytes
         )
-        self._clear_buffer = torch_mod.ones(
-            self.clear_l2_bytes // 4,
-            device=self.device,
-            dtype=torch_mod.float32,
-        )
+        self._clear_buffer = l2_clear_buffer(self.device, self.clear_l2_bytes)
 
     def clear_l2_cache(self) -> None:
         clear_l2_cache(self._clear_buffer)
@@ -624,10 +644,42 @@ class CuptiKernelProfiler:
         # Caveat: this read-displacement reduction runs INSIDE the capture
         # window. Multi-launch parsing identifies its exact record pattern and
         # excludes it from the callable's reported kernel time.
+        #
+        # Whole series are replayed first. The last launches, one at least, come from
+        # ``fn``, so the window holds the same records in the same order either way.
+        if self._series is not None and clear_l2_between_launches:
+            replays, rest = divmod(launches_per_run - 1, self._series_calls)
+            for _ in range(replays):
+                self._series.replay()
+            launches_per_run = rest + 1
         for launch_idx in range(launches_per_run):
             fn()
             if clear_l2_between_launches and launch_idx + 1 < launches_per_run:
                 self._clear_buffer.sum()
+
+    def capture_series(self, launch_us: float) -> None:
+        """Capture ``captured_call``, an L2 clear after it, several times in one CUDA graph.
+
+        The GPU idles up to ``_REPLAY_GAP_US`` between two replays, which can keep a kernel
+        off the power cap it meets in a full queue. The graph holds as many calls, of
+        ``launch_us`` with the clear, as bring that below 1% of a replay.
+
+        Only for a kernel that needs it: a call then starts as the clear ends, or 0.2 us
+        before, and reads about 0.5 us longer than after a pause (B200: 8.0 and 8.5 us, 15.0
+        and 15.6, 114.0 and 114.5). Launches from the host overlap the clear as well once the
+        kernel is long enough for the queue to fill.
+        """
+        calls = ceil(_REPLAY_GAP_US / 0.01 / launch_us)
+        if calls < 2:
+            return
+        torch_mod = _require_torch()
+        self._series = torch_mod.cuda.CUDAGraph()
+        with torch_mod.cuda.graph(self._series):
+            for _ in range(calls):
+                self.captured_call()
+                self._clear_buffer.sum()
+        torch_mod.cuda.synchronize(self.device)
+        self._series_calls = calls
 
     def capture_once(
         self,
@@ -917,6 +969,8 @@ class CuptiKernelProfiler:
             clear_l2_between_launches=clear_l2_between_launches,
             kernel_name_contains=kernel_name_contains,
         )
+        if self.captured_call is not None:
+            self.capture_series(launch_pattern.launch_us)
         if launch_count is not None:
             formal_iter = launch_count
         else:
@@ -1169,12 +1223,14 @@ def profile_kernel_for_duration(
     interval_union: bool = False,
     copies: Copies | None = None,
     other_kernels_left_out: str | None = None,
+    captured_call: Callable[[], object] | None = None,
 ) -> KernelProfileSummary:
     profiler = CuptiKernelProfiler(
         device=device,
         clear_l2_bytes=clear_l2_bytes,
         copies=copies,
         other_kernels_left_out=other_kernels_left_out,
+        captured_call=captured_call,
     )
     return profiler.profile_for_duration(
         fn,

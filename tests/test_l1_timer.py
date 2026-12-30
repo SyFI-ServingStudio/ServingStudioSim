@@ -217,6 +217,60 @@ def test_timer_cupti_measures_a_starved_gpu_again(
     assert len(calls) == windows
 
 
+def test_timer_cupti_takes_a_starved_graph_again_as_a_series(monkeypatch: pytest.MonkeyPatch):
+    calls: list[dict[str, object]] = []
+    module = _fake_cupti_module(
+        calls, busy_share=0.5, idle_us=50.0, full_queue_w=(800.0, 800.0, 600.0)
+    )
+    monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
+
+    def call():
+        pass
+
+    Timer.cupti(lambda: None, captured_call=call)
+    assert [window["captured_call"] for window in calls] == [None, None, call]
+
+
+@pytest.mark.parametrize("launches", [1, 4, 5, 9, 11])
+def test_a_series_leaves_the_order_of_a_window_as_it_was(
+    monkeypatch: pytest.MonkeyPatch, launches: int
+):
+    from profiling.profilers import cupti_kernel_profiler as cupti
+
+    order: list[str] = []
+    captured: list[str] = []
+
+    class Graph:
+        def replay(self):
+            order.extend(captured)
+
+    class Capture:
+        def __init__(self, graph):
+            pass
+
+        def __enter__(self):
+            order.clear()
+
+        def __exit__(self, *error):
+            captured.extend(order)
+            order.clear()
+
+    cuda = SimpleNamespace(CUDAGraph=Graph, graph=Capture, synchronize=lambda device: None)
+    monkeypatch.setattr(cupti, "_require_torch", lambda: SimpleNamespace(cuda=cuda))
+    profiler = object.__new__(cupti.CuptiKernelProfiler)
+    profiler.device = 0
+    profiler._clear_buffer = SimpleNamespace(sum=lambda: order.append("clear"))
+    profiler.captured_call = lambda: order.append("call")
+    profiler._series = None
+    profiler.capture_series(launch_us=400.0)
+    assert captured == ["call", "clear"] * 3
+
+    profiler._run_launch_burst(
+        lambda: order.append("call"), launches_per_run=launches, clear_l2_between_launches=True
+    )
+    assert order == (["call", "clear"] * launches)[:-1]
+
+
 @pytest.mark.parametrize(("budget", "windows"), [({}, 4), ({"min_duration_ms": 1_000}, 3)])
 def test_timer_cupti_rejects_a_gpu_that_stays_starved(
     monkeypatch: pytest.MonkeyPatch, budget: dict[str, int], windows: int
@@ -547,7 +601,10 @@ def test_cupti_duration_path_estimates_count_then_uses_one_formal_window(
     monkeypatch.setattr(cupti, "_capture_launch_unit", capture_unit)
     monkeypatch.setattr(cupti, "BoardWindow", _FakeBoardWindow)
     profiler = SimpleNamespace(
-        other_kernels_left_out=None, clear_l2_bytes=0, device=SimpleNamespace(index=0)
+        captured_call=None,
+        other_kernels_left_out=None,
+        clear_l2_bytes=0,
+        device=SimpleNamespace(index=0),
     )
     summary = cupti.CuptiKernelProfiler.profile_for_duration(
         profiler,
@@ -589,7 +646,10 @@ def test_cupti_duration_path_caps_the_count_at_whole_rounds(
     monkeypatch.setattr(cupti, "_capture_launch_unit", capture_unit)
     monkeypatch.setattr(cupti, "BoardWindow", _FakeBoardWindow)
     profiler = SimpleNamespace(
-        other_kernels_left_out=None, clear_l2_bytes=0, device=SimpleNamespace(index=0)
+        captured_call=None,
+        other_kernels_left_out=None,
+        clear_l2_bytes=0,
+        device=SimpleNamespace(index=0),
     )
     summary = cupti.CuptiKernelProfiler.profile_for_duration(
         profiler,

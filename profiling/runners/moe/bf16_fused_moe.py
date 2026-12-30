@@ -422,7 +422,7 @@ def profile_bf16_fused_moe_sm100(
         torch.cuda.synchronize()
         _validate_output(torch, output, args)
         graph, _ = capture_graph(torch, launch.run_once)
-        time_ms = Timer.cupti(graph.replay, kernel_name=None, interval_union=True)
+        time_ms = Timer.cupti(graph.replay, captured_call=launch.run_once, interval_union=True)
         energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise

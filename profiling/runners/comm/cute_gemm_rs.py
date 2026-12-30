@@ -1,4 +1,7 @@
-"""Multi-GPU runner for vLLM's CuTe DSL fused GEMM + reduce-scatter (`Sm100GemmRsAr`)."""
+"""Multi-GPU runner for vLLM's CuTe DSL fused GEMM + reduce-scatter (`Sm100GemmRsAr`).
+
+``_graph`` times the call.
+"""
 
 from __future__ import annotations
 
@@ -9,60 +12,14 @@ from typing import Any
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import VllmTpGroupLauncher
 from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, spans_nodes
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
 SUPPORTED_TP_SIZES = frozenset({2, 4, 8, 16})
-_WARMUP = 50
-_ITERS = 50
 _SEED = 1234
-_SLEEP_CYCLES = 10_000_000
-
-
-def _records_after_sync_barrier(records: list[Any]) -> list[Any]:
-    """Strip the GPU sleep and 1-element NCCL sync all-reduce preceding the timed op."""
-    barrier_end_ns = -1
-    for rec in records:
-        if "nccl" in rec.name.lower():
-            barrier_end_ns = max(barrier_end_ns, int(rec.end_ns))
-    if barrier_end_ns >= 0:
-        return [
-            rec
-            for rec in records
-            if int(rec.start_ns) >= barrier_end_ns and "sleep" not in rec.name.lower()
-        ]
-    return [rec for rec in records if "sleep" not in rec.name.lower()]
-
-
-def _try_capture_graph(torch_mod: Any, dist_mod: Any, device: Any, fn: Any) -> tuple[Any, Any]:
-    """Capture ``fn`` in a CUDA graph if all ranks succeed, else return ``(None, None)``."""
-    graph: Any = None
-    captured_out: Any = None
-    capture_stream = torch_mod.cuda.Stream(device=device)
-    try:
-        capture_stream.wait_stream(torch_mod.cuda.current_stream(device))
-        with torch_mod.cuda.stream(capture_stream):
-            fn()
-        torch_mod.cuda.synchronize(device)
-        dist_mod.barrier()
-        with torch_mod.cuda.stream(capture_stream):
-            g = torch_mod.cuda.CUDAGraph()
-            with torch_mod.cuda.graph(g, stream=capture_stream):
-                captured_out = fn()
-        torch_mod.cuda.current_stream(device).wait_stream(capture_stream)
-        torch_mod.cuda.synchronize(device)
-        graph = g
-    except Exception:
-        torch_mod.cuda.synchronize(device)
-        graph = None
-        captured_out = None
-    ok = torch_mod.tensor([1 if graph is not None else 0], device=device, dtype=torch_mod.int32)
-    dist_mod.all_reduce(ok, op=dist_mod.ReduceOp.MIN)
-    if int(ok.item()) == 0:
-        return None, None
-    return graph, captured_out
 
 
 def spec_error(spec: dict[str, Any]) -> str | None:
@@ -172,12 +129,6 @@ def _imports():
 def _per_rank_batch(
     *, rank: int, world_size: int, specs: list[dict[str, Any]]
 ) -> list[dict[str, float]] | None:
-    from profiling.profilers.board import wait_for_full_clock
-    from profiling.profilers.cupti_kernel_profiler import (
-        CuptiKernelProfiler,
-        interval_union_duration_ns,
-    )
-
     torch, dist, get_tp_group, GemmRsAr, UnquantizedLinearMethod = _imports()
     group = get_tp_group()
     if group.world_size != world_size or group.rank_in_group != rank:
@@ -189,7 +140,6 @@ def _per_rank_batch(
     for idx, spec in enumerate(specs):
         by_n[int(spec["n"])].append(idx)
 
-    profiler = CuptiKernelProfiler(device=device)
     ordered: list[dict[str, float] | None] = [None] * len(specs)
 
     for n, indices in by_n.items():
@@ -207,9 +157,7 @@ def _per_rank_batch(
                     / math.sqrt(k)
                 ).to(torch.bfloat16)
                 linear = SimpleNamespace(
-                    weight=w,
-                    quant_method=UnquantizedLinearMethod(),
-                    weight_scale=None,
+                    weight=w, quant_method=UnquantizedLinearMethod(), weight_scale=None
                 )
                 if not gemm_rs.can_run(linear):
                     raise KernelLaunchFailed(
@@ -232,45 +180,9 @@ def _per_rank_batch(
                     world_size=world_size,
                 )
 
-                # Warmup (includes CuTe DSL compilation on first call for cta_group).
-                for _ in range(_WARMUP):
-                    launch()
-                torch.cuda.synchronize(device)
-                dist.barrier()
-
-                # Capture in a CUDA graph (when capturable) and synchronize all ranks
-                # on-GPU via sleep + 1-element all_reduce so Sm100GemmRsAr does not
-                # absorb host-side rank arrival jitter.
-                graph, _captured_out = _try_capture_graph(torch, dist, device, launch)
-                exec_fn = graph.replay if graph is not None else launch
-                sync_token = torch.zeros((1,), device=device, dtype=torch.float32)
-
-                def timed_launch(
-                    exec_fn=exec_fn, sync_token=sync_token, torch=torch, dist=dist
-                ) -> None:
-                    torch.cuda._sleep(_SLEEP_CYCLES)
-                    dist.all_reduce(sync_token)
-                    exec_fn()
-
-                timed_launch()
-                wait_for_full_clock()
-                dist.barrier()
-
-                # Synchronized per-launch CUPTI capture with L2 flush.
-                per_launch_ms: list[float] = []
-                for _ in range(_ITERS):
-                    records = profiler.capture_once(timed_launch, clear_l2_before_run=True)
-                    op_records = _records_after_sync_barrier(records)
-                    if not op_records:
-                        raise KernelLaunchFailed("no CUPTI kernel records for cute_gemm_rs")
-                    per_launch_ms.append(interval_union_duration_ns(op_records) / 1e6)
-
-                local = torch.tensor(per_launch_ms, device=device, dtype=torch.float64)
-                ranks = [torch.empty_like(local) for _ in range(world_size)]
-                dist.all_gather(ranks, local)
-                table = torch.stack(ranks)  # [rank, launch]
-                time_ms = float(table.max(dim=0).values.median().item())
-
+                time_ms = collective_time_ms(
+                    torch, launch, group=group.device_group, reads_weights=True
+                )
                 if rank == 0:
                     padded_m = ((m + world_size - 1) // world_size) * world_size
                     rs_bytes = padded_m * n * x.element_size()

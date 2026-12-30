@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import socket
+import traceback
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -254,6 +255,14 @@ def _spawn_and_collect(
     return received, None
 
 
+def _drop_locals(exc: BaseException | None) -> None:
+    """Free what a failed runner's frames hold before its rank leaves the group: with a
+    captured graph of collectives still alive, ``destroy_process_group`` never returns."""
+    while exc is not None:
+        traceback.clear_frames(exc.__traceback__)
+        exc = exc.__cause__ or exc.__context__
+
+
 def _vllm_tp_group_entry(
     rank: int,
     world_size: int,
@@ -299,6 +308,7 @@ def _vllm_tp_group_entry(
     except Exception as exc:
         error_kind = "OOMError" if type(exc).__name__ == "OutOfMemoryError" else type(exc).__name__
         result_queue.put((False, error_kind, str(exc)))
+        _drop_locals(exc)
         raise
     finally:
         if initialized:
@@ -344,6 +354,9 @@ def _torch_mp_entry(
         dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
         try:
             result = per_rank_fn(rank=rank, world_size=world_size, **fn_kwargs)
+        except Exception as exc:
+            _drop_locals(exc)
+            raise
         finally:
             dist.destroy_process_group()
     except Exception as exc:
@@ -396,6 +409,9 @@ def _nvshmem_mp_entry(
             )
             try:
                 result = per_rank_fn(rank=rank, world_size=world_size, **fn_kwargs)
+            except Exception as exc:
+                _drop_locals(exc)
+                raise
             finally:
                 nc.finalize()
         finally:
@@ -451,6 +467,7 @@ def _vllm_mp_entry(
     except Exception as exc:
         error_kind = "OOMError" if type(exc).__name__ == "OutOfMemoryError" else type(exc).__name__
         result_queue.put((False, error_kind, str(exc)))
+        _drop_locals(exc)
         raise
     finally:
         if communicator is not None:
