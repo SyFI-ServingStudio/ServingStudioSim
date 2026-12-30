@@ -270,12 +270,11 @@ fn dspark_mega_moe_rejects_unused_options_and_invalid_ep_splits() {
         let error = dp_dspark(options).err().expect("invalid option must fail");
         assert!(format!("{error:#}").contains(field), "{error:#}");
     };
-    for field in ["num_redundant_experts", "draft_num_redundant_experts", "mega_moe_prefill_chunk_tokens"] {
+    for field in ["num_redundant_experts", "draft_num_redundant_experts"] {
         rejects(json!({ (field): 4 }), field);
     }
     let backend = "deep_gemm_mega_moe";
     rejects(json!({"engine": "deepinfer", "moe_backend": backend, "decoder_swa_bounded_replay": null, "cudagraph_capture_sizes": []}), "moe_backend");
-    rejects(json!({"moe_backend": backend, "mega_moe_prefill_chunk_tokens": 4}), "routing: corpus");
     rejects(json!({"moe_backend": backend, "num_redundant_experts": 1}), "385 target expert slots");
     rejects(json!({"moe_backend": backend, "draft_num_redundant_experts": 1}), "129 draft expert slots");
 }

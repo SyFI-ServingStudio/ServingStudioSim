@@ -20,13 +20,10 @@
 //! EP exchange. The separate MXFP8 buffer preparation has no timing yet.
 //! `num_redundant_experts` and `draft_num_redundant_experts` add
 //! physical slots independently. Each total must divide evenly over four ranks.
-//! With corpus routing, `mega_moe_prefill_chunk_tokens` overrides the target's
-//! sampling window for all batches, including verification. Zero keeps the verify width.
+//! Both backends use the same target routing policy.
 //!
-//! Analyzer uses two FFN work locations per layer group across the backends:
-//! router with top-k, and routed with shared experts. Only these fused
-//! operations need coarser attribution on the default path. Standalone
-//! all-gather and reduce-scatter stay outside the compute locations.
+//! Analyzer keeps separate locations for the unfused calls. Only the fused
+//! path groups the router with top-k and the routed experts with the shared expert.
 
 pub mod archs;
 pub mod config;

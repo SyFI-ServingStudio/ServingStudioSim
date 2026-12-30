@@ -87,10 +87,6 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     #[serde(default)]
     #[param(string, default = "flashinfer_trtllm", choices = MOE_BACKENDS, cache_key)]
     pub moe_backend: MoeBackend,
-    /// Draw the target's corpus routes in contiguous runs of this size. Zero keeps the original verify width.
-    #[serde(default)]
-    #[param(default = 0, cache_key)]
-    pub mega_moe_prefill_chunk_tokens: u32,
     /// Target MegaMoE redundant slots (DeepInfer or vLLM DeepGEMM).
     #[serde(default)]
     #[param(default = 0, cache_key)]
@@ -173,39 +169,29 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
     }
 
     fn speculation(&self) -> Result<(Option<DeepInferEngine>, DpSpeculation)> {
-        let deepinfer = self.deepinfer()?;
-        if deepinfer.is_none() && self.moe_backend == MoeBackend::FlashinferTrtllm {
-            refuse_unread(
-                "redundant experts require MegaMoE (engine: deepinfer or moe_backend: deep_gemm_mega_moe)",
-                &[
-                    ("num_redundant_experts", self.num_redundant_experts != 0),
-                    ("draft_num_redundant_experts", self.draft_num_redundant_experts != 0),
-                ],
-            )?;
-        }
-        if self.moe_backend == MoeBackend::DeepGemmMegaMoe {
-            ensure!(deepinfer.is_none(), "moe_backend is a vLLM option, DeepInfer already runs MegaMoE");
-            ensure!(
-                self.mega_moe_prefill_chunk_tokens == 0 || self.routing == RoutingKind::Corpus,
-                "mega_moe_prefill_chunk_tokens requires routing: corpus"
-            );
-            return Ok((
+        match (self.deepinfer()?, self.moe_backend) {
+            (Some((engine, dflash)), backend) => {
+                ensure!(backend == MoeBackend::FlashinferTrtllm, "moe_backend is a vLLM option, DeepInfer already runs MegaMoE");
+                Ok((Some(engine), DpSpeculation::Dflash(dflash)))
+            }
+            (None, MoeBackend::DeepGemmMegaMoe) => Ok((
                 None,
                 DpSpeculation::DsparkMegaMoe {
                     target_redundant: self.num_redundant_experts,
                     draft_redundant: self.draft_num_redundant_experts,
-                    prefill_chunk_tokens: self.mega_moe_prefill_chunk_tokens,
                 },
-            ));
+            )),
+            (None, MoeBackend::FlashinferTrtllm) => {
+                refuse_unread(
+                    "redundant experts require MegaMoE (engine: deepinfer or moe_backend: deep_gemm_mega_moe)",
+                    &[
+                        ("num_redundant_experts", self.num_redundant_experts != 0),
+                        ("draft_num_redundant_experts", self.draft_num_redundant_experts != 0),
+                    ],
+                )?;
+                Ok((None, DpSpeculation::Dspark))
+            }
         }
-        refuse_unread(
-            "set moe_backend: deep_gemm_mega_moe under vLLM",
-            &[("mega_moe_prefill_chunk_tokens", self.mega_moe_prefill_chunk_tokens != 0)],
-        )?;
-        Ok(match deepinfer {
-            Some((engine, dflash)) => (Some(engine), DpSpeculation::Dflash(dflash)),
-            None => (None, DpSpeculation::Dspark),
-        })
     }
 
     /// The DeepInfer options of the target and of the proposer, `None` under vLLM; DeepInfer-only fields set under vLLM are an error.

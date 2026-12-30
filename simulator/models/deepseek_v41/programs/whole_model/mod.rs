@@ -57,7 +57,7 @@ use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput,
 #[derive(Clone, Copy, Debug)]
 pub enum DpSpeculation {
     Dspark,
-    DsparkMegaMoe { target_redundant: u32, draft_redundant: u32, prefill_chunk_tokens: u32 },
+    DsparkMegaMoe { target_redundant: u32, draft_redundant: u32 },
     Dflash(DflashDeepInfer),
 }
 
@@ -254,9 +254,8 @@ impl Deployment {
             }
             _ => {
                 draft.max_rank_rows = parallel.max_num_batched_tokens.max(graphs.max_tokens());
-                let moe = if let DpSpeculation::DsparkMegaMoe { target_redundant, draft_redundant, prefill_chunk_tokens } = proposer {
-                    let target = if prefill_chunk_tokens > 0 { demand.with_group_size(prefill_chunk_tokens) } else { demand.clone() };
-                    deployment.moe = vllm_mega_moe(&deployment.geometry, ranks, target, target_redundant, "target")?;
+                let moe = if let DpSpeculation::DsparkMegaMoe { target_redundant, draft_redundant } = proposer {
+                    deployment.moe = vllm_mega_moe(&deployment.geometry, ranks, demand.clone(), target_redundant, "target")?;
                     vllm_mega_moe(&draft, ranks, draft_demand.clone(), draft_redundant, "draft")?
                 } else {
                     let group = ExpertParallelGroup::new(ranks, Fabric::Nvlink, draft.max_rank_rows * ranks);

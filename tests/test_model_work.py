@@ -3260,6 +3260,23 @@ def _dspark_workload(prefill, decode, depth=V41_DS_BLOCK):
     return aggregate_workload(totals, "dspark")
 
 
+def test_dsv41_moe_fusion_only_groups_the_fused_calls(dsv41):
+    label = dsv41.label(_dspark_workload([[0, 16]], [[100, 6]]))
+    live = _rows_by_calls("deepseek_v41", "deepseek_v41_vllm_dp_attn_ep_moe_dspark", label)
+    # The same work is reached either by five separate locations or by two fused calls.
+    for prefix in ("ffn.", "draft.ffn."):
+        def rows(call):
+            return sorted(row for group in _rows_of_call(live, prefix + call) for row in group)
+
+        gate, topk = rows("routed.gate"), rows("routed.topk")
+        routed, up, down = rows("routed.experts"), rows("shared.gate_up"), rows("shared.down")
+        separate = gate + topk + routed + up + down
+        assert all((gate, topk, routed, up, down))
+        assert len(set(separate)) == len(separate)
+        assert rows("routed.mega_gate") == sorted(gate + topk)
+        assert rows("routed.mega_moe") == sorted(routed + up + down)
+
+
 def test_dspark_params_reconcile_with_the_checkpoint(dsv41):
     from model.work.speculative import proposer_for
 
