@@ -1,11 +1,16 @@
-"""SGLang's dense-matrix indexer selection -- ``dense_indexer_select_decode``.
+"""SGLang's dense-matrix indexer selection -- ``dense_indexer_select_{decode,prefill}``.
 
 The timed call is the engine's own backend method, as
 ``DeepseekV4AttnBackend._low_ratio_index_topk`` calls it:
 
-- ``all_keys``: ``FullTopKIndexer.topk_decode``;
-- ``publish_blocks``: ``DenseBlocksBackend.publish_decode``;
-- ``within_blocks``: ``DenseBlocksBackend.consume_decode`` on blocks a publishing call wrote.
+- ``all_keys``: ``FullTopKIndexer.topk_{decode,prefill}``;
+- ``publish_blocks``: ``DenseBlocksBackend.publish_{decode,prefill}``;
+- ``within_blocks``: ``DenseBlocksBackend.consume_{decode,prefill}`` on blocks a publishing
+  call wrote.
+
+Decode scores every row in one Triton launch. Prefill goes request by request: it
+dequantizes the request's keys, then scores as many rows at a time as fit 1 GiB of BF16
+products, in torch.
 
 Both classes are built with DeepGEMM and DeepSelect off, which is how the engine's
 factories (``srt/layers/attention/dsv4/v41_indexer/__init__.py``) build them on compute
@@ -352,11 +357,48 @@ def _decode_call(operands: _Operands) -> tuple[Callable[[], Any], Any, Any | Non
     return lambda: candidates.consume_decode(inputs, published), slots, published.blocks
 
 
-def _measure(
-    call: Callable[[], Any], shape: IndexShape, warmup: int, score_columns: int
-) -> ComputeMetrics:
+def _prefill_call(operands: _Operands) -> tuple[Callable[[], Any], Any, Any | None]:
+    """``(call, slots it writes, blocks its rows chose or read)``."""
+    from sglang.srt.layers.attention.dsv4.v41_indexer import PrefillInputs
+
+    torch, shape = operands.engine.torch, operands.shape
+    slots, positions_in_request = torch.empty(
+        2, shape.rows, shape.top_k, dtype=torch.int32, device=operands.device
+    )
+    inputs = PrefillInputs(
+        indexer=operands.indexer,
+        layer_id=0,
+        compress_ratio=shape.compress_ratio,
+        freqs_cis=operands.rotary,
+        x=operands.unprojected,
+        q_lora=operands.unprojected,
+        positions=operands.positions,
+        req_rows=operands.requests,
+        req_pool_indices=torch.zeros(1, dtype=torch.int64, device=operands.device),
+        # The engine gathers this once per batch, with the forward's metadata.
+        k_slots=operands.slots(0, shape.num_keys),
+        index_plans=None,
+        # Read only by the sparse-table backend.
+        kv_page_table=operands.table,
+        seq_lens_cpu=[shape.context_len],
+        rows_per_request=[shape.rows],
+        rows_per_request_device=None,
+        out_raw_indices=positions_in_request,
+        out_page_indices=slots,
+    )
+    if shape.selection == "all_keys":
+        full = operands.full_topk()
+        return lambda: full.topk_prefill(inputs), slots, None
+    candidates = operands.candidates()
+    published = candidates.publish_prefill(inputs)
+    if shape.selection == "publish_blocks":
+        return lambda: candidates.publish_prefill(inputs), slots, published.blocks
+    return lambda: candidates.consume_prefill(inputs, published), slots, published.blocks
+
+
+def _measure(call: Callable[[], Any], shape: IndexShape, score_columns: int) -> ComputeMetrics:
     # The fills torch.topk makes of its buffers are part of the call.
-    time_ms = Timer.cupti(call, warmup=warmup, copies=COUNT_COPIES)
+    time_ms = Timer.cupti(call, warmup=3, copies=COUNT_COPIES)
     energy_j = Energy.perf(call, per_iter_time_ms=time_ms)
     seconds = time_ms / 1000.0
     keys_seen = sum(shape.visible_keys(row) for row in range(shape.rows_per_request))
@@ -379,6 +421,26 @@ def _translated(run: Callable[[], ComputeMetrics]) -> ComputeMetrics:
         if exc.__class__.__name__ == "OutOfMemoryError":
             raise OOMError("the dense indexer ran out of memory") from exc
         raise KernelLaunchFailed(f"the dense indexer failed: {exc}") from exc
+
+
+def _profile(
+    shape: IndexShape,
+    make_call: Callable[[_Operands], tuple[Callable[[], Any], Any, Any | None]],
+    score_columns: int,
+) -> ComputeMetrics:
+    engine = _load_engine()
+    if engine.torch.cuda.get_device_capability()[0] == 9:
+        raise ProfilerNotImplemented("SGLang scores with its paged kernel on SM90")
+
+    def run() -> ComputeMetrics:
+        with engine.torch.inference_mode():
+            operands = _Operands(engine, shape, "cuda")
+            call, slots, blocks = make_call(operands)
+            call()
+            operands.check(slots, blocks)
+            return _measure(call, shape, score_columns)
+
+    return _translated(run)
 
 
 def profile_dense_indexer_select_decode_sglang_torch_topk(
@@ -408,16 +470,34 @@ def profile_dense_indexer_select_decode_sglang_torch_topk(
         selection=selection,
     )
     validate(shape, head_dim, dtype)
-    engine = _load_engine()
-    if engine.torch.cuda.get_device_capability()[0] == 9:
-        raise ProfilerNotImplemented("SGLang scores with its paged kernel on SM90")
+    return _profile(shape, _decode_call, context_capacity // compress_ratio)
 
-    def run() -> ComputeMetrics:
-        with engine.torch.inference_mode():
-            operands = _Operands(engine, shape, "cuda")
-            call, slots, blocks = _decode_call(operands)
-            call()
-            operands.check(slots, blocks)
-            return _measure(call, shape, 3, context_capacity // compress_ratio)
 
-    return _translated(run)
+def profile_dense_indexer_select_prefill_sglang_torch_topk(
+    num_queries: int,
+    context_len: int,
+    num_heads: int,
+    head_dim: int,
+    compress_ratio: int,
+    top_k: int,
+    candidate_blocks: int,
+    block_size: int,
+    selection: str,
+    dtype: DType | str,
+) -> ComputeMetrics:
+    shape = IndexShape(
+        requests=1,
+        rows_per_request=num_queries,
+        context_len=context_len,
+        context_capacity=context_len,
+        num_heads=num_heads,
+        compress_ratio=compress_ratio,
+        top_k=top_k,
+        candidate_blocks=candidate_blocks,
+        block_size=block_size,
+        selection=selection,
+    )
+    validate(shape, head_dim, dtype)
+    if shape.num_keys == 0:
+        raise ValueError("the engine skips a request with no compressed key to select")
+    return _profile(shape, _prefill_call, shape.num_keys)

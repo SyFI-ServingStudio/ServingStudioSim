@@ -9,7 +9,11 @@ import torch
 from profiling.db.args import DType
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.runners.attention import dense_indexer_select_reference as reference
-from profiling.runners.attention.dense_indexer_select_sglang import IndexShape, validate
+from profiling.runners.attention.dense_indexer_select_sglang import (
+    IndexShape,
+    profile_dense_indexer_select_prefill_sglang_torch_topk,
+    validate,
+)
 from profiling.runners.exceptions import KernelLaunchFailed
 
 SHAPE = dict(
@@ -26,8 +30,9 @@ SHAPE = dict(
 )
 
 
-def test_decode_runs_in_the_sglang_image():
-    spec = find_kernel_profiler_spec("dense_indexer_select_decode", "sglang_torch_topk")
+@pytest.mark.parametrize("phase", ["decode", "prefill"])
+def test_both_phases_run_in_the_sglang_image(phase):
+    spec = find_kernel_profiler_spec(f"dense_indexer_select_{phase}", "sglang_torch_topk")
     assert spec.subprocess_env == "sglang_env"
     assert spec.supports.compute == frozenset({DType.MXFP4_E2M1})
 
@@ -109,3 +114,17 @@ def test_check_blocks_wants_the_best_and_the_newest():
     for blocks in ([0, 2], [3, 1], [3, 3], [3]):
         with pytest.raises(KernelLaunchFailed):
             reference.check_blocks(torch, scores, torch.tensor(blocks), kept=2, block_size=2)
+
+
+def test_prefill_has_no_row_for_a_request_the_engine_skips():
+    spec = {k: SHAPE[k] for k in ("num_heads", "compress_ratio", "top_k", "candidate_blocks")}
+    with pytest.raises(ValueError, match="no compressed key"):
+        profile_dense_indexer_select_prefill_sglang_torch_topk(
+            num_queries=1,
+            context_len=1,
+            head_dim=128,
+            block_size=8,
+            selection="all_keys",
+            dtype="mxfp4_e2m1",
+            **spec,
+        )
