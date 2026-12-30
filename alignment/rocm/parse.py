@@ -115,7 +115,7 @@ def assign_iterations(capture: Capture) -> Ownership:
         raise ValueError(
             f"{capture.path}: {unlaunched} of {len(kernels)} kernels have no record of the host "
             "call that launched them, so the iteration ranges cannot own them; capture the HIP "
-            "API as well (rocprofv3 --hip-trace) or launch sentinel kernels"
+            "API as well (rocprofv3 --hip-runtime-trace) or launch sentinel kernels"
         )
     raise ValueError(
         f"{capture.path}: the capture has no iteration marker, neither "

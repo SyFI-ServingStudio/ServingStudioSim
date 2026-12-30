@@ -8,7 +8,7 @@ was absent or not traced.
 
 A dispatch and the host call that launched it are two `rocpd_event` rows with
 the same `stack_id`. The host call is there only if the API was traced
-(`--hip-trace` or `--hsa-trace`).
+(`--hip-runtime-trace` or `--hsa-trace`).
 """
 
 from __future__ import annotations

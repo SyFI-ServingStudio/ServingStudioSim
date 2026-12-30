@@ -127,6 +127,15 @@ file per tensor-parallel rank in rank order. Data-parallel captures are refused.
   HIP API calls, or a `vibesim_sentinel` kernel launched before each forward with
   `N + 1` work-groups along y. A PyTorch trace without the launch grid (ROCm 6.2)
   numbers its sentinel iterations from 0 and cannot be joined with `--metrics`.
+- **Recording with rocprofv3.** For host ranges use `--kernel-trace
+  --marker-trace --hip-runtime-trace --output-format rocpd`. Do not use
+  `--hip-trace`: it also records the HIP compiler API, and importing torch alone
+  adds about 108,000 `__hipRegisterFunction` regions. A small torch script gave a
+  220 MB database that way, a similar one about 14 MB with `--hip-runtime-trace`.
+- **Ranges or sentinels.** `torch.cuda.nvtx` ranges were recorded with torch 2.10
+  and the rocprofv3 of ROCm 7.1.0. PR #69 reports none recorded in a torch process
+  with ROCm 7.2 and rocprofv3 1.3.2. If a capture has no ranges, use the sentinel;
+  it needs only `--kernel-trace`.
 - **What is left out.** The command prints, and `captures` in `parsed.json` keeps,
   how many dispatches fell in no iteration and why, and the copies and fills
   recorded as memory operations instead of kernels. An iteration in which some rank
@@ -145,8 +154,11 @@ file per tensor-parallel rank in rank order. Data-parallel captures are refused.
 
 The tests read one real PyTorch trace (MI250). Everything else in them is
 constructed, including every rocpd database, iteration marker and multi-rank
-case. The rocpd reader was also run on public MI300X captures by hand. No real
-serving capture has been read (`tests/fixtures/rocm/README.md`).
+case. By hand, the readers were also checked on real MI210 captures with iteration
+markers (rocprofv3 of ROCm 7.1.0, 7.2.0 and 10.2, and a PyTorch 2.10 trace), and the
+rocpd reader on public MI300X captures without markers
+(`tests/fixtures/rocm/README.md`). Captures with markers from an MI300X, several
+ranks or a serving run have not been read yet.
 
 ## Phase configs
 
