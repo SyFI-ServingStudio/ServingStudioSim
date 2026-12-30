@@ -23,7 +23,7 @@ from profiling.container.images import DERIVED_IMAGES, IMAGES
 from profiling.db.batch import args_to_spec, coerce_args
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec
-from profiling.exec.env import IMAGE_MANIFEST
+from profiling.exec.env import read_image_manifest
 from profiling.exec.neuron_ls import visible_neuron_cores
 from profiling.exec.payload import metrics_to_payload, resolve_chunk_backend
 from profiling.instrument import emit, span
@@ -247,11 +247,29 @@ def _image_version(inputs: str) -> str:
     return inputs
 
 
+def _image() -> str:
+    """The image this worker runs in, as a row records it.
+
+    Most backends are not a package of their own, and a package version does not say which
+    patches the image carries; the image's input hash covers both.
+    """
+    manifest = read_image_manifest()
+    if manifest is None:
+        return "image unknown"
+    # A job may name another image for an env (images.py: IMAGES_ENV), so the env does not
+    # tell which image this is. Some older images do not record their name.
+    name = manifest.get("image") or next(
+        i.name for i in IMAGES.values() if manifest["envs"][0] in i.envs
+    )
+    return f"image {name}:{_image_version(manifest['inputs'])}"
+
+
 def _runtime_versions(backend: str) -> dict[str, str | None]:
+    image = _image()
     try:
         import torch
     except ImportError:
-        return {"cuda_version": None, "backend_version": None}
+        return {"cuda_version": None, "backend_version": image}
 
     package = "vllm" if backend.startswith("vllm") else backend
     try:
@@ -260,20 +278,9 @@ def _runtime_versions(backend: str) -> dict[str, str | None]:
         backend_version = None
     if torch.version.hip:
         backend_version = f"{backend_version}; HIP {torch.version.hip}"
-    # Most backends are not a package of their own, and a package version does not
-    # say which patches the image carries; the image's input hash covers both.
-    if IMAGE_MANIFEST.is_file():
-        manifest = json.loads(IMAGE_MANIFEST.read_text())
-        # A job may name another image for an env (images.py: IMAGES_ENV), so the env
-        # does not tell which image this is. Some older images do not record their name.
-        name = manifest.get("image") or next(
-            i.name for i in IMAGES.values() if manifest["envs"][0] in i.envs
-        )
-        image = f"image {name}:{_image_version(manifest['inputs'])}"
-        backend_version = f"{backend_version}; {image}" if backend_version else image
     return {
         "cuda_version": str(torch.version.cuda) if torch.version.cuda else None,
-        "backend_version": backend_version,
+        "backend_version": f"{backend_version}; {image}" if backend_version else image,
     }
 
 

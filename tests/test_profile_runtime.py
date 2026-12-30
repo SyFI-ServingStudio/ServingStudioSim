@@ -5,11 +5,19 @@ its host interpreter."""
 from __future__ import annotations
 
 import json
+import sqlite3
+import sys
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from profiling.container import images
+from profiling.db.batch import execute_profile_batch
+from profiling.db.registry import KernelProfilerSpec
+from profiling.exec import env as profile_env
+from profiling.exec import local_worker
 from profiling.exec.env import (
     ENV_REGISTRY,
     IMAGE_MANIFEST_ENV,
@@ -19,6 +27,9 @@ from profiling.exec.env import (
     container_image,
     resolve_profile_env,
 )
+from profiling.exec.payload import chunk_result_from_payload
+from profiling.exec.pool import GpuChunk, GpuPool
+from profiling.runners.metrics import ComputeMetrics, RunnerResult
 
 
 def _inputs(root: Path) -> None:
@@ -168,9 +179,92 @@ def test_in_image_refuses_another_env_and_another_build(tmp_path, monkeypatch):
 
 def test_in_image_outside_an_image_says_so(tmp_path, monkeypatch):
     monkeypatch.setenv(PROFILE_RUNTIME_ENV, "in-image")
-    monkeypatch.setenv(IMAGE_MANIFEST_ENV, str(tmp_path / "absent.json"))
+    monkeypatch.delenv(IMAGE_MANIFEST_ENV, raising=False)
+    monkeypatch.setattr(profile_env, "IMAGE_MANIFEST", tmp_path / "absent.json")
     with pytest.raises(FileNotFoundError, match="does not run in a profiler image"):
         resolve_profile_env("vllm_env")
+
+
+class _WorkerPool(GpuPool, GpuChunk):
+    """One B200 whose worker is the real one, in this process."""
+
+    def __init__(self, tmp_path):
+        self.request, self.output = tmp_path / "in.json", tmp_path / "out.json"
+
+    def acquire_chunks(self, k, max_concurrent):
+        yield self
+
+    def gpu_names(self):
+        return ["NVIDIA B200"]
+
+    def run(self, kernel_kind, specs):
+        self.request.write_text(json.dumps({"kernel_kind": kernel_kind, "specs": specs}))
+        local_worker._worker_main(self.request, self.output)
+        results = json.loads(self.output.read_text())["results"]
+        return [chunk_result_from_payload(result) for result in results]
+
+
+@pytest.fixture
+def stored_image(tmp_path, monkeypatch):
+    """Writes one row through a batch and its worker, and reads back the version it holds."""
+    own, named = tmp_path / "own.json", tmp_path / "named.json"
+    own.write_text('{"image": "own", "inputs": "aaaa", "envs": ["default_env"]}')
+    named.write_text('{"image": "named", "inputs": "bbbb", "envs": ["default_env"]}')
+    monkeypatch.setattr(profile_env, "IMAGE_MANIFEST", own)
+    monkeypatch.delenv(IMAGE_MANIFEST_ENV, raising=False)
+    torch = SimpleNamespace(version=SimpleNamespace(cuda="13.2", hip=None))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(local_worker, "unsupported_device", lambda *_: None)
+    monkeypatch.setattr(local_worker, "_current_gpu_name", lambda: "NVIDIA B200")
+    monkeypatch.setattr(local_worker, "_visible_gpu_uuids", lambda: ["GPU-0"])
+    metrics = ComputeMetrics(1.0, 1.0, 1.0)
+    monkeypatch.setattr(
+        KernelProfilerSpec,
+        "load_list_runner",
+        lambda _self: lambda specs: [RunnerResult(metrics=metrics) for _ in specs],
+    )
+
+    def store() -> str:
+        spec = {"m": 8, "n": 8, "k": 8, "dtype": "bf16", "backend": "torch"}
+        db = tmp_path / "db"
+        execute_profile_batch("single_gemm", [spec], pool=_WorkerPool(tmp_path), db_path=db)
+        with closing(sqlite3.connect(db / "single_gemm.db")) as conn:
+            ((version,),) = conn.execute(
+                "SELECT r.backend_version FROM single_gemm t JOIN _profile_run r USING (run_key)"
+            ).fetchall()
+        return version
+
+    return SimpleNamespace(store=store, own=own, named=named, db=tmp_path / "db")
+
+
+def test_a_stored_row_names_the_image_of_the_named_manifest(stored_image, monkeypatch):
+    # Defect: the worker read only the image's own file, so a row filled with the variable
+    # named the wrong image, or none.
+    monkeypatch.setenv(IMAGE_MANIFEST_ENV, str(stored_image.named))
+    assert stored_image.store().endswith("image named:bbbb")
+
+
+def test_without_the_variable_a_stored_row_names_the_images_own_manifest(stored_image):
+    assert stored_image.store().endswith("image own:aaaa")
+
+
+def test_a_stored_row_says_when_its_image_is_unknown(stored_image):
+    stored_image.own.unlink()
+    assert stored_image.store().endswith("image unknown")
+
+
+@pytest.mark.parametrize("content", [None, "not json"], ids=["missing", "invalid"])
+def test_a_named_manifest_that_cannot_be_read_stores_no_row(stored_image, monkeypatch, content):
+    stored_image.named.unlink()
+    if content is not None:
+        stored_image.named.write_text(content)
+    monkeypatch.setenv(IMAGE_MANIFEST_ENV, str(stored_image.named))
+    with pytest.raises(ValueError, match="named.json is not a profiler image manifest"):
+        stored_image.store()
+    assert not (stored_image.db / "single_gemm.db").exists()
+    monkeypatch.setenv(PROFILE_RUNTIME_ENV, "in-image")
+    with pytest.raises(ValueError, match="named.json is not a profiler image manifest"):
+        resolve_profile_env("default_env")
 
 
 def test_an_image_builds_only_from_a_checkout_that_is_exactly_its_gitlink(tmp_path):

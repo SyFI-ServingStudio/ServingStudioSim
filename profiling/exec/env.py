@@ -11,6 +11,7 @@ import sys
 from collections.abc import Iterable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -369,20 +370,34 @@ def resolve_profile_env(name: str | None) -> ProfileEnv | ContainerProfileEnv:
     return env
 
 
+def read_image_manifest() -> dict[str, Any] | None:
+    """The manifest of the profiler image this process runs in; None where there is none.
+
+    A path given in ``VIBESIM_PROFILE_IMAGE_MANIFEST`` must hold one: the image's own
+    file is not read in its place.
+    """
+    named = os.environ.get(IMAGE_MANIFEST_ENV)
+    path = Path(named or IMAGE_MANIFEST)
+    if not named and not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} is not a profiler image manifest ({exc})") from None
+
+
 def in_image_env(env_name: str) -> ProfileEnv:
     """Profile env ``env_name`` on the interpreter of the image this process runs in.
 
     Only an env that image serves, and only when the image is the one this
     checkout names for it: another image's rows would share the same DB key.
     """
-    path = Path(os.environ.get(IMAGE_MANIFEST_ENV) or IMAGE_MANIFEST)
-    try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    manifest = read_image_manifest()
+    if manifest is None:
         raise FileNotFoundError(
-            f"{PROFILE_RUNTIME_ENV}=in-image, but {path} is not a profiler image "
-            f"manifest ({exc}); this process does not run in a profiler image"
-        ) from None
+            f"{PROFILE_RUNTIME_ENV}=in-image, but there is no {IMAGE_MANIFEST}; "
+            "this process does not run in a profiler image"
+        )
     from profiling.container.images import DERIVED_IMAGES, manifest_identity
 
     expected = container_image(env_name)
@@ -450,6 +465,7 @@ __all__ = [
     "container_image",
     "in_image_env",
     "profile_runtime",
+    "read_image_manifest",
     "register_profile_env",
     "resolve_profile_env",
     "set_worker_python_env",
