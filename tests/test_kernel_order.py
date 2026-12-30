@@ -49,6 +49,27 @@ def test_another_count_is_reported() -> None:
     assert count_differences(result) == ["^fmha: listed 1, launched 2 (attn)"]
 
 
+def test_a_kernel_may_run_once_per_request() -> None:
+    names = {**NAMES, "select": {"torch": ["^fmha", "* topk"]}}
+    calls = [_call("select", "select", "torch")]
+    for requests in (0, 1, 5):
+        assert not count_differences(
+            compare(calls, _launched("fmhaX", *["topk"] * requests), names)
+        )
+
+
+def test_ops_that_launch_the_same_kernel_are_counted_together() -> None:
+    names = {**NAMES, "norm": {"fused": ["fused_norm|nvjet"]}}
+    calls = [*CALLS, _call("norm", "norm", "fused")]
+    rest = ("elementwise_kernel", "fmhaX")
+    assert not count_differences(compare(calls, _launched("nvjet_a", "nvjet_b", *rest), names))
+    assert count_differences(compare(calls, _launched("nvjet_a", *rest), names)) == [
+        "fused_norm|nvjet + nvjet: listed 2, launched 1 (norm, q_proj)"
+    ]
+    # Two names that one launch each stay apart.
+    assert not count_differences(compare(calls, _launched("nvjet_a", "fused_norm", *rest), names))
+
+
 def test_another_order_is_reported() -> None:
     result = compare(CALLS, _launched("fmhaX", "nvjet_a", "elementwise_kernel"), NAMES)
     assert not count_differences(result)

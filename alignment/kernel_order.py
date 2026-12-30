@@ -35,6 +35,8 @@ class Expected:
 
     pattern: str
     optional: bool
+    #: launched any number of times, such as once per request
+    repeats: bool
     shared: bool
     #: any elementwise kernel fits, so finding one says little
     vague: bool
@@ -76,12 +78,19 @@ def expected_kernels(calls: list[dict], names: dict) -> tuple[list[Expected], Co
                     unnamed[what] += kernel["repeat"]
                     continue
                 for text in known[0] * kernel["repeat"]:
-                    name = text.removeprefix("? ")
+                    name = text.removeprefix("? ").removeprefix("* ")
+                    repeats = text.startswith("* ")
                     shared = name in names["shared"]
                     pattern = names["shared"][name] if shared else name
                     expected.append(
                         Expected(
-                            pattern, text.startswith("? "), shared, name == _VAGUE, index, what
+                            pattern,
+                            optional=repeats or text.startswith("? "),
+                            repeats=repeats,
+                            shared=shared,
+                            vague=name == _VAGUE,
+                            call=index,
+                            what=what,
                         )
                     )
     return expected, unnamed
@@ -162,20 +171,33 @@ def order_errors(result: Comparison) -> list[str]:
 
 
 def count_differences(result: Comparison) -> list[str]:
-    """How often each kernel name is listed and launched, where the two differ."""
+    """How often each kernel name is listed and launched, where the two differ. Ops that can
+    launch the same kernel are counted together: a name does not say which of them ran it."""
     listed: Counter = Counter()
     optional: Counter = Counter()
     ops: dict[str, set[str]] = defaultdict(set)
+    unbounded = {entry.pattern for entry in result.expected if entry.repeats}
     for entry in result.expected:
         if not entry.vague:
             (optional if entry.optional else listed)[entry.pattern] += 1
             ops[entry.pattern].add(result.calls[entry.call]["name"])
+    launched = Counter(kernel.name for kernel in result.launched)
+    groups = [({pattern}, set[str]()) for pattern in ops]
+    for name in launched:
+        fits = [group for group in groups if any(re.search(p, name) for p in group[0])]
+        if fits:
+            groups = [group for group in groups if group not in fits]
+            patterns = set().union(*(group[0] for group in fits))
+            groups.append((patterns, {name}.union(*(group[1] for group in fits))))
     lines = []
-    for pattern in ops:
-        count = sum(re.search(pattern, kernel.name) is not None for kernel in result.launched)
-        if not listed[pattern] <= count <= listed[pattern] + optional[pattern]:
-            names = ", ".join(sorted(ops[pattern])[:6])
-            lines.append(f"{pattern}: listed {listed[pattern]}, launched {count} ({names})")
+    for patterns, kernels in groups:
+        count = sum(launched[name] for name in kernels)
+        least = sum(listed[pattern] for pattern in patterns)
+        most = least + sum(optional[pattern] for pattern in patterns)
+        if count < least or (count > most and not patterns & unbounded):
+            names = ", ".join(sorted(set().union(*(ops[pattern] for pattern in patterns)))[:6])
+            what = " + ".join(sorted(patterns))
+            lines.append(f"{what}: listed {least}, launched {count} ({names})")
     return lines
 
 
