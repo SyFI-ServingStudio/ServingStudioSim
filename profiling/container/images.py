@@ -185,6 +185,14 @@ IMAGES = {
             "/opt/sglang/bin/python",
             inputs=("reference_engines/complete_flashinfer_aot.py",),
         ),
+        # SGLang's image for Ergo, a later build than `sglang`. Its DeepGEMM returns a mega MoE's
+        # output on every rank, which the other's cannot.
+        _engine_image(
+            "sglang-ergo",
+            ("sglang_ergo_env",),
+            "/opt/sglang/bin/python",
+            inputs=("reference_engines/complete_flashinfer_aot.py",),
+        ),
         Image(
             "deepinfer",
             "reference_engines/deepinfer/Dockerfile",
