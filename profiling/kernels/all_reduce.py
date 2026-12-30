@@ -106,7 +106,21 @@ _BACKEND_DOCS = {
         ),
         url="https://github.com/vllm-project/vllm/blob/main/vllm/distributed/device_communicators/cuda_communicator.py",
     ),
+    "sglang_communicator": BackendDoc(
+        summary=(
+            "GroupCoordinator.all_reduce of an SGLang process group with the engine's defaults. "
+            "SGLang picks the implementation by size. On 8 Blackwell GPUs its custom all-reduce "
+            "pushes into the peers' memory up to 8 MiB and pulls by NVLink multicast up to "
+            "16 MiB; NCCL takes the rest. The time jumps where the choice changes. A size for "
+            "which SGLang takes another kernel inside its own CUDA graphs than the timer can "
+            "run has no row."
+        ),
+        url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py",
+    ),
 }
+
+# The backends that run an engine's own communicator.
+_ENVS = {"vllm_communicator": "vllm_env", "sglang_communicator": "sglang_ergo_env"}
 
 
 def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
@@ -122,7 +136,7 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
         table_name=KIND,
         args_schema=AllReduceArgs,
         metric_family=MetricFamily.COMM,
-        subprocess_env="vllm_env" if backend == "vllm_communicator" else None,
+        subprocess_env=_ENVS.get(backend),
         batch_outlier_policy=BatchOutlierPolicy(),
         # NCCL spreads a group larger than a node over the job's nodes.
         gpu_count_fn=(
@@ -142,3 +156,4 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
 register(_spec("nccl", "profiling.runners.comm.nccl"))
 register(_spec("nvshmem", "profiling.runners.comm.nvshmem"))
 register(_spec("vllm_communicator", "profiling.runners.comm.vllm_communicator"))
+register(_spec("sglang_communicator", "profiling.runners.comm.sglang_communicator"))

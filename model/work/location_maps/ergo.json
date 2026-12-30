@@ -26,7 +26,7 @@
     {"calls": ["post_attn_norm"], "semantics": ["swa_moe.attn_post_norm", "swa_moe.attn_res_scale", "swa_moe.mlp_pre_norm"]},
     {"calls": ["router"], "semantics": ["swa_moe.router"]},
     {"calls": ["topk"], "semantics": ["swa_moe.router_bias"]},
-    {"calls": ["mega_moe", "shared_out_norm"], "semantics": ["swa_moe.expert_up", "swa_moe.expert_down", "swa_moe.shared_up", "swa_moe.shared_down", "swa_moe.moe_expert_output_norm"]},
+    {"calls": ["mega_moe", "shared_out_norm", "shared_up", "shared_down"], "semantics": ["swa_moe.expert_up", "swa_moe.expert_down", "swa_moe.shared_up", "swa_moe.shared_down", "swa_moe.moe_expert_output_norm"]},
     {"calls": ["post_ffn_norm"], "semantics": ["swa_moe.mlp_post_norm", "swa_moe.mlp_res_scale"]},
     {"calls": ["wqkv_gemm"], "semantics": ["global_moe.qkv", "global_moe.attn_pre_norm"]},
     {"calls": ["qk_norm_rope"], "semantics": ["global_moe.q_norm", "global_moe.k_norm"]},
@@ -37,7 +37,7 @@
     {"calls": ["post_attn_norm"], "semantics": ["global_moe.attn_post_norm", "global_moe.attn_res_scale", "global_moe.mlp_pre_norm"]},
     {"calls": ["router"], "semantics": ["global_moe.router"]},
     {"calls": ["topk"], "semantics": ["global_moe.router_bias"]},
-    {"calls": ["mega_moe", "shared_out_norm"], "semantics": ["global_moe.expert_up", "global_moe.expert_down", "global_moe.shared_up", "global_moe.shared_down", "global_moe.moe_expert_output_norm"]},
+    {"calls": ["mega_moe", "shared_out_norm", "shared_up", "shared_down"], "semantics": ["global_moe.expert_up", "global_moe.expert_down", "global_moe.shared_up", "global_moe.shared_down", "global_moe.moe_expert_output_norm"]},
     {"calls": ["post_ffn_norm"], "semantics": ["global_moe.mlp_post_norm", "global_moe.mlp_res_scale"]},
     {"calls": ["lm_head"], "semantics": ["lm_head", "final_norm"]}
   ],
@@ -67,9 +67,11 @@
     "draft.markov.markov_w1_gather",
     "draft.markov.markov_w2",
     "draft.mask_embedding",
+    "gathered_copy",
     "moe_input_mxfp8",
     "prefill_kv_dequant",
     "relu2",
+    "shared_relu2",
     "wo_fused_rs",
     "wqkv_fused_ag"
   ]

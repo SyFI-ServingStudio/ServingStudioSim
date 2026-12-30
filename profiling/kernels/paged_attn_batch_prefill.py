@@ -91,6 +91,9 @@ DOC = KernelDoc(
         "The kernel tiles each request's new tokens by 128 and a partial tile costs "
         "a full one, so many short requests cost more than one long request with "
         "the same query-key pairs.",
+        "Each FlashInfer release ships its own prebuilt kernels, and the rows of two "
+        "GPUs can come from two releases: check backend_version before reading their "
+        "ratio as the GPUs'.",
     ),
     reference="profiling.runners.attention.fa4_varlen_attention_reference",
 )

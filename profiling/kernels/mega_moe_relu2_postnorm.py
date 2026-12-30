@@ -141,6 +141,8 @@ DOC = KernelDoc(
         "of a call's time between calls, the same call took 10% less at 1,536 tokens, 16% less "
         "at 3,328 and 13% less at 8,192, with the GPU at its power limit both ways.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
+        "The NVLink bytes count dispatch and combine. deepgemm_gathered_output also sends each "
+        "GPU's output rows to all others, (ep_size − 1) · num_tokens · 2 · hidden_size more bytes.",
     ),
     reference="profiling.runners.moe.mega_moe_relu2_postnorm_reference",
     fuses_communication=True,
@@ -196,6 +198,38 @@ register(
                 "routed experts, and replicated BF16 shared expert fused."
             ),
             url="https://github.com/vllm-project/vllm",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_gathered_output",
+        supports=BackendSupport(
+            compute=frozenset({DType.MXFP4_E2M1}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.mega_moe_relu2_postnorm_gathered",
+            function_name="profile_mega_moe_relu2_postnorm_gathered_batch",
+        ),
+        table_name=KIND,
+        args_schema=MegaMoeRelu2PostnormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_ergo_env",
+        gpu_count_fn=lambda spec: int(spec["ep_size"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "DeepGEMM SM100 fp8_fp4_mega_moe with activation='relu2', per-expert "
+                "post-expert RMSNorm and broadcast_y=True, as SGLang calls it: every GPU gets "
+                "the output rows of all GPUs, so no all-gather follows. No shared expert is in "
+                "the launch (num_shared_experts = 0). SGLang's buffer of 1,920 tokens per GPU is "
+                "the largest launch, and 2 SMs of each GPU stay free."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/moe/ergo_mega_moe.py",
         ),
     )
 )

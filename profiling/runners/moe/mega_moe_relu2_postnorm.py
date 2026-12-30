@@ -46,10 +46,14 @@ def profile_mega_moe_relu2_postnorm_batch(kwargs_list: list[dict]) -> list[Runne
     return run_batch(kwargs_list)
 
 
-def run_batch(kwargs_list: list[dict], capacities: list[int] | None = None) -> list[RunnerResult]:
-    """Profile every spec in one rank group. ``capacities`` pins each spec's
-    symmetric-buffer capacity (diagnostics only); by default a geometry group
-    uses its largest token count."""
+def run_batch(
+    kwargs_list: list[dict],
+    capacities: list[int] | None = None,
+    layer_class: type[_Layer] | None = None,
+) -> list[RunnerResult]:
+    """Profile every spec in one rank group, with the calls of ``layer_class``. ``capacities``
+    pins each spec's symmetric-buffer capacity; by default a geometry group uses its largest
+    token count."""
     if not kwargs_list:
         return []
     try:
@@ -64,7 +68,10 @@ def run_batch(kwargs_list: list[dict], capacities: list[int] | None = None) -> l
         return all_error(len(kwargs_list), str(exc))
     try:
         payloads = TorchMpLauncher(ep_sizes.pop()).run(
-            _per_rank_batch, specs=kwargs_list, capacities=capacities
+            _per_rank_batch,
+            specs=kwargs_list,
+            capacities=capacities,
+            layer_class=layer_class or _Layer,
         )
     except Exception as exc:  # noqa: BLE001 - the rank group tore down; fail the chunk
         return all_error(len(kwargs_list), str(exc))
@@ -197,7 +204,12 @@ def _geometry(spec: dict) -> tuple:
 
 
 def _per_rank_batch(
-    *, rank: int, world_size: int, specs: list[dict], capacities: list[int] | None
+    *,
+    rank: int,
+    world_size: int,
+    specs: list[dict],
+    capacities: list[int] | None,
+    layer_class: type[_Layer],
 ) -> list[dict] | None:
     import torch
 
@@ -213,7 +225,7 @@ def _per_rank_batch(
             buckets: dict[int, list[int]] = {}
             for i in indices:
                 buckets.setdefault(int(capacities[i]), []).append(i)
-        layer = _Layer(rank, world_size, *geometry)
+        layer = layer_class(rank, world_size, *geometry)
         try:
             layer.check(min(_CHECK_TOKENS, min(int(specs[i]["num_tokens"]) for i in indices)))
             for capacity, members in buckets.items():
@@ -378,6 +390,16 @@ class _Layer:
             MMA_TYPE,
         )
 
+    def _output(self, num_tokens: int) -> Any:
+        """Where a call writes its result."""
+        return self.torch.empty(
+            (num_tokens, self.hidden), device="cuda", dtype=self.torch.bfloat16
+        )
+
+    def _output_rows(self, num_tokens: int) -> slice:
+        """The group's rows, in rank order, that ``_output`` holds: this rank's own."""
+        return slice(self.rank * num_tokens, (self.rank + 1) * num_tokens)
+
     def _call(self, y: Any, x_bf16: Any) -> None:
         extra_kwargs = {"x_bf16": x_bf16} if self.num_shared else {}
         self.dg.fp8_fp4_mega_moe(
@@ -411,7 +433,7 @@ class _Layer:
         self.allocate(num_tokens)
         inputs = self._inputs(num_tokens)
         self._write_inputs(inputs, num_tokens)
-        y = torch.empty((num_tokens, self.hidden), device="cuda", dtype=torch.bfloat16)
+        y = self._output(num_tokens)
         self._call(y, inputs["x_bf16"])
         torch.cuda.synchronize()
 
@@ -443,7 +465,7 @@ class _Layer:
             POST_EXPERT_NORM_EPS,
         )
         dist.all_reduce(partial)
-        expected = partial[self.rank * num_tokens : (self.rank + 1) * num_tokens]
+        expected = partial[self._output_rows(num_tokens)]
         if self._raw_shared is not None:
             s1, s2 = self._raw_shared
             expected = expected + ref.shared_experts(
@@ -472,7 +494,7 @@ class _Layer:
             raise ValueError("num_tokens exceeds the symmetric buffer")
         block_m = self._block_m(num_tokens)
         inputs = self._inputs(num_tokens, per_slot_rows)
-        y = torch.empty((num_tokens, self.hidden), device="cuda", dtype=torch.bfloat16)
+        y = self._output(num_tokens)
         self._write_inputs(inputs, num_tokens)
 
         def launch() -> None:

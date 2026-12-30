@@ -118,6 +118,9 @@ DOC = KernelDoc(
         "about 10% at the same key.",
         "CUDA-graph padding rows hold no context; zero-length rows measured within "
         "10% of one-token rows.",
+        "Each FlashInfer release ships its own prebuilt kernels, and the rows of two "
+        "GPUs can come from two releases: check backend_version before reading their "
+        "ratio as the GPUs'.",
     ),
     reference="profiling.runners.attention.fa4_varlen_attention_reference",
 )

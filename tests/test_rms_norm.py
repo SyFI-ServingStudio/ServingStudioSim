@@ -101,3 +101,12 @@ def test_vllm_cuda_backend_runs_vllms_own_op_in_the_vllm_image():
     assert _validate_args(32, 4096, "bf16")[:2] == (32, 4096)
     with pytest.raises(ValueError, match="bf16"):
         _validate_args(32, 4096, "fp16")
+
+
+def test_sglang_triton_runs_in_the_ergo_image():
+    from profiling.db.registry import find_kernel_profiler_spec
+
+    spec = find_kernel_profiler_spec(KIND, "sglang_triton")
+    assert spec.subprocess_env == "sglang_ergo_env"
+    assert spec.supports.compute == frozenset({DType.BF16})
+    assert spec.runner_ref.load() is not None
