@@ -232,6 +232,26 @@ fn dp_dspark(options: serde_json::Value) -> anyhow::Result<DeepseekV41Speculativ
 }
 
 #[test]
+fn dspark_records_the_selected_exchange_on_target_and_draft() {
+    use language::dsl;
+    use serde_json::json;
+
+    for (options, expected) in [(json!({}), "GatherScatter"), (json!({"moe_backend": "deep_gemm_mega_moe"}), "MegaMoe")] {
+        let deployment = dp_dspark(options).unwrap().deployment;
+        let recording = dsl::record(GPU, || {
+            dsl::provide_row_counts(crate::rules::batch::PROVIDED_ROW_COUNTS);
+            super::DeepseekV41::new(deployment).forward();
+        });
+        let exchanges: Vec<_> = recording.segment_variants.iter().filter(|entry| entry.segment == "moe").collect();
+        assert_eq!(exchanges.len(), 40 + 3);
+        for exchange in exchanges {
+            assert_eq!(exchange.chosen, expected);
+            assert_eq!(exchange.options, ["GatherScatter", "MegaMoe"]);
+        }
+    }
+}
+
+#[test]
 fn dspark_mega_moe_defaults_to_contiguous_placement() {
     use crate::layers::ffn::MoeExchange;
     use kernel::expert_placement::SlotPlacement;
@@ -250,14 +270,14 @@ fn dspark_mega_moe_rejects_unused_options_and_invalid_ep_splits() {
         let error = dp_dspark(options).err().expect("invalid option must fail");
         assert!(format!("{error:#}").contains(field), "{error:#}");
     };
-    for field in ["mega_moe_redundant_experts", "mega_moe_draft_redundant_experts", "mega_moe_prefill_chunk_tokens"] {
+    for field in ["num_redundant_experts", "draft_num_redundant_experts", "mega_moe_prefill_chunk_tokens"] {
         rejects(json!({ (field): 4 }), field);
     }
     let backend = "deep_gemm_mega_moe";
     rejects(json!({"engine": "deepinfer", "moe_backend": backend, "decoder_swa_bounded_replay": null, "cudagraph_capture_sizes": []}), "moe_backend");
     rejects(json!({"moe_backend": backend, "mega_moe_prefill_chunk_tokens": 4}), "routing: corpus");
-    rejects(json!({"moe_backend": backend, "mega_moe_redundant_experts": 1}), "385 target expert slots");
-    rejects(json!({"moe_backend": backend, "mega_moe_draft_redundant_experts": 1}), "129 draft expert slots");
+    rejects(json!({"moe_backend": backend, "num_redundant_experts": 1}), "385 target expert slots");
+    rejects(json!({"moe_backend": backend, "draft_num_redundant_experts": 1}), "129 draft expert slots");
 }
 
 #[test]
@@ -268,8 +288,8 @@ fn dspark_mega_moe_fuses_both_exchanges_and_keeps_vllm_mhc() {
     let regular = dp_dspark(json!({})).unwrap();
     let mega = dp_dspark(json!({
         "moe_backend": "deep_gemm_mega_moe",
-        "mega_moe_redundant_experts": 32,
-        "mega_moe_draft_redundant_experts": 8
+        "num_redundant_experts": 32,
+        "draft_num_redundant_experts": 8
     }))
     .unwrap();
     let idle = || group(&[], vec![]);

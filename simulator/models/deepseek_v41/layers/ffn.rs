@@ -205,45 +205,57 @@ impl MoeBlock {
 
     /// The part the whole group runs together. Sets each stream's pending to its rank's output.
     pub fn exchange(&self, locals: &[RankLocal], streams: &mut [ResidualStream]) {
-        match &self.exchange {
+        #[derive(Debug, PartialEq)]
+        enum Exchange { GatherScatter, MegaMoe }
+        let chosen = match &self.exchange {
             MoeExchange::TensorParallel { .. } => panic!("TP has no exchange across ranks"),
-            MoeExchange::MegaMoe(group) => {
-                let shared = FusedSharedExperts { count: self.geometry.model.num_shared_experts, weights: vec![self.shared_gate_up, self.shared_down] };
-                let experts = [self.experts.gate_up, self.experts.down];
-                let ranks: Vec<_> = locals.iter().map(|local| MegaMoeRankInputs { activations: local.quantized, selected: std::slice::from_ref(&local.selected), experts: &experts }).collect();
-                // vLLM routes scheduled rows (including a dummy draft block), excluding graph padding and idle target rows.
-                let mixes = self.geometry.vllm().map(|_| self.start_mixes(streams));
-                let routed_rows = if self.geometry.vllm().is_some() { RowCountSource::Tokens } else { ROWS };
-                let outputs = op::mega_moe("ffn.routed.mega_moe", &ranks, routed_rows, Some(shared), DType::Mxfp8E4m3, group, false);
-                if let Some(done) = mixes {
-                    dsl::wait(done);
-                }
-                streams.iter_mut().zip(outputs).for_each(|(stream, output)| stream.pending = output);
-            }
-            MoeExchange::AllGather { group, demand } => {
-                let ranks = group.rank_count;
-                let runs = BatchPredicate::flag(RUNS);
-                // Each rank's shared experts (with few rows) and mix coefficients run on side streams, beside gather, experts and scatter.
-                let (shared_done, concurrent_shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || {
-                    dsl::per_rank_with_local_batch(ranks, |rank| dsl::when(&runs, || dsl::when(&few_rows(), || self.shared(locals[rank as usize].input, ""))))
-                });
-                let mixes_done = self.start_mixes(streams);
-                let of_ranks = |value: &dyn Fn(&RankLocal) -> Tensor| locals.iter().map(value).collect::<Vec<_>>();
-                let (gathered, weights, ids) = op::moe_ep_quantized_all_gather("ffn.routed.all_gather", &of_ranks(&|local| local.quantized),
-                    &of_ranks(&|local| dsl::part(local.selected, "weights")), &of_ranks(&|local| dsl::part(local.selected, "ids")), group);
-                let partial = self.busiest_experts(gathered, [weights, ids], demand);
-                let routed = op::moe_ep_reduce_scatter("ffn.routed.reduce_scatter", &vec![partial; ranks as usize], ROWS, group);
-                dsl::wait(shared_done);
-                dsl::wait(mixes_done);
-                let outputs = dsl::per_rank_with_local_batch(ranks, |rank| {
-                    let rank = rank as usize;
-                    dsl::when(&runs, || {
-                        let shared = dsl::select(&few_rows(), concurrent_shared[rank], locals[rank].serial_shared.unwrap(), "ffn.shared.output");
-                        self.add_residual(routed[rank], shared)
-                    })
-                });
-                streams.iter_mut().zip(outputs).for_each(|(stream, output)| stream.pending = output);
-            }
+            MoeExchange::AllGather { .. } => Exchange::GatherScatter,
+            MoeExchange::MegaMoe(_) => Exchange::MegaMoe,
+        };
+        let outputs = dsl::variant("moe", chosen, [
+            (Exchange::GatherScatter, &|| self.gather_scatter(locals, streams)),
+            (Exchange::MegaMoe, &|| self.mega_moe(locals, streams)),
+        ]);
+        streams.iter_mut().zip(outputs).for_each(|(stream, output)| stream.pending = output);
+    }
+
+    fn mega_moe(&self, locals: &[RankLocal], streams: &[ResidualStream]) -> Vec<Tensor> {
+        let MoeExchange::MegaMoe(group) = &self.exchange else { unreachable!() };
+        let shared = FusedSharedExperts { count: self.geometry.model.num_shared_experts, weights: vec![self.shared_gate_up, self.shared_down] };
+        let experts = [self.experts.gate_up, self.experts.down];
+        let ranks: Vec<_> = locals.iter().map(|local| MegaMoeRankInputs { activations: local.quantized, selected: std::slice::from_ref(&local.selected), experts: &experts }).collect();
+        // vLLM routes scheduled rows (including a dummy draft block), excluding graph padding and idle target rows.
+        let mixes = self.geometry.vllm().map(|_| self.start_mixes(streams));
+        let routed_rows = if self.geometry.vllm().is_some() { RowCountSource::Tokens } else { ROWS };
+        let outputs = op::mega_moe("ffn.routed.mega_moe", &ranks, routed_rows, Some(shared), DType::Mxfp8E4m3, group, false);
+        if let Some(done) = mixes {
+            dsl::wait(done);
         }
+        outputs
+    }
+
+    fn gather_scatter(&self, locals: &[RankLocal], streams: &[ResidualStream]) -> Vec<Tensor> {
+        let MoeExchange::AllGather { group, demand } = &self.exchange else { unreachable!() };
+        let ranks = group.rank_count;
+        let runs = BatchPredicate::flag(RUNS);
+        // Each rank's shared experts (with few rows) and mix coefficients run on side streams, beside gather, experts and scatter.
+        let (shared_done, concurrent_shared) = dsl::start_async(SHARED_EXPERTS_STREAM, || {
+            dsl::per_rank_with_local_batch(ranks, |rank| dsl::when(&runs, || dsl::when(&few_rows(), || self.shared(locals[rank as usize].input, ""))))
+        });
+        let mixes_done = self.start_mixes(streams);
+        let of_ranks = |value: &dyn Fn(&RankLocal) -> Tensor| locals.iter().map(value).collect::<Vec<_>>();
+        let (gathered, weights, ids) = op::moe_ep_quantized_all_gather("ffn.routed.all_gather", &of_ranks(&|local| local.quantized),
+            &of_ranks(&|local| dsl::part(local.selected, "weights")), &of_ranks(&|local| dsl::part(local.selected, "ids")), group);
+        let partial = self.busiest_experts(gathered, [weights, ids], demand);
+        let routed = op::moe_ep_reduce_scatter("ffn.routed.reduce_scatter", &vec![partial; ranks as usize], ROWS, group);
+        dsl::wait(shared_done);
+        dsl::wait(mixes_done);
+        dsl::per_rank_with_local_batch(ranks, |rank| {
+            let rank = rank as usize;
+            dsl::when(&runs, || {
+                let shared = dsl::select(&few_rows(), concurrent_shared[rank], locals[rank].serial_shared.unwrap(), "ffn.shared.output");
+                self.add_residual(routed[rank], shared)
+            })
+        })
     }
 }

@@ -87,24 +87,15 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     #[serde(default)]
     #[param(string, default = "flashinfer_trtllm", choices = MOE_BACKENDS, cache_key)]
     pub moe_backend: MoeBackend,
-    /// vLLM MegaMoE target EPLB slots. Zero keeps contiguous expert placement.
-    #[serde(default)]
-    #[param(default = 0, cache_key)]
-    pub mega_moe_redundant_experts: u32,
-    /// vLLM MegaMoE draft EPLB slots, independent of the target.
-    #[serde(default)]
-    #[param(default = 0, cache_key)]
-    pub mega_moe_draft_redundant_experts: u32,
     /// Draw the target's corpus routes in contiguous runs of this size. Zero keeps the original verify width.
     #[serde(default)]
     #[param(default = 0, cache_key)]
     pub mega_moe_prefill_chunk_tokens: u32,
-    /// DeepInfer only: the target MoE's EPLB redundant slots.
+    /// Target MegaMoE redundant slots (DeepInfer or vLLM DeepGEMM).
     #[serde(default)]
     #[param(default = 0, cache_key)]
     pub num_redundant_experts: u32,
-    /// DeepInfer only: the draft MoE's redundant slots
-    /// (`dflash_num_extra_experts`).
+    /// Draft MegaMoE redundant slots, independent of the target.
     #[serde(default)]
     #[param(default = 0, cache_key)]
     pub draft_num_redundant_experts: u32,
@@ -183,6 +174,15 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
 
     fn speculation(&self) -> Result<(Option<DeepInferEngine>, DpSpeculation)> {
         let deepinfer = self.deepinfer()?;
+        if deepinfer.is_none() && self.moe_backend == MoeBackend::FlashinferTrtllm {
+            refuse_unread(
+                "redundant experts require MegaMoE (engine: deepinfer or moe_backend: deep_gemm_mega_moe)",
+                &[
+                    ("num_redundant_experts", self.num_redundant_experts != 0),
+                    ("draft_num_redundant_experts", self.draft_num_redundant_experts != 0),
+                ],
+            )?;
+        }
         if self.moe_backend == MoeBackend::DeepGemmMegaMoe {
             ensure!(deepinfer.is_none(), "moe_backend is a vLLM option, DeepInfer already runs MegaMoE");
             ensure!(
@@ -192,19 +192,15 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
             return Ok((
                 None,
                 DpSpeculation::DsparkMegaMoe {
-                    target_redundant: self.mega_moe_redundant_experts,
-                    draft_redundant: self.mega_moe_draft_redundant_experts,
+                    target_redundant: self.num_redundant_experts,
+                    draft_redundant: self.draft_num_redundant_experts,
                     prefill_chunk_tokens: self.mega_moe_prefill_chunk_tokens,
                 },
             ));
         }
         refuse_unread(
             "set moe_backend: deep_gemm_mega_moe under vLLM",
-            &[
-                ("mega_moe_redundant_experts", self.mega_moe_redundant_experts != 0),
-                ("mega_moe_draft_redundant_experts", self.mega_moe_draft_redundant_experts != 0),
-                ("mega_moe_prefill_chunk_tokens", self.mega_moe_prefill_chunk_tokens != 0),
-            ],
+            &[("mega_moe_prefill_chunk_tokens", self.mega_moe_prefill_chunk_tokens != 0)],
         )?;
         Ok(match deepinfer {
             Some((engine, dflash)) => (Some(engine), DpSpeculation::Dflash(dflash)),
@@ -223,7 +219,6 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
             DeepseekV41Engine::Vllm => refuse_unread(
                 DEEPINFER_ONLY,
                 &[
-                    ("draft_num_redundant_experts", self.draft_num_redundant_experts != 0),
                     ("sampler_*", sampling != Default::default()),
                     ("deepinfer_graph_interval", self.deepinfer_graph_interval.is_some()),
                     ("deepinfer_draft_graph_interval", self.deepinfer_draft_graph_interval.is_some()),
@@ -239,7 +234,7 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
         ensure!(graph_interval > 0 && draft_graph_interval > 0, "DeepInfer graph intervals must be positive");
         let engine = deepinfer_engine(
             self.engine,
-            self.num_redundant_experts,
+            if self.engine == DeepseekV41Engine::Deepinfer { self.num_redundant_experts } else { 0 },
             self.yoco_keep_tokens,
             self.engram_fetch,
             self.force_load_balance,

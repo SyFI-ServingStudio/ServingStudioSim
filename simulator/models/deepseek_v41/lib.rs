@@ -18,10 +18,10 @@
 //! `flashinfer_trtllm` exchange on both models. It retains vLLM's mHC overlap,
 //! graph padding and sampler. The fused kernel includes the shared expert and
 //! EP exchange. The separate MXFP8 buffer preparation has no timing yet.
-//! `mega_moe_redundant_experts` and `mega_moe_draft_redundant_experts` add
+//! `num_redundant_experts` and `draft_num_redundant_experts` add
 //! physical slots independently. Each total must divide evenly over four ranks.
-//! With corpus routing, `mega_moe_prefill_chunk_tokens` sets the target's
-//! prefill routing window. All three knobs default to zero.
+//! With corpus routing, `mega_moe_prefill_chunk_tokens` overrides the target's
+//! sampling window for all batches, including verification. Zero keeps the verify width.
 //!
 //! Analyzer uses two FFN work locations per layer group across the backends:
 //! router with top-k, and routed with shared experts. Only these fused
