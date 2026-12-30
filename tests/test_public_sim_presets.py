@@ -127,7 +127,7 @@ def test_every_sim_pool_reports_its_kv_cache(sims):
                 kv = pool["kv_cache"]
                 where = (preset.id, member.params, role)
                 assert kv is not None, where
-                assert kv["gpu_name"] == preset.pools[role]["gpu"], where
+                assert kv["gpu_name"] == pool["gpu"], where
                 assert kv["partitions"] >= 1, where
                 result = kv["result"]
                 assert result["max_model_len"] == pool["max_model_len"], where
