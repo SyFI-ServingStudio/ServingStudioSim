@@ -1735,6 +1735,19 @@ def test_mxfp8_activation_bound_matches_the_simulator():
         flashinfer_mxfp8._validate(524288, 1152, 5120, "mxfp8_e4m3")
 
 
+def test_sglang_triton_fp8_bound_matches_the_simulator():
+    # Defect: a shape past the bound kills the worker, and with it the whole batch.
+    from profiling.runners.gemm import sglang_block32_fp8 as runner
+
+    rust = Path(__file__).resolve().parents[1] / "simulator/kernel/kernels/single_gemm.rs"
+    (value,) = re.findall(r"const SGLANG_TRITON_FP8_ELEMENTS: u64 = ([\d_]+);", rust.read_text())
+    assert int(value) == runner.MAX_ELEMENTS
+    assert runner._validate(262_144, 8192, 1280, "fp8_e4m3") == (262_144, 8192, 1280)
+    for shape in [(524_288, 1152, 5120), (131_072, 25_600, 6144)]:
+        with pytest.raises(ValueError, match="m \\* n and m \\* k"):
+            runner._validate(*shape, "fp8_e4m3")
+
+
 def test_flashinfer_cutedsl_bf16_is_a_pinned_tactic_bf16_sm10x_row():
     # Defect: a tuned BF16 row with no tactic file to pin it (re-tuned per
     # process), or one that accepts a k vLLM would route to F.linear.

@@ -29,6 +29,9 @@ BLOCK = 32
 # reference on the dequantized weight: e4m3 rounding of the activation dominates.
 REL_FROBENIUS_TOL = 6e-2
 _CHECK_ROWS = 256
+# The kernel offsets its activation and its product with 32-bit row times stride products; past
+# them the process dies with an illegal address.
+MAX_ELEMENTS = 2_147_483_648
 
 
 def _validate(m: int, n: int, k: int, dtype: DType | str) -> tuple[int, int, int]:
@@ -42,6 +45,11 @@ def _validate(m: int, n: int, k: int, dtype: DType | str) -> tuple[int, int, int
     if k % BLOCK:
         raise ValueError(
             f"sglang_triton_block32_fp8 requires k to be a multiple of {BLOCK}, got k={k}"
+        )
+    if m * max(n, k) > MAX_ELEMENTS:
+        raise ValueError(
+            f"sglang_triton_block32_fp8 requires m * n and m * k <= {MAX_ELEMENTS}, "
+            f"got m={m} n={n} k={k}"
         )
     return m, n, k
 
