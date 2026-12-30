@@ -32,6 +32,24 @@ pub fn context_in_window(batch: &IterationBatch, sliding_window: u32) -> u64 {
         .sum()
 }
 
+/// The rows the busiest of a group's `ranks` samples when each rank samples whole requests, given the rows of every request. vLLM gives a
+/// request to rank (its slot in the engine) mod ranks (`v1/worker/gpu/sample/batch_shard.py`). The simulator's input has no slots, so the
+/// requests are dealt in turn, those with the most rows first. That is the most even deal of the requests; the slots of a real batch
+/// have gaps where requests ended, so its busiest rank can have more.
+pub fn busiest_rank_sampled_rows(mut rows_per_request: Vec<u32>, ranks: u32) -> u32 {
+    rows_per_request.sort_unstable_by(|a, b| b.cmp(a));
+    rows_per_request.iter().step_by(ranks as usize).sum()
+}
+
+/// The rows of each request that need logits: all rows of a decode request, one row of a prefill request. None for a dummy batch, which
+/// has rows but no request to sample.
+pub fn logits_rows_per_request(batch: &IterationBatch) -> Vec<u32> {
+    if batch.request_count == 0 {
+        return Vec::new();
+    }
+    batch.decode_requests.iter().map(|request| request.query_len).chain(batch.prefill_chunk_pairs.iter().map(|_| 1)).collect()
+}
+
 /// Adds a group's draft rows: draft_tokens per request, each reading its context in the window (the mean of [`context_in_window`]: L1
 /// takes one length) plus the block. Each of the group's `ranks` picks the tokens of its share of the requests.
 pub fn with_draft_rows(batch: IterationBatch, context_in_window: u64, draft_tokens: u32, ranks: u32) -> IterationBatch {
@@ -316,4 +334,25 @@ fn u_field(obj: &Value, key: &str) -> Result<u32> {
         .and_then(Value::as_u64)
         .with_context(|| format!("missing integer field `{key}`"))?;
     u32::try_from(v).with_context(|| format!("field `{key}` = {v} overflows u32"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::busiest_rank_sampled_rows;
+
+    #[test]
+    fn a_request_is_sampled_on_one_rank() {
+        for (requests, ranks, rows) in [
+            // One request: one rank samples all its rows.
+            (vec![9], 8, 9),
+            (vec![9; 8], 8, 9),
+            (vec![9; 9], 8, 18),
+            // Two decode requests over two ranks, then prefill requests: the first rank gets every other one.
+            (vec![1, 9, 1, 9, 1], 2, 9 + 1 + 1),
+            (vec![9; 3], 1, 27),
+            (vec![], 8, 0),
+        ] {
+            assert_eq!(busiest_rank_sampled_rows(requests, ranks), rows);
+        }
+    }
 }

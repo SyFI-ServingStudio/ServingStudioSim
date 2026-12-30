@@ -8,6 +8,8 @@ publish = false
 
 [lib]
 path = "lib.rs"
+# Its examples are fragments that do not compile alone, and rustdoc turns debug assertions on also when the crates it links have them off.
+doctest = false
 
 [dependencies]
 anyhow = "1"
