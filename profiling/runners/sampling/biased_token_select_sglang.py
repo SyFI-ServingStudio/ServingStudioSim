@@ -5,7 +5,7 @@
   vocabulary shard and stores it (``_launch_partial(..., select=False)``); after the all-gather
   it stores the full width and picks each block's largest entry (``_launch_partial``), then the
   largest of the blocks (``_markov_sample_finish_kernel``). A row is one side of the gather:
-  ``select`` false is the launch before it, true the two after it.
+  ``returns_argmax`` false is the launch before it, true the two after it.
 - ``sglang_cast``: ``cast_to_float32_logits`` (``kernels/ops/activation/softcap.py``), the plain
   FP32 copy that ``srt/layers/logits_processor.py`` makes of the logits it keeps.
 
@@ -24,11 +24,16 @@ from profiling.runners.sglang_call import expect_equal, generator, positive_ints
 
 
 def _validate(
-    backend: str, num_rows: int, width: int, has_bias: bool, select: bool, dtypes: tuple[Any, Any]
+    backend: str,
+    num_rows: int,
+    width: int,
+    has_bias: bool,
+    returns_argmax: bool,
+    dtypes: tuple[Any, Any],
 ) -> tuple[DType, DType]:
     positive_ints(backend, num_rows=num_rows, width=width)
-    if type(has_bias) is not bool or type(select) is not bool:
-        raise ValueError(f"{backend}: has_bias and select must be bools")
+    if type(has_bias) is not bool or type(returns_argmax) is not bool:
+        raise ValueError(f"{backend}: has_bias and returns_argmax must be bools")
     source, stored = (DType.from_value(dtype) for dtype in dtypes)
     if stored is not DType.FP32 or source not in (DType.BF16, DType.FP32):
         raise ProfilerNotImplemented(f"{backend} stores fp32 from bf16 or fp32, not {dtypes}")
@@ -48,12 +53,14 @@ def profile_biased_token_select_sglang_triton(
     num_rows: int,
     width: int,
     has_bias: bool,
-    select: bool,
+    returns_argmax: bool,
     input_dtype: DType | str,
     store_dtype: DType | str,
 ) -> ComputeMetrics:
     backend = "biased_token_select:sglang_triton"
-    dtypes = _validate(backend, num_rows, width, has_bias, select, (input_dtype, store_dtype))
+    dtypes = _validate(
+        backend, num_rows, width, has_bias, returns_argmax, (input_dtype, store_dtype)
+    )
 
     def prepare(torch: Any) -> tuple[Any, float]:
         import triton
@@ -84,9 +91,9 @@ def profile_biased_token_select_sglang_triton(
                 step=0,
                 step_dtype=torch.float32,
                 has_sampled_rows=None,
-                select=select,
+                select=returns_argmax,
             )
-            if select:
+            if returns_argmax:
                 parts = blocks.shape[1] // 2
                 _markov_sample_finish_kernel[(num_rows,)](
                     blocks, tokens, num_rows, parts, 1, triton.next_power_of_2(parts), num_warps=4
@@ -95,7 +102,7 @@ def profile_biased_token_select_sglang_triton(
         call()
         want = logits.float() if bias is None else logits.float() + bias.float()
         expect_equal(backend, "the stored logits", stored, want)
-        if select:
+        if returns_argmax:
             expect_equal(backend, "the tokens", tokens, best)
         element = dtypes[0].size_bytes() * (2 if has_bias else 1) + 4
         return call, num_rows * width * element
@@ -107,13 +114,15 @@ def profile_biased_token_select_sglang_cast(
     num_rows: int,
     width: int,
     has_bias: bool,
-    select: bool,
+    returns_argmax: bool,
     input_dtype: DType | str,
     store_dtype: DType | str,
 ) -> ComputeMetrics:
     backend = "biased_token_select:sglang_cast"
-    dtypes = _validate(backend, num_rows, width, has_bias, select, (input_dtype, store_dtype))
-    if has_bias or select or dtypes[0] is not DType.BF16:
+    dtypes = _validate(
+        backend, num_rows, width, has_bias, returns_argmax, (input_dtype, store_dtype)
+    )
+    if has_bias or returns_argmax or dtypes[0] is not DType.BF16:
         raise ProfilerNotImplemented(f"{backend} only copies bf16 logits to fp32")
 
     def prepare(torch: Any) -> tuple[Any, float]:

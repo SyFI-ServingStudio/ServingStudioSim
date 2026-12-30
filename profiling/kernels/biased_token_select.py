@@ -23,7 +23,9 @@ class BiasedTokenSelectArgs(KernelArgs):
     num_rows: int = arg(unit="rows", doc="Rows of logits.")
     width: int = arg(unit="tokens", doc="Vocabulary columns of a row: all, or one rank's shard.")
     has_bias: bool = arg(doc="Whether the call adds a second logits tensor of the same shape.")
-    select: bool = arg(doc="Whether the call returns the column of each row's largest value.")
+    returns_argmax: bool = arg(
+        doc="Whether the call returns the column of each row's largest value."
+    )
     input_dtype: DType = arg(doc="Element type of the logits and the bias.")
     store_dtype: DType = arg(doc="Element type the logits are stored in.")
 
