@@ -1,5 +1,7 @@
 //! Which collectives and decode launches an iteration takes, and how a pipeline splits the layers, against the engine's rules.
 
+mod attention;
+
 use super::*;
 use super::config::{ErgoBackends, DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
 use contract::{SpeculativeArchGroupInput, SpeculativeDecodeInput};
@@ -32,6 +34,7 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
         residual: Default::default(),
+        attention: Default::default(),
         backends: ErgoBackends::default(),
     }
 }
@@ -237,6 +240,7 @@ fn replicated_residual_keeps_full_rows_but_prices_one_expert_shard() {
 fn target_layout_preserves_draft_launches_and_inputs() {
     let sp = with_layout(1, config::ResidualLayout::SequenceParallel).unwrap();
     let full = replicated(1).unwrap();
+    let fp8 = attention::target(config::ResidualLayout::Replicated, 8);
     for input in [
         step(vec![(0, 257)], vec![]),
         step(vec![], vec![128; 7]),
@@ -262,6 +266,7 @@ fn target_layout_preserves_draft_launches_and_inputs() {
         let expected = draft(&sp);
         assert!(!expected.is_empty());
         assert_eq!(draft(&full), expected);
+        assert_eq!(draft(&fp8), expected);
     }
 }
 
@@ -292,7 +297,18 @@ fn replicated_collectives_follow_message_size() {
 #[test]
 #[ignore = "requires B200 profile_db"]
 fn replicated_evaluation_with_profile_db() {
+    evaluate_with_profile_db(config::TargetAttention::MixedKv);
+}
+
+#[test]
+#[ignore = "requires B200 P64 and fused FP8 QKV profile data"]
+fn paged_fp8_evaluation_with_profile_db() {
+    evaluate_with_profile_db(config::TargetAttention::PagedFp8);
+}
+
+fn evaluate_with_profile_db(attention: config::TargetAttention) {
     let deployment = ErgoParallel {
+        attention,
         residual: config::ResidualLayout::Replicated,
         ..parallel(8, 1, 8)
     };

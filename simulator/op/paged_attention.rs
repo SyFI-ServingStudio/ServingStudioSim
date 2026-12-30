@@ -5,6 +5,7 @@
 
 use kernel::bridge::DType;
 use kernel::kernels::{
+    FusedFp8QkvKvCacheKernelConfig, FusedFp8QkvKvCacheKernelInput, FusedFp8QkvKvCacheSpec,
     PagedAttnBatchDecodeKernelConfig,
     PagedAttnBatchDecodeKernelInput, PagedAttnBatchDecodeSpec, PagedAttnBatchPrefillKernelConfig,
     PagedAttnBatchPrefillKernelInput, PagedAttnBatchPrefillSpec, QkRmsNormRopeGateKernelConfig,
@@ -12,8 +13,49 @@ use kernel::kernels::{
 };
 use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
-use language::dsl::{self, NewOutput, Tensor};
+use language::dsl::{self, Extent, NewOutput, Tensor};
 use crate::{AttentionHeads, SingleKernelOp};
+
+/// Quantize Q and store K and V into separate FP8 E4M3 pools in the same launch.
+/// Each write uses a token slot, independent of the reader's page size.
+pub fn fused_fp8_qkv_kv_cache(name: &str, query: Tensor, key: Tensor, value: Tensor, heads: &AttentionHeads) -> Tensor {
+    let rows = query.shape()[0].clone();
+    for (tensor, count) in [(query, &heads.query_heads), (key, &heads.kv_heads), (value, &heads.kv_heads)] {
+        let info = dsl::tensor_info(tensor);
+        assert_eq!(info.dtype, DType::Bf16, "{name}: {} must be BF16", info.name);
+        dsl::expect_shape(name, tensor, &[rows.clone(), Extent::Fixed(count.clone() * heads.head_dim.clone())]);
+    }
+    let description = FusedFp8QkvKvCache {
+        config: FusedFp8QkvKvCacheKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_qo_heads: heads.query_heads.clone(),
+            num_kv_heads: heads.kv_heads.clone(),
+            head_dim: heads.head_dim.clone(),
+            dtype: query.dtype(),
+        },
+        rows: dsl::tensor_info(query).row_count_source(),
+    };
+    let output = NewOutput { name: format!("{name}.query"), shape: query.shape(), dtype: DType::Fp8E4m3 };
+    dsl::record_op(name, Box::new(description), vec![query, key, value], vec![output], vec![])[0]
+}
+
+#[derive(Clone, Debug)]
+struct FusedFp8QkvKvCache {
+    config: FusedFp8QkvKvCacheKernelConfig,
+    rows: RowCountSource,
+}
+
+impl SingleKernelOp for FusedFp8QkvKvCache {
+    type Spec = FusedFp8QkvKvCacheSpec;
+
+    fn config(&self) -> &FusedFp8QkvKvCacheKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> FusedFp8QkvKvCacheKernelInput {
+        FusedFp8QkvKvCacheKernelInput { num_tokens: batch.resolve_row_count(self.rows) }
+    }
+}
 
 /// One launch for the current batch's decode requests, rows_per_request query rows each. sliding_window includes the query's own
 /// row, so a request reads at most `sliding_window + rows_per_request − 1` keys. output is the attention output of all rows

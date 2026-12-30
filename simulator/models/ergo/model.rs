@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::config::{ErgoModelCfg, ErgoParallel, KV_BLOCK_TOKENS};
+use crate::config::{ErgoModelCfg, ErgoParallel, TargetAttention};
 use common::Fabric;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
@@ -25,7 +25,7 @@ pub struct Deployment {
     pub data_parallel_size: u32,
     /// Rows one decode request runs at a time (k + 1).
     pub rows_per_request: u32,
-    pub kv_block_tokens: u32,
+    pub attention: TargetAttention,
     pub hidden: Dim,
     pub row_group: ExpertParallelGroup,
 }
@@ -38,7 +38,7 @@ impl Deployment {
             tensor_parallel_size,
             data_parallel_size: u32::from(parallel.dp_size),
             rows_per_request: parallel.draft_tokens + 1,
-            kv_block_tokens: KV_BLOCK_TOKENS,
+            attention: parallel.attention,
             hidden: Dim::param("hidden", model.hidden_size),
             row_group: ExpertParallelGroup {
                 rank_count: tensor_parallel_size,

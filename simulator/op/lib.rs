@@ -135,7 +135,7 @@ pub use moe::{bf16_fused_moe, fused_moe, ExpertRouting, ExpertWeights, MoeOutput
 pub use moe_ep::{gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe_ep_quantized_all_gather, moe_ep_reduce_scatter, ExpertParallelGroup};
 pub use moe_p2p::{moe_p2p_combine, moe_p2p_dispatch, PointToPointExchange};
 pub use moe_select::{moe_align_block_size, moe_sink_gate_select, ExpertBlockRows};
-pub use paged_attention::{paged_batch_decode, paged_batch_prefill, qk_rms_norm_rope_gate};
+pub use paged_attention::{fused_fp8_qkv_kv_cache, paged_batch_decode, paged_batch_prefill, qk_rms_norm_rope_gate};
 pub use quant::{attach_expert_weight_scale, attach_packed_weight_scale, fp8_quant_with_scale_layout, fp8_per_token_group_quant, gated_static_fp8_quant, hadamard_fp8_quant, nvfp4_quant, static_fp8_quant, transpose_block_scale};
 pub use rectangular_attention::rectangular_attention;
 pub use residual_norm::{

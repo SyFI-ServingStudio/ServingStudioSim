@@ -3,6 +3,7 @@
 use contract::kv_layout::{
     EngineOverhead, KvCacheLayout, KvCachePart, KvPrecision, ModelRole, PartStorage,
 };
+use kernel::bridge::DType;
 use model_shared::cuda_graphs::CudaGraphs;
 use model_shared::dspark_draft::DsparkConfig;
 use anyhow::{ensure, Context, Result};
@@ -180,6 +181,32 @@ impl Default for ErgoBackends {
     }
 }
 
+/// The target's attention kernel family also determines how it writes and stores KV.
+/// The draft has its own attention and cache, independent of this choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetAttention {
+    #[default]
+    MixedKv,
+    PagedFp8,
+}
+
+impl TargetAttention {
+    pub(super) fn block_tokens(self) -> u32 {
+        match self {
+            Self::MixedKv => KV_BLOCK_TOKENS,
+            Self::PagedFp8 => 64,
+        }
+    }
+
+    pub(super) fn kv_dtype(self, global: bool) -> DType {
+        match self {
+            Self::MixedKv if !global => DType::Bf16,
+            _ => DType::Fp8E4m3,
+        }
+    }
+}
+
 /// How each TP rank stores the residual between sublayers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,6 +228,7 @@ pub struct ErgoParallel {
     pub fused_ag_min_rows: u32,
     pub fused_rs_min_rows: u32,
     pub residual: ResidualLayout,
+    pub attention: TargetAttention,
     pub backends: ErgoBackends,
 }
 
@@ -223,72 +251,39 @@ impl ErgoParallel {
     }
 }
 
-/// Pool 0 KV cache layout matching live `8×B200` capture (`c8192_pw`):
-/// - `target_global`: 16 layers × 2 × 8 KV heads × 128 × 1B FP8, sharded(TP)
-/// - `target_swa`: 48 layers × 2 × 8 KV heads × 128 × 2B BF16, window 512, sharded(TP)
-///
-/// Live vLLM `--draft-kv-pool` isolates the 5 DSpark draft layers in separate
-/// Pool 1 (`7.61 GiB/GPU`), outside Pool 0's `50.00 GiB/GPU` budget, so
-/// [`kv_cache_layout`] adds `dspark_draft`, stored in its own pool and never
-/// charged against Pool 0.
-/// `fixed_device_bytes` reserves ONLY 1 Pool 0 null block (`256 KiB/GPU * tp`),
-/// and `block_tokens = 32` matches vLLM Pool 0's `256 KiB/block/GPU` geometry.
-pub fn kv_cache_layout_for(model: &ErgoModelCfg, tp_size: u16) -> KvCacheLayout {
+/// Target global KV grows with context. SWA retains a window of tokens per request.
+/// The draft keeps its own BF16 pool and does not consume target capacity.
+pub fn kv_cache_layout(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, tp_size: u16, attention: TargetAttention) -> KvCacheLayout {
     let tp = u32::from(tp_size);
-    let global_bpt = u64::from(model.num_global_layers())
-        * 2
-        * u64::from(model.num_key_value_heads)
-        * u64::from(model.head_dim); // FP8 = 1 B/elem
-    let swa_bpt = u64::from(model.num_swa_layers())
-        * 2
-        * u64::from(model.num_key_value_heads)
-        * u64::from(model.head_dim)
-        * 2; // BF16 = 2 B/elem (`kv_cache_dtype_skip_layers = ["sliding_window"]`)
+    let global = attention.kv_dtype(true);
+    let swa = attention.kv_dtype(false);
+    let kv_elements = 2 * u64::from(model.num_key_value_heads) * u64::from(model.head_dim);
+    let global_bytes = u64::from(model.num_global_layers()) * kv_elements * u64::from(global.size_bytes());
+    let swa_bytes = u64::from(model.num_swa_layers()) * kv_elements * u64::from(swa.size_bytes());
+    let block_tokens = attention.block_tokens();
+    let fixed_device_bytes = match attention {
+        TargetAttention::MixedKv => POOL0_NULL_BLOCK_BYTES_PER_GPU * u64::from(tp),
+        // SGLang MHATokenToKVPool allocates size + page_size slots for each layer.
+        // One page of each pool absorbs writes from graph padding.
+        TargetAttention::PagedFp8 => (global_bytes + swa_bytes) * u64::from(block_tokens),
+    };
+    let target = KvCacheLayout::new()
+        .with_part(KvCachePart::per_token("target_global", global_bytes, KvPrecision::of(global)).sharded(tp))
+        .with_part(KvCachePart::sliding_window("target_swa", model.local_attention_window, swa_bytes, KvPrecision::of(swa)).sharded(tp))
+        .with_engine(EngineOverhead { block_tokens: Some(block_tokens), fixed_device_bytes });
 
-    KvCacheLayout::new()
-        .with_part(
-            KvCachePart::per_token("target_global", global_bpt, KvPrecision::FP8_E4M3).sharded(tp),
-        )
-        .with_part(
-            KvCachePart::sliding_window(
-                "target_swa",
-                model.local_attention_window,
-                swa_bpt,
-                KvPrecision::BF16,
-            )
-            .sharded(tp),
-        )
-        .with_engine(EngineOverhead {
-            block_tokens: Some(KV_BLOCK_TOKENS),
-            fixed_device_bytes: POOL0_NULL_BLOCK_BYTES_PER_GPU * u64::from(tp),
-        })
-}
-
-/// [`kv_cache_layout_for`] plus the DSpark draft's KV: `num_hidden_layers`
-/// BF16 sliding-window GQA layers, KV heads split by TP. vLLM
-/// `--draft-kv-pool` keeps it in Pool 1, a pool of its own, so it is stored
-/// in [`PartStorage::OwnPool`] and never charged against Pool 0.
-pub fn kv_cache_layout(model: &ErgoModelCfg, draft: &DsparkConfig, tp_size: u16) -> KvCacheLayout {
+    let Some(draft) = draft else { return target };
     let draft_bpt = u64::from(draft.num_hidden_layers)
         * 2
         * u64::from(draft.num_key_value_heads)
         * u64::from(draft.head_dim)
-        * 2; // BF16 = 2 B/elem
-    kv_cache_layout_for(model, tp_size).with_part(
-        KvCachePart::sliding_window(
-            "dspark_draft",
-            draft.sliding_window,
-            draft_bpt,
-            KvPrecision::BF16,
-        )
-        .held_by(ModelRole::Draft)
-        .stored_in(PartStorage::OwnPool)
-        .sharded(u32::from(tp_size)),
+        * 2;
+    target.with_part(
+        KvCachePart::sliding_window("dspark_draft", draft.sliding_window, draft_bpt, KvPrecision::BF16)
+            .held_by(ModelRole::Draft)
+            .stored_in(PartStorage::OwnPool)
+            .sharded(tp),
     )
-}
-
-pub fn kv_cache_layout_nospec(model: &ErgoModelCfg, tp_size: u16) -> KvCacheLayout {
-    kv_cache_layout_for(model, tp_size)
 }
 
 #[cfg(test)]
@@ -390,7 +385,7 @@ mod tests {
     fn kv_cache_layout_matches_swa_bf16_and_global_fp8() {
         let m = load_target();
         let d = load_draft();
-        let layout = kv_cache_layout(&m, &d, 8);
+        let layout = kv_cache_layout(&m, Some(&d), 8, TargetAttention::MixedKv);
         // Pool 0 holds target_global + target_swa only; dspark_draft is listed
         // but kept in its own Pool 1.
         assert_eq!(
@@ -414,7 +409,7 @@ mod tests {
         assert_eq!(layout.engine.fixed_device_bytes, 262_144 * 8);
 
         // Non-speculative layout scales cleanly with TP.
-        let nospec_tp1 = kv_cache_layout_nospec(&m, 1);
+        let nospec_tp1 = kv_cache_layout(&m, None, 1, TargetAttention::MixedKv);
         assert_eq!(nospec_tp1.parts.len(), 2);
         assert_eq!(nospec_tp1.parts[0].per_gpu_bytes_per_entry(), 4096.0 * 8.0);
         assert_eq!(
