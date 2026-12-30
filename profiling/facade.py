@@ -304,7 +304,7 @@ def _reject_unmeasured_energy(
     """Fail the run when energy was asked for and a row does not carry it.
 
     ``energy_j = 0.0`` means "not measured" on every path that can produce it --
-    the NVML window skipped, pynvml missing, the handle unresolvable, or a
+    the NVML window skipped, the handle unresolvable, or a
     column default -- so nothing downstream can tell it from a real zero. The
     simulator writes the value straight into its output parquet, where a cache
     filled without the energy window would read as a run that drew no power.

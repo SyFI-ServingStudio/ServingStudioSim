@@ -17,7 +17,6 @@ from profiling.runners.attention.dsa_sparse_mla_attention import (
     _ROPE_DIM,
     _SCORE_DIM,
     _TRTLLM_FP8_CACHE_LAYOUT,
-    _TRTLLM_KERNEL_NAME,
     _TRTLLM_PAGE_SIZE,
     _TRTLLM_WORKSPACE_BYTES,
     _VALUE_DIM,
@@ -318,7 +317,8 @@ def profile_dsa_sparse_mla_prefill_flashinfer_trtllm_fp8(
         if not torch.isfinite(output).all():
             raise KernelLaunchFailed(f"{_BACKEND} output must be finite")
 
-        time_ms = Timer.cupti(kernel, kernel_name=_TRTLLM_KERNEL_NAME)
+        # Every call first resets FlashInfer's tile counter, a fill kernel of about 1.6 us.
+        time_ms = Timer.cupti(kernel)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     except (KernelLaunchFailed, ProfilerNotImplemented):
         raise

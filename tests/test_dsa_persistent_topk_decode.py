@@ -19,6 +19,7 @@ from profiling.kernels.dsa_persistent_topk_decode import (
     KIND,
     DsaPersistentTopkDecodeArgs,
 )
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.runners.attention.dsa_persistent_topk_decode_reference import (
     dsa_persistent_topk_decode_reference,
 )
@@ -574,7 +575,7 @@ def test_profile_times_every_launch_and_returns_compute_metrics(monkeypatch) -> 
 
     calls = []
 
-    def fake_cupti(kernel, *, warmup, include_memcpy):
+    def fake_cupti(kernel, *, warmup, copies):
         calls.append(("timer", warmup, kernel()))
         return 0.5
 
@@ -762,8 +763,9 @@ def test_native_profile_times_only_complete_op_and_returns_metrics(monkeypatch, 
     monkeypatch.setattr(runner, "validate_native_semantics", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append(("sync",)))
 
-    def fake_cupti(kernel, *, warmup, cycle):
+    def fake_cupti(kernel, *, warmup, cycle, copies):
         assert cycle == runner.SCORE_SETS
+        assert copies == COUNT_COPIES
         events.append(("timer", warmup))
         assert kernel() is None
         return 0.25
@@ -810,7 +812,7 @@ def test_every_drawn_score_set_is_timed(monkeypatch) -> None:
         assert torch.isinf(logits[:, 7:]).all()
         seen.append(logits[:, :7].clone())
 
-    def fake_cupti(kernel, *, warmup, cycle):
+    def fake_cupti(kernel, *, warmup, cycle, copies):
         seen.clear()
         for _ in range(cycle):
             kernel()

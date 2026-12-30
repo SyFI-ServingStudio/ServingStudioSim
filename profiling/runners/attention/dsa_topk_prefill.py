@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention._dsa_causal_tail import (
@@ -639,7 +640,7 @@ def profile_dsa_topk_prefill_torch(
             return _torch_composite(operands)
 
         # Rows no longer than top_k are only copied.
-        time_ms = Timer.cupti(kernel, warmup=5, include_memcpy=True)
+        time_ms = Timer.cupti(kernel, warmup=5, copies=COUNT_COPIES)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         # Logical traffic counts valid FP32 logits, two int32 span values per
         # row, and all int32 output writes. It excludes padded columns, Torch

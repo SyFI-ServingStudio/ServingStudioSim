@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -167,7 +168,8 @@ def _profile(
                 mask()
                 _check_mask(torch, before, logits, key_counts, out, block_size)
                 run_once = mask
-            time_ms = Timer.cupti(run_once, warmup=3)
+            # torch.topk sorts large batches in blocks and fills its buffers first.
+            time_ms = Timer.cupti(run_once, warmup=3, copies=COUNT_COPIES)
             energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
     except (ProfilerNotImplemented, KernelLaunchFailed):
         raise

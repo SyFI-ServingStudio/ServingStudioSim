@@ -53,7 +53,6 @@ _FLASHMLA_RTOL = 3.01 / 128
 _FLASHMLA_COSINE_LIMIT = 7e-6
 _TRTLLM_FP8_BACKEND = "dsa_sparse_mla_attention:flashinfer_trtllm_fp8"
 _TRTLLM_FP8_CACHE_LAYOUT = "hnd_paged_mqa_fp8_latent_rope"
-_TRTLLM_KERNEL_NAME = "fmhaSm100"
 _TRTLLM_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TRTLLM_PAGE_SIZE = 64
 _TRTLLM_FP8_SEED = 0
@@ -1072,7 +1071,8 @@ def profile_dsa_sparse_mla_attention_flashinfer_trtllm_fp8(
         if not torch.isfinite(output[nonempty]).all():
             raise KernelLaunchFailed(f"{_TRTLLM_FP8_BACKEND} output must be finite")
 
-        time_ms = Timer.cupti(kernel, kernel_name=_TRTLLM_KERNEL_NAME)
+        # Every call first resets FlashInfer's tile counter, a fill kernel of about 1.6 us.
+        time_ms = Timer.cupti(kernel)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
     except (KernelLaunchFailed, ProfilerNotImplemented):
         raise

@@ -11,6 +11,7 @@ import math
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.runners.comm._batch import all_error, run_comm_batch
 from profiling.runners.comm._launcher import VllmTpGroupLauncher
 from profiling.runners.comm._multinode import MultiNodeVllmTpGroupLauncher, spans_nodes
@@ -192,9 +193,9 @@ def _per_rank_batch(
         min_size=max(workspace_rows(int(s["m"])) * int(s["k"]) * 2 for s in specs),  # bf16
     )
 
-    # include_memcpy=True captures copy-engine transfers overlapped with chunked GEMMs;
+    # COUNT_COPIES also records the transfers by memcpy that overlap the chunked GEMMs;
     # interval_union_duration_ns merges concurrent compute+copy streams without double-counting.
-    profiler = CuptiKernelProfiler(device=device, include_memcpy=True)
+    profiler = CuptiKernelProfiler(device=device, copies=COUNT_COPIES)
 
     ordered: list[dict[str, float] | None] = [None] * len(specs)
     for idx, spec in enumerate(specs):

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
@@ -283,7 +284,8 @@ def profile_mla_q_absorb(
 
         # NvJet names vary by shape, so the callable is intentionally
         # unfiltered. On the Torch 2.10/H200 stack it was observed to launch one BMM.
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -338,7 +340,8 @@ def profile_mla_v_up(
 
         # The upstream head-padding copy and all metadata views are outside this
         # callable. NvJet names vary; the Torch/H200 path was observed to launch one BMM.
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(
             kernel,
             warmup=5,
@@ -460,7 +463,8 @@ def _profile_layout_bmm(
         expected = torch.bmm(operands.lhs.float(), operands.rhs.float())
         torch.testing.assert_close(operands.out.float(), expected, rtol=2e-2, atol=2e-1)
 
-        time_ms = Timer.cupti(kernel)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, copies=COUNT_COPIES)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         flops = 2 * num_batches * m * n * k
         tflops = (flops / (time_ms / 1000.0)) / 1e12 if time_ms > 0.0 else 0.0
@@ -583,7 +587,8 @@ def profile_bmm_packed_lhs(
 
         # Same effective-duration boundary as single_gemm's torch_linear rows,
         # so a split-K assembly is timed the same way on both sides.
-        time_ms = Timer.cupti(kernel, interval_union=True)
+        # At some shapes cuBLASLt fills a workspace first.
+        time_ms = Timer.cupti(kernel, interval_union=True, copies=COUNT_COPIES)
         energy_j = Energy.perf(kernel, warmup=5, per_iter_time_ms=time_ms)
         flops = 2 * num_batches * m * n * k
         tflops = (flops / (time_ms / 1000.0)) / 1e12 if time_ms > 0.0 else 0.0

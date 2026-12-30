@@ -508,7 +508,11 @@ class _Layer:
         for _ in range(_ITERS):
             self._write_inputs(inputs, num_tokens)
             records = profiler.capture_once(launch, clear_l2_before_run=True)
-            matched = match_kernel_records(records, kernel_name_contains=KERNEL_NAME)
+            matched = match_kernel_records(
+                records,
+                kernel_name_contains=KERNEL_NAME,
+                other_kernels_left_out="a delay and an all-reduce start the ranks together",
+            )
             if len(matched) != 1:
                 raise KernelLaunchFailed(
                     f"expected one mega_moe launch, got {len(matched)}"
@@ -541,11 +545,7 @@ class _Layer:
         """Mean per-GPU energy of back-to-back calls; every rank runs the same count."""
         import torch.distributed as dist
 
-        try:
-            import pynvml  # type: ignore[import-not-found]
-        except ImportError:
-            return 0.0
-
+        from profiling.profilers import nvml
         from profiling.profilers._duration import DEFAULT_MIN_DURATION_MS, iters_for_duration
         from profiling.profilers.energy import (
             _measure_total_energy_counter_once,
@@ -555,11 +555,11 @@ class _Layer:
         torch = self.torch
         iters = iters_for_duration(DEFAULT_MIN_DURATION_MS, time_ms)
         self._write_inputs(inputs, num_tokens)
-        pynvml.nvmlInit()
-        handle = _nvml_handle_for_cuda_device(pynvml, torch, torch.cuda.current_device())
+        nvml.nvmlInit()
+        handle = _nvml_handle_for_cuda_device(torch, torch.cuda.current_device())
         dist.barrier()
         attempt = _measure_total_energy_counter_once(
-            pynvml, torch, handle, lambda: self._call(y, inputs["x_bf16"]), iters
+            torch, handle, lambda: self._call(y, inputs["x_bf16"]), iters
         )
         per_call = torch.tensor([attempt.energy_j / iters], device="cuda", dtype=torch.float64)
         dist.all_reduce(per_call)

@@ -31,6 +31,7 @@ from itertools import accumulate
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention.distinct_rows import distinct_rows
@@ -456,7 +457,7 @@ def profile_dsa_sparse_mla_prefill_vllm_flashmla_upconvert_bf16(
             return tuple(_launch(gather, sparse_fwd, chunk) for chunk in operands)
 
         # Gather + sparse prefill + output copy: every launch counted.
-        time_ms = Timer.cupti(run, kernel_name=None)
+        time_ms = Timer.cupti(run, kernel_name=None, copies=COUNT_COPIES)
         energy_j = Energy.perf(run, warmup=5, per_iter_time_ms=time_ms)
     except (KernelLaunchFailed, ProfilerNotImplemented):
         raise

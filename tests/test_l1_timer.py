@@ -363,7 +363,7 @@ def test_cupti_active_time_floor_and_convergence_are_both_required(
     from profiling.profilers import cupti_kernel_profiler as cupti
 
     monkeypatch.setattr(cupti, "_require_torch", lambda: SimpleNamespace())
-    profiler = SimpleNamespace(clear_l2_bytes=0)
+    profiler = SimpleNamespace(other_kernels_left_out=None, clear_l2_bytes=0)
 
     def capture_once(fn, **kwargs):
         del fn, kwargs
@@ -402,7 +402,7 @@ def test_cupti_fails_instead_of_returning_a_short_duration(
     from profiling.profilers import cupti_kernel_profiler as cupti
 
     monkeypatch.setattr(cupti, "_require_torch", lambda: SimpleNamespace())
-    profiler = SimpleNamespace(clear_l2_bytes=0)
+    profiler = SimpleNamespace(other_kernels_left_out=None, clear_l2_bytes=0)
 
     def capture_once(fn, **kwargs):
         del fn, kwargs
@@ -450,7 +450,9 @@ def test_cupti_multi_launch_unit_splits_target_and_l2_clear_records(
         warm_up_calls.append(1)
 
     clear_buffer = SimpleNamespace(sum=lambda: None)
-    profiler = SimpleNamespace(clear_l2_bytes=0, _clear_buffer=clear_buffer, device=0)
+    profiler = SimpleNamespace(
+        other_kernels_left_out=None, clear_l2_bytes=0, _clear_buffer=clear_buffer, device=0
+    )
 
     def record(name: str, ordinal: int, duration_ns: int) -> cupti.KernelRecord:
         return cupti.KernelRecord(
@@ -544,7 +546,9 @@ def test_cupti_duration_path_estimates_count_then_uses_one_formal_window(
 
     monkeypatch.setattr(cupti, "_capture_launch_unit", capture_unit)
     monkeypatch.setattr(cupti, "BoardWindow", _FakeBoardWindow)
-    profiler = SimpleNamespace(clear_l2_bytes=0, device=SimpleNamespace(index=0))
+    profiler = SimpleNamespace(
+        other_kernels_left_out=None, clear_l2_bytes=0, device=SimpleNamespace(index=0)
+    )
     summary = cupti.CuptiKernelProfiler.profile_for_duration(
         profiler,
         lambda: None,
@@ -584,7 +588,9 @@ def test_cupti_duration_path_caps_the_count_at_whole_rounds(
 
     monkeypatch.setattr(cupti, "_capture_launch_unit", capture_unit)
     monkeypatch.setattr(cupti, "BoardWindow", _FakeBoardWindow)
-    profiler = SimpleNamespace(clear_l2_bytes=0, device=SimpleNamespace(index=0))
+    profiler = SimpleNamespace(
+        other_kernels_left_out=None, clear_l2_bytes=0, device=SimpleNamespace(index=0)
+    )
     summary = cupti.CuptiKernelProfiler.profile_for_duration(
         profiler,
         lambda: None,
@@ -768,3 +774,27 @@ def test_default_l2_flush_reads_torch_l2_cache_size(monkeypatch: pytest.MonkeyPa
     assert ckp.default_l2_flush_bytes(0) == 64 * mib
     monkeypatch.setattr(ckp, "_require_torch", lambda: fake_torch(SimpleNamespace()))
     assert ckp.default_l2_flush_bytes(0) == 64 * mib
+
+
+def test_a_copy_in_device_memory_must_be_declared():
+    from profiling.profilers.cupti_kernel_profiler import KernelRecord, _require_no_device_copies
+
+    def record(name, start):
+        return KernelRecord(name, 0, 7, start, start, start + 1000, 1000)
+
+    kernel = record("gemm", 0)
+    _require_no_device_copies([kernel, record("memcpy_HtoD", 2000)])
+    for name in ("memcpy_DtoD", "memset_Device"):
+        with pytest.raises(RuntimeError, match=rf"{name}: 1\.0 us next to 1\.0 us of kernels"):
+            _require_no_device_copies([kernel, record(name, 2000)])
+
+
+def test_a_kernel_beside_the_named_one_must_be_declared():
+    from profiling.profilers.cupti_kernel_profiler import KernelRecord, match_kernel_records
+
+    records = [KernelRecord(name, 0, 7, 0, 0, 1000, 1000) for name in ("lookup", "sort")]
+    assert match_kernel_records(records) == records
+    assert match_kernel_records(records[:1], "lookup") == records[:1]
+    with pytest.raises(RuntimeError, match=r"also launches sort \(1\.0 us next to 1\.0 us"):
+        match_kernel_records(records, "lookup")
+    assert match_kernel_records(records, "lookup", "restores the input") == records[:1]

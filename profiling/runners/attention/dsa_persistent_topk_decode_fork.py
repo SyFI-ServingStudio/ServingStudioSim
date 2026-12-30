@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention.dsa_persistent_topk_decode import (
@@ -179,7 +180,8 @@ def profile_dsa_persistent_topk_decode_vllm_fork_cuda(
         launch()
         torch.cuda.synchronize(device)
         _check_output(torch, operands)
-        time_ms = Timer.cupti(launch, kernel_name=None)
+        # The op fills its workspace first, with a memset of its own.
+        time_ms = Timer.cupti(launch, kernel_name=None, copies=COUNT_COPIES)
         energy_j = Energy.perf(launch, per_iter_time_ms=time_ms)
         num_rows = len(lengths)
         logical_bytes = 4 * sum(lengths) + 4 * num_rows + 4 * num_rows * top_k

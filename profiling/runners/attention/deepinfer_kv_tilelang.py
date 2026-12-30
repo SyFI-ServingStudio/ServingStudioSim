@@ -29,6 +29,7 @@ from collections.abc import Callable
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import Copies
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
@@ -79,6 +80,8 @@ def _measure(
     bytes_accessed: int,
     *,
     kernel_name: str | None = None,
+    copies: Copies | None = None,
+    other_kernels_left_out: str | None = None,
 ) -> ComputeMetrics:
     """Check, build the timed callable, JIT it once, then time with CUPTI."""
     try:
@@ -90,7 +93,13 @@ def _measure(
             ) from exc
         run_once = build()
         run_once()  # TileLang JIT, outside timing.
-        time_ms = Timer.cupti(run_once, warmup=3, kernel_name=kernel_name)
+        time_ms = Timer.cupti(
+            run_once,
+            warmup=3,
+            kernel_name=kernel_name,
+            copies=copies,
+            other_kernels_left_out=other_kernels_left_out,
+        )
         energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
     except (ProfilerNotImplemented, KernelLaunchFailed):
         raise
@@ -738,8 +747,7 @@ def profile_candidate_index_restore_tilelang(
         work, compact = state["work"], state["compact"]
 
         def run_once() -> None:
-            # In place: refresh the compact indices (a memcpy, not a kernel record)
-            # so every timed launch restores the same input.
+            # In place, so every timed launch gets its input back.
             work.copy_(compact)
             cb.restore_candidate_indices_inplace(
                 work, state["blocks"], block_size, state["offsets"]
@@ -747,12 +755,16 @@ def profile_candidate_index_restore_tilelang(
 
         return run_once
 
+    # The copy is a memcpy, or a kernel when topk_tokens is not a multiple of 8.
+    restores = "gives the in-place kernel its input back"
     return _measure(
         "candidate_index_restore",
         check,
         build,
         8 * num_rows * topk_tokens + 4 * num_rows * (topk_blocks + 1),
         kernel_name="restore_candidate",
+        copies=Copies(left_out=restores),
+        other_kernels_left_out=restores,
     )
 
 
