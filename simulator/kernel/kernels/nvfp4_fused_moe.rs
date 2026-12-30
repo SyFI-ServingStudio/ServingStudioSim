@@ -176,7 +176,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
     }
 
     /// One launch of an MXFP4 backend holds at most [`mxfp4_tokens_per_call`], one
-    /// of the other TRT-LLM backends at most [`routed_rows_per_call`].
+    /// of the other TRT-LLM and the SM120 backends at most [`routed_rows_per_call`].
     fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
         let num_tokens = spec.uint("num_tokens");
         if let Some(most) = rows_per_expert(backend) {
@@ -269,8 +269,15 @@ fn rows_per_expert(backend: &str) -> Option<u64> {
 /// format; it refuses a longer one with an error. bf16 ran 2,097,152 rows and refused 3,145,728 (524,288 tokens at
 /// top-6), FP8 ran 4,194,304 and refused 5,242,880, NVFP4 ran 10,485,760 and refused 16,777,216. Where between them
 /// they stop was not located. Halving with each doubling of the weight width fits the 65,535-row launch grid that
-/// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public. `None` for a kernel that is not TRT-LLM's.
+/// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public.
+///
+/// The SM120 CUTLASS backend is limited by its workspace, two buffers of max(hidden, intermediate) and
+/// 2 x max(hidden, 2 x intermediate) bytes a routed row (`CutlassMoeFCRunner::getWorkspaceDeviceBufferSizes`): 3 x 5120 bytes
+/// for 6,291,456 rows are 97 GB, more than a 96 GB card has left; half of that should fit (computed, not run). `None` for the rest.
 pub(super) fn routed_rows_per_call(backend: &str, weights: DType) -> Option<u64> {
+    if backend == "flashinfer_cutlass_sm120_mxfp4" {
+        return Some(3_145_728);
+    }
     if !backend.starts_with("flashinfer_trtllm") {
         return None;
     }
@@ -359,6 +366,8 @@ mod tests {
         let fp8 = "flashinfer_trtllm_fp8_block_sm100";
         assert!(runs(fp8, 8, 524_288) && !runs(fp8, 8, 1_048_576) && !runs(fp8, 10, 524_288));
         let nvfp4 = "flashinfer_trtllm_routed_sm100";
+        let sm120 = "flashinfer_cutlass_sm120_mxfp4";
+        assert!(runs(sm120, 6, 524_288) && !runs(sm120, 6, 1_048_576) && runs(sm120, 3, 1_048_576));
         assert!(runs(nvfp4, 10, 1_048_576) && runs(nvfp4, 16, 524_288) && !runs(nvfp4, 16, 1_048_576));
         let cute = |largest: u64| {
             let spec = ArgsPayload::new().with("num_tokens", 131_072u64).with("per_expert_batches", vec![1, largest]);
