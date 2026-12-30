@@ -69,8 +69,6 @@ def _validated_shape(
                 f"{context}: speculative/multi-token decode requires a speculative arch"
             )
         return pairs, decode_kv_lens, prefill_tokens + decode_requests
-    if metric["input_adapter"] != "vllm_text":
-        raise ValueError(f"{context}: speculative shape lowering is only defined for vllm_text")
     queries = metric.get("decode_query_lens")
     if metric["schema_version"] < 3 or not isinstance(queries, list):
         raise ValueError(f"{context}: speculative prediction requires recorded decode_query_lens")
@@ -121,7 +119,7 @@ def _validated_shape(
             )
         if kv == 0:
             raise ValueError(f"{context}: invalid decode_kv_lens")
-        # vLLM seq_lens includes the current input and every draft position.
+        # A verify's kv_len leaves its queries out; the arch's length counts them.
         decode.append([kv + query, query])
     return lowered_pairs, decode, prefill_tokens + scheduled_decode
 

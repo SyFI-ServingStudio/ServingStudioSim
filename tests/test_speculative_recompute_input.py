@@ -54,6 +54,29 @@ def test_recompute_requires_matching_observed_evidence(defect):
         _validated_shape(metric, "test", 5)
 
 
+def test_an_sglang_verify_lowers_like_a_vllm_one():
+    metric = {
+        "input_adapter": "sglang_text", "schema_version": 3,
+        "prefill_chunk_pairs": [], "prefill_tokens": 0,
+        "decode_requests": 2, "decode_tokens_scheduled": 12,
+        "decode_kv_lens": [367, 95], "decode_query_lens": [6, 6],
+    }
+    assert _validated_shape(metric, "test", 5) == ([], [[373, 6], [101, 6]], 12)
+
+
+@pytest.mark.parametrize("defect", ["schema 2", "no widths"])
+def test_an_sglang_verify_without_recorded_widths_is_refused(defect):
+    metric = {
+        "input_adapter": "sglang_text", "schema_version": 3,
+        "prefill_chunk_pairs": [], "prefill_tokens": 0,
+        "decode_requests": 2, "decode_tokens_scheduled": 2, "decode_kv_lens": [367, 95],
+    }
+    if defect == "schema 2":
+        metric["schema_version"] = 2
+    with pytest.raises(ValueError, match="requires recorded decode_query_lens"):
+        _validated_shape(metric, "test", 5)
+
+
 def truncated_draft_detail():
     return {
         "iteration": 7,
