@@ -27,8 +27,8 @@ enum Experts {
 struct ExchangingMoe {
     shared: ReluSquaredMlp,
     routed: RoutedExperts,
-    /// The most rows one rank routes in a step.
-    max_own_rows: u32,
+    /// A step can need more launches than one.
+    splits_a_step: bool,
     norm: SandwichNorm,
 }
 
@@ -36,6 +36,11 @@ struct ExchangingMoe {
 struct ExpertSums {
     shared: Tensor,
     routed: Tensor,
+}
+
+/// Whether a rank's `own_rows` take several launches of the kernel that exchanges the experts' rows.
+pub(super) fn exceeds_one_launch(own_rows: u32) -> bool {
+    own_rows > EXCHANGE_ROWS_PER_LAUNCH
 }
 
 pub(super) fn moe(layer: usize, deployment: &Deployment, experts: &ExpertGroup) -> ReplicatedMoe {
@@ -52,7 +57,7 @@ pub(super) fn moe(layer: usize, deployment: &Deployment, experts: &ExpertGroup) 
                 shared: ReluSquaredMlp::new(layer, deployment, "moe.shared_", ["shared_up", "shared_relu2", "shared_down"],
                     Dim::param("shared_intermediate", deployment.model.shared_intermediate_size)),
                 routed: RoutedExperts::new(layer, deployment, &per_launch, slots_per_rank(experts)),
-                max_own_rows: experts.max_rows_per_rank,
+                splits_a_step: exceeds_one_launch(experts.max_rows_per_rank),
                 norm: SandwichNorm::new(&format!("layers.{layer}.post_ffn_norm"), deployment),
             })
         }
@@ -150,7 +155,7 @@ impl ExchangingMoe {
     fn forward(&self, hidden: Tensor, sum: TensorParallelSum) -> ExpertSums {
         let shared = reduce("shared_ar", self.shared.project(hidden), sum);
         let gathered = self.routed.gathered_output(dsl::view_with_rows(hidden, SHARD_ROWS, "own_rows"), RowCountSource::PaddedTokens);
-        if self.max_own_rows <= EXCHANGE_ROWS_PER_LAUNCH {
+        if !self.splits_a_step {
             return ExpertSums { shared, routed: gathered };
         }
         // Every launch writes to the same buffer, so with several of them each result is copied out.

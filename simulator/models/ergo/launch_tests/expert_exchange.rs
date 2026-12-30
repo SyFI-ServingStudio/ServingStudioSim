@@ -78,6 +78,8 @@ fn a_step_above_the_buffer_runs_two_launches_and_copies_their_output() {
     let model = built(deployment(ResidualLayout::Replicated, Some(ExpertExchange::InMoeKernel), 16_384)).unwrap();
     let calls = launched(&model, step(vec![(0, 16_384)], vec![]));
     assert_eq!((rows_of(&calls, "mega_moe"), rows_of(&calls, "gathered_copy"), rows_of(&calls, "router")), (&[1920, 128][..], &[16_384][..], &[2048][..]));
+    let copy = model.forward_program().tree().slots.iter().find(|slot| slot.name.ends_with("gathered_copy")).unwrap();
+    assert_eq!(copy.kernel_config["backends"], serde_json::json!(["torch_strided_copy_vllm"]));
     let calls = launched(&model, step(vec![(0, 15_360)], vec![]));
     assert_eq!((rows_of(&calls, "mega_moe"), rows_of(&calls, "gathered_copy")), (&[1920][..], &[][..]));
 

@@ -103,6 +103,11 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
             .call("oneshot", &["flashinfer_mnnvl"])
             .call("twoshot", &["flashinfer_mnnvl_unbudgeted_twoshot"]);
     }
+    if parallel.expert_exchange == Some(ExpertExchange::InMoeKernel) && replicated::exceeds_one_launch(parallel.max_step_rows().div_ceil(u32::from(parallel.tp_size))) {
+        // Each launch's rows go into a slice of every rank's part of the output: a copy between unlike strides
+        // (SGLang `srt/layers/moe/ergo_mega_moe.py`), which Torch runs on the kernel this backend measures.
+        defaults = defaults.call("gathered_copy", &["torch_strided_copy_vllm"]);
+    }
     if samples {
         defaults = defaults.call("batch_sharded_sample", &["torch_vllm"]);
         if parallel.tp_size > 1 {
