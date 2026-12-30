@@ -138,9 +138,9 @@ def test_perf_api_query_path_round_trips_tuple_column(
         "per_group_batches": [4, 2, 0],
     }
 
-    missing = perf_api.get_grouped_gemm_times([spec], backend="torch", gpu_name="TestGPU")[0]
+    missing = perf_api.get_grouped_gemm_times([spec], backend="torch", gpu_name="NVIDIA B200")[0]
     assert isinstance(missing, MissingEntry)
-    assert perf_api.count_missing_grouped_gemm([spec], backend="torch", gpu_name="TestGPU") == 1
+    assert perf_api.count_missing_grouped_gemm([spec], backend="torch", gpu_name="NVIDIA B200") == 1
 
     profiler_spec = find_kernel_profiler_spec("grouped_gemm", "torch")
     table = Table(profiler_spec, perf_api.DB_PATH)
@@ -157,14 +157,14 @@ def test_perf_api_query_path_round_trips_tuple_column(
                     memory_bandwidth_gbps=0.02,
                     energy_j=0.0,
                 ),
-                gpu_name="TestGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
     )
 
     # The list-shaped spec must hit the row keyed by the tuple JSON column.
-    result = perf_api.get_grouped_gemm_times([spec], backend="torch", gpu_name="TestGPU")[0]
+    result = perf_api.get_grouped_gemm_times([spec], backend="torch", gpu_name="NVIDIA B200")[0]
     assert isinstance(result, ComputeMetrics)
     assert result.time_ms == 1.5
-    assert perf_api.count_missing_grouped_gemm([spec], backend="torch", gpu_name="TestGPU") == 0
+    assert perf_api.count_missing_grouped_gemm([spec], backend="torch", gpu_name="NVIDIA B200") == 0

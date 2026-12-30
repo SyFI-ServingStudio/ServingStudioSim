@@ -21,6 +21,7 @@ from profiling.db.registry import (
     known_backends,
     supported_backends,
 )
+from profiling.gpu_catalog import resolve_gpu_spec
 
 
 def test_gemm_backend_is_locked_to_dtype():
@@ -109,7 +110,7 @@ def test_supported_backends_filters_options_by_dtype():
 
 def test_trtllm_gen_paged_attention_is_blackwell_gated():
     # trtllm-gen cubins ship for the SM10x family (sm_100f), so fp8 is legal on
-    # B200/B300 but NOT on H200. An unknown GPU (None) skips the axis.
+    # B200/B300 but NOT on H200. No GPU (None) skips the axis.
     fp8 = DType.FP8_E4M3
     for kind, sglang in (
         ("paged_attn_batch_prefill", "sglang_trtllm_gen"),
@@ -161,25 +162,27 @@ def test_min_compute_capability_admits_every_newer_gpu():
     assert not fp8.allows(DType.FP8_E4M3, gpu="NVIDIA A40")
 
 
-def test_unknown_or_absent_gpu_skips_the_device_check():
+def test_only_an_absent_gpu_skips_the_device_check():
     support = BackendSupport(compute=None, sm_targets=frozenset({"sm_100f"}))
-    # No GPU, a name outside gpu/spec.json, and a non-CUDA part are not refused:
-    # the worker checks the real device when it profiles.
     assert support.allows(DType.BF16, gpu=None)
-    assert support.allows(DType.BF16, gpu="Some Future GPU")
-    assert support.allows(DType.BF16, gpu="AMD MI300X")
+    # A name outside gpu/spec.json, or another vendor's GPU, runs nothing.
+    assert support.gpu_error("Some Future GPU") == "GPU 'Some Future GPU' is not in gpu/spec.json"
+    assert support.gpu_error("AMD MI300X") == "needs sm_100f, not AMD MI300X"
+    assert not support.allows(DType.BF16, gpu="Some Future GPU")
+    assert not support.allows(DType.BF16, gpu="AMD MI300X")
 
 
-def test_catalog_aliases_resolve_to_compute_capability():
-    from profiling.gpu_catalog import gpu_compute_capability
-
-    assert gpu_compute_capability("NVIDIA H200") == (9, 0)
-    assert gpu_compute_capability("H100") == (9, 0)
-    assert gpu_compute_capability("NVIDIA B200") == (10, 0)
-    assert gpu_compute_capability("NVIDIA B300") == (10, 3)
-    assert gpu_compute_capability("NVIDIA L40S") == (8, 9)
-    assert gpu_compute_capability("AMD MI300X") is None
-    assert gpu_compute_capability("Some Future GPU") is None
+def test_catalog_aliases_resolve_to_vendor_and_compute_capability():
+    for name, vendor, capability in (
+        ("NVIDIA H200", "NVIDIA", (9, 0)),
+        ("H100", "NVIDIA", (9, 0)),
+        ("NVIDIA B300", "NVIDIA", (10, 3)),
+        ("NVIDIA L40S", "NVIDIA", (8, 9)),
+        ("AMD MI300X", "AMD", None),
+    ):
+        spec = resolve_gpu_spec(name)
+        assert (spec.vendor, spec.compute_capability) == (vendor, capability), name
+    assert resolve_gpu_spec("Some Future GPU") is None
 
 
 def test_validate_registry_rejects_unknown_sm_target():

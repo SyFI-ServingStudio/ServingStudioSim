@@ -21,6 +21,9 @@ class _ResultChunk(GpuChunk):
     def __init__(self, results: list[ChunkResult]):
         self.results = results
 
+    def gpu_names(self) -> list[str]:
+        return ["NVIDIA H200"]
+
     def run(self, kernel_kind: str, specs: list[dict]) -> list[ChunkResult]:
         assert kernel_kind == "single_gemm"
         assert len(specs) == len(self.results)

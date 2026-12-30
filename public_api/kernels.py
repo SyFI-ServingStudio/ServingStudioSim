@@ -20,7 +20,6 @@ import io
 import subprocess
 import typing
 from dataclasses import asdict, fields
-from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -59,31 +58,23 @@ class BadQuery(ValueError):
 
 
 def _supports(supports: BackendSupport) -> dict:
-    """A backend's dtypes and device requirement. ``gpus`` names the catalog's
-    NVIDIA GPUs whose compute capability meets the requirement; None when the
-    backend has none (any CUDA GPU)."""
+    """A backend's dtypes and device requirement. ``gpus`` names the catalog GPUs
+    that meet a capability requirement; None when the backend has none (any GPU
+    of ``vendor``)."""
     capability = supports.min_compute_capability
     device = capability is not None or supports.sm_targets is not None
     return {
         "compute": sorted(supports.compute) if supports.compute else None,
         "kv": sorted(supports.kv) if supports.kv else None,
+        "vendor": supports.vendor,
         "min_compute_capability": ".".join(map(str, capability)) if capability else None,
         "sm_targets": sorted(supports.sm_targets) if supports.sm_targets else None,
         "gpus": [
-            gpu.canonical_name
-            for gpu in _nvidia_gpus()
-            if supports.allows_compute_capability(gpu.compute_capability)
+            gpu["name"] for gpu in load_gpu_catalog() if supports.gpu_error(gpu["name"]) is None
         ]
         if device
         else None,
     }
-
-
-@cache
-def _nvidia_gpus() -> list[GpuSpecResolution]:
-    """The GPUs of ``gpu/spec.json`` that have a compute capability, in its order."""
-    gpus = (resolve_gpu_spec(gpu["name"]) for gpu in load_gpu_catalog())
-    return [gpu for gpu in gpus if gpu is not None and gpu.compute_capability is not None]
 
 
 def _arg_type(annotation: Any) -> str:

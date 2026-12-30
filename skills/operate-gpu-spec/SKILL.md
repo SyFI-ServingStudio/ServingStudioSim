@@ -35,7 +35,7 @@ wave size of kernels that run one CTA per row. Changing either can change a run.
 | Field | Meaning | Gotcha |
 |---|---|---|
 | `name` | Catalog label incl. form factor + memory (`H100-SXM5-80GB`) | Distinct from a preset's `gpu:` string |
-| `vendor` / `architecture` / `year` | NVIDIA/AMD/Intel; uarch; launch year | — |
+| `vendor` / `architecture` / `year` | NVIDIA/AMD/Intel; uarch; launch year | Backend validation reads `vendor` (`BackendSupport.vendor`), so a backend runs only on that vendor's GPUs |
 | `compute_capability` | CUDA `"major.minor"` (H200 `"9.0"`, B300 `"10.3"`) | `null` off NVIDIA. Backend validation reads it (`BackendSupport` sm targets / minimum), and so does the simulator for capability-keyed rules, so a wrong value rejects or admits backends and can change a run |
 | `sm_count` | Streaming multiprocessors (H100/H200 `132`, B200 `148`) | Optional. The simulator reads it as the wave size of a kernel that runs one CTA per row, and as the split and wave rule of the FA4, FlashInfer paged-batch and FlashMLA mega attention kernels. Absent, those attention kernels refuse the GPU and the others are priced as one wave |
 | `mem_size_gb` | HBM/GDDR capacity, GB | Per **GPU** (except GB200, see below) |

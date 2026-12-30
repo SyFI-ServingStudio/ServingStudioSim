@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from profiling.db.batch import check_reserved_gpus
 from profiling.db.kind import KernelKind
 from profiling.db.registry import (
     MetricFamily,
@@ -34,6 +35,7 @@ from profiling.exec.env import (
     set_worker_python_env,
 )
 from profiling.exec.local import (
+    LocalGpuChunk,
     _container_worker_command,
     _log_tuning,
     autotune_policy,
@@ -62,9 +64,9 @@ def measure_kernel(
 ) -> dict[str, Any]:
     """Run one trend+telemetry capture for ``spec`` and return the artifact summary."""
 
-    # ``gpu_name`` is the requested cache key for the measurement metadata (may be
-    # None). The physical GPU is selected by idleness, not by DB key; the
-    # worker-observed physical name is carried back separately as provenance.
+    # ``gpu_name`` is the GPU the caller asks to measure (None: whichever is idle).
+    # The card is picked by idleness and must be that GPU before the worker starts;
+    # the name the worker observed is carried back separately as provenance.
     spec = dict(spec)
     if backend is not None:
         spec["backend"] = backend
@@ -84,6 +86,9 @@ def measure_kernel(
     if not idle_gpus:
         raise MeasureError("no idle GPU found for measure")
     gpu_index = idle_gpus[0]
+    check_reserved_gpus(
+        kernel_kind, resolved_backend, gpu_name, LocalGpuChunk([gpu_index]).gpu_names()
+    )
 
     profiler_env = resolve_profile_env(profiler_spec.env_for_specs([spec]))
     profiler_env.validate()

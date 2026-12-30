@@ -24,7 +24,7 @@ use kernel::bridge::{ArgsPayload, DType, PerfApiError};
 use kernel::PerfApiBridge;
 
 const KIND: &str = "single_gemm";
-const GPU: &str = "TestGPU";
+const GPU: &str = "NVIDIA B200";
 
 /// A single_gemm wire payload matching the Python `SingleGemmArgs` schema.
 fn payload(m: u32) -> ArgsPayload {

@@ -470,7 +470,7 @@ def test_the_trace_names_the_row_of_every_record(monkeypatch, tmp_path):
     for name, value in {
         "find_kernel_profiler_spec": lambda kind, backend: spec,
         "unsupported_device": lambda *_: None,
-        "_current_gpu_name": lambda: "TestGPU",
+        "_current_gpu_name": lambda: "NVIDIA B200",
         "_runtime_versions": lambda backend: {},
         "_visible_gpu_uuids": lambda: [],
     }.items():
@@ -496,11 +496,11 @@ def test_the_trace_names_the_row_of_every_record(monkeypatch, tmp_path):
 def test_a_time_that_is_none_is_not_stored(tmp_path, time_ms):
     """A runner's arithmetic may turn a ``RefusedTime`` into a plain NaN."""
     metrics = CommMetrics(time_ms=time_ms, algbw_gbps=1.0, busbw_gbps=1.0)
-    payload = local_worker._to_payload(RunnerResult(metrics=metrics), "TestGPU")
+    payload = local_worker._to_payload(RunnerResult(metrics=metrics), "NVIDIA B200")
     assert not payload["ok"] and "no measurement" in payload["error"]
 
     args = AllReduceArgs(message_size_bytes=8, num_gpus=2, dtype=DType.FP32, fabric="nvlink")
-    row = ProfileRow(args=args, metrics=metrics, gpu_name="TestGPU", backend="nccl")
+    row = ProfileRow(args=args, metrics=metrics, gpu_name="NVIDIA B200", backend="nccl")
     with pytest.raises(ValueError, match="no measurement"):
         Table(find_kernel_profiler_spec("all_reduce", "nccl"), tmp_path / "db").insert([row])
 
@@ -513,20 +513,20 @@ def test_a_time_in_doubt_is_stored_with_its_doubt(tmp_path):
     def store(time_ms):
         metrics = CommMetrics(time_ms=time_ms, algbw_gbps=1.0, busbw_gbps=1.0)
         payload = json.loads(
-            json.dumps(local_worker._to_payload(RunnerResult.of(metrics), "TestGPU"))
+            json.dumps(local_worker._to_payload(RunnerResult.of(metrics), "NVIDIA B200"))
         )
         found = chunk_result_from_payload(payload)
         row = ProfileRow(
             args=args,
             metrics=found.metrics,
-            gpu_name="TestGPU",
+            gpu_name="NVIDIA B200",
             backend="nccl",
             doubt=found.doubt,
             retries=found.retries,
         )
         table.insert([row])
-        (stored,) = table.rows_for([args], backend="nccl", gpu_name="TestGPU")
-        (read,) = table.query([args], backend="nccl", gpu_name="TestGPU")
+        (stored,) = table.rows_for([args], backend="nccl", gpu_name="NVIDIA B200")
+        (read,) = table.query([args], backend="nccl", gpu_name="NVIDIA B200")
         assert read.time_ms == pytest.approx(float(time_ms))
         return stored["is_outlier"], stored["retry_count"], stored["outlier_reason"]
 

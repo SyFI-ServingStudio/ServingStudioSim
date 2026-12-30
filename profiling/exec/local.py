@@ -150,6 +150,9 @@ class LocalGpuChunk(GpuChunk):
     def __init__(self, gpus: list[int]):
         self.gpus = gpus
 
+    def gpu_names(self) -> list[str]:
+        return [row[0] for row in _nvidia_smi_query("name", self.gpus)]
+
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
         chunk_specs = specs
         if not chunk_specs:
@@ -548,7 +551,7 @@ def image_cache_key(image: str, gpu_uuids: Sequence[str]) -> str:
     return f"{label}-{gpu_arch(gpu_uuids)}"
 
 
-def _nvidia_smi_query(fields: str, gpus: Sequence[str]) -> list[list[str]]:
+def _nvidia_smi_query(fields: str, gpus: Sequence[str | int]) -> list[list[str]]:
     require_gpu("querying nvidia-smi")
     result = subprocess.run(
         [

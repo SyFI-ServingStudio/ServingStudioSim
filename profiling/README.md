@@ -159,9 +159,10 @@ Analyzer later reads the metadata as its discovery source of truth.
 
 GPU provenance is owned by the execution layer (`local_worker` → `ChunkResult`):
 the worker reports the physical GPU it ran on; the requested cache key keys the DB
-row. When a worker actually ran, the job verifies the requested cache key and the
-observed physical GPU resolve to the same catalog SKU (gpu/spec.json exact
-name/aliases) and fails otherwise. A cached-only job keeps its cache key and records
+row. The requested cache key and the GPU must resolve to the same catalog SKU
+(gpu/spec.json exact name/aliases). This is checked on every reserved card before a
+worker starts, and again on what the workers observed before a row is stored. A
+cached-only job keeps its cache key and records
 `provenance.source = cache_key` without fabricating an observed GPU. The metadata
 records schema version, resource id, kernel kind/table/backend, metric family, GPU
 cache key + observed physical name + count, mode, created time, and artifact
@@ -227,7 +228,8 @@ gpu_catalog.py     Read-only gpu/spec.json resolution (exact case-insensitive
                    name/aliases → canonical SKU); used to fail a measured job
                    whose requested cache key vs observed physical GPU mismatch, and
                    to stamp resolved canonical names into metadata, and to
-                   resolve a GPU's compute capability for BackendSupport. Kernel
+                   resolve a GPU's vendor and compute capability for
+                   BackendSupport. Kernel
                    times never come from it.
 
 exec/              How a runner actually runs. GpuPool/GpuChunk contracts,
@@ -269,11 +271,11 @@ historical results and record the selected database with the experiment.
 4. `LocalGpuChunk.run` writes the chunk payload to a temp JSON, sets
    `CUDA_VISIBLE_DEVICES`, applies the selected `ProfileEnv`'s ordered Python
    and shared-library paths, and spawns `python -m profiling.exec.local_worker`
-   in that environment. The worker first checks the real device: every backend
-   needs CUDA, and a backend's declared `BackendSupport` device rule must hold
-   (`runners/device.py`). When either fails it refuses every spec of the chunk
-   without loading the runner; runners repeat neither check and keep only
-   shape-dependent ones.
+   in that environment. The worker first checks the real device against the
+   backend's declared `BackendSupport`: its vendor and its CUDA compute
+   capability (`runners/device.py`). When it fails, the worker refuses every spec
+   of the chunk without loading the runner; runners do not repeat the check and
+   keep only shape-dependent ones.
    Otherwise it lazy-loads the registered runner via `RunnerRef`, executes each
    spec, and writes JSON results back.
    Each worker gets `floor + specs × per_spec` seconds of wall clock

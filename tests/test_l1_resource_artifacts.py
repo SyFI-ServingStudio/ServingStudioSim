@@ -289,6 +289,9 @@ def test_profile_id_is_stable_across_reruns(tmp_path: Path) -> None:
 
 def test_run_profile_batch_records_observed_and_requested_cache_key(tmp_path: Path) -> None:
     class ProvenanceChunk(GpuChunk):
+        def gpu_names(self) -> list[str]:
+            return ["NVIDIA H200"]
+
         def run(self, kernel_kind, specs):
             return [
                 ChunkResult(
@@ -357,6 +360,9 @@ def test_mismatch_rejects_before_any_db_insert(tmp_path: Path) -> None:
     """A requested key / observed GPU that disagree leave no row (fresh DB)."""
 
     class MismatchedChunk(GpuChunk):
+        def gpu_names(self) -> list[str]:
+            return ["NVIDIA H200"]
+
         def run(self, kernel_kind, specs):
             return [
                 ChunkResult(
@@ -397,6 +403,9 @@ def test_two_distinct_observed_skus_reject_not_first_choice(tmp_path: Path) -> N
     class SkewedChunk(GpuChunk):
         def __init__(self, observed: str):
             self.observed = observed
+
+        def gpu_names(self) -> list[str]:
+            return ["NVIDIA H200"]
 
         def run(self, kernel_kind, specs):
             return [
@@ -440,6 +449,9 @@ def test_unmatched_requested_key_rejects_before_insert(tmp_path: Path) -> None:
     unmatched GPU is never defaulted to H200."""
 
     class ObservedChunk(GpuChunk):
+        def gpu_names(self) -> list[str]:
+            return ["NVIDIA H200"]
+
         def run(self, kernel_kind, specs):
             return [
                 ChunkResult(
@@ -479,6 +491,9 @@ def test_successful_execution_without_observed_gpu_rejects_before_insert(
     """Cached-only means no worker ran; a successful execution needs provenance."""
 
     class FakeKeyChunk(GpuChunk):
+        def gpu_names(self) -> list[str]:
+            return ["NVIDIA H200"]
+
         def run(self, kernel_kind, specs):
             return [
                 ChunkResult(
@@ -513,6 +528,9 @@ def test_successful_execution_without_observed_gpu_rejects_before_insert(
 
 def test_execution_without_database_still_reports_measurement_provenance() -> None:
     class ObservedChunk(GpuChunk):
+        def gpu_names(self) -> list[str]:
+            return ["NVIDIA H200"]
+
         def run(self, kernel_kind, specs):
             return [
                 ChunkResult(
@@ -794,6 +812,9 @@ def test_measured_facade_provenance_records_worker_observation(monkeypatch, tmp_
     monkeypatch.setattr(py_perf_api, "DB_PATH", tmp_path / "profile.db")
 
     class ObservedChunk(GpuChunk):
+        def gpu_names(self) -> list[str]:
+            return ["NVIDIA H200"]
+
         def run(self, kernel_kind, specs):
             return [
                 ChunkResult(

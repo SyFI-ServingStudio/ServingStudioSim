@@ -60,9 +60,9 @@ def test_capability_gate_matches_vllms_flashkda_dispatch() -> None:
     # (SM80, SM89), or refusing an SM10x/SM12x part vLLM sends to FlashKDA.
     support = find_kernel_profiler_spec("kda_chunk_prefill", "flashkda").supports
     for capability in [(9, 0), (10, 0), (10, 3), (12, 0), (12, 1)]:
-        assert support.allows_compute_capability(capability), capability
+        assert support.allows_device("NVIDIA", capability), capability
     for capability in [(8, 0), (8, 9), (11, 0)]:
-        assert not support.allows_compute_capability(capability), capability
+        assert not support.allows_device("NVIDIA", capability), capability
 
 
 def test_invoke_reproduces_vllms_flashkda_prefill_call() -> None:

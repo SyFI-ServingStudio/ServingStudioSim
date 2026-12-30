@@ -60,6 +60,9 @@ from profiling.runners.metrics import CommMetrics, ComputeMetrics
 
 
 class SingleResultChunk(GpuChunk):
+    def gpu_names(self) -> list[str]:
+        return ["NVIDIA H200"]
+
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
         assert kernel_kind == "single_gemm"
         assert specs == [{"m": 8, "n": 8, "k": 8, "dtype": "fp16", "backend": "torch"}]
@@ -94,6 +97,9 @@ class RecordingGpuChunk(GpuChunk):
     def __init__(self, observed_gpu_name: str):
         self.observed_gpu_name = observed_gpu_name
         self.received_spec_batches: list[list[dict]] = []
+
+    def gpu_names(self) -> list[str]:
+        return [self.observed_gpu_name]
 
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
         assert kernel_kind == "single_gemm"
@@ -854,9 +860,9 @@ def test_single_gemm_perf_api_query_path(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(perf_api, "DB_PATH", tmp_path / "profile_db")
     spec = {"m": 16, "n": 32, "k": 64, "dtype": "fp16"}
 
-    missing = perf_api.get_single_gemm_times([spec], backend="torch", gpu_name="TestGPU")[0]
+    missing = perf_api.get_single_gemm_times([spec], backend="torch", gpu_name="NVIDIA B200")[0]
     assert isinstance(missing, MissingEntry)
-    assert perf_api.count_missing_single_gemm([spec], backend="torch", gpu_name="TestGPU") == 1
+    assert perf_api.count_missing_single_gemm([spec], backend="torch", gpu_name="NVIDIA B200") == 1
 
     profiler_spec = find_kernel_profiler_spec("single_gemm", "torch")
     table = Table(profiler_spec, perf_api.DB_PATH)
@@ -871,16 +877,16 @@ def test_single_gemm_perf_api_query_path(tmp_path: Path, monkeypatch: pytest.Mon
                     memory_bandwidth_gbps=0.001,
                     energy_j=0.0,
                 ),
-                gpu_name="TestGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
     )
 
-    result = perf_api.get_single_gemm_times([spec], backend="torch", gpu_name="TestGPU")[0]
+    result = perf_api.get_single_gemm_times([spec], backend="torch", gpu_name="NVIDIA B200")[0]
     assert isinstance(result, ComputeMetrics)
     assert result.time_ms == 1.25
-    assert perf_api.count_missing_single_gemm([spec], backend="torch", gpu_name="TestGPU") == 0
+    assert perf_api.count_missing_single_gemm([spec], backend="torch", gpu_name="NVIDIA B200") == 0
 
     db_metadata = perf_api.get_db_metadata()
     assert db_metadata.schema_version == SCHEMA_VERSION
@@ -931,8 +937,8 @@ def test_profile_db_read_paths_do_not_mutate_existing_database(tmp_path: Path):
         }
 
     checksum_before = checksums()
-    table.query([args], backend="torch", gpu_name="FakeGPU")
-    table.exists([args], backend="torch", gpu_name="FakeGPU")
+    table.query([args], backend="torch", gpu_name="NVIDIA B200")
+    table.exists([args], backend="torch", gpu_name="NVIDIA B200")
     table.metadata()
     get_db_metadata(db_path)
     get_profiler_versions(db_path, ["single_gemm"])
@@ -963,7 +969,7 @@ def test_perf_api_force_refreshes_cached_rows_with_jit_disabled(
                     memory_bandwidth_gbps=0.001,
                     energy_j=0.0,
                 ),
-                gpu_name="FakeGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
@@ -1021,7 +1027,7 @@ def test_table_schema_uses_metric_family_columns(tmp_path: Path):
                     memory_bandwidth_gbps=0.2,
                     energy_j=0.0,
                 ),
-                gpu_name="FakeGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
@@ -1083,7 +1089,7 @@ def test_table_schema_drops_metric_columns_from_other_family(tmp_path: Path):
                     memory_bandwidth_gbps=0.2,
                     energy_j=0.0,
                 ),
-                gpu_name="FakeGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
@@ -1204,7 +1210,7 @@ def test_table_rejects_metrics_outside_registered_family(tmp_path: Path):
                         busbw_gbps=0.2,
                         energy_j=0.0,
                     ),
-                    gpu_name="FakeGPU",
+                    gpu_name="NVIDIA B200",
                     backend="torch",
                 ),
             ]
@@ -1226,7 +1232,7 @@ def test_table_replacement_policy_overwrites_same_profile_point(tmp_path: Path):
                     memory_bandwidth_gbps=0.2,
                     energy_j=0.0,
                 ),
-                gpu_name="FakeGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
@@ -1241,13 +1247,13 @@ def test_table_replacement_policy_overwrites_same_profile_point(tmp_path: Path):
                     memory_bandwidth_gbps=0.4,
                     energy_j=0.0,
                 ),
-                gpu_name="FakeGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
     )
 
-    saved = table.query([args], backend="torch", gpu_name="FakeGPU")[0]
+    saved = table.query([args], backend="torch", gpu_name="NVIDIA B200")[0]
     assert isinstance(saved, ComputeMetrics)
     assert saved.time_ms == 2.0
     assert saved.tflops == 0.3
@@ -1349,7 +1355,7 @@ def test_perf_api_rejects_spec_backend_mismatch(tmp_path: Path, monkeypatch: pyt
         perf_api.get_single_gemm_times(
             [{"m": 8, "n": 8, "k": 8, "dtype": "fp16", "backend": "missing"}],
             backend="torch",
-            gpu_name="TestGPU",
+            gpu_name="NVIDIA B200",
         )
 
 
@@ -1539,7 +1545,7 @@ def test_local_chunk_uses_selected_external_python_and_project_path(
             (
                 '{"results":[{"ok":true,"metrics":{"kind":"compute",'
                 '"time_ms":1.0,"tflops":0.1,"memory_bandwidth_gbps":0.2,'
-                '"energy_j":0.0},"gpu_name":"FakeGPU"}],"gpu_uuids":["GPU-fake-2"]}'
+                '"energy_j":0.0},"gpu_name":"NVIDIA B200"}],"gpu_uuids":["GPU-fake-2"]}'
             ),
             encoding="utf-8",
         )

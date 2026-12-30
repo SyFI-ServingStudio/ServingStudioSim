@@ -299,7 +299,11 @@ def _add_common_profile_args(parser: argparse.ArgumentParser) -> None:
         type=Path,
         help="Profile DB directory. Defaults to profiling.perf_api.DB_PATH.",
     )
-    parser.add_argument("--gpu-name", help="DB gpu_name key. Defaults to CUDA device 0 name.")
+    parser.add_argument(
+        "--gpu-name",
+        help="GPU to query or measure, and the DB gpu_name key. A measurement refuses to "
+        "start on another GPU. Defaults to CUDA device 0 name.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
 

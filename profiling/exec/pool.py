@@ -29,6 +29,11 @@ class GpuChunk(ABC):
     """Short-lived reservation for one profiling chunk."""
 
     @abstractmethod
+    def gpu_names(self) -> list[str]:
+        """The names of the reserved GPUs, read before any worker starts."""
+        raise NotImplementedError
+
+    @abstractmethod
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
         raise NotImplementedError
 

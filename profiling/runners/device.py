@@ -1,9 +1,9 @@
 """The device and runtime checks every runner shares.
 
-Every backend times a CUDA device, and a backend's capability requirement is
-declared once, as its ``BackendSupport`` (``min_compute_capability`` /
-``sm_targets``). The worker checks both against the real device before it
-loads the runner (``unsupported_device``). A runner therefore repeats neither;
+A backend's device requirement is declared once, as its ``BackendSupport``
+(``vendor`` / ``min_compute_capability`` / ``sm_targets``). The worker checks it
+against the real device before it loads the runner (``unsupported_device``). A
+runner therefore does not repeat it;
 it keeps only checks that depend on the spec's shape, such as which head counts
 a kernel build has on this device.
 
@@ -49,8 +49,8 @@ def _major_minor(version: object) -> tuple[int, int] | None:
 
 
 def unsupported_device(supports: BackendSupport, label: str) -> str | None:
-    """Why this process's CUDA device 0 cannot run a backend declaring
-    ``supports``, or ``None`` when it can. No CUDA device runs any backend.
+    """Why this process's torch device 0 cannot run a backend declaring
+    ``supports``, or ``None`` when it can.
 
     Reads the real device rather than resolving the requested GPU name through
     the catalog, so a GPU the catalog does not know is still checked.
@@ -60,12 +60,13 @@ def unsupported_device(supports: BackendSupport, label: str) -> str | None:
     except ImportError:
         return f"{label} needs torch to read the device"
     if not torch.cuda.is_available():
-        return f"CUDA is required for {label}"
-    rule = supports.device_rule()
-    if rule is None:
-        return None
+        return f"{label} needs {supports.device_rule()}, and torch sees no GPU"
+    # ROCm's torch answers torch.cuda too, and calls an MI210 capability (9, 0),
+    # which is Hopper's; only torch.version tells the two builds apart.
+    vendor = "AMD" if torch.version.hip else "NVIDIA"
     major, minor = (int(part) for part in torch.cuda.get_device_capability(0))
-    if supports.allows_compute_capability((major, minor)):
+    if supports.allows_device(vendor, (major, minor)):
         return None
     name = torch.cuda.get_device_name(0)
-    return f"{label} needs {rule}, got {name} with SM{major}{minor}"
+    device = f"{name} with SM{major}{minor}" if vendor == "NVIDIA" else name
+    return f"{label} needs {supports.device_rule()}, got {device}"
