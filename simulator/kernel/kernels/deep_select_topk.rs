@@ -18,9 +18,8 @@ use crate::kernels::engine::{KernelSpec, OffGrid, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
-/// SMs of the two GPUs this kind is measured on. The B200 has 148
-/// (`gpu/spec.json`); the B300 has no `sm_count` there, and its rows step at the
-/// same places (148 -> 149, 296 -> 297, 592 -> 593).
+/// SMs of the two GPUs this kind is measured on, B200 and B300 (`gpu/spec.json`). The rows
+/// of both step at the same places (148 -> 149, 296 -> 297, 592 -> 593).
 const SMS: u32 = 148;
 
 const LAST_ROWS: u32 = 8192;

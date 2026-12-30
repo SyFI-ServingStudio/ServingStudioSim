@@ -83,8 +83,9 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[param(default = 1024, cache_key)]
     pub fused_rs_min_rows: u32,
     /// Keep a shard of the residual on each TP rank, or all rows on every
-    /// rank with TP all-reduces. The replicated layout requires DP1
-    /// and measured one- and two-shot IPC curves (available on 8x B200).
+    /// rank with TP all-reduces. The replicated layout requires DP1; with
+    /// `all_reduce: flashinfer_then_nccl` it also needs measured one- and two-shot IPC curves
+    /// (available on 8x B200).
     #[serde(default)]
     #[param(string, choices = RESIDUALS, default = "sequence_parallel", cache_key)]
     pub residual: crate::config::ResidualLayout,

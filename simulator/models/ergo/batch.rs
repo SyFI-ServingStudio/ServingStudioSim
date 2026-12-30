@@ -24,7 +24,8 @@ pub const DECODE_LONGEST: &str = "decode_longest";
 pub const DECODE_LONG: &str = "decode_long";
 
 // ───── Row counts of a group's batch ─────
-/// Rows of the sequence-parallel residual on each rank of the group.
+/// Each rank's share of the padded rows: of a sequence-parallel residual, or those it routes
+/// when the MoE kernel exchanges them.
 pub const SHARD_ROWS: RowCountSource = RowCountSource::Named("shard_rows");
 /// Real rows sent to experts per EP rank, excluding graph padding.
 pub const ROUTED_ROWS: RowCountSource = RowCountSource::Named("routed_rows");
