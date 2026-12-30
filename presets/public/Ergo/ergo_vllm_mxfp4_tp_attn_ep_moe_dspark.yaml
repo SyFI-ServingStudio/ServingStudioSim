@@ -1,10 +1,10 @@
 # vLLM (amazon-fmr-ergo) Ergo MXFP4 verifying the DSpark draft (8 draft tokens)
-# on one HGX B200 NVL8 node: TP8 attention, the routed experts EP8 over NVLink
-# with deep_gemm_mega_moe (presets/alignment/ergo_mxfp4_b200_tp8_ep8). The MoE
-# rows are measured for this capture's routes on this deployment. max_model_len
-# 131072 is the capture's --max-model-len.
+# on one HGX NVL8 node of B200 or B300: TP8 attention, the routed experts EP8
+# over NVLink with deep_gemm_mega_moe (presets/alignment/ergo_mxfp4_b200_tp8_ep8
+# and ergo_mxfp4_b300_tp8_ep8). The MoE rows are measured for this capture's
+# routes on each GPU. max_model_len 131072 is the capture's --max-model-len.
 checkpoint: Amazon-FMR/Ergo
-gpu: NVIDIA B200
+gpu: ${gpu}
 arch:
   type: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
   # The capture's server log is lost. These lists come from B300 server logs of the same engine commit with the
@@ -24,6 +24,7 @@ arch:
   routing: ${routing}
   token_corpus_file: ${token_corpus_file}
 sweep:
+  gpu: [NVIDIA B200, NVIDIA B300]
   max_model_len: [131072]
   # Both targets replay the same routes with the same CUDA graph sizes.
   # The first reproduces the original capture. The second changes only the
@@ -32,6 +33,7 @@ sweep:
 derived:
   residual: "'replicated' if target == 'replicated_paged_fp8' else 'sequence_parallel'"
   attention: "'paged_fp8' if target == 'replicated_paged_fp8' else 'mixed_kv'"
+constraints: [gpu == "NVIDIA B200" or target == "sequence_parallel_mixed_kv"]
 compound:
   workload:
     diverse_100:

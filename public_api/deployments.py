@@ -332,7 +332,7 @@ class DeploymentIndex:
                 id=preset_id,
                 checkpoint=preset["checkpoint"],
                 arch=preset["arch"]["type"],
-                gpu=preset["gpu"],
+                gpu=members[0].gpu,
                 axes=_axes(preset),
                 members=members,
                 space=public_preset.space(preset),

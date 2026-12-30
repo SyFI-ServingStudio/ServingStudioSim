@@ -117,7 +117,8 @@ def load(path: Path) -> dict:
 def members(preset: dict) -> list[dict]:
     """Every member of a sim preset as ``{labels, deployment, pools}``: per role,
     ``{placement?, replicas, arch_preset, arch_params, worker}``. ``labels``
-    names the member by its swept values, a compound group by its row label."""
+    names the member by its swept values, a compound group by its row label. A
+    worker field a row leaves null is left out: the simulator's default applies."""
     tree = {key: preset[key] for key in ("deployment", "pools")}
     out = []
     for candidate, labels in public_preset.expand(preset, tree):
@@ -130,7 +131,7 @@ def members(preset: dict) -> list[dict]:
                 "replicas": group["replicas"],
                 "arch_preset": arch.pop("preset"),
                 "arch_params": arch,
-                "worker": group["worker"],
+                "worker": {k: v for k, v in group["worker"].items() if v is not None},
             }
         out.append(
             {
@@ -342,6 +343,7 @@ class SimMember:
                 gpus += per_replica * pool["replicas"]
             pools[role] = {
                 "replicas": pool["replicas"],
+                "gpu": member.gpu if member else None,
                 "arch_params": pool["arch_params"],
                 # The longest request the pool serves, as the build bounds it,
                 # also when `arch_params` leave it to the model's own limit.
@@ -445,7 +447,9 @@ class SimIndex:
                     role: {
                         "arch_preset": roles[role],
                         "arch": arch_presets[role].arch,
-                        "gpu": arch_presets[role].gpu,
+                        "gpu": sim_members[0].pools[role]["arch_params"].get(
+                            "gpu", arch_presets[role].gpu
+                        ),
                         "worker": preset["pools"][role]["groups"][0]["worker"]["type"],
                     }
                     for role in roles

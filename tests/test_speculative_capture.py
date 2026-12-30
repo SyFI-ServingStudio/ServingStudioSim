@@ -63,6 +63,14 @@ def test_invalid_prometheus_counter_is_rejected(value):
         vllm_server._parse_spec_decode_metrics(exposition(value, 5, 0, [0] * 5))
 
 
+def test_positions_a_frontend_exports_only_once_counted_start_at_zero():
+    before = vllm_server._parse_spec_decode_metrics(exposition(0, 0, 0, []))
+    after = vllm_server._parse_spec_decode_metrics(exposition(4, 8, 3, [2, 1]))
+    assert replay_delta(before, after)["accepted_tokens_per_position"] == {"0": 2, "1": 1}
+    with pytest.raises(ValueError, match="missing required"):
+        vllm_server._parse_spec_decode_metrics(exposition(4, 8, 3, []))
+
+
 def test_missing_or_reset_counters_fail_closed():
     with pytest.raises(ValueError, match="missing required"):
         vllm_server._parse_spec_decode_metrics("unrelated_total 42")

@@ -85,7 +85,7 @@ def test_a_public_preset_loads_and_expands(path):
     members = public_preset.members(public_preset.load(path))
 
     assert members
-    keys = [json.dumps(member["arch"], sort_keys=True) for member in members]
+    keys = [json.dumps([member["gpu"], member["arch"]], sort_keys=True) for member in members]
     assert len(set(keys)) == len(keys), "two members are the same deployment"
 
 

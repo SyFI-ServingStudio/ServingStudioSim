@@ -815,7 +815,7 @@ mod tests {
     fn a_gpu_without_a_recorded_sm_count_is_refused() {
         let mut cfg = config(1);
         assert!(DsaPersistentTopkDecodeSpec::validate_config(&cfg).is_ok());
-        cfg.gpu_name = "NVIDIA B300".into();
+        cfg.gpu_name = "NVIDIA A100-SXM4-80GB".into();
         let error = DsaPersistentTopkDecodeSpec::validate_config(&cfg).unwrap_err();
         assert!(error.to_string().contains("sm_count"), "{error}");
     }
