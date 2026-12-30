@@ -119,6 +119,11 @@ Precision is then per segment, never global, because a real checkpoint is mixed:
   or MLA latent element, FP8 prefill attention math for GQA). The labeler's
   precision check matches a mixed scheme by its headline, lowest-precision
   dtype (FP4 here), so the arch needs no `fp8` flag.
+- Ergo's two TP deployments use the target `attention` setting from `params.json`.
+  The default `mixed_kv` and older runs without a selector retain BF16 sliding-window
+  KV and FP8 global KV. With `paged_fp8`, every target layer stores FP8 K/V and
+  runs prefill attention in FP8. This changes the compulsory cache traffic and
+  the prefill compute precision. Weight bytes and the draft are unchanged.
 - A mechanism can fix its own precision independently of the weights:
   `AttentionSemantic.compute_dtype` pins GLM's DSA index logits to FP8 (the index
   cache is FP8 by construction) and its sparse MLA to BF16 (vLLM's FlashMLA

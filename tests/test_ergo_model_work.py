@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from alignment.nsys.evidence import kernel_category
-from model.work import Workload, load_model
+from model.work import Workload, floors, load_model
 from model.work.registry import REGISTRY
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +179,43 @@ def test_kv_cache_dtypes_swa_bf16_and_global_fp8(ergo_model):
     global_entry_bytes = KV_HEADS * (2 * HEAD_DIM) * 1.0  # 2048 B/tok/layer
     assert segs["global_moe.kv_cache_append"].bytes == global_entry_bytes
     assert segs["global_moe.attn.decode"].bytes == 2047 * global_entry_bytes
+
+
+@pytest.mark.parametrize(
+    "arch_type",
+    ["ergo_vllm_mxfp4_tp_attn_ep_moe", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"],
+)
+def test_target_attention_selects_compulsory_kv_traffic(tmp_path, arch_type, ergo_model):
+    def pool(**options):
+        arch = {"type": arch_type, "model_config": str(CONFIG), **options}
+        return {"groups": [{"gpu": "NVIDIA B200", "arch": arch}]}
+
+    pools = {
+        "old": pool(),
+        "default": pool(attention="mixed_kv"),
+        "fp8": pool(attention="paged_fp8"),
+    }
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / "params.json").write_text(json.dumps({"pools": pools}))
+    specs = floors._pool_specs(tmp_path)
+    wl = Workload.causal_lm(prefill=[(16, 0)], decode=[2048], sampled=2)
+    baseline = ergo_model.label(wl).segments
+    for key in ("old", "default"):
+        assert floors._model_for_spec(specs[key]).label(wl).segments == baseline
+    served = floors._model_for_spec(specs["fp8"])
+    floors._check_precision(served, specs["fp8"])
+    rows = {r.name: r for r in served.label(wl).segments}
+    for stack in ("swa_dense", "swa_moe", "global_moe"):
+        entry = KV_HEADS * HEAD_DIM * 2
+        cached = 2047 if stack == "global_moe" else SWA_WINDOW - 1
+        assert rows[f"{stack}.kv_cache_append"].bytes == 17 * entry
+        assert rows[f"{stack}.attn.decode"].bytes == cached * entry
+        assert rows[f"{stack}.attn.prefill"].compute_dtype == "fp8"
+    for row in baseline:
+        if ".attn." not in row.name and not row.name.endswith(".kv_cache_append"):
+            assert rows[row.name] == row
+    with pytest.raises(ValueError, match="one shared model"):
+        floors._spec_for_level("cluster", specs)
 
 
 def test_location_map_covers_every_semantic_segment_once(ergo_model):
