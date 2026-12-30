@@ -260,6 +260,25 @@ def test_a_call_cupti_slows_has_no_row(monkeypatch, call_us, added_us, kept):
     assert kept or "CUPTI changes a call" in time.reason
 
 
+def test_a_call_that_drifts_is_held_against_both_sides_of_the_window(monkeypatch):
+    """It gets 10 us shorter from phase to phase: CUPTI's turns lie between the others."""
+    windows = []
+
+    def call_us(replay, cupti):
+        if cupti and (not windows or windows[-1] != "on"):
+            windows.append("on")
+        if not cupti and windows and windows[-1] == "on":
+            windows.append("off")
+        # The windows before the call's own count kernels and time the meeting alone.
+        return 100.0 - 10.0 * len(windows)
+
+    time = _time(monkeypatch, call_us)
+    assert not isinstance(time, RefusedTime)
+    before, after = time.trace["a_turn_before_and_after_cupti_us"]
+    assert before - after == pytest.approx(20.0)
+    assert time.trace["cupti_adds_to_the_call_us"] == pytest.approx(0.0)
+
+
 @pytest.mark.parametrize(("added_us", "kept"), [(0.0, True), (2.6, False)])
 def test_a_meeting_cupti_slows_is_not_the_calls(monkeypatch, added_us, kept):
     time = _time(
@@ -306,6 +325,17 @@ def test_records_that_do_not_fit_the_graph_have_no_row(monkeypatch):
     broken = lambda mine: mine._replace(replays=["50 records in 7 replays"] * 5)  # noqa: E731
     time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=broken)
     assert "50 records in 7 replays" in time.reason
+
+
+def test_the_call_of_a_gpu_by_itself_starts_when_the_clears_end():
+    """One rank's meeting runs no kernel."""
+    clear, call = (
+        {"name": name, "start_ns": start, "end_ns": start + 1}
+        for name, start in (("clear", 0), ("call", 3))
+    )
+    records = [clear, clear, call] * _graph.GRAPH_CALLS + [clear, clear]
+    assert _graph._turns(records, 2, 0) == [(0, 1, 3, 4)] * _graph.GRAPH_CALLS
+    assert "records in" in _graph._turns([call] * _graph.GRAPH_CALLS, 0, 0)
 
 
 def test_every_replay_ends_where_the_next_starts():
