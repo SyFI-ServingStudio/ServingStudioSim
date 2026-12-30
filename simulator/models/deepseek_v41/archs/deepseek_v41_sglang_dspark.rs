@@ -73,7 +73,7 @@ pub struct DeepseekV41SglangDspark {
     #[serde(default)]
     #[param(cache_key)]
     pub decode_graph_sizes: Vec<u32>,
-    /// Tokens drafted per request and step (`--speculative-num-draft-tokens`).
+    /// Tokens drafted per request and step (`--speculative-dspark-block-size`; SGLang's `--speculative-num-draft-tokens` is one more).
     #[param(cache_key)]
     pub draft_tokens: u32,
     /// `--enable-decoder-swa-bounded-replay`: from layer 20 on a prefill runs only each request's last 128 tokens. The engine's default.
