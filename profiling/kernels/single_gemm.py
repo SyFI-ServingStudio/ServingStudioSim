@@ -9,10 +9,11 @@ Wire string: ``"single_gemm"`` — matches Rust ``KernelSpec::KIND`` in
 by ``profiling.facade`` to generate ``get_single_gemm_times`` /
 ``count_missing_single_gemm``.
 
-Eleven backends share this kind/table/schema: ``torch`` (contiguous-RHS
+Thirteen backends share this kind/table/schema: ``torch`` (contiguous-RHS
 ``torch.mm``), ``torch_linear`` (model-weight-layout ``F.linear`` in the main
 environment), ``torch_linear_vllm`` (the same expression in vLLM's pinned
-environment), ``sglang_bf16_auto`` and ``sglang_fused_a_auto`` (SGLang's
+environment), ``torch_linear_sglang`` (the same in SGLang's),
+``sglang_bf16_auto`` and ``sglang_fused_a_auto`` (SGLang's
 production BF16 dispatches, SM100 only), ``deepgemm`` (FP8 dense GEMM,
 ``dtype = fp8_e4m3``), ``flashinfer_fp8_tensor`` (vLLM's static per-tensor FP8
 linear on SM10x, ``dtype = fp8_e4m3``), ``flashinfer_cutedsl`` (vLLM's default NVFP4 W4A4
@@ -21,9 +22,11 @@ linear: activation quant + FlashInfer CuTe-DSL block-scaled GEMM,
 ``dtype = mxfp8_e4m3``), ``flashinfer_mxfp8_prequantized`` (the same linear
 fed an already-quantized MXFP8 activation: the GEMM alone),
 ``flashinfer_cutedsl_bf16`` (vLLM's BF16 linear under
-``--linear-backend=flashinfer_cutedsl``: tuned ``mm_bf16``, SM10x), and
+``--linear-backend=flashinfer_cutedsl``: tuned ``mm_bf16``, SM10x),
 ``deepgemm_mxfp8`` (DeepInfer's FP8 linear: DeepGEMM ``fp8_fp4_gemm_nt`` on an
-already-cast activation, UE8M0 per 32, ``dtype = mxfp8_e4m3``).
+already-cast activation, UE8M0 per 32, ``dtype = mxfp8_e4m3``), and
+``sglang_triton_block32_fp8`` (SGLang's FP8 linear for weights scaled per 32x32
+block, ``dtype = fp8_e4m3``).
 BF16/FP16 model defaults offer both generic Torch variants and the timing cache
 selects the faster one per shape.
 
@@ -78,6 +81,8 @@ DOC = KernelDoc(
         "TFLOPS = 2·m·n·k / time",
         "GB/s = (m·k + k·n + m·n) · bytes per element / time",
         "deepgemm, flashinfer_fp8_tensor (fp8 in, bf16 out): GB/s = (m·k + k·n + 2·m·n) / time",
+        "sglang_triton_block32_fp8 (bf16 in, bf16 out): "
+        "GB/s = (4·m·k + k·n·(1 + 4/32²) + 2·m·n) / time",
         "flashinfer_cutedsl (nvfp4 in, bf16 out): GB/s = ((m·k + k·n)·(1/2 + 1/16) + 2·m·n) / time",
         "flashinfer_mxfp8_prequantized, deepgemm_mxfp8 (mxfp8 in, bf16 out): "
         "GB/s = ((m·k + k·n)·(1 + 1/32) + 2·m·n) / time",
@@ -87,7 +92,9 @@ DOC = KernelDoc(
         "Inputs are random normal tensors, so data-dependent effects such as "
         "sparsity are not measured.",
         "deepgemm scales fp8_e4m3 operands per 128-element block; "
-        "flashinfer_fp8_tensor scales each operand by one FP32 scalar.",
+        "flashinfer_fp8_tensor scales each operand by one FP32 scalar; "
+        "sglang_triton_block32_fp8 scales the weight per 32x32 block and its time "
+        "includes quantizing the bf16 activation.",
         "torch and torch_linear compute the same product. They are separate rows "
         "because the weight layout changes which cuBLAS kernel runs.",
         "flashinfer_mxfp8 takes bf16 activations and includes their MXFP8 "
@@ -188,6 +195,61 @@ register(
             summary="F.linear with the (n, k) weight layout used by vLLM and Transformers.",
             url="https://pytorch.org/docs/stable/generated/torch.nn.functional.linear.html",
         ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="torch_linear_sglang",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.torch",
+            function_name="profile_single_gemm_linear",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary="The same F.linear call, run in SGLang's pinned environment.",
+            url="https://github.com/sgl-project/sglang",
+        ),
+        subprocess_env="sglang_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton_block32_fp8",
+        # SGLang sends [32, 32] blocks to this kernel wherever DeepGEMM does not serve them
+        # (dispatch_w8a8_block_fp8_linear): DeepGEMM does on SM90 and, on request, on SM100.
+        # Triton reads float8e4nv from SM89.
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            min_compute_capability=(8, 9),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.sglang_block32_fp8",
+            function_name="profile_single_gemm_sglang_triton_block32_fp8",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "SGLang's triton_w8a8_block_fp8_linear with one scale per 32x32 weight block "
+                "and act_scale_ue8m0: it quantizes the bf16 activation to FP8 with a "
+                "power-of-two scale per 32 elements, then multiplies, bf16 output. The time "
+                "covers both launches."
+            ),
+            url="https://github.com/sgl-project/sglang",
+        ),
+        subprocess_env="sglang_env",
     )
 )
 
