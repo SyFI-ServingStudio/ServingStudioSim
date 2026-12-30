@@ -207,7 +207,9 @@ register(
                 "chooses the KV splits, max(1, SMs // (batch * KV heads)), as SGLang "
                 "does unless SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS is set. On a B200, 14 "
                 "full-attention rows of at least 5 requests measured again in another "
-                "process were off by a median of 0.8% and at most 7.5%."
+                "process were off by a median of 0.8% and at most 7.5%. A sliding-window "
+                "layer makes the same call under both SGLang backends, so their B200 rows "
+                "differ there only by noise: 74 of 2,286 by more than 5%, at most 17%."
             ),
         ),
     )
