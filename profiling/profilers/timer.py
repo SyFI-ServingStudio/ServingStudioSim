@@ -282,11 +282,13 @@ class Timer:
             starved.sort(key=lambda one: one.mean_ms)
             middle = starved[len(starved) // 2]
             readings = ", ".join(f"{1e3 * one.mean_ms:.1f} us" for one in starved)
+            without = _CUPTI_TRIES - len(starved)
             note_doubt(
-                f"the GPU was busy {middle.busy_share:.0%} of the window in each of"
-                f" {_CUPTI_TRIES} tries, idle {middle.idle_us_per_kernel:.1f} us a kernel;"
-                f" back to back these kernels would draw {middle.full_queue_w:.0f} W of"
-                f" {middle.power_limit_w:.0f} and run slower than the times read: {readings}",
+                f"the GPU idled too much in each of {len(starved)} windows, which read {readings};"
+                f" in the one kept it was busy {middle.busy_share:.0%}, idle"
+                f" {middle.idle_us_per_kernel:.1f} us a kernel, and back to back these kernels"
+                f" would draw {middle.full_queue_w:.0f} W of {middle.power_limit_w:.0f} and run"
+                " slower" + (f"; {without} more gave no power reading" if without else ""),
                 retries=_CUPTI_TRIES - 1,
             )
             return middle

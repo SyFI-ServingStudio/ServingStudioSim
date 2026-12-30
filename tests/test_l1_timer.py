@@ -8,7 +8,7 @@ import pytest
 
 from profiling.profilers import timer
 from profiling.profilers.timer import Timer
-from profiling.runners.metrics import take_doubts
+from profiling.runners.metrics import collecting_doubts
 
 
 @pytest.fixture(autouse=True)
@@ -281,14 +281,26 @@ def test_timer_cupti_doubts_a_gpu_that_stays_starved(
     module = _fake_cupti_module(calls, full_queue_w=(800.0,))
     monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
-    take_doubts()
-    assert Timer.cupti(lambda: None, **budget) == 3.0
+    with collecting_doubts() as doubts:
+        assert Timer.cupti(lambda: None, **budget) == 3.0
     assert len(calls) == windows
-    noted = take_doubts()
+    noted = doubts()
     assert noted["retries"] == 2
-    assert re.search(r"busy 50% .*3 tries, idle 50.0 us .* 800 W of 700", noted["doubt"])
-    assert noted["doubt"].count("3000.0 us") == 3
-    assert take_doubts() == {}
+    assert re.search(r"each of 3 windows.* busy 50%, idle 50.0 us .* 800 W of 700", noted["doubt"])
+    assert noted["doubt"].count("3000.0 us") == 3 and "no power" not in noted["doubt"]
+    with pytest.warns(UserWarning, match="low confidence after 2 retries"):
+        Timer.cupti(lambda: None, **budget)  # Nobody collects.
+
+
+def test_timer_cupti_counts_only_the_windows_it_has_a_power_for(monkeypatch: pytest.MonkeyPatch):
+    module = _fake_cupti_module([], full_queue_w=(None, 800.0, None))
+    monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
+
+    with collecting_doubts() as doubts:
+        assert Timer.cupti(lambda: None, min_duration_ms=1_000) == 3.0
+    doubt = doubts()["doubt"]
+    assert "each of 1 windows" in doubt and "2 more gave no power reading" in doubt
+    assert doubt.count("3000.0 us") == 1
 
 
 def test_timer_cupti_judges_no_window_it_has_no_power_for(monkeypatch: pytest.MonkeyPatch):

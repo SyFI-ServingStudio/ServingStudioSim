@@ -7,6 +7,10 @@ and query policy.
 from __future__ import annotations
 
 import math
+import warnings
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -84,22 +88,35 @@ class DoubtfulTime(TracedTime):
         return type(self), (float(self), self.doubt, self.trace, self.retries)
 
 
-_doubts: list[tuple[str, int]] = []
+_noted: ContextVar[list[tuple[str, int]] | None] = ContextVar("_noted", default=None)
 
 
 def note_doubt(doubt: str, retries: int) -> None:
     """Say that a time the running spec takes missed its check in every try. For the one-GPU
-    timer, whose runners compute with the plain number; ``take_doubts`` collects it."""
-    _doubts.append((doubt, retries))
+    timer, whose runners compute with the plain number; ``collecting_doubts`` gets it."""
+    noted = _noted.get()
+    if noted is None:
+        warnings.warn(f"low confidence after {retries} retries: {doubt}", stacklevel=3)
+    else:
+        noted.append((doubt, retries))
 
 
-def take_doubts() -> dict[str, Any]:
-    """The doubts noted since the last call, as fields of ``RunnerResult``."""
-    noted = _doubts[:]
-    _doubts.clear()
-    if not noted:
-        return {}
-    return {"doubt": "; ".join(d for d, _ in noted), "retries": max(n for _, n in noted)}
+@contextmanager
+def collecting_doubts() -> Iterator[Callable[[], dict[str, Any]]]:
+    """Collect what ``note_doubt`` says inside, for one spec. Yields a function that gives it as
+    fields of ``RunnerResult``."""
+    noted: list[tuple[str, int]] = []
+
+    def fields() -> dict[str, Any]:
+        if not noted:
+            return {}
+        return {"doubt": "; ".join(d for d, _ in noted), "retries": max(n for _, n in noted)}
+
+    token = _noted.set(noted)
+    try:
+        yield fields
+    finally:
+        _noted.reset(token)
 
 
 @dataclass(frozen=True)

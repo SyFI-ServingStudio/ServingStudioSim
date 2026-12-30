@@ -22,7 +22,7 @@ import gc
 from collections.abc import Callable
 
 from profiling.instrument import span
-from profiling.runners.metrics import Metrics, RunnerResult, take_doubts
+from profiling.runners.metrics import Metrics, RunnerResult, collecting_doubts
 
 SingleSpecFn = Callable[..., Metrics]
 ListRunner = Callable[[list[dict]], list[RunnerResult]]
@@ -44,10 +44,10 @@ def batched(single_fn: SingleSpecFn) -> ListRunner:
             # measurement: input allocation, JIT, the energy window when on.
             with span("spec", fn=single_fn.__name__) as extra:
                 _empty_allocator()
-                take_doubts()  # Of a spec that failed after it.
                 try:
-                    metrics = single_fn(**kwargs)
-                    results.append(RunnerResult(metrics=metrics, **take_doubts()))
+                    with collecting_doubts() as doubts:
+                        metrics = single_fn(**kwargs)
+                    results.append(RunnerResult(metrics=metrics, **doubts()))
                 except Exception as exc:  # noqa: BLE001 — capture per-item, keep the batch alive
                     results.append(RunnerResult(error=str(exc)))
                     extra["failed"] = True
