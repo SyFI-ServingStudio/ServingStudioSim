@@ -39,9 +39,9 @@ Nothing else that spans several GPUs may run on the machine. With two groups of 
 side on 8 B200s, 10 of the rows left the limits below that each group kept when alone, 9 were
 refused, and some calls stood still for milliseconds. The cause is not known.
 
-CUPTI gives the records of all GPUs on one clock, the host's. Its error between two GPUs was
-not measured by itself, but it is in the row, and a time that needs one GPU's clock only
-bounds it: (call, call, meeting) less (call, meeting), by events and without CUPTI, for
+CUPTI gives the records of all GPUs on one clock, the host's. Its error between two GPUs is in
+the row: on 8 B200s it was mostly within 1 us, and up to 3 us for one GPU in some processes.
+A time that needs one GPU's clock only bounds it too: (call, call, meeting) less (call, meeting), by events and without CUPTI, for
 calls in which every rank holds the same amount. On 8 B200s 21 such calls of 4-970 us came
 to the row within 1.0 us or 0.5%. ``all_reduce/nccl`` came out 4-6 us longer at two of three
 sizes, on 4 B200s as well. Its second call follows a call instead of a meeting, which
@@ -52,7 +52,7 @@ what the kernel before it just wrote. One that also computes with a layer's weig
 (``reads_weights``) finds nothing there, because a step uses each layer's weights once. L2 is
 then cleared after the ranks have met, as the one-GPU timer clears it, and they meet again:
 the clear is in no call's time and disturbs no rank that is still at work. With its weights
-in L2, a mega MoE over 8 B200s read 52.3 us at 4 tokens instead of 60.4.
+in L2, a turn with a mega MoE of 4 tokens over 8 B200s took 52.3 us instead of 60.4.
 
 Every rank must capture the same number of calls or the group deadlocks, so the count
 is a constant. A captured call also fixes which buffer set it uses, and some collectives
@@ -241,6 +241,8 @@ def _replays(
 def _turns(records: list[dict], between: int, meeting: int) -> list[_Turn] | str:
     """The turns of one replay on this rank, or what is wrong with its records. ``between``
     records lie between two calls, the last ``meeting`` of them the meeting."""
+    # A GPU by itself has no meeting: its call follows the end of the clears.
+    meeting = meeting or between
     turn, rest = divmod(len(records) - between, GRAPH_CALLS)
     if rest or not 0 < meeting <= between <= turn:
         return f"{len(records)} records in {GRAPH_CALLS} turns, {between} between two calls"

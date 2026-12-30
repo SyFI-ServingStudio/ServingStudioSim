@@ -327,6 +327,17 @@ def test_records_that_do_not_fit_the_graph_have_no_row(monkeypatch):
     assert "50 records in 7 replays" in time.reason
 
 
+def test_the_call_of_a_gpu_by_itself_starts_when_the_clears_end():
+    """One rank's meeting runs no kernel."""
+    clear, call = (
+        {"name": name, "start_ns": start, "end_ns": start + 1}
+        for name, start in (("clear", 0), ("call", 3))
+    )
+    records = [clear, clear, call] * _graph.GRAPH_CALLS + [clear, clear]
+    assert _graph._turns(records, 2, 0) == [(0, 1, 3, 4)] * _graph.GRAPH_CALLS
+    assert "records in" in _graph._turns([call] * _graph.GRAPH_CALLS, 0, 0)
+
+
 def test_every_replay_ends_where_the_next_starts():
     """Collectives rotate through two or three buffer sets chosen at capture."""
     assert _graph.GRAPH_CALLS % 6 == 0 and _graph._EAGER_CALLS % 6 == 0
