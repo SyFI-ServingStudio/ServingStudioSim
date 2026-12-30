@@ -35,7 +35,7 @@ pub struct BatchedGemmKernelInput {
 /// (`_apply_wo_a_bf16_matmul`, `srt/models/deepseek_v4.py`), so each phase is measured on
 /// both sides of its changes: verify at 1|2 and 8|9 rows.
 const O_PROJ_VERIFY: &str = "sglang_grouped_o_proj_verify";
-const O_PROJ_VERIFY_ROWS: [u32; 7] = [1, 2, 8, 9, 16, 64, 128];
+const O_PROJ_VERIFY_ROWS: [u32; 8] = [1, 2, 8, 9, 16, 32, 64, 128];
 const O_PROJ_PREFILL: &str = "sglang_grouped_o_proj_prefill";
 const O_PROJ_PREFILL_ROWS: [u32; 5] = [1, 128, 512, 1024, 2048];
 /// From here prefill runs a kernel that is not measured.

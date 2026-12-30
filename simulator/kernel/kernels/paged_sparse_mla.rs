@@ -32,7 +32,7 @@ impl PagedQueryRows {
             Self::PerRequest { rows, max_requests } => {
                 let last_decode = DECODE_KERNEL_MAX_ROWS / rows;
                 let requests = Axis::sorted([
-                    Axis::values([1, 2, 4, 16, 32, 64]),
+                    Axis::values([1, 2, 4, 6, 16, 32, 64]),
                     Axis::values([last_decode, last_decode + 1].into_iter().filter(|&requests| requests > 0)),
                 ]);
                 Axis::through(requests, max_requests).into_iter().map(|requests| requests * f64::from(rows)).collect()
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn no_step_lies_between_the_two_kernels() {
         // 9 requests of 7 rows are 63, 10 are 70.
-        assert_eq!(axes(&config(VERIFY, 1))[0], [7.0, 14.0, 28.0, 63.0, 70.0, 112.0]);
+        assert_eq!(axes(&config(VERIFY, 1))[0], [7.0, 14.0, 28.0, 42.0, 63.0, 70.0, 112.0]);
         assert_eq!(axes(&config(CHUNK, 2))[0], [1.0, 64.0, 65.0, 128.0, 512.0, 2048.0]);
         let few = PagedQueryRows::PerRequest { rows: 7, max_requests: 4 };
         assert_eq!(axes(&config(few, 1))[0], [7.0, 14.0, 28.0]);
@@ -285,7 +285,7 @@ mod tests {
         let grid = PagedSparseMlaSpec::sweep_grid(&config);
         let rows = PagedSparseMlaSpec::enumerate(&config, &grid, "sglang_flashinfer_sm120");
         let heads: Vec<u64> = rows.iter().step_by(2).map(|row| row.uint("query_heads")).collect();
-        assert_eq!(heads, [64, 64, 64, 64, 16, 16]);
+        assert_eq!(heads, [64, 64, 64, 64, 64, 16, 16]);
         assert_eq!(
             serde_json::to_value(rows.last().unwrap().fields()).unwrap(),
             serde_json::json!({
