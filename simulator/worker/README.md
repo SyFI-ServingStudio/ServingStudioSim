@@ -504,6 +504,21 @@ block; when its model's drafter prunes the last matching prefix block
 therefore the stop no chunk may run past, sits one block earlier. Only that
 chunk-end stop reads the hook; prefix-hit lengths do not yet drop the block.
 
+The `chunked_prefill` and `speculative` workers accept
+`prefill_schedule_interval` (default 1). At 3, a rank with a running decode
+normally prefills on executed steps 0, 3, 6, and so on. A rank with no decode
+or with fresh requests left queued by its last admission attempt can prefill
+sooner. Retraction alone does not grant another attempt. On intervening steps,
+a rank may start host-tier reads but defers local prefill, including the next
+chunk of a started prompt. The simulator also defers a fresh prompt with
+one token left to compute. vLLM can run that token on a deferred step.
+With `separate-prefill-priority`, an experimental combination, only
+a step that actually prefills suspends decode on that rank.
+
+A single engine counts executed batches over its lifetime. A DP worker starts
+again at zero after all ranks drain, including reads and PD handoffs. The
+simulator omits dummy steps while waiting for reads or synchronizing ranks.
+
 Both chunked lifecycles (`chunked_prefill` per attention DP rank, and the
 pipeline head) take the same scheduling options, all off by default (vLLM):
 

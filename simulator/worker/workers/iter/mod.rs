@@ -9,6 +9,7 @@ mod build_pd_speculative_decode_worker;
 mod build_speculative_worker;
 mod build_whole_prompt_worker;
 mod chunked_prefill_worker;
+mod prefill_schedule;
 mod speculative_worker;
 mod whole_prompt_worker;
 
