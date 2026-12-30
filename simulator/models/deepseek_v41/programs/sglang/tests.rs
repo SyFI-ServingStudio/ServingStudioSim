@@ -213,7 +213,8 @@ fn default_graphs_follow_the_engine() {
     assert_eq!(default_decode_graph_sizes(19)[11..], [16, 18, 19]);
 }
 
-/// Sizes read from the engine's source at 9d547e19; no server log to compare with.
+/// The server log of a v0.5.23 run of this deployment prints the same window pool (`swa=49664`) and `bytes_per_full_token=1673.31`,
+/// which is this layout's 1632.5 bytes times 41/40: the engine divides its budget by one more layer than it stores, in both versions.
 #[test]
 fn kv_cache_sizes() {
     let model = build(engine(16));
@@ -221,4 +222,9 @@ fn kv_cache_sizes() {
     let layout = model.kv_cache_layout();
     // A page of 256 rows takes 149,760 bytes in each of 43 layers; a request keeps eight rows of pairs in each ratio-2 source.
     assert_eq!(layout.engine.fixed_device_bytes, 4 * (43 * (49_664 / 256) * 149_760 + 16 * 3 * 32_768));
+    // Bytes of one more token on one of the four ranks: a ratio-2 layer keeps an entry per two tokens.
+    let padded = layout.parts.iter().filter(|part| part.name.contains("_ratio"))
+        .map(|part| part.overhead.padded_bytes_per_entry.unwrap_or(part.bytes_per_entry) as f64 / if part.name.ends_with('2') { 8.0 } else { 4.0 })
+        .sum::<f64>();
+    assert_eq!((padded, format!("{:.2}", padded * 41.0 / 40.0)), (1632.5, "1673.31".into()));
 }

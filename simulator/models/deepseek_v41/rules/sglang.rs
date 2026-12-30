@@ -240,7 +240,9 @@ impl SglangEngine {
 
     // ───── KV cache ─────
 
-    /// What a request holds, on every rank: the latent cache is not split. Read from the engine's source, not compared with a server log.
+    /// What a request holds, on every rank: the latent cache is not split. The engine hands out 1/41 fewer tokens than fit:
+    /// it divides the budget by one more layer than it stores (`_spec_infl`, `model_executor/pool_configurator.py:1360`). A deployment
+    /// that states the engine's own token count lowers its budget to match.
     pub fn kv_cache_layout(&self, model: &DeepseekV41ModelCfg, dspark: &DsparkCfg) -> KvCacheLayout {
         let sources = |layers: &[u32], ratio: u32| layers.iter().filter(|&&layer| model.compress_ratios[layer as usize] == ratio).count() as u64;
         // Only the layers that write keys hold some; the others read the last writer's.
