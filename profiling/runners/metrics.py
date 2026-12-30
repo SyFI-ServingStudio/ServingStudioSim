@@ -84,6 +84,24 @@ class DoubtfulTime(TracedTime):
         return type(self), (float(self), self.doubt, self.trace, self.retries)
 
 
+_doubts: list[tuple[str, int]] = []
+
+
+def note_doubt(doubt: str, retries: int) -> None:
+    """Say that a time the running spec takes missed its check in every try. For the one-GPU
+    timer, whose runners compute with the plain number; ``take_doubts`` collects it."""
+    _doubts.append((doubt, retries))
+
+
+def take_doubts() -> dict[str, Any]:
+    """The doubts noted since the last call, as fields of ``RunnerResult``."""
+    noted = _doubts[:]
+    _doubts.clear()
+    if not noted:
+        return {}
+    return {"doubt": "; ".join(d for d, _ in noted), "retries": max(n for _, n in noted)}
+
+
 @dataclass(frozen=True)
 class RunnerResult:
     """One item of a list-runner's return value.

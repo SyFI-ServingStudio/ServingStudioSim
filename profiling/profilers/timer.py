@@ -20,6 +20,7 @@ from profiling.profilers.board import wait_for_full_clock
 from profiling.profilers.copies import Copies
 from profiling.profilers.measure_context import get_measure_context
 from profiling.runners.exceptions import ProfilerNotImplemented
+from profiling.runners.metrics import note_doubt
 
 _AGGREGATE_RUNS = 3
 _AGGREGATE_WARNING_RATIO = 1.1
@@ -117,8 +118,8 @@ class Timer:
     thermal limit, or the kernels would draw over the limit back to back. Any of
     them pays the full 2000 ms, sized from the probe's closing rate, so that path costs
     one estimate, not two. Such a window in which the GPU idled for over 5%, and longer
-    between kernels than with a full queue, is taken again, and after three the call
-    raises. Pass ``min_duration_ms`` to fix the budget instead. By default each launch is
+    between kernels than with a full queue, is taken again, and after three the middle
+    reading is the answer, with its doubt (``profiling.runners.metrics.note_doubt``). Pass ``min_duration_ms`` to fix the budget instead. By default each launch is
     preceded by a read-only 64 MiB L2-displacement reduction; pass ``clear_l2=False`` only
     for an explicit warm-cache probe.
 
@@ -268,18 +269,27 @@ class Timer:
             )
 
         def capture_loaded(capture: Callable[[Any], Any]) -> Any:
+            starved = []
             for attempt in range(_CUPTI_TRIES):
                 summary = capture(captured_call if attempt else None)
                 if not _starved(summary):
                     return summary
-            if summary.full_queue_w is None:
+                if summary.full_queue_w is None:
+                    continue
+                starved.append(summary)
+            if not starved:
                 raise RuntimeError("the window was too short to measure the GPU's power")
-            raise RuntimeError(
-                f"the GPU was busy {summary.busy_share:.0%} of the window in each of"
-                f" {_CUPTI_TRIES} tries, idle {summary.idle_us_per_kernel:.1f} us a kernel;"
-                f" back to back these kernels would draw {summary.full_queue_w:.0f} W of"
-                f" {summary.power_limit_w:.0f} and run slower than the time read"
+            starved.sort(key=lambda one: one.mean_ms)
+            middle = starved[len(starved) // 2]
+            readings = ", ".join(f"{1e3 * one.mean_ms:.1f} us" for one in starved)
+            note_doubt(
+                f"the GPU was busy {middle.busy_share:.0%} of the window in each of"
+                f" {_CUPTI_TRIES} tries, idle {middle.idle_us_per_kernel:.1f} us a kernel;"
+                f" back to back these kernels would draw {middle.full_queue_w:.0f} W of"
+                f" {middle.power_limit_w:.0f} and run slower than the times read: {readings}",
+                retries=_CUPTI_TRIES - 1,
             )
+            return middle
 
         if min_duration_ms is not None:
             # An explicit budget is an instruction, not a starting point.

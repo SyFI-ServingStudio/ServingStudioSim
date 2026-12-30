@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ import pytest
 
 from profiling.profilers import timer
 from profiling.profilers.timer import Timer
+from profiling.runners.metrics import take_doubts
 
 
 @pytest.fixture(autouse=True)
@@ -272,16 +274,21 @@ def test_a_series_leaves_the_order_of_a_window_as_it_was(
 
 
 @pytest.mark.parametrize(("budget", "windows"), [({}, 4), ({"min_duration_ms": 1_000}, 3)])
-def test_timer_cupti_rejects_a_gpu_that_stays_starved(
+def test_timer_cupti_doubts_a_gpu_that_stays_starved(
     monkeypatch: pytest.MonkeyPatch, budget: dict[str, int], windows: int
 ):
     calls: list[dict[str, object]] = []
     module = _fake_cupti_module(calls, full_queue_w=(800.0,))
     monkeypatch.setitem(sys.modules, "profiling.profilers.cupti_kernel_profiler", module)
 
-    with pytest.raises(RuntimeError, match=r"busy 50% .*3 tries, idle 50.0 us .* 800 W of 700"):
-        Timer.cupti(lambda: None, **budget)
+    take_doubts()
+    assert Timer.cupti(lambda: None, **budget) == 3.0
     assert len(calls) == windows
+    noted = take_doubts()
+    assert noted["retries"] == 2
+    assert re.search(r"busy 50% .*3 tries, idle 50.0 us .* 800 W of 700", noted["doubt"])
+    assert noted["doubt"].count("3000.0 us") == 3
+    assert take_doubts() == {}
 
 
 def test_timer_cupti_judges_no_window_it_has_no_power_for(monkeypatch: pytest.MonkeyPatch):

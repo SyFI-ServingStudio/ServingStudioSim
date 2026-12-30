@@ -15,7 +15,7 @@ import types
 from profiling.exec.local_worker import _to_payload
 from profiling.exec.payload import chunk_result_from_payload
 from profiling.runners.batched import batched
-from profiling.runners.metrics import ComputeMetrics, RunnerResult
+from profiling.runners.metrics import ComputeMetrics, RunnerResult, note_doubt
 
 
 def _compute(value: int) -> ComputeMetrics:
@@ -109,3 +109,17 @@ def test_every_spec_starts_with_an_empty_allocator(monkeypatch):
 
     batched(single_fn)([{"value": 1}, {"value": 2}])
     assert seen == ["empty", 1, "empty", 2]
+
+
+def test_a_doubt_stays_with_the_spec_whose_timer_noted_it():
+    def single_fn(value):
+        if value != 2:
+            note_doubt(f"starved {value}", retries=2)
+        if value == 1:
+            raise RuntimeError("failed after its timer")
+        return _compute(value)
+
+    failed, clean, doubted = batched(single_fn)([{"value": 1}, {"value": 2}, {"value": 3}])
+    assert failed.error and failed.doubt is None
+    assert (clean.doubt, clean.retries) == (None, 0)
+    assert (doubted.doubt, doubted.retries) == ("starved 3", 2)
