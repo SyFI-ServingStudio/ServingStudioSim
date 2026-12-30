@@ -25,6 +25,18 @@ from profiling.runners.metrics import CommMetrics, RefusedTime, RunnerResult, Tr
 _LATE_US, _MEETING_US = 40.0, 17.0
 
 
+class _Token(list):
+    """The one-element tensor of the meetings; adding to it is a kernel the host launches."""
+
+    def __init__(self, values, cuda):
+        super().__init__(values)
+        self.cuda = cuda
+
+    def add_(self, value):
+        self.cuda.clock_us += 7.0
+        self.cuda.launch("add", 2.0)
+
+
 class _Cuda:
     """Runs a captured graph as a list of nodes; every kernel advances this rank's clock."""
 
@@ -135,7 +147,11 @@ def _time(
     )
     torch = types.ModuleType("torch")
     torch.cuda, torch.distributed = cuda, dist
-    torch.ones = lambda count, device: [1.0] * count
+    torch.ones = lambda count, device: _Token([1.0] * count, cuda)
+    clock = types.SimpleNamespace(
+        CLOCK_REALTIME="host", clock_gettime_ns=lambda which: round(cuda.clock_us * 1e3)
+    )
+    monkeypatch.setattr(_graph, "time", clock)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
     monkeypatch.setattr(cupti_kernel_profiler, "kernel_activity_profiler", lambda: cuda)
@@ -303,6 +319,21 @@ def test_the_trace_tells_how_far_apart_the_ranks_start(monkeypatch):
     trace = time.trace
     assert trace["ranks_leave_the_meeting_within_us"] == pytest.approx([2.0, 2.0])
     assert trace["ranks_start_the_call_within_us"] == pytest.approx([3.0, 3.0])
+
+
+def test_a_gpu_whose_clock_is_late_is_put_right(monkeypatch):
+    """Its records are 3 us late, and so are those of the kernels its host launches."""
+    late = _edited(lambda turn: _graph._Turn(*(at + 3000 for at in turn)))
+    other = lambda mine: late(mine)._replace(start_latency=mine.start_latency + 3000)  # noqa: E731
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other)
+    assert time == pytest.approx(25.0)
+    assert time.trace["ranks_leave_the_meeting_within_us"] == pytest.approx([0.0, 0.0])
+    assert time.trace["launch_to_start_by_rank_us"] == pytest.approx([7.0, 10.0])
+
+
+def test_a_launch_that_is_held_up_moves_no_clock():
+    records = [{"start_ns": 100 * i + 7 + 50 * (i % 2)} for i in range(100)]
+    assert _graph._start_latency(records, [100 * i for i in range(100)]) == 7
 
 
 def test_clocks_that_disagree_have_no_row(monkeypatch):

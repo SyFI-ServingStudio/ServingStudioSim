@@ -166,6 +166,10 @@ DOC = KernelDoc(
         "DeepGEMM sizes a GPU's expert blocks by that GPU's own token count, not by the rows "
         "routed to it. A GPU that enters nearly empty takes 16-row blocks, and the call can take "
         "several times as long. Zero own tokens is slower still than a few; why is open.",
+        "One row is past the 2% that CUPTI may change a call by: deepgemm_nvfp4_sm100 on B200, "
+        "4 GPUs, hidden size 6,144, 256 experts, with 2,048, 1,366, 1,365 and 1,365 tokens a GPU. "
+        "Four tries read 574 to 591 us, each 2.4 to 4.1% less than without CUPTI; 588.3 us is "
+        "stored. The cause is not known.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_reference",
