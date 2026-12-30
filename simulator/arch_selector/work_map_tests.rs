@@ -307,9 +307,17 @@ fn deepseek_v41_calls_have_locations() {
     }
 }
 
+/// SGLang drafts as many tokens as it is asked for; its streams depend on neither the fabric nor the depth.
+#[test]
+fn deepseek_v41_sglang_calls_have_locations() {
+    for (draft_tokens, fabric) in [(6, "pcie_p2p"), (5, "pcie")] {
+        assert_covers("deepseek_v41_sglang", "deepseek_v41_sglang_dspark", "NVIDIA RTX PRO 6000 Blackwell Server Edition", "deepseek_v41_flash.json", &[],
+            json!({"fp8": true, "draft_tokens": draft_tokens, "fabric": fabric, "engram_placement": "host_shared", "draft_routing": "uniform", "max_running_requests": 16, "chunked_prefill_size": 2048}));
+    }
+}
+
 /// The arch types no map is for. Their runs have no necessary-work comparison by location.
 const WITHOUT_MAP: &[&str] = &[
-    "deepseek_v41_sglang_dspark",
     "deepseek_v4_vllm",
     "deepseek_v4_vllm_serial_streams",
     "ergo_vllm_mxfp4_pp",
