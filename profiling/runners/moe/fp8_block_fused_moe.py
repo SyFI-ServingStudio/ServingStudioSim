@@ -353,7 +353,7 @@ def profile_fp8_block_fused_moe_sm100(
             run_once()
         torch.cuda.synchronize()
         graph, _ = capture_graph(torch, run_once)
-        time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
+        time_ms = Timer.cupti(graph.replay, captured_call=run_once, warmup=3, interval_union=True)
         energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise

@@ -136,7 +136,7 @@ def profile_single_gemm_flashinfer_fp8_tensor(
         # bmm_fp8 is one launch for the CUTLASS and cuBLASLt runners; sum every
         # launch so a runner that splits the GEMM is priced whole.
         graph, _ = capture_graph(torch, run_once)
-        time_ms = Timer.cupti(graph.replay, warmup=3)
+        time_ms = Timer.cupti(graph.replay, warmup=3, captured_call=run_once)
         energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except (ProfilerNotImplemented, KernelLaunchFailed):
         raise

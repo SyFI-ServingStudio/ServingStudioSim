@@ -638,7 +638,9 @@ def _profile_nvfp4_fused_moe_sm100(
             # A deferred call returns the experts' rows, the weights, and the row of each
             # (token, top-k slot): the routing kernel orders an expert's rows as it likes.
             graph, _ = capture_graph(torch, run_once, rows_from=None if do_finalize else 2)
-            time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
+            time_ms = Timer.cupti(
+                graph.replay, captured_call=run_once, warmup=3, interval_union=True
+            )
             energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise

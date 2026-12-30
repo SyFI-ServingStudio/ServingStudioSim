@@ -456,12 +456,15 @@ def profile_sconv_qkvr_prep_vllm_triton(
         torch.cuda.synchronize(device)
         check_outputs(torch, x, conv_before, q_out, rel_out)
 
-        graph, (graph_q, graph_rel) = capture_graph(torch, lambda: call_prep(fused_qkvr_prep, x))
+        def run_once():
+            return call_prep(fused_qkvr_prep, x)
+
+        graph, (graph_q, graph_rel) = capture_graph(torch, run_once)
         # capture_graph replayed it once; this kernel has to repeat to the bit.
         if not (torch.equal(graph_q, q_out) and torch.equal(graph_rel, rel_out)):
             raise KernelLaunchFailed(f"{_BACKEND} CUDA-graph replay differs from the eager call")
 
-        time_ms = Timer.cupti(graph.replay, interval_union=True)
+        time_ms = Timer.cupti(graph.replay, captured_call=run_once, interval_union=True)
         energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         raise OOMError(f"{_BACKEND} ran out of CUDA memory") from exc

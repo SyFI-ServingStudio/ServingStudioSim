@@ -77,7 +77,8 @@ def test_public_runner_times_only_the_production_callable(monkeypatch):
     monkeypatch.setattr(runner, "capture_graph", capture)
 
     def time_call(fn, **kwargs):
-        assert kwargs == {"kernel_name": None, "interval_union": True}
+        assert kwargs.pop("captured_call")
+        assert kwargs == {"interval_union": True}
         events.append("cupti")
         fn()
         return 2.0
