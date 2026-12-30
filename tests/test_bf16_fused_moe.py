@@ -70,6 +70,12 @@ def test_public_runner_times_only_the_production_callable(monkeypatch):
     monkeypatch.setattr(runner, "_prepare_launch", prepare)
     monkeypatch.setattr(runner, "_validate_output", lambda *args: events.append("validate"))
 
+    def capture(torch, fn):
+        events.append("capture")
+        return SimpleNamespace(replay=fn), None
+
+    monkeypatch.setattr(runner, "capture_graph", capture)
+
     def time_call(fn, **kwargs):
         assert kwargs == {"kernel_name": None, "interval_union": True}
         events.append("cupti")
@@ -91,6 +97,7 @@ def test_public_runner_times_only_the_production_callable(monkeypatch):
         "launch",
         "sync",
         "validate",
+        "capture",
         "cupti",
         "launch",
         "energy",

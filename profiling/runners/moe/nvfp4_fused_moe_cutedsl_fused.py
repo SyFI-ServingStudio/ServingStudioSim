@@ -39,6 +39,7 @@ from typing import Any
 
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.moe.exact_topk import exact_topk_ids
@@ -341,9 +342,10 @@ def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
     def route() -> None:
         rtr(ids, topk_w, x_src, xsf_src)
 
-    def chain() -> None:
+    def chain() -> Any:
         route()
         fused()
+        return out
 
     # Reference FC1 (the standalone FC1 kernel on host-gathered rows), then an fp32
     # FC2 + finalize reference.
@@ -399,10 +401,11 @@ def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
         ),
         out_cos=_cos(F, out, oref),
     )
-    time_ms = Timer.cupti(chain, warmup=3, interval_union=True)
+    graph, _ = capture_graph(torch, chain)
+    time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
     out.fill_(1.0)
     torch.cuda.synchronize()
-    chain()
+    graph.replay()
     torch.cuda.synchronize()
     chk.update(
         chain_out_cos_after=_cos(F, out, oref),
@@ -415,7 +418,7 @@ def _run(torch: Any, F: Any, args: dict[str, Any]) -> ComputeMetrics:
     )
     if not ok:
         raise KernelLaunchFailed(f"cutedsl fused MoE correctness failed at T={T}: {chk}")
-    energy_j = Energy.perf(chain, per_iter_time_ms=time_ms)
+    energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     local_rows = sum(counts)
     flops = 2 * local_rows * (H * 2 * II + II * H)
     active = sum(c > 0 for c in counts)

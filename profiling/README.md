@@ -478,6 +478,21 @@ points `m=1,2,4,8,16` precede the common `m=32..1048576` grid. Dense decode must
 therefore use direct/interior small-batch samples rather than extrapolating the
 first `[32,64]` segment. Other token-shaped kernels retain the shared axis.
 
+**Rows at the power limit depend on the card.** A kernel that would draw more than
+the card's limit runs at the clock the limit leaves, and that clock differs from
+card to card. Measured on two B200s, four runs each about a minute apart, 2026-12-29:
+
+| kernel | one card, largest run / smallest | one card / the other |
+| --- | --- | --- |
+| fused MoE, paged attention prefill, GEMM (6 shapes, 440 to 2,970 us) | up to 1.0% | up to 0.6% |
+| DeepGEMM paged MQA logits (2 shapes, 1.5 and 3.2 ms) | up to 1.2% | 2.5 and 2.7% |
+
+A difference of this size between two rows of such a kernel can be the card alone.
+One earlier pair of single runs of the 3.2 ms shape was 7% apart (3,156 and
+3,396 us); eleven later runs on four cards read 3,185 to 3,335 us, and the cause of
+the 7% is not known. Temperature does not explain the difference between cards: in
+the test above the slower card was the cooler one.
+
 `measure` is a **cache-free diagnostic** (it never touches `profile.db`). For one
 CUPTI-timed compute spec it runs a sustained ~`duration_s` capture in a single
 CUPTI window, records **every** per-launch kernel duration, samples NVML telemetry

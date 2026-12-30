@@ -38,6 +38,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners import tactic_labels
 from profiling.runners.autotune_cache import autotune_cached
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.moe.exact_topk import exact_topk_ids
@@ -241,14 +242,15 @@ def profile_mxfp4_bf16_fused_moe_sm100(
 
         torch, call_kwargs, _weights = _build_case(args)
 
-        def run_once() -> None:
-            _call(call_kwargs)
+        def run_once() -> Any:
+            return _call(call_kwargs)
 
         with autotune_cached(autotune, tuning_label(args)):
             run_once()
         torch.cuda.synchronize()
-        time_ms = Timer.cupti(run_once, warmup=3, interval_union=True)
-        energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
+        graph, _ = capture_graph(torch, run_once)
+        time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
+        energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
