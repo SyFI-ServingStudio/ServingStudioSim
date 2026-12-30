@@ -89,6 +89,19 @@ pub struct WorkloadSpec {
     /// either arrival mode; omit for no cap.
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// FIFO workers that render and tokenize independent text requests
+    /// after the client acquires a `max_concurrency` permit. Omit to bypass
+    /// this step.
+    #[serde(default)]
+    pub frontend_workers: Option<u32>,
+    /// Front-end time per request (ms), on top of the per-token cost.
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub frontend_fixed_ms: f64,
+    /// Front-end time per prompt token (µs), counting `input_len + prefix_len`.
+    #[serde(default)]
+    #[param(default = 0.0)]
+    pub frontend_us_per_prompt_token: f64,
     /// AIPerf agentic-replay idle cap per session tree (s): while nothing of a
     /// tree is in flight, its pending waits shift so it idles at most this
     /// long (`trace_idle_gap_cap_seconds`, 300 in the agentx scenario). A tree

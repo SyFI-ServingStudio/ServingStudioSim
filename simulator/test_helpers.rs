@@ -55,6 +55,7 @@ pub(crate) const fn text_request(
         RequestCore {
             id: request_id,
             arrival_time,
+            sent_time: None,
             slo: SloContract {
                 ttft_slo: None,
                 tpot_slo: None,
