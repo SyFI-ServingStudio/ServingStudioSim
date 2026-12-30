@@ -33,6 +33,14 @@ def test_shared_table_lookup_rejects_the_other_residencies(residency: str) -> No
         engram_sglang.profile_engram_lookup_sglang_triton(**_LOOKUP, residency=residency)
 
 
+def test_the_anonymous_table_stands_for_a_shared_one_only() -> None:
+    # Defect caught: a per-rank table's rows under the backend that approximates a shared table.
+    with pytest.raises(ValueError, match="residency must be one of"):
+        engram_sglang.profile_engram_lookup_sglang_triton_anonymous_table(
+            **_LOOKUP, residency="host_private", hash_heads=96
+        )
+
+
 def test_a_row_of_one_host_table_never_answers_for_the_other(tmp_path: Path) -> None:
     # Defect caught: a deployment with one table per rank priced from the shared table's rows,
     # or the reverse. The first needs an all-reduce that the second does not run.
@@ -77,15 +85,15 @@ def test_lookup_refuses_a_table_without_huge_pages(mode: str, huge_kb: int, refu
     # Defect caught: storing a row whose time comes from the host's page size.
     if refused:
         with pytest.raises(ProfilerNotImplemented, match="shmem_enabled"):
-            engram_sglang._require_huge_pages("host_shared", mode, 1000, huge_kb)
+            engram_sglang._require_huge_pages("per_node", mode, 1000, huge_kb)
     else:
-        engram_sglang._require_huge_pages("host_shared", mode, 1000, huge_kb)
+        engram_sglang._require_huge_pages("per_node", mode, 1000, huge_kb)
 
 
 def test_a_built_table_serves_every_smaller_one(monkeypatch) -> None:
     import types
 
-    built = {"residency": "host_shared", "weight": range(100)}
+    built = {"replication": "per_node", "weight": range(100)}
     released = []
     monkeypatch.setattr(engram_sglang, "_TABLE", built)
     monkeypatch.setattr(engram_sglang, "_release_table", lambda: released.append(1))
@@ -95,11 +103,11 @@ def test_a_built_table_serves_every_smaller_one(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.engram", engram)
 
     for rows in (100, 99):
-        assert engram_sglang._get_table(None, None, rows, "host_shared") is built
+        assert engram_sglang._get_table(None, None, rows, "per_node") is built
     assert not released
-    for rows, residency in ((101, "host_shared"), (99, "host_private")):
+    for rows, replication in ((101, "per_node"), (99, "none")):
         with pytest.raises(ProfilerNotImplemented):  # rebuilt, on a host without huge pages
-            engram_sglang._get_table(None, None, rows, residency)
+            engram_sglang._get_table(None, None, rows, replication)
     assert released == [1, 1]
 
 

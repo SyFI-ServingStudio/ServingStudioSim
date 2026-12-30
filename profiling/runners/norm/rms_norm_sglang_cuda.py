@@ -38,10 +38,10 @@ def profile_rms_norm_sglang_cuda(m: int, hidden: int, dtype: DType | str) -> Com
         def call() -> Any:
             return rmsnorm(rows, weight, _EPS)
 
-        sample = slice(0, 4096)
-        expect_close(
-            _BACKEND, "the output", call()[sample], rms_normalize(torch, rows[sample], weight, _EPS)
-        )
+        # Rows from the first to the last: a 32-bit element index goes wrong in the late ones.
+        sample = torch.linspace(0, m - 1, min(m, 4096), device="cuda").long()
+        want = rms_normalize(torch, rows[sample], weight, _EPS)
+        expect_close(_BACKEND, "the output", call()[sample], want)
         return call, 2 * (2 * m * hidden + hidden)
 
     return profile_call(_BACKEND, prepare)

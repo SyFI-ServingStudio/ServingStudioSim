@@ -15,9 +15,17 @@ two deployments, which do different work and never stand in for each other:
 
 ``_HostTable`` itself allocates the table. SGLang expects lookups about ten times slower when the
 host gives it no huge pages, so the runner refuses to time such a table: ``host_shared`` needs
-``transparent_hugepage/shmem_enabled`` to allow them, ``host_private`` needs ``enabled`` to.
+``transparent_hugepage/shmem_enabled`` to allow them, the anonymous tables need ``enabled`` to.
 
-The time also depends on PCIe and the host's memory, not on the GPU alone.
+The time also depends on PCIe and the host's memory, not on the GPU alone. One GPU reads here;
+several that read one host's memory at once may each be slower.
+
+``engram_lookup:sglang_triton_anonymous_table`` -- the ``host_shared`` call on a table in anonymous
+memory of this process, as ``host_private`` allocates it. It approximates the lookup on a host that
+gives shared memory huge pages, measured on one that gives them to anonymous memory only: the
+kernel, its ids, the 2 MiB pages and the registration (``cudaHostRegister``, flags 0) are the same.
+In the engine each rank fills, and so places, its own rows of a shared table, on several NUMA nodes
+when the GPUs are; here one process places them all.
 
 ``engram_gate:sglang_triton`` -- ``fused_engram_gate`` (``kernels/ops/embeddings/engram_gate.py``),
 one Triton program per token and stream, out of place. A model whose config has a vision tower
@@ -48,14 +56,17 @@ from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerN
 from profiling.runners.metrics import ComputeMetrics
 
 _LOOKUP = "engram_lookup:sglang_triton"
+_ANONYMOUS_LOOKUP = "engram_lookup:sglang_triton_anonymous_table"
 _GATE = "engram_gate:sglang_triton"
 _HEAD_DIM = 256
 _QUANT_BLOCK = 32
-# residency -> (_HostTable's replication, the host setting that allows it huge pages)
-_RESIDENCIES = {
-    "host_shared": ("per_node", "shmem_enabled"),
-    "host_private": ("none", "enabled"),
+# backend -> residency -> _HostTable's replication, which decides the mapping
+_REPLICATION = {
+    _LOOKUP: {"host_shared": "per_node", "host_private": "none"},
+    _ANONYMOUS_LOOKUP: {"host_shared": "none"},
 }
+# replication -> the host setting that allows its mapping huge pages
+_HUGE_PAGE_KNOB = {"per_node": "shmem_enabled", "none": "enabled"}
 _HUGE_PAGE_MODES = ("always", "within_size", "advise", "madvise", "force")
 _MIN_HUGE_SHARE = 0.98
 _CHECK_TOKENS = 256
@@ -85,25 +96,25 @@ def _release_table() -> None:
 atexit.register(_release_table)
 
 
-def _require_huge_pages(residency: str, mode: str, mapped_kb: int, huge_kb: int) -> None:
+def _require_huge_pages(replication: str, mode: str, mapped_kb: int, huge_kb: int) -> None:
     """Refuse a table on base pages: its time belongs to the host's setting, not to the kernel."""
     if mode not in _HUGE_PAGE_MODES or huge_kb < mapped_kb * _MIN_HUGE_SHARE:
         raise ProfilerNotImplemented(
-            f"{_LOOKUP}: {residency} needs huge pages; transparent_hugepage/"
-            f"{_RESIDENCIES[residency][1]} is {mode!r}, {huge_kb} of {mapped_kb} KiB are huge"
+            f"engram_lookup: a table of replication {replication} needs huge pages; "
+            f"transparent_hugepage/{_HUGE_PAGE_KNOB[replication]} is {mode!r}, "
+            f"{huge_kb} of {mapped_kb} KiB are huge"
         )
 
 
-def _get_table(torch: Any, device: Any, table_rows: int, residency: str) -> dict[str, Any]:
+def _get_table(torch: Any, device: Any, table_rows: int, replication: str) -> dict[str, Any]:
     from sglang.srt.layers.engram import _HostTable, _huge_pages_backing, _thp_mode
 
     # Ids stay below table_rows, so a larger table serves them from the same pages.
-    if _TABLE.get("residency") == residency and len(_TABLE["weight"]) >= table_rows:
+    if _TABLE.get("replication") == replication and len(_TABLE["weight"]) >= table_rows:
         return _TABLE
     _release_table()
-    replication, knob = _RESIDENCIES[residency]
-    mode = _thp_mode(knob)
-    _require_huge_pages(residency, mode, 0, 0)  # before tens of GiB are allocated
+    mode = _thp_mode(_HUGE_PAGE_KNOB[replication])
+    _require_huge_pages(replication, mode, 0, 0)  # before tens of GiB are allocated
     weight_bytes = table_rows * _HEAD_DIM
     nbytes = weight_bytes + table_rows * (_HEAD_DIM // _QUANT_BLOCK)
     # This process is the only rank.
@@ -113,18 +124,18 @@ def _get_table(torch: Any, device: Any, table_rows: int, residency: str) -> dict
     host = _HostTable(replication, nbytes, "engram_table", group)
     raw = host.bytes
     _TABLE.update(
-        residency=residency,
+        replication=replication,
         host=host,
         weight=raw[:weight_bytes].view(table_rows, _HEAD_DIM),
         scales=raw[weight_bytes:].view(table_rows, _HEAD_DIM // _QUANT_BLOCK),
     )
     _fill_table(torch, device, _TABLE["weight"], _TABLE["scales"])
     host.dirty = True
-    host.finish_load(residency)
+    host.finish_load("engram_lookup")
     mapped_kb, huge_kb = _huge_pages_backing(raw.data_ptr())
     del raw
     try:
-        _require_huge_pages(residency, mode, mapped_kb, huge_kb)
+        _require_huge_pages(replication, mode, mapped_kb, huge_kb)
     except ProfilerNotImplemented:
         del host
         _release_table()
@@ -144,7 +155,9 @@ def _hash_columns(residency: str, local_heads: int, hash_heads: int | None) -> i
     return columns
 
 
-def profile_engram_lookup_sglang_triton(
+def _profile_lookup(
+    backend: str,
+    *,
     num_tokens: int,
     local_heads: int,
     head_dim: int,
@@ -155,6 +168,7 @@ def profile_engram_lookup_sglang_triton(
     hash_heads: int | None = None,
 ) -> ComputeMetrics:
     """Time one SGLang ``engram_gather`` call (sort + gather) on a host table."""
+    replications = _REPLICATION[backend]
     _validate_args(
         num_tokens,
         local_heads,
@@ -163,8 +177,8 @@ def profile_engram_lookup_sglang_triton(
         table_rows,
         residency,
         weight_dtype,
-        backend=_LOOKUP,
-        residencies=tuple(_RESIDENCIES),
+        backend=backend,
+        residencies=tuple(replications),
     )
     columns = _hash_columns(residency, local_heads, hash_heads)
     try:
@@ -173,11 +187,11 @@ def profile_engram_lookup_sglang_triton(
         from sglang.srt.layers.engram import _sorted_host_reads
     except ImportError as exc:
         raise ProfilerNotImplemented(
-            f"{_LOOKUP} requires the SGLang environment (sglang_env)"
+            f"{backend} requires the SGLang environment (sglang_env)"
         ) from exc
     try:
         device = torch.device("cuda", torch.cuda.current_device())
-        table = _get_table(torch, device, table_rows, residency)
+        table = _get_table(torch, device, table_rows, replications[residency])
         w_ptr = table["host"].device_ptr
         s_ptr = w_ptr + table["weight"].numel()
         weight, scales = table["weight"][:table_rows], table["scales"][:table_rows]
@@ -187,6 +201,8 @@ def profile_engram_lookup_sglang_triton(
         # SGLang's hash ids are int64 (EngramHasher.new_hash_ids).
         pool = build_id_pool(torch, device, num_tokens, columns, all_rows).long()
         out = torch.empty((num_tokens * columns, _HEAD_DIM), dtype=torch.bfloat16, device=device)
+        # Only a rank's own part of the table is given bounds (EngramEmbedding._owned_rows).
+        bounds = {"row_lo": 0, "row_hi": table_rows} if residency == "host_private" else {}
 
         def lookup(ids: Any) -> None:
             engram_gather(
@@ -196,8 +212,8 @@ def profile_engram_lookup_sglang_triton(
                 out,
                 _HEAD_DIM,
                 _QUANT_BLOCK,
-                row_hi=table_rows,
                 sort_ids=sort_ids,
+                **bounds,
             )
 
         # Bit-exact check on the first tokens of one pool entry (CPU index_select for a host table).
@@ -210,7 +226,7 @@ def profile_engram_lookup_sglang_triton(
         mismatches = int((got.view(torch.int16) != ref.view(torch.int16)).sum().item())
         if mismatches:
             raise KernelLaunchFailed(
-                f"{_LOOKUP} rows differ from the Torch lookup: {mismatches} values"
+                f"{backend} rows differ from the Torch lookup: {mismatches} values"
             )
         cursor = [0]
 
@@ -224,11 +240,11 @@ def profile_engram_lookup_sglang_triton(
         energy_j = Energy.perf(launch, per_iter_time_ms=time_ms)
     except torch.OutOfMemoryError as exc:
         _release_table()
-        raise OOMError(f"{_LOOKUP} ran out of memory") from exc
+        raise OOMError(f"{backend} ran out of memory") from exc
     except (KernelLaunchFailed, ProfilerNotImplemented, ValueError):
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_LOOKUP} failed: {exc}") from exc
+        raise KernelLaunchFailed(f"{backend} failed: {exc}") from exc
     return ComputeMetrics(
         time_ms=float(time_ms),
         tflops=0.0,
@@ -239,6 +255,14 @@ def profile_engram_lookup_sglang_triton(
         ),
         energy_j=float(energy_j),
     )
+
+
+def profile_engram_lookup_sglang_triton(**args: Any) -> ComputeMetrics:
+    return _profile_lookup(_LOOKUP, **args)
+
+
+def profile_engram_lookup_sglang_triton_anonymous_table(**args: Any) -> ComputeMetrics:
+    return _profile_lookup(_ANONYMOUS_LOOKUP, **args)
 
 
 def profile_engram_gate_sglang_triton(
@@ -298,4 +322,8 @@ def profile_engram_gate_sglang_triton(
     )
 
 
-__all__ = ["profile_engram_gate_sglang_triton", "profile_engram_lookup_sglang_triton"]
+__all__ = [
+    "profile_engram_gate_sglang_triton",
+    "profile_engram_lookup_sglang_triton",
+    "profile_engram_lookup_sglang_triton_anonymous_table",
+]
