@@ -4,7 +4,8 @@
 #
 # Image lmsysorg/sglang@sha256:0fc59d2f (reference_engines/sglang-ergo). Chunk size, CUDA graph sizes, KV budget and the request limit are
 # those of the server log of the 2026-12-02 capture (diverse_100, 60 s). A step is prefill or decode, never both.
-# accept_rate is the capture's own per-position chain: of 28,989 drafts, how many of those that accepted token k also accepted k + 1.
+# accept_rate is each request's per-position chain from the capture's accepted-draft counts, grouped by how many tokens were already
+# output: long outputs accept far more than short ones, so one chain for all requests would read TPOT p50 too low.
 # Routes come from the vLLM capture of the same trace: SGLang's recorder does not support Ergo.
 deployment: unified
 workload:
