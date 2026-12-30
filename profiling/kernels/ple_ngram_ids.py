@@ -63,11 +63,17 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method=(
-        f"{CUPTI_METHOD} Only _ple_ngram_ids_kernel is counted. Tokens are split "
+        f"{CUPTI_METHOD} Only the hash kernel is counted. Tokens are split "
         "into num_reqs near-equal requests; ids are checked bit for bit against "
         "the fork's own eager PyTorch path (compute_ngram_ids on CPU tensors)."
     ),
-    caveats=("TFLOPS is not computed.",),
+    caveats=(
+        "TFLOPS is not computed.",
+        "SGLang hashes two tables of 8 heads per n-gram order in one launch: its rows say 16 heads "
+        "per order, and mix the tokens twice.",
+        "SGLang looks every token up in a map to compressed ids first and stops at an image token, "
+        "not at an end-of-sequence token. Its ids are checked against a PyTorch hash on the CPU.",
+    ),
     reference="profiling.runners.ple.ple_ngram_ids",
 )
 
@@ -87,6 +93,50 @@ register(
         supports=BackendSupport(compute=None),
         subprocess_env="vllm_env",
         doc=BackendDoc(summary="The fork's ple_ngram_ids (_ple_ngram_ids_kernel)."),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton_verify",
+        supports=BackendSupport(compute=None),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.ple.ple_ngram_ids_sglang",
+            function_name="profile_ple_ngram_ids_sglang_triton_verify",
+        ),
+        table_name=KIND,
+        args_schema=PleNgramIdsArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary="SGLang's engram_hash_ids for a verify step: the same tokens in every request.",
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/embeddings/engram_hash.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton_extend",
+        supports=BackendSupport(compute=None),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.ple.ple_ngram_ids_sglang",
+            function_name="profile_ple_ngram_ids_sglang_triton_extend",
+        ),
+        table_name=KIND,
+        args_schema=PleNgramIdsArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "The hash launch of SGLang's engram_hash_extend_and_commit, for prefill chunks."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/embeddings/engram_hash.py",
+        ),
     )
 )
 

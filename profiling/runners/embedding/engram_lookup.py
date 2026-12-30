@@ -73,6 +73,9 @@ def _validate_args(
     table_rows: int,
     residency: str,
     weight_dtype: object,
+    *,
+    backend: str = _BACKEND,
+    residencies: tuple[str, ...] = _RESIDENCIES,
 ) -> None:
     if type(num_tokens) is not int or not 1 <= num_tokens <= _MAX_TOKENS:
         raise ValueError(f"num_tokens must be an integer in [1, {_MAX_TOKENS}]")
@@ -82,12 +85,12 @@ def _validate_args(
         raise ValueError(f"table_rows must be an integer in [local_heads, {_MAX_TABLE_ROWS}]")
     if (head_dim, quant_block_size) != (_HEAD_DIM, _QUANT_BLOCK):
         raise ProfilerNotImplemented(
-            f"{_BACKEND} supports head_dim={_HEAD_DIM}, quant_block_size={_QUANT_BLOCK}"
+            f"{backend} supports head_dim={_HEAD_DIM}, quant_block_size={_QUANT_BLOCK}"
         )
-    if residency not in _RESIDENCIES:
-        raise ValueError(f"residency must be one of {_RESIDENCIES}")
+    if residency not in residencies:
+        raise ValueError(f"residency must be one of {residencies}")
     if str(weight_dtype) != "fp8_e4m3":
-        raise ProfilerNotImplemented(f"{_BACKEND} supports fp8_e4m3 tables")
+        raise ProfilerNotImplemented(f"{backend} supports fp8_e4m3 tables")
 
 
 def row_bytes(head_dim: int, quant_block_size: int) -> int:
@@ -121,7 +124,8 @@ def reference_rows(torch: Any, weight_u8: Any, scales_u8: Any, ids: Any, quant_b
     exps = scales_u8.index_select(0, local).to(torch.int32)
     scale = (exps << 23).view(torch.float32)
     out = values.view(values.shape[0], -1, quant_block) * scale[:, :, None]
-    out = out.reshape(values.shape) * owned[:, None]
+    # A product with the mask would leave -0.0 where an unowned id meets a negative value.
+    out = torch.where(owned[:, None], out.reshape(values.shape), 0.0)
     return out.to(torch.bfloat16).view(*ids.shape, weight_u8.shape[1])
 
 

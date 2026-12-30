@@ -29,6 +29,7 @@ Args:
   production calls ``F.embedding`` synchronously instead).
 - ``weight_dtype``: table element dtype (``fp8_e4m3``; ``bf16`` for ``torch``,
   e.g. a token embedding table).
+- ``id_rows``: range of the ids, when it is wider than the table.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -59,6 +60,14 @@ class EmbeddingRowGatherArgs(KernelArgs):
         doc="Where the table lives: host_uva (pinned host memory over UVA) or device (HBM)."
     )
     weight_dtype: DType = arg(doc="Element type of the table rows.")
+    id_rows: int | None = optional_arg(
+        unit="rows",
+        same_as="table_rows",
+        doc=(
+            "Range the ids come from, when it is wider than the table: a vocabulary shard gets "
+            "every token and writes zeros for the ids of other ranks. Absent: table_rows."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -73,7 +82,9 @@ DOC = KernelDoc(
         "copies those rows unchanged (no dequantization) into a device staging "
         "buffer. With the table in pinned host memory the rows cross the host "
         "link one small read at a time, so the time follows the link's random-"
-        "read rate and the table footprint, not HBM bandwidth."
+        "read rate and the table footprint, not HBM bandwidth. A token embedding is the same "
+        "gather with one id per token; a rank that holds a shard of the vocabulary writes "
+        "zeros for the tokens of the other ranks, and an all-reduce adds the ranks up."
     ),
     category="Other",
     formula=(
@@ -86,7 +97,8 @@ DOC = KernelDoc(
         "Each timed call reads the next of 4 to 4096 id sets, as many as bring "
         "the pool to about four million rows (fewer for calls under 1024 ids), "
         "so consecutive calls do not reuse rows left in L2 or the TLBs. Before "
-        "timing, the output must equal a PyTorch index_select bit for bit."
+        "timing, the output must equal a PyTorch index_select bit for bit, with zeros for ids "
+        "outside the table."
     ),
     caveats=(
         "Ids are uniform within each head's equal share of the table; real "
@@ -148,6 +160,53 @@ register(
                 "torch.nn.functional.embedding on an HBM table, the "
                 "cpu_offload=False path (Qwen4ExpPLEDeviceEmbedding); device only."
             ),
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.embedding.embedding_row_gather",
+            function_name="profile_embedding_row_gather_sglang_triton",
+        ),
+        table_name=KIND,
+        args_schema=EmbeddingRowGatherArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's vocab_parallel_embedding on one rank's shard of a token embedding; "
+                "device only."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/embeddings/vocab_parallel_embedding.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="torch_sglang",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.embedding.embedding_row_gather",
+            function_name="profile_embedding_row_gather_torch_sglang",
+        ),
+        table_name=KIND,
+        args_schema=EmbeddingRowGatherArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "F.embedding in SGLang's environment, for a table that is not split; device only."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/vocab_parallel_embedding.py",
         ),
     )
 )

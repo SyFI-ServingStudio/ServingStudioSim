@@ -68,7 +68,12 @@ def test_kind_table_backend_runner_and_support_contract():
     spec = find_kernel_profiler_spec(KIND, _BACKEND)
 
     assert KIND == "dsa_index_cache_append"
-    assert known_backends(KIND) == [_BACKEND, _VLLM_BACKEND, _SGLANG_BACKEND]
+    assert known_backends(KIND) == [
+        _BACKEND,
+        _VLLM_BACKEND,
+        _SGLANG_BACKEND,
+        "sglang_norm_rope_fp4_store",
+    ]
     assert spec.kernel_kind == KIND
     assert spec.table_name == KIND
     assert spec.args_schema is DsaIndexCacheAppendArgs

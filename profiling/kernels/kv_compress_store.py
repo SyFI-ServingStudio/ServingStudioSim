@@ -62,8 +62,10 @@ DOC = KernelDoc(
         "RoPE, quantized and stored as one compressed key. row_positions and "
         "row_request_ids give each row's position and request; a row stores a "
         "key when position + 1 is divisible by compress_ratio. The 512-element "
-        "attention cache uses a CuTe DSL kernel; the 128-element indexer cache "
-        "uses Triton."
+        "attention cache uses a CuTe DSL kernel at ratios 4 and 128; the 128-element indexer cache "
+        "uses Triton. At ratio 1 there is nothing to pool: every row is normalized, rotated and "
+        "stored. At ratio 2 a key is made of two rows. SGLang stores both of these, and keeps the "
+        "rows that wait for their pair in a ring per request, with no block table."
     ),
     category="Attention",
     subcategory="Compressed sparse MLA",
@@ -74,17 +76,19 @@ DOC = KernelDoc(
         "TFLOPS = [A·(W·head_dim·5 + head_dim·8) + N·state_width] / time",
         "GB/s = [A·W·head_dim·2·4 + A·cache_row_bytes + N·(4 + 8 + 8 + 8) "
         "+ N·(state_width·5·4 + 16)] / time",
+        "SGLang: GB/s = [N·compress_ratio·head_dim·bytes(state_dtype) + A·(cache_row_bytes "
+        "+ 2·head_dim)] / time; no TFLOPS",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
         "Every launch is counted: saving the partial states, then compressing "
         "and storing the boundary rows. The 512-element C128 path takes three "
-        "launches; the C4 paths take two."
+        "launches; the C4 paths take two. SGLang's calls take one, or two for a prefill at ratio 2."
     ),
     caveats=(
         "state_width is 1024 for C4 with CuTe DSL and 512 otherwise; "
-        f"cache_row_bytes is {FP8_DS_MLA_ROW_BYTES} for CuTe DSL and "
+        f"cache_row_bytes is {FP8_DS_MLA_ROW_BYTES} for CuTe DSL and SGLang and "
         f"{FP8_INDEXER_ROW_BYTES} for Triton.",
         "Partial states and the RoPE table are generated values, not model activations.",
     ),
@@ -151,6 +155,60 @@ register(
                 "cache."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/models/deepseek_v4/common/ops/fused_compress_quant_cache.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_decode",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16, DType.FP32}),
+            kv=frozenset({DType.FP8_E4M3}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.kv_compress_store_sglang",
+            function_name="profile_kv_compress_store_sglang_decode",
+        ),
+        table_name=KIND,
+        args_schema=KvCompressStoreArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's c1_decode_norm_rope_store (ratio 1) and c2_decode_norm_rope_store (ratio "
+                "2)."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/dsv4/low_ratio_compress.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_prefill",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16, DType.FP32}),
+            kv=frozenset({DType.FP8_E4M3}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.kv_compress_store_sglang",
+            function_name="profile_kv_compress_store_sglang_prefill",
+        ),
+        table_name=KIND,
+        args_schema=KvCompressStoreArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's c1_decode_norm_rope_store (ratio 1) and c2_prefill_norm_rope_store "
+                "(ratio 2)."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/dsv4/low_ratio_compress.py",
         ),
     )
 )

@@ -17,7 +17,10 @@ weights come in, so it only permutes (n_group = topk_group = 1, routed scale
 (`trtllm_fp4_block_scale_moe`) takes the same `mxfp4_e2m1` / group 32 weights
 but leaves the activations in BF16: the GEMMs cast the weights and run BF16
 MMA, and it routes inside the call (`deepseek_v3`, ungrouped). `input_dtype`
-is the unquantized activation and output precision in every backend.
+is the unquantized activation and output precision in every backend. The CUTLASS
+MXFP4 backend (`cutlass_fused_moe` with `use_mxfp8_act_scaling`) takes the same
+weights and `precomputed_dsv4` routing, but its row starts from the BF16 hidden
+states: SGLang quantizes them inside the same function.
 """
 
 from __future__ import annotations
@@ -195,7 +198,10 @@ DOC = KernelDoc(
         "too tunes up to 8192 tokens. Its tensor cores run BF16, not the weight format: "
         "the Rust config states that with activation_format, and the precision column "
         "still shows the weight format.",
-        "Activation quantization is outside the call, and the router logits are synthetic.",
+        "Activation quantization is outside the call, except in the CUTLASS MXFP4 backend, "
+        "which times SGLang's mxfp8_quantize too. The router logits are synthetic.",
+        "The CUTLASS MXFP4 backend tunes up to 2048 tokens, what SGLang does for 2048-token "
+        "prefill chunks without attention DP.",
         "The vLLM NVFP4 backends tune up to max(8192, next power of two ≥ num_tokens); "
         "vLLM tunes up to max_num_batched_tokens·dp_size, which picks the same "
         "bucket for every shape it serves.",
@@ -463,6 +469,36 @@ register(
                 "final expert combination."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_cutlass_sm120_mxfp4",
+        # SGLang sends MXFP4 experts to this call on SM120; SM100 takes the TRT-LLM one and
+        # SM90 the bf16-activation one.
+        supports=BackendSupport(
+            compute=frozenset({DType.MXFP4_E2M1}),
+            sm_targets=frozenset({"sm_120f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.mxfp4_mxfp8_cutlass_fused_moe",
+            function_name="profile_mxfp4_mxfp8_cutlass_fused_moe",
+        ),
+        table_name=KIND,
+        args_schema=Nvfp4FusedMoeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer's cutlass_fused_moe with MXFP4 weights and MXFP8 activations, "
+                "preceded by the mxfp8_quantize of the hidden states, as SGLang runs them on "
+                "SM120."
+            ),
+            url="https://github.com/sgl-project/sglang",
         ),
     )
 )
