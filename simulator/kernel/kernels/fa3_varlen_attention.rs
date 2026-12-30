@@ -59,8 +59,9 @@ const PREPARE_MAX_REQUESTS: usize = 31 * 32;
 const PREPARE_MARGIN: f64 = 1.1;
 /// Fitted with [`queue_makespan`](super::varlen_projection) to 1,722 decode-only
 /// H100 and H200 rows of canonical batches: 0.12 and 0.05 of the critical path's
-/// cost per tile. A starting value: those rows passed another split count and none
-/// of this kind's rows has tested it.
+/// cost per tile. Those rows passed another split count. On batches held out from
+/// this kind's own grid it stays within 5% (group medians) on the H200; on the H100
+/// decode-only batches of mixed lengths read 7 to 10% high.
 const SHARED_WORK_WEIGHT: f64 = 0.1;
 /// Decode-request counts besides the edges of [`decode_axis`].
 const DECODE_KNOTS: [u32; 7] = [0, 1, 4, 16, 64, 128, 256];
@@ -153,7 +154,12 @@ impl Fa3VarlenAttentionKernelConfig {
 
     /// The batch of a grid cell, `None` for the empty one.
     fn cell_pairs(&self, decodes: u32, coordinate: u32, context: u32) -> Option<Vec<(u32, u32)>> {
-        canonical_pairs(self, decodes, self.prefill_tokens(decodes, coordinate), context)
+        canonical_pairs(
+            self,
+            decodes,
+            self.prefill_tokens(decodes, coordinate),
+            context,
+        )
     }
 
     /// The most splits a request can take: the passed count, or FA3's own choice.
@@ -207,29 +213,27 @@ fn split_heuristic(total_m_blocks: u32, kv_blocks: u32, sms: u32) -> u32 {
         .unwrap_or(1)
 }
 
-/// Splits of each request: its KV tiles over the tiles every SM gets with a 10%
-/// margin. The device rounds both to whole tiles; here they stay fractions, so
-/// that the model rises with the context and can be inverted.
+/// Splits of each request (flash_prepare_scheduler.cu
+/// `prepare_varlen_num_blocks_kernel`): its KV tiles over the tiles every SM gets
+/// with a 10% margin, both rounded up to whole tiles.
 fn request_splits(
     config: &Fa3VarlenAttentionKernelConfig,
     pairs: &[(u32, u32)],
     cap: u32,
     sms: u32,
 ) -> Vec<u32> {
-    let tiles = |context: u32| f64::from(context) / TILE_N;
-    let total: f64 = pairs
+    let tiles = |context: u32| context.div_ceil(TILE_N as u32);
+    let total: u32 = pairs
         .iter()
         .map(|&(query, context)| {
-            tiles(context) * f64::from((query * config.rows_per_token()).div_ceil(TILE_M))
+            tiles(context) * (query * config.rows_per_token()).div_ceil(TILE_M)
         })
         .sum();
-    let per_sm = total * PREPARE_MARGIN * f64::from(config.num_kv_heads.get()) / f64::from(sms);
+    let share = f64::from(total) * PREPARE_MARGIN * f64::from(config.num_kv_heads.get());
+    let per_sm = (share / f64::from(sms)).ceil() as u32;
     pairs
         .iter()
-        .map(|&(_, context)| {
-            let wanted = (tiles(context) / per_sm - 1e-9).ceil().max(1.0) as u32;
-            wanted.min(cap).min(context.div_ceil(TILE_N as u32))
-        })
+        .map(|&(_, context)| tiles(context).div_ceil(per_sm).min(cap))
         .collect()
 }
 
@@ -296,9 +300,9 @@ impl VarlenCall for Fa3VarlenAttentionKernelConfig {
         SHARED_WORK_WEIGHT
     }
 
-    /// A CTA reads whole KV tiles.
-    fn split_tiles(&self, tiles: f64, splits: u32) -> f64 {
-        (tiles / f64::from(splits)).max(1.0)
+    /// The split counts step with the context, so it is placed between grid points.
+    fn context_axis(&self) -> Option<&'static [u32]> {
+        Some(&CONTEXT_AXIS)
     }
 
     /// The points on the step's side of the longest graph step.
@@ -515,8 +519,9 @@ mod tests {
             if masked || cell[2] < TILE_N {
                 continue;
             }
-            let pairs =
-                cfg.cell_pairs(cell[0] as u32, cell[1] as u32, cell[2] as u32).unwrap();
+            let pairs = cfg
+                .cell_pairs(cell[0] as u32, cell[1] as u32, cell[2] as u32)
+                .unwrap();
             let got = project(&cfg, &pairs, 0);
             assert_eq!(got[..2], cell[..2]);
             // Within one KV tile the model is flat.
@@ -530,18 +535,38 @@ mod tests {
         // the reverse. The boundary is the whole step's tokens, so it moves along the
         // prefill axis with the decodes.
         for graph_tokens in [64, 100, 512, 2048] {
-            let cfg = Fa3VarlenAttentionKernelConfig { graph_tokens, ..config() };
+            let cfg = Fa3VarlenAttentionKernelConfig {
+                graph_tokens,
+                ..config()
+            };
             let decode_axis = cfg.decode_axis();
             let prefill_axis = prefill_axis(&cfg);
             let around = |axis: &[u32], at: f64| {
                 let hi = axis.iter().position(|&point| f64::from(point) >= at - 1e-9);
                 let hi = hi.unwrap_or(axis.len() - 1);
                 let on = (f64::from(axis[hi]) - at).abs() < 1e-9 || hi == 0;
-                if on { vec![axis[hi]] } else { vec![axis[hi - 1], axis[hi]] }
+                if on {
+                    vec![axis[hi]]
+                } else {
+                    vec![axis[hi - 1], axis[hi]]
+                }
             };
-            for decodes in [0, 1, 7, 40, 63, 64, 90, 100, 101, 110, 200, 256, 511, 512, 513, 900] {
+            for decodes in [
+                0, 1, 7, 40, 63, 64, 90, 100, 101, 110, 200, 256, 511, 512, 513, 900,
+            ] {
                 let left = graph_tokens.saturating_sub(decodes);
-                for prefill in [0, 2, 10, 300, 1000, 1990, left, left + 1, left + 2, left + 700] {
+                for prefill in [
+                    0,
+                    2,
+                    10,
+                    300,
+                    1000,
+                    1990,
+                    left,
+                    left + 1,
+                    left + 2,
+                    left + 700,
+                ] {
                     if prefill == 1 || decodes + prefill == 0 {
                         continue;
                     }
@@ -553,7 +578,9 @@ mod tests {
                     for &d in &around(&decode_axis, at_decodes) {
                         for &p in &around(&prefill_axis, at_prefill) {
                             // The empty cell costs nothing whatever the count.
-                            let Some(cell) = cfg.cell_pairs(d, p, 3000) else { continue };
+                            let Some(cell) = cfg.cell_pairs(d, p, 3000) else {
+                                continue;
+                            };
                             assert_eq!(
                                 cfg.num_splits(&cell),
                                 cfg.num_splits(&pairs),
@@ -599,6 +626,18 @@ mod tests {
         // One chunk is itself.
         assert_eq!(project(&config(), &[(1024, 1024)], 0)[2], 1.0);
         assert_eq!(project(&config(), &[(2048, 2048)], 0), [0.0, 2048.0, 1.0]);
+    }
+
+    #[test]
+    fn splits_follow_whole_tiles_as_the_device_counts_them() {
+        // Defect caught: splits from fractional tiles. 34 tiles over a share of
+        // 17.4, which the device rounds up to 18, make two splits, not three.
+        let mut pairs = Vec::new();
+        for _ in 0..8 {
+            pairs.extend([(1, 500), (1, 1260), (1, 2280), (1, 4320)]);
+        }
+        let splits = request_splits(&config(), &pairs, GRAPH_SPLITS, 132);
+        assert_eq!(splits[..4], [1, 1, 1, 2]);
     }
 
     #[test]

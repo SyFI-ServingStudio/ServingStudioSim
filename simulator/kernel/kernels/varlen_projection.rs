@@ -86,7 +86,8 @@ pub(crate) enum CtaSchedule {
     /// its longest CTA with the short ones filling the rest.
     Waves,
     /// Each SM takes the next CTA in batch order when it finishes one
-    /// ([`queue_makespan`]): a long request late in the batch starts late.
+    /// ([`queue_makespan`]): a long request late in the batch starts late. The
+    /// CTAs are the device's own, of whole KV tiles ([`dispatched_works`]).
     BatchOrder,
 }
 
@@ -121,9 +122,12 @@ pub(crate) trait VarlenCall {
         SHARED_WORK_WEIGHT
     }
 
-    /// KV tiles one of `splits` CTAs reads of a range of `tiles`.
-    fn split_tiles(&self, tiles: f64, splits: u32) -> f64 {
-        tiles / f64::from(splits)
+    /// The contexts on the grid, for a call whose model steps with the context (a
+    /// split count that follows whole tiles). A context between two of them is then
+    /// placed where the model puts it between the two rows the cache reads, and
+    /// past the last one on their line. `None` inverts the model at every context.
+    fn context_axis(&self) -> Option<&'static [u32]> {
+        None
     }
 
     /// The prefill coordinates on the grid that a step of these counts lies
@@ -205,8 +209,54 @@ fn cta_works<C: VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32, sms: 
                 Some(window) => (first + 1.0 - window).max(0.0),
                 None => 0.0,
             };
-            let cta = call.split_tiles((end - start) / TILE_N, splits) + CTA_OVERHEAD_TILES;
+            let cta = (end - start) / TILE_N / f64::from(splits) + CTA_OVERHEAD_TILES;
             works.extend(std::iter::repeat_n(cta, copies));
+        }
+    }
+    works
+}
+
+/// Every CTA's work in the order the SMs take them, in whole KV tiles, for a call
+/// without a window. FA3 (tile_scheduler.hpp `tile_idx_to_work_tile`) goes through
+/// a request's M tiles from the last, which reads the most keys, to the first: for
+/// each KV head and split, or, unsplit, for all heads together. Each split holds
+/// `ceil(tiles / splits)` of the request's KV tiles and the last one what is left;
+/// a CTA reads those of them its M tile sees.
+fn dispatched_works<C: VarlenCall>(
+    call: &C,
+    pairs: &[(u32, u32)],
+    launched: u32,
+    sms: u32,
+) -> Vec<f64> {
+    let VarlenTiling {
+        tile_rows,
+        rows_per_token,
+        splits,
+    } = call.tiling(pairs, launched, sms);
+    let kv_heads = call.num_kv_heads();
+    let kv_tile = TILE_N as u32;
+    let mut works = Vec::new();
+    for (&(query, context), &splits) in pairs.iter().zip(&splits) {
+        let per_split = context.div_ceil(kv_tile).div_ceil(splits);
+        let work = |m_tile: u32, split: u32| {
+            let last_token = ((m_tile + 1) * tile_rows)
+                .div_ceil(rows_per_token)
+                .min(query);
+            let seen = (context - query + last_token).div_ceil(kv_tile);
+            let read = seen.saturating_sub(split * per_split).min(per_split);
+            f64::from(read) + CTA_OVERHEAD_TILES
+        };
+        let m_tiles = (query * rows_per_token).div_ceil(tile_rows);
+        if splits == 1 {
+            for m_tile in (0..m_tiles).rev() {
+                works.extend(std::iter::repeat_n(work(m_tile, 0), kv_heads as usize));
+            }
+        } else {
+            for _head in 0..kv_heads {
+                for split in 0..splits {
+                    works.extend((0..m_tiles).rev().map(|m_tile| work(m_tile, split)));
+                }
+            }
         }
     }
     works
@@ -240,7 +290,7 @@ fn wave_makespan<C: VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32, s
 /// Modelled makespan with every SM taking the next CTA in batch order as soon
 /// as it is free.
 fn queue_makespan<C: VarlenCall>(call: &C, pairs: &[(u32, u32)], launched: u32, sms: u32) -> f64 {
-    let works = cta_works(call, pairs, launched, sms);
+    let works = dispatched_works(call, pairs, launched, sms);
     let mut free_at = std::collections::BinaryHeap::with_capacity(sms as usize);
     let mut last = 0.0_f64;
     for &work in &works {
@@ -353,6 +403,16 @@ fn canonical_step<C: VarlenCall>(
     context: f64,
     sms: u32,
 ) -> f64 {
+    if let Some(axis) = call.context_axis() {
+        let (lo, hi) = around(axis, |at| f64::from(at) >= context);
+        let at = |context: u32| {
+            let pairs = canonical_pairs(call, decodes, prefill, context)
+                .expect("a grid neighbour of a non-empty batch is non-empty");
+            stepped_makespan(call, &pairs, pairs.len() as u32, sms)
+        };
+        let share = (context - f64::from(lo)) / f64::from(hi - lo);
+        return at(lo) + share * (at(hi) - at(lo));
+    }
     segment_model(call, decodes, prefill, context, |pairs, launched| {
         stepped_makespan(call, pairs, launched, sms)
     })
@@ -361,6 +421,17 @@ fn canonical_step<C: VarlenCall>(
             .expect("a grid neighbour of a non-empty batch is non-empty");
         stepped_makespan(call, &pairs, pairs.len() as u32, sms)
     })
+}
+
+/// The two neighbouring points of `axis` that end at the first one `reaches` holds
+/// for: the first two when that is the first point, the last two when it is none.
+fn around(axis: &[u32], reaches: impl Fn(u32) -> bool) -> (u32, u32) {
+    let hi = axis
+        .iter()
+        .position(|&at| reaches(at))
+        .unwrap_or(axis.len() - 1)
+        .max(1);
+    (axis[hi - 1], axis[hi])
 }
 
 /// The coordinate of `count` on `axis`, its `(coordinate, count)` grid points:
@@ -566,6 +637,16 @@ fn equivalent_context<C: VarlenCall>(
             .expect("a non-empty batch has a canonical batch");
         cost(&pairs, pairs.len() as u32)
     };
+    if let Some(axis) = call.context_axis() {
+        let modelled = |context: u32| canonical(f64::from(context));
+        if target <= modelled(axis[0]) {
+            return f64::from(axis[0]);
+        }
+        let (lo, hi) = around(axis, |at| modelled(at) >= target);
+        let (at_lo, at_hi) = (modelled(lo), modelled(hi));
+        let context = f64::from(lo) + (target - at_lo) / (at_hi - at_lo) * f64::from(hi - lo);
+        return context.min(f64::from(call.context_top()));
+    }
     // Fractional contexts: the model is linear in the context between integer
     // points, so interpolate there to keep the projection continuous.
     let model = |context: f64| {
