@@ -216,6 +216,12 @@ IMAGES = {
             ("vllm_deepgemm_e1f418c2_env",),
             python="/usr/bin/python3",
         ),
+        Image(
+            "vllm-rocm",
+            "profiling/container/vllm_rocm.Dockerfile",
+            ("vllm_rocm_env",),
+            python="/usr/bin/python3",
+        ),
     )
 }
 

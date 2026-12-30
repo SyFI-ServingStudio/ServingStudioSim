@@ -201,7 +201,7 @@ def test_worker_appends_row_provenance_to_backend_version() -> None:
 def test_a_row_names_the_image_that_measured_it(monkeypatch, tmp_path) -> None:
     # Defect: a backend that is not a package recorded no version, so its rows from
     # two engine images, or from an image with and without our patches, looked alike.
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(cuda="13.2")))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(cuda="13.2", hip=None)))
     monkeypatch.setattr(local_worker.importlib.metadata, "version", _only_vllm_is_installed)
     manifest = tmp_path / "image.json"
     monkeypatch.setattr(local_worker, "IMAGE_MANIFEST", manifest)

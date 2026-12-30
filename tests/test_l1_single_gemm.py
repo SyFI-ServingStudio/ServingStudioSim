@@ -1560,7 +1560,7 @@ def test_local_chunk_uses_selected_external_python_and_project_path(
     # The worker reports the card it saw; the chunk checks it against index 2.
     monkeypatch.setattr(
         "profiling.exec.local.gpu_uuids_for_indices",
-        lambda indices: [f"GPU-fake-{index}" for index in indices],
+        lambda indices, _vendor: [f"GPU-fake-{index}" for index in indices],
     )
     # The launcher's PyO3 child points these at the project venv; an env with
     # its own interpreter must not import the project's Torch through them.
@@ -1625,6 +1625,7 @@ def test_documented_profile_env_registry_complete():
         "sglang_env",
         "vllm_deepgemm_e1f418c2_env",
         "vllm_env",
+        "vllm_rocm_env",
     }
     assert set(ENV_REGISTRY) == expected_envs
     assert (

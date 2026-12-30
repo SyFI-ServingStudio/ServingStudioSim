@@ -69,6 +69,11 @@ class WorkUnit:
     gpu_name: str | None = None
 
     @property
+    def vendor(self) -> str:
+        """The vendor of the GPUs this unit runs on."""
+        return find_kernel_profiler_spec(self.kernel_kind, self.backend).supports.vendor
+
+    @property
     def size(self) -> int:
         """Ordering key. Spec count, because on a cold DB there is nothing else.
 
@@ -266,6 +271,25 @@ def collecting(collector: WorkCollector | None = None) -> Iterator[WorkCollector
         _active.collector = previous
 
 
+def gpus_to_issue_on(collector: WorkCollector) -> list[int]:
+    """The indices to ``issue`` ``collector`` on: the default pool's explicit cards
+    (``VIBESIM_PROFILE_GPUS``), else this host's idle ones of the vendor the work needs."""
+
+    from profiling.exec import get_default_pool
+    from profiling.exec.local import LocalGpuPool, find_idle_gpus
+
+    vendors = {unit.vendor for unit in collector.units()}
+    if len(vendors) != 1:
+        # Their cards share indices, and no host has been seen with both.
+        raise RuntimeError(f"the work needs GPUs of {sorted(vendors)}; issue each vendor's apart")
+    (vendor,) = vendors
+    pool = get_default_pool(vendor)
+    gpus = pool.gpus if isinstance(pool, LocalGpuPool) and pool.gpus else find_idle_gpus(vendor)
+    if not gpus:
+        raise RuntimeError(f"no idle {vendor} GPU to measure the collected work on")
+    return list(gpus)
+
+
 @dataclass
 class IssueReport:
     units: int = 0
@@ -308,7 +332,7 @@ def issue(
             outcome = execute_profile_batch(
                 unit.kernel_kind,
                 [dict(spec, backend=unit.backend) for spec in unit.specs],
-                pool=LocalGpuPool(gpus=assigned),
+                pool=LocalGpuPool(gpus=assigned, vendor=unit.vendor),
                 db_path=db_path,
                 gpu_name=unit.gpu_name if unit.gpu_name is not None else gpu_name,
             )

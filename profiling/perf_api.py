@@ -88,10 +88,8 @@ def issue_collected(expected_specs: int | None = None) -> None:
     Raises when a unit could not run, for the same reason.
     """
 
-    from profiling.exec import get_default_pool
-    from profiling.exec.local import LocalGpuPool, find_idle_gpus
     from profiling.gpu_policy import require_gpu
-    from profiling.plan import issue, set_collector
+    from profiling.plan import gpus_to_issue_on, issue, set_collector
 
     collector = set_collector(None)
     if collector is None:
@@ -130,12 +128,8 @@ def issue_collected(expected_specs: int | None = None) -> None:
         return
     require_gpu(f"measuring {recorded} missing profile.db spec(s)")
 
-    pool = get_default_pool()
-    gpus = pool.gpus if isinstance(pool, LocalGpuPool) and pool.gpus else find_idle_gpus()
-    if not gpus:
-        raise RuntimeError("no GPUs available to issue the collected profiling work")
-
-    report = issue(collector, db_path=DB_PATH, gpu_name=None, gpus=list(gpus))
+    gpus = gpus_to_issue_on(collector)
+    report = issue(collector, db_path=DB_PATH, gpu_name=None, gpus=gpus)
     logging.getLogger(__name__).info(
         "issued %d unit(s) as %d piece(s), %d spec(s) across %d GPU(s)%s",
         report.units,

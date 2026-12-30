@@ -161,13 +161,6 @@ def execute_profile_batch(
         for backend in sorted({spec.backend for spec in prepared_specs}):
             require_backend_on_gpu(kernel_kind, backend, gpu_name)
 
-    if pool is None:
-        from profiling.exec import get_default_pool
-
-        selected_pool = get_default_pool()
-    else:
-        selected_pool = pool
-
     # Same backend shares one profiler spec; same GPU count shares one acquired
     # chunk shape; same env one image (a backend's batch_env may send some of
     # its specs to another image).
@@ -198,9 +191,14 @@ def execute_profile_batch(
     # Identity validation happens once after all chunks finish, before any insert.
     for (backend, gpu_count, _env), classified_specs in classified_by_backend_gpu_count.items():
         profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
+        group_pool = pool
+        if group_pool is None:
+            from profiling.exec import get_default_pool
+
+            group_pool = get_default_pool(profiler_spec.supports.vendor)
         with span("pool.acquire", kind=kernel_kind, backend=backend):
             reserved_chunks = list(
-                selected_pool.acquire_chunks(
+                group_pool.acquire_chunks(
                     gpu_count,
                     max_concurrent=len(classified_specs),
                 )

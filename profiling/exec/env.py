@@ -219,6 +219,13 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         Path("/usr/bin/python3"),
         isolated_site_packages=True,
     ),
+    # vLLM's official ROCm image, for AMD GPUs. It exists only as the `vllm-rocm` image, so
+    # this entry too names the image's interpreter.
+    "vllm_rocm_env": ProfileEnv(
+        "vllm_rocm_env",
+        Path("/usr/bin/python3"),
+        isolated_site_packages=True,
+    ),
     # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the
     # DeepGEMM/DeepEP/FlashMLA/DeepSelect builds DeepInfer vendors. It exists only in its
     # image (DeepInfer publishes none and nothing installs it on a host), so this host

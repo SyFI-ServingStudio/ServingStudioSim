@@ -77,6 +77,11 @@ def measure_kernel(
             f"measure supports COMPUTE (CUPTI) kernels only; "
             f"{kernel_kind}:{resolved_backend} is {profiler_spec.metric_family.value}"
         )
+    if profiler_spec.supports.vendor != "NVIDIA":
+        raise MeasureError(
+            f"measure needs CUPTI; {kernel_kind}:{resolved_backend} runs on "
+            f"{profiler_spec.supports.device_rule()}"
+        )
 
     resolved_output_dir = Path(output_dir).resolve()
     resolved_output_dir.mkdir(parents=True, exist_ok=True)

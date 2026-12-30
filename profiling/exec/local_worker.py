@@ -214,15 +214,19 @@ def _current_gpu_name() -> str | None:
 
 def _visible_gpu_uuids() -> list[str] | None:
     """UUIDs of the CUDA devices this process can see, in device order, spelled as
-    ``nvidia-smi`` spells them (``GPU-…``)."""
+    ``nvidia-smi`` or ``amd-smi`` spells them (``GPU-…``)."""
     try:
         import torch
 
         if torch.cuda.is_available():
-            return [
-                f"GPU-{torch.cuda.get_device_properties(index).uuid}"
+            uuids = [
+                str(torch.cuda.get_device_properties(index).uuid)
                 for index in range(torch.cuda.device_count())
             ]
+            if torch.version.hip:
+                # The 16 bytes are the characters of HIP's own spelling, the serial in hex.
+                uuids = [bytes.fromhex(uuid.replace("-", "")).decode() for uuid in uuids]
+            return [f"GPU-{uuid}" for uuid in uuids]
     except ImportError:
         pass
     return None
@@ -251,6 +255,8 @@ def _runtime_versions(backend: str) -> dict[str, str | None]:
         backend_version = importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
         backend_version = None
+    if torch.version.hip:
+        backend_version = f"{backend_version}; HIP {torch.version.hip}"
     # Most backends are not a package of their own, and a package version does not
     # say which patches the image carries; the image's input hash covers both.
     if IMAGE_MANIFEST.is_file():

@@ -182,6 +182,9 @@ class Table:
             "retry_count",
             "outlier_reason",
             *metric_columns,
+            # Written here, not left to the column's default: that is SQLite 3.38's
+            # unixepoch(), and the ROCm image carries 3.37.
+            "created_at",
         ]
         placeholders = ", ".join("?" for _ in columns)
         # Replacement policy: same (gpu_name, backend, args) overwrites the
@@ -578,6 +581,7 @@ class Table:
             row.retries,
             row.doubt,
             *(metric_values[column] for column in metric_columns),
+            storage.epoch(_utc_now()),
         ]
 
     def _metric_columns(self) -> list[str]:
@@ -755,7 +759,9 @@ def _driver_version() -> str | None:
             check=True,
         )
     except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
+        # An AMD host: the version of the amdgpu kernel module.
+        amdgpu = Path("/sys/module/amdgpu/version")
+        return amdgpu.read_text().strip() if amdgpu.is_file() else None
     first_line = result.stdout.splitlines()[0].strip() if result.stdout.splitlines() else ""
     return first_line or None
 
