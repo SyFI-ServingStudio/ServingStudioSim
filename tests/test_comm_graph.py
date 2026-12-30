@@ -260,6 +260,25 @@ def test_a_call_cupti_slows_has_no_row(monkeypatch, call_us, added_us, kept):
     assert kept or "CUPTI changes a call" in time.reason
 
 
+def test_a_call_that_drifts_is_held_against_both_sides_of_the_window(monkeypatch):
+    """It gets 10 us shorter from phase to phase: CUPTI's turns lie between the others."""
+    windows = []
+
+    def call_us(replay, cupti):
+        if cupti and (not windows or windows[-1] != "on"):
+            windows.append("on")
+        if not cupti and windows and windows[-1] == "on":
+            windows.append("off")
+        # The windows before the call's own count kernels and time the meeting alone.
+        return 100.0 - 10.0 * len(windows)
+
+    time = _time(monkeypatch, call_us)
+    assert not isinstance(time, RefusedTime)
+    before, after = time.trace["a_turn_before_and_after_cupti_us"]
+    assert before - after == pytest.approx(20.0)
+    assert time.trace["cupti_adds_to_the_call_us"] == pytest.approx(0.0)
+
+
 @pytest.mark.parametrize(("added_us", "kept"), [(0.0, True), (2.6, False)])
 def test_a_meeting_cupti_slows_is_not_the_calls(monkeypatch, added_us, kept):
     time = _time(

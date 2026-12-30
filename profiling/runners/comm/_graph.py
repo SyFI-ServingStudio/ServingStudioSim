@@ -26,6 +26,9 @@ rank's last kernel. The row is the median over the calls and the replays.
 * CUPTI may slow a call. The graph is therefore replayed without it as well, timed by two
   events in it, and so is one without the calls. What CUPTI adds to a turn, less what it adds
   to a turn without the call, may be 2.5 us or 2% of the row; past that the row is refused.
+  A turn without CUPTI is the mean of one timed before the window and one after it, because
+  a call at the power limit does not hold still: over 4 B200s a mega MoE of 1.08 ms took
+  1,174, 1,197 and 1,181 us a turn without CUPTI, and 1,173 and 1,188 in the windows between.
   The KDA state exchange over 4 B200s takes 9-18 us longer under CUPTI. On another machine
   with 8 B200s it added 3-4 us to a turn with a mega MoE of 4 or 24 tokens, and as much to
   the meetings and the L2 clear alone. The row itself is CUPTI's, with nothing taken off.
@@ -181,16 +184,18 @@ def collective_time_ms(
     turn_us = max(gather(turns(graph, 2)[-1]))
     lead = min(_MAX_LEAD, math.ceil(_LEAD_US / (turn_us * GRAPH_CALLS)))
     replay(graph, lead)
-    without = turns(graph, _REPLAYS)
+    before = turns(graph, _REPLAYS)
     # One window for all replays: to open or close one takes long enough for the clock to
     # recover, so a call that computes gets its lead again inside.
     dropped = max(_DROPPED_REPLAYS, lead) if reads_weights else _DROPPED_REPLAYS
     profiler.start()
     slowed = turns(graph, dropped + _REPLAYS)
     replays = _replays(profiler.stop(), len(slowed), *sizes)
+    replay(graph, dropped)
+    after = turns(graph, _REPLAYS)
     mine = _Rank(
         run_once is not None,
-        (idle_without, idle_slowed, without, slowed[dropped:]),
+        (idle_without, idle_slowed, before, slowed[dropped:], after),
         replays[dropped:],
     )
     return _row_ms(gather(mine))
@@ -210,8 +215,9 @@ class _Rank(NamedTuple):
     """What one rank measured."""
 
     calls: bool  # False: it only meets.
-    # Microseconds a turn, of each replay: without a call and with it, each without CUPTI and with.
-    turns_us: tuple[list[float], list[float], list[float], list[float]]
+    # Microseconds a turn, of each replay: without a call, without CUPTI and with it; then with
+    # the call, before CUPTI, with it and after it.
+    turns_us: tuple[list[float], list[float], list[float], list[float], list[float]]
     replays: list[list[_Turn] | str]  # Or what is wrong with a replay's records.
 
 
@@ -282,14 +288,15 @@ def _row_ms(ranks: list[_Rank]) -> TracedTime:
         return RefusedTime(f"a call of {min(times):.1f} us", trace)
     row = median(times)
     # The ranks end a replay together: its slowest rank's turn is the turn.
-    idle, idle_slowed, turn, turn_slowed = (
+    idle, idle_slowed, before, turn_slowed, after = (
         median(max(us) for us in zip(*(rank.turns_us[i] for rank in ranks), strict=True))
-        for i in range(4)
+        for i in range(5)
     )
-    whole, alone = turn_slowed - turn, idle_slowed - idle
+    whole, alone = turn_slowed - (before + after) / 2, idle_slowed - idle
     limit = max(_SLOWED_US, _SLOWED_SHARE * row)
     trace |= {
         "row_us": row,
+        "a_turn_before_and_after_cupti_us": [before, after],
         "cupti_adds_to_a_turn_us": whole,
         "cupti_adds_to_a_turn_without_the_call_us": alone,
         "cupti_adds_to_the_call_us": whole - alone,
