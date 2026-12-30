@@ -73,8 +73,8 @@ def profile_layered_kv_norm_rope_cache_write_sglang_jit(
             )
 
         call()
-        normed = rms_normalize(torch, kv, weight, _EPS).bfloat16()
-        want = rotate_tail(torch, normed, freqs)
+        # The V4 store quantizes the fp32 norm; only the V4.1 layouts round it to bf16 first.
+        want = rotate_tail(torch, rms_normalize(torch, kv, weight, _EPS), freqs)
         values, tail = cache_values(torch, cache, slots, page_size)
         expect_close(_BACKEND, "the FP8 part", values, round_query(torch, want[:, :-ROPE_DIM]))
         expect_close(_BACKEND, "the RoPE part", tail, want[:, -ROPE_DIM:])
