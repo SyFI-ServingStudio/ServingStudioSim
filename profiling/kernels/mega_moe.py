@@ -166,10 +166,18 @@ DOC = KernelDoc(
         "DeepGEMM sizes a GPU's expert blocks by that GPU's own token count, not by the rows "
         "routed to it. A GPU that enters nearly empty takes 16-row blocks, and the call can take "
         "several times as long. Zero own tokens is slower still than a few; why is open.",
-        "One row is past the 2% that CUPTI may change a call by: deepgemm_nvfp4_sm100 on B200, "
-        "4 GPUs, hidden size 6,144, 256 experts, with 2,048, 1,366, 1,365 and 1,365 tokens a GPU. "
-        "Four tries read 574 to 591 us, each 2.4 to 4.1% less than without CUPTI; 588.3 us is "
-        "stored. The cause is not known.",
+        "CUPTI's readings on B200 are close to the time without CUPTI, not equal to it. In 544 "
+        "readings (24 of them of cute_gemm_rs and mega_moe_relu2_postnorm) the median "
+        "difference was +1.0% below 100 us, +0.5% at 100-200 us, -1.0% at 0.5-1 ms and within "
+        "0.4% elsewhere, and at 0.5-1 ms the middle eight in ten lay between -3.2 and +1.6%. "
+        "The 267 rows of deepgemm_nvfp4_sm100 measured by d10ac778f come from a check with a "
+        "median of -1.5% at 0.5-2 ms. The cause is not known.",
+        "Six B200 rows past the 2% that CUPTI may change a call by are stored, because "
+        "deployments need them. deepgemm_nvfp4_sm100, 4 GPUs, 256 experts, 2,048 tokens on the "
+        "fullest GPU: 588.3 us, four readings 2.4 to 4.1% below the time without CUPTI. "
+        "deepgemm_sm100, 4 GPUs, 416 experts, 1,024 to 3,072 tokens on the fullest GPU, five "
+        "rows of 594 to 720 us: each the median of two readings, 2.4 to 18.3% off. Two readings "
+        "of the 700.5 us row, 3,072 tokens, are 17% apart. The cause is not known.",
         "Energy is the mean per-GPU energy of back-to-back launches.",
     ),
     reference="profiling.runners.moe.mega_moe_reference",
