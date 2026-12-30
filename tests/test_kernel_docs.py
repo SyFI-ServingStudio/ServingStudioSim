@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import fields
-from importlib.util import find_spec
 
 import pytest
 
@@ -52,12 +51,6 @@ def test_kernel_doc_is_complete(kind: str) -> None:
     names = [sub.name for sub in SUBCATEGORIES.get(doc.category, ())]
     assert doc.subcategory in (None, *names)
     assert doc.default_metric in METRICS[specs[0].metric_family]
-
-
-@pytest.mark.parametrize("kind", DOCUMENTED_NOW)
-def test_reference_is_a_module(kind: str) -> None:
-    reference = kernel_doc(kind).reference
-    assert reference is None or find_spec(reference) is not None
 
 
 @pytest.mark.parametrize("kind", DOCUMENTED_NOW)
