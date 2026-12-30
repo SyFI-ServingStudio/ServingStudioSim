@@ -61,7 +61,7 @@ impl KernelSpec for HcDownSiluSpec {
     type Input = HcLowRankKernelInput;
 
     const KIND: KernelKind = "hc_down_silu";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         sweep_grid()

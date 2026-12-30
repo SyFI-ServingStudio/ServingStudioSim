@@ -45,7 +45,7 @@ impl KernelSpec for SparseAttentionPrepareSpec {
     type Input = SparseAttentionPrepareKernelInput;
 
     const KIND: KernelKind = "sparse_attention_prepare";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])

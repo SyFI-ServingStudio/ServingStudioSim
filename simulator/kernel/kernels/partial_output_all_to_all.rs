@@ -39,7 +39,7 @@ impl KernelSpec for PartialOutputAllToAllSpec {
     type Config = PartialOutputAllToAllKernelConfig;
     type Input = PartialOutputAllToAllKernelInput;
     const KIND: KernelKind = "partial_output_all_to_all";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(config.num_gpus >= 2, "an all-to-all needs at least 2 GPUs, got {}", config.num_gpus);
