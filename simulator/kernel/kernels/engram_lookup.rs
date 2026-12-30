@@ -37,7 +37,7 @@ const QUANT_BLOCK_SIZE: u32 = 32;
 const MAX_LOCAL_HEADS: u32 = 24;
 /// The runner's largest pinned table (400M rows, 98 GiB).
 const MAX_TABLE_ROWS: u64 = 400_000_000;
-const RESIDENCIES: [&str; 4] = ["host_uva", "host_shared", "host_private", "device"];
+const RESIDENCIES: [&str; 5] = ["host_uva", "host_shared", "host_whole_anonymous", "host_private", "device"];
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EngramLookupKernelConfig {
@@ -51,8 +51,8 @@ pub struct EngramLookupKernelConfig {
     /// Rows of this rank's table slice (`part_num_embeddings`).
     /// Exact identity: sets the gather's TLB footprint.
     pub table_rows: u64,
-    /// `host_uva` (pinned host, half-SM grid), `host_shared` (one table for all ranks of the host) or `host_private` (a table per rank),
-    /// both on huge pages with the full grid, or `device` (HBM, full grid).
+    /// `host_uva` (pinned host, half-SM grid), `host_shared` (one table for all ranks of the host), `host_whole_anonymous` (the
+    /// whole table in one process's own memory) or `host_private` (a table per rank), all three on huge pages with the full grid, or `device` (HBM, full grid).
     pub residency: String,
     #[compute_dtype]
     pub weight_dtype: DType,

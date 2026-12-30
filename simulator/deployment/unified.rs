@@ -120,6 +120,12 @@ fn refuse_pd_decode_options(worker: &IterWorkerSel) -> anyhow::Result<()> {
 
 /// Check that `worker` is a recipe `arch` runs on.
 fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<()> {
+    if let IterWorkerSel::ChunkedPrefill { batch_policy, .. } | IterWorkerSel::Speculative { batch_policy, .. } = worker {
+        ensure!(
+            *batch_policy != BatchPolicy::Mix || !arch.separates_prefill_and_decode(),
+            "unified: this arch's engine never mixes prefills and decodes in a step; set the worker's batch_policy to separate-prefill-priority"
+        );
+    }
     if let Some(draft_tokens) = arch.draft_tokens() {
         return ensure_speculative(worker, draft_tokens);
     }
@@ -557,6 +563,24 @@ mod tests {
         }
         let error = ensure_worker(&arch, &speculative_worker(3)).unwrap_err();
         assert!(error.to_string().contains("draft_tokens"), "{error}");
+    }
+
+    /// SGLang runs a step of prefills or of decodes; a mixed one would reach the model's batch rule in the middle of a run.
+    #[test]
+    fn an_arch_that_never_mixes_refuses_the_mix_policy() {
+        let arch: IterArchSel = serde_yaml::from_str(
+            "{type: deepseek_v41_sglang_dspark, model_config: m.json, fp8: true, routing: corpus, draft_routing: popularity, \
+             max_running_requests: 16, chunked_prefill_size: 2048, draft_tokens: 3, engram_placement: host_shared, fabric: pcie}",
+        )
+        .unwrap();
+        let mut worker = speculative_worker(3);
+        let IterWorkerSel::Speculative { batch_policy, .. } = &mut worker else { unreachable!() };
+        *batch_policy = BatchPolicy::Mix;
+        let error = ensure_worker(&arch, &worker).unwrap_err();
+        assert!(error.to_string().contains("separate-prefill-priority"), "{error}");
+        let IterWorkerSel::Speculative { batch_policy, .. } = &mut worker else { unreachable!() };
+        *batch_policy = BatchPolicy::SeparatePrefillPriority;
+        ensure_worker(&arch, &worker).expect("separate steps");
     }
 
     #[test]

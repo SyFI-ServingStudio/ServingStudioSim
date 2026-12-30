@@ -309,6 +309,7 @@ fn deepseek_v41_calls_have_locations() {
 
 /// The arch types no map is for. Their runs have no necessary-work comparison by location.
 const WITHOUT_MAP: &[&str] = &[
+    "deepseek_v41_sglang_dspark",
     "deepseek_v4_vllm",
     "deepseek_v4_vllm_serial_streams",
     "ergo_vllm_mxfp4_pp",

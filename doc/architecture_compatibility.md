@@ -44,6 +44,7 @@ All run on one GPU.
 | `deepseek_v4_vllm`, `deepseek_v4_vllm_serial_streams` | V4 FP4 MoE, vLLM | four H200 in one NVLink domain: EP4, four attention-DP groups | `whole_prompt`, `chunked_prefill` |
 | `deepseek_v41_vllm`, `deepseek_v41_vllm_serial_streams` | V4.1-Flash: MXFP4 experts, MXFP8 dense, Engram | four B200: TP4 attention, EP4 experts | `whole_prompt`, `chunked_prefill` |
 | `deepseek_v41_vllm_dspark` | `deepseek_v41_vllm` with DSpark drafts | as above | `speculative` |
+| `deepseek_v41_sglang_dspark` | V4.1-Flash with DSpark drafts, SGLang's kernels on SM120 | four GPUs on PCIe: TP4 attention, EP4 experts | `speculative` |
 | `deepseek_v41_vllm_dp_attn_ep_moe` | V4.1-Flash, one engine per rank | attention DP, EP over the ranks, TP1 | `whole_prompt`, `chunked_prefill` |
 | `deepseek_v41_vllm_dp_attn_ep_moe_dspark` | the DP program with DSpark drafts | as above | `speculative` |
 | `deepseek_v41_vllm_pp` | V4.1-Flash | `pp_size` one-GPU stages, any partition | `pp` |
