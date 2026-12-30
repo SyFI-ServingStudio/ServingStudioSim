@@ -222,6 +222,12 @@ IMAGES = {
             ("vllm_rocm_env",),
             python="/usr/bin/python3",
         ),
+        Image(
+            "vllm-neuron",
+            "profiling/container/vllm_neuron.Dockerfile",
+            ("vllm_neuron_env",),
+            python="/opt/conda/bin/python",
+        ),
     )
 }
 

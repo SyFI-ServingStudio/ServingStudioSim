@@ -226,6 +226,13 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         Path("/usr/bin/python3"),
         isolated_site_packages=True,
     ),
+    # AWS's released vLLM Neuron image, for Trainium2. It exists only as the `vllm-neuron`
+    # image, so this entry too names the image's interpreter.
+    "vllm_neuron_env": ProfileEnv(
+        "vllm_neuron_env",
+        Path("/opt/conda/bin/python"),
+        isolated_site_packages=True,
+    ),
     # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the
     # DeepGEMM/DeepEP/FlashMLA/DeepSelect builds DeepInfer vendors. It exists only in its
     # image (DeepInfer publishes none and nothing installs it on a host), so this host

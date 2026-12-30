@@ -25,6 +25,7 @@ from profiling.kernels import (
     candidate_compact_lens,  # noqa: F401
     candidate_index_restore,  # noqa: F401
     clamped_swiglu,  # noqa: F401
+    compiled_decoder_graph,  # noqa: F401
     compress_state_prefill,  # noqa: F401
     compressed_sparse_mla_decode,  # noqa: F401
     compressed_sparse_mla_prefill,  # noqa: F401
