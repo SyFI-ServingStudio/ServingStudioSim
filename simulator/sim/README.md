@@ -42,6 +42,34 @@ For the layer overview see `doc/detailed_design/L7.md`.
   capped replay of a recorded timeline is a real workload and a single fused
   enum could not express it.
 
+  **Optional CPU front end (`frontend/server.rs`).** On independent text
+  traces, `workload.frontend_workers` selects the number of FIFO workers
+  rendering and tokenizing prompts. The cost in milliseconds is
+  `frontend_fixed_ms + frontend_us_per_prompt_token * (input_len + prefix_len) / 1000`.
+  Both costs default to zero and require a worker count when nonzero. Omit
+  all three settings for the usual release behavior. Traces with chained
+  sessions reject this option.
+
+  The client waits for trace eligibility and a `max_concurrency` permit,
+  then sends the request to the CPU queue. The request holds this permit
+  while queued, during tokenization and throughout engine processing.
+  With one permit and two CPU workers, the second request starts tokenizing
+  only after the engine finishes the first request. This differs from the
+  original #150 proposal, which placed the cap after tokenization.
+  Zero CPU cost gives exactly the direct replay path.
+
+  CPU workers finish in service-time order, with ties broken by trace row.
+  The scheduler keeps one completion per worker. With a cap, a FIFO also
+  stores the row index and send time of clients waiting for CPU service.
+  Uncapped replay leaves those rows in the shared trace until a worker is
+  free, retaining the rate-adjusted send time or zero for saturated replay.
+
+  `request_slo.arrival_time_ms`, TTFT and E2E use client send time. They
+  include CPU queueing and service but exclude the wait for a permit.
+  Engine stages and scheduling policies use the CPU completion time at
+  release into L6. Requests still on the CPU side at the duration limit
+  have no engine row.
+
   Under `chained`, a session takes its slot when its head is released and holds
   it until its final round completes — **including across tool waits**, when it
   has no request in flight at all. This is why the cap cannot be served by the

@@ -21,6 +21,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use super::graph::{ReleaseGraph, Releases};
+use super::server::FrontEndQueue;
 use super::{InputFileSchema, ReleaseMetadata, TraceTag};
 use common::{RequestId, Time};
 
@@ -472,6 +473,40 @@ impl ReplayScheduler {
             head: None,
             tree_in_flight: HashMap::new(),
         })
+    }
+
+    pub(super) fn check_front_end(&self) -> Result<()> {
+        if matches!(self.dependency, SessionDependencyState::Chained { .. }) {
+            bail!("workload.frontend_workers is supported only for traces without sessions");
+        }
+        Ok(())
+    }
+
+    /// Acquire the same client permits as direct replay. Requests held by
+    /// the CPU occupy a permit until they move to the engine, which keeps
+    /// that permit through completion.
+    pub(super) fn send_to_front_end(
+        &mut self,
+        releases: &Releases,
+        in_engine: u64,
+        now: Time,
+        queue: &mut FrontEndQueue,
+    ) {
+        let uncapped = self.capacity.max_active_units.is_none();
+        // An uncapped trace needs no explicit waiting queue. Lazily assign
+        // rows when a worker frees up, retaining their original send times.
+        let clock = if uncapped && self.arrival.mode == ArrivalMode::Saturated {
+            Time::ZERO
+        } else {
+            now
+        };
+        while !uncapped || queue.has_worker() {
+            let outstanding = in_engine + queue.len() as u64;
+            let Some((index, sent)) = self.next_ready(releases, outstanding, clock) else {
+                break;
+            };
+            queue.send(index, sent);
+        }
     }
 
     /// The next arrival that may enter right now: its index into `arrivals` plus

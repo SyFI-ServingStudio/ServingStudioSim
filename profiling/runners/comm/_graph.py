@@ -25,7 +25,9 @@ rank's last kernel. The row is the median over the calls and the replays.
   well: with two of 20 ms, that MoE read 793-865 us and 19-50 us less than without CUPTI.
 * CUPTI may slow a call. The graph is therefore replayed without it as well, timed by two
   events in it, and so is one without the calls. What CUPTI adds to a turn, less what it adds
-  to a turn without the call, may be 2.5 us or 2% of the row; past that the row is refused.
+  to a turn without the call, may be 2.5 us or 2% of the row; past that the call is timed
+  again, three times in all. If none passes, the row is the middle one of the three readings,
+  stored with its doubt (``DoubtfulTime``): at the power limit some calls never hold still.
   A turn without CUPTI is the mean of one timed before the window and one after it, because
   a call at the power limit does not hold still: over 4 B200s a mega MoE of 1.08 ms took
   1,174, 1,197 and 1,181 us a turn without CUPTI, and 1,173 and 1,188 in the windows between.
@@ -75,7 +77,7 @@ from statistics import median
 from typing import Any, NamedTuple
 
 from profiling.profilers.board import wait_for_full_clock
-from profiling.runners.metrics import RefusedTime, TracedTime
+from profiling.runners.metrics import DoubtfulTime, RefusedTime, TracedTime
 
 GRAPH_CALLS = 24
 _EAGER_CALLS = 6  # JIT, connection setup and allocator warmup.
@@ -94,6 +96,8 @@ _CLOCK_KERNELS = 100
 # What CUPTI may add to a call: the larger of the two.
 _SLOWED_US = 2.5
 _SLOWED_SHARE = 0.02
+# How often a call that CUPTI changes by more is timed, the first time included.
+_TRIES = 3
 
 
 def collective_time_ms(
@@ -105,8 +109,9 @@ def collective_time_ms(
 ) -> float:
     """Milliseconds per call. A rank that takes no part passes ``run_once=None``; it still
     joins every barrier and every meeting. All ranks (``group``, by default the whole world)
-    return the same time, or the same ``RefusedTime``. ``reads_weights``: the call also computes
-    with a layer's weights, and finds none of its data in L2."""
+    return the same time, or the same ``RefusedTime``. A reading CUPTI changes too much is taken
+    again, up to ``_TRIES`` in all, then stored with its doubt. ``reads_weights``: the call also
+    computes with a layer's weights, and finds none of its data in L2."""
     import torch.distributed as dist
 
     from profiling.profilers.cupti_kernel_profiler import (
@@ -197,30 +202,41 @@ def collective_time_ms(
     lead = min(_MAX_LEAD, math.ceil(_LEAD_US / (turn_us * GRAPH_CALLS)))
     phase = math.ceil(_PHASE_US / (turn_us * GRAPH_CALLS)) if reads_weights else 0
     count = min(_MAX_REPLAYS, max(_REPLAYS, phase))
-    replay(graph, lead)
-    before = turns(graph, count)
     # One window for all replays: to open or close one takes long enough for the clock to
     # recover, so a call that computes gets its lead again inside.
     dropped = max(_DROPPED_REPLAYS, lead) if reads_weights else _DROPPED_REPLAYS
-    profiler.start()
-    slowed = turns(graph, dropped + count)
-    launched = []
-    for _ in range(_CLOCK_KERNELS):
-        at = time.clock_gettime_ns(time.CLOCK_REALTIME)
-        token.add_(0)
-        torch.cuda.synchronize()
-        launched.append((at, time.clock_gettime_ns(time.CLOCK_REALTIME)))
-    records = sorted(profiler.stop(), key=lambda item: item["start_ns"])
-    replays = _replays(records[:-_CLOCK_KERNELS], len(slowed), *sizes)
-    replay(graph, dropped)
-    after = turns(graph, count)
-    mine = _Rank(
-        run_once is not None,
-        (idle_without, idle_slowed, before, slowed[dropped:], after),
-        replays[dropped:],
-        _clock_late(records[-_CLOCK_KERNELS:], launched),
-    )
-    return _row_ms(_on_one_clock(gather(mine)))
+
+    def reading() -> TracedTime:
+        replay(graph, lead)
+        before = turns(graph, count)
+        profiler.start()
+        slowed = turns(graph, dropped + count)
+        launched = []
+        for _ in range(_CLOCK_KERNELS):
+            at = time.clock_gettime_ns(time.CLOCK_REALTIME)
+            token.add_(0)
+            torch.cuda.synchronize()
+            launched.append((at, time.clock_gettime_ns(time.CLOCK_REALTIME)))
+        records = sorted(profiler.stop(), key=lambda item: item["start_ns"])
+        replays = _replays(records[:-_CLOCK_KERNELS], len(slowed), *sizes)
+        replay(graph, dropped)
+        after = turns(graph, count)
+        mine = _Rank(
+            run_once is not None,
+            (idle_without, idle_slowed, before, slowed[dropped:], after),
+            replays[dropped:],
+            _clock_late(records[-_CLOCK_KERNELS:], launched),
+        )
+        return _row_ms(_on_one_clock(gather(mine)))
+
+    # Every rank computes the same reading from what all gathered, so all stop at the same try.
+    doubtful = []
+    while len(doubtful) < _TRIES:
+        found = reading()
+        if not isinstance(found, DoubtfulTime):
+            return found
+        doubtful.append(found)
+    return _middle(doubtful)
 
 
 class _Turn(NamedTuple):
@@ -308,8 +324,19 @@ def _turns(records: list[dict], between: int, meeting: int) -> list[_Turn] | str
     return turns
 
 
+def _middle(readings: list[DoubtfulTime]) -> DoubtfulTime:
+    """The reading in the middle, with what all of them were."""
+    chosen = sorted(readings)[len(readings) // 2]
+    doubt = (
+        f"CUPTI changed the call by more than {_SLOWED_US} us and {_SLOWED_SHARE:.0%} in each of"
+    )
+    doubt += f" {len(readings)} readings: " + ", ".join(one.doubt for one in readings)
+    return DoubtfulTime(float(chosen), doubt, chosen.trace, retries=len(readings) - 1)
+
+
 def _row_ms(ranks: list[_Rank]) -> TracedTime:
-    """The row, or why there is none, and what else the ranks' records say about it."""
+    """The row, in doubt when CUPTI changed the call, or why there is none, and what else the
+    ranks' records say about it."""
     late = [rank.clock_late / 1e3 for rank in ranks]
     trace: dict[str, Any] = {
         "timer": "collective",
@@ -362,8 +389,7 @@ def _row_ms(ranks: list[_Rank]) -> TracedTime:
         "ranks_start_the_call_within_us": [median(started), max(started)],
     }
     if abs(whole - alone) > limit:
-        why = f"CUPTI changes a call by {whole - alone:.1f} us: its {row:.1f} us are not the time"
-        return RefusedTime(why, trace)
+        return DoubtfulTime(row / 1e3, f"{row:.1f} us ({whole - alone:+.1f})", trace)
     return TracedTime(row / 1e3, trace)
 
 

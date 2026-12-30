@@ -52,6 +52,15 @@ use op::{self, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput,
 
 // ───────────────────────── Deployment ─────────────────────────
 
+/// The DP target and proposer share a MoE backend. vLLM keeps its own
+/// graph sizes, mHC and sampler even when it uses DeepGEMM for the MoE.
+#[derive(Clone, Copy, Debug)]
+pub enum DpSpeculation {
+    Dspark,
+    DsparkMegaMoe { target_redundant: u32, draft_redundant: u32 },
+    Dflash(DflashDeepInfer),
+}
+
 /// How a model is placed on GPUs, and which engine's kernels it runs.
 #[derive(Clone, Debug)]
 pub struct Deployment {
@@ -213,8 +222,12 @@ impl Deployment {
     /// DP + DSpark (vLLM), or DP + DFlash (DeepInfer, which needs dflash).
     #[allow(clippy::too_many_arguments)]
     pub fn data_parallel_dspark(model: &DeepseekV41ModelCfg, parallel: &DeepseekV41VllmDpParallel, demand: &ExpertDemand, fetch: EngramFetch, dspark: &DsparkCfg,
-        draft_demand: &ExpertDemand, draft_tokens: u32, dflash: Option<DflashDeepInfer>) -> Result<Self, BuildError> {
+        draft_demand: &ExpertDemand, draft_tokens: u32, proposer: DpSpeculation) -> Result<Self, BuildError> {
         let mut deployment = Self::data_parallel(model, parallel, demand, fetch)?;
+        let dflash = match proposer {
+            DpSpeculation::Dflash(options) => Some(options),
+            _ => None,
+        };
         let rules = deepinfer_dflash::draft_rules(dspark, parallel, draft_demand, draft_tokens, dflash)?;
         if rules.is_none() {
             // DeepInfer's own layout already holds every MTP layer's window.
@@ -241,8 +254,14 @@ impl Deployment {
             }
             _ => {
                 draft.max_rank_rows = parallel.max_num_batched_tokens.max(graphs.max_tokens());
-                let group = ExpertParallelGroup::new(ranks, Fabric::Nvlink, draft.max_rank_rows * ranks);
-                (MoeExchange::AllGather { group, demand: draft_demand.clone() }, None)
+                let moe = if let DpSpeculation::DsparkMegaMoe { target_redundant, draft_redundant } = proposer {
+                    deployment.moe = vllm_mega_moe(&deployment.geometry, ranks, demand.clone(), target_redundant, "target")?;
+                    vllm_mega_moe(&draft, ranks, draft_demand.clone(), draft_redundant, "draft")?
+                } else {
+                    let group = ExpertParallelGroup::new(ranks, Fabric::Nvlink, draft.max_rank_rows * ranks);
+                    MoeExchange::AllGather { group, demand: draft_demand.clone() }
+                };
+                (moe, None)
             }
         };
         deployment.graphs = graphs;
@@ -292,7 +311,9 @@ impl Deployment {
             .kind::<AllReduceSpec>(vllm::ALL_GATHER_PROXY_BACKENDS)
             .kind::<Nvfp4FusedMoeSpec>(vllm::MOE_BACKENDS)
             .kind::<MoeEpQuantizedAllGatherSpec>(data_parallel::COLLECTIVE_BACKENDS)
-            .kind::<MoeEpReduceScatterSpec>(data_parallel::COLLECTIVE_BACKENDS);
+            .kind::<MoeEpReduceScatterSpec>(data_parallel::COLLECTIVE_BACKENDS)
+            .kind::<MegaGateSpec>(data_parallel::MEGA_GATE_BACKENDS)
+            .kind::<MegaMoeSpec>(data_parallel::MEGA_MOE_BACKENDS);
         let Some(layout) = self.geometry.vllm() else {
             let defaults = call(defaults, "draft.head.lm_head", data_parallel::DEEPINFER_LM_HEAD_BACKENDS);
             let defaults = call(defaults, "head.lm_head", data_parallel::DEEPINFER_LM_HEAD_BACKENDS);
@@ -321,9 +342,7 @@ impl Deployment {
                 .kind::<DeepSelectTopkSpec>(data_parallel::DEEPINFER_TOPK_BACKENDS)
                 .kind::<DsaPagedMqaLogitsDecodeSpec>(data_parallel::DEEPINFER_INDEX_DECODE_LOGITS_BACKENDS)
                 .kind::<SparseMlaNormRopeCastPrefillSpec>(data_parallel::DEEPINFER_PREFILL_ATTN_BACKENDS)
-                .kind::<CompressedSparseMlaRopeCastSpec>(data_parallel::DEEPINFER_DECODE_ATTN_BACKENDS)
-                .kind::<MegaGateSpec>(data_parallel::DEEPINFER_MEGA_GATE_BACKENDS)
-                .kind::<MegaMoeSpec>(data_parallel::DEEPINFER_MEGA_MOE_BACKENDS);
+                .kind::<CompressedSparseMlaRopeCastSpec>(data_parallel::DEEPINFER_DECODE_ATTN_BACKENDS);
         };
         let defaults = defaults
             .kind_with_dtype::<SingleGemmSpec>(DType::Mxfp8E4m3, vllm::MXFP8_GEMM_BACKENDS)
@@ -367,6 +386,25 @@ pub fn deepinfer_layout(model: &DeepseekV41ModelCfg, decode_rows_per_request: u3
 pub fn mega_moe_group(model: &DeepseekV41ModelCfg, engine: &DeepInferEngine, demand: &ExpertDemand, ranks: u32, max_rank_rows: u32) -> ExpertGroup {
     let demand = engine.prefill_chunk_tokens.map_or_else(|| demand.clone(), |chunk| demand.with_group_size(chunk));
     let num_redundant = engine.num_redundant_experts;
+    let placement = if engine.force_load_balance { SlotPlacement::ForcedBalance { num_redundant } } else { SlotPlacement::Eplb { num_redundant } };
+    expert_group(model, ranks, max_rank_rows, demand, placement)
+}
+
+fn vllm_mega_moe(geometry: &Geometry, ranks: u32, demand: ExpertDemand, num_redundant: u32, role: &str) -> Result<MoeExchange, BuildError> {
+    let model = &geometry.model;
+    let slots = model.num_experts.checked_add(num_redundant).ok_or_else(|| data_parallel::fit_failed(format!("{role} expert slots overflow u32")))?;
+    if slots % ranks != 0 {
+        return Err(data_parallel::fit_failed(format!("{slots} {role} expert slots must split over {ranks} EP ranks")));
+    }
+    // A single marginal stands for every draft layer.
+    for layer in 0..model.num_layers {
+        demand.layer(layer as usize).map_err(|err| data_parallel::fit_failed(format!("{role} MegaMoE demand: {err:#}")))?;
+    }
+    let placement = if num_redundant == 0 { SlotPlacement::Contiguous } else { SlotPlacement::Eplb { num_redundant } };
+    Ok(MoeExchange::MegaMoe(expert_group(model, ranks, geometry.max_rank_rows, demand, placement)))
+}
+
+fn expert_group(model: &DeepseekV41ModelCfg, ranks: u32, max_rank_rows: u32, demand: ExpertDemand, placement: SlotPlacement) -> ExpertGroup {
     ExpertGroup {
         swiglu_limit: None,
         rank_count: ranks,
@@ -376,7 +414,7 @@ pub fn mega_moe_group(model: &DeepseekV41ModelCfg, engine: &DeepInferEngine, dem
         scoring: "sqrtsoftplus".into(),
         skew_demand: Some(demand.clone()),
         demand,
-        placement: if engine.force_load_balance { SlotPlacement::ForcedBalance { num_redundant } } else { SlotPlacement::Eplb { num_redundant } },
+        placement,
         max_rows_per_rank: max_rank_rows,
     }
 }

@@ -11,7 +11,7 @@ use super::{
     constants, deepinfer_engine, DEEPINFER_ONLY, dspark_draft, model_cfg, DeepseekV41Engine, ENGINES, vllm_bounded_replay,
     default_dspark_draft_tokens,
 };
-use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
+use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment, DpSpeculation};
 use crate::rules::data_parallel::{DeepInferEngine, DeepseekV41VllmDpParallel, DP_SIZE};
 use crate::rules::deepinfer_dflash::{DeepInferSampling, DflashDeepInfer};
 use crate::rules::engram_fetch::{EngramFetch, ENGRAM_FETCH_CHOICES};
@@ -19,6 +19,17 @@ use crate::rules::vllm::resolve_max_model_len;
 
 /// DeepInfer's default for both CUDA graph intervals.
 const DEEPINFER_GRAPH_INTERVAL: u32 = 8;
+
+const MOE_BACKENDS: [&str; 2] = ["flashinfer_trtllm", "deep_gemm_mega_moe"];
+
+/// vLLM's `--kernel-config` MoE backend, used by both target and proposer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeBackend {
+    #[default]
+    FlashinferTrtllm,
+    DeepGemmMegaMoe,
+}
 
 /// [`DeepseekV41VllmDspark`](super::DeepseekV41VllmDspark) over the DP4 target
 /// (`deepseek_v41_vllm_dp_attn_ep_moe`): rank-local sampler and proposer
@@ -72,12 +83,15 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
     #[serde(default)]
     #[param(string, default = "vllm", choices = ENGINES, cache_key)]
     pub engine: DeepseekV41Engine,
-    /// DeepInfer only: the target MoE's EPLB redundant slots.
+    /// vLLM only. DeepGEMM fuses dispatch, the routed and shared experts and combine on SM100.
+    #[serde(default)]
+    #[param(string, default = "flashinfer_trtllm", choices = MOE_BACKENDS, cache_key)]
+    pub moe_backend: MoeBackend,
+    /// Target MegaMoE redundant slots (DeepInfer or vLLM DeepGEMM).
     #[serde(default)]
     #[param(default = 0, cache_key)]
     pub num_redundant_experts: u32,
-    /// DeepInfer only: the draft MoE's redundant slots
-    /// (`dflash_num_extra_experts`).
+    /// Draft MegaMoE redundant slots, independent of the target.
     #[serde(default)]
     #[param(default = 0, cache_key)]
     pub draft_num_redundant_experts: u32,
@@ -124,7 +138,7 @@ pub struct DeepseekV41VllmDpAttnEpMoeDspark {
 impl DeepseekV41VllmDpAttnEpMoeDspark {
     pub fn build(&self, name: String, gpu: &str, bridge: &PerfApiBridge) -> Result<DeepseekV41SpeculativeModel> {
         let model = model_cfg(&self.model)?;
-        let (deepinfer, dflash) = self.deepinfer()?.unzip();
+        let (deepinfer, proposer) = self.speculation()?;
         let parallel = DeepseekV41VllmDpParallel {
             gpu_name: gpu.to_string(),
             max_model_len: resolve_max_model_len(self.max_model_len, model.max_position_embeddings)?,
@@ -150,8 +164,34 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
         // The target verifies the drafted tokens plus the one they extend.
         let demand = source.demand(0..model.num_layers as usize, verify_width)?;
         let deployment =
-            Deployment::data_parallel_dspark(&model, &parallel, &demand, self.engram_fetch, &dspark, &draft_demand, self.draft_tokens, dflash)?;
+            Deployment::data_parallel_dspark(&model, &parallel, &demand, self.engram_fetch, &dspark, &draft_demand, self.draft_tokens, proposer)?;
         DeepseekV41SpeculativeModel::build(&name, deployment.with_constants(constants(&self.model)?), bridge).context(BUILD_CONTEXT)
+    }
+
+    fn speculation(&self) -> Result<(Option<DeepInferEngine>, DpSpeculation)> {
+        match (self.deepinfer()?, self.moe_backend) {
+            (Some((engine, dflash)), backend) => {
+                ensure!(backend == MoeBackend::FlashinferTrtllm, "moe_backend is a vLLM option, DeepInfer already runs MegaMoE");
+                Ok((Some(engine), DpSpeculation::Dflash(dflash)))
+            }
+            (None, MoeBackend::DeepGemmMegaMoe) => Ok((
+                None,
+                DpSpeculation::DsparkMegaMoe {
+                    target_redundant: self.num_redundant_experts,
+                    draft_redundant: self.draft_num_redundant_experts,
+                },
+            )),
+            (None, MoeBackend::FlashinferTrtllm) => {
+                refuse_unread(
+                    "redundant experts require MegaMoE (engine: deepinfer or moe_backend: deep_gemm_mega_moe)",
+                    &[
+                        ("num_redundant_experts", self.num_redundant_experts != 0),
+                        ("draft_num_redundant_experts", self.draft_num_redundant_experts != 0),
+                    ],
+                )?;
+                Ok((None, DpSpeculation::Dspark))
+            }
+        }
     }
 
     /// The DeepInfer options of the target and of the proposer, `None` under vLLM; DeepInfer-only fields set under vLLM are an error.
@@ -165,7 +205,6 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
             DeepseekV41Engine::Vllm => refuse_unread(
                 DEEPINFER_ONLY,
                 &[
-                    ("draft_num_redundant_experts", self.draft_num_redundant_experts != 0),
                     ("sampler_*", sampling != Default::default()),
                     ("deepinfer_graph_interval", self.deepinfer_graph_interval.is_some()),
                     ("deepinfer_draft_graph_interval", self.deepinfer_draft_graph_interval.is_some()),
@@ -181,7 +220,7 @@ impl DeepseekV41VllmDpAttnEpMoeDspark {
         ensure!(graph_interval > 0 && draft_graph_interval > 0, "DeepInfer graph intervals must be positive");
         let engine = deepinfer_engine(
             self.engine,
-            self.num_redundant_experts,
+            if self.engine == DeepseekV41Engine::Deepinfer { self.num_redundant_experts } else { 0 },
             self.yoco_keep_tokens,
             self.engram_fetch,
             self.force_load_balance,
