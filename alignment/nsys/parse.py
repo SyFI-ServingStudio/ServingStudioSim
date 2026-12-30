@@ -1772,6 +1772,46 @@ def parse_trace(
     finally:
         con.close()
 
+    return build_parsed_document(
+        ranges,
+        sqlite=str(sqlite_path),
+        iteration_start=iteration_start,
+        iteration_end=iteration_end,
+        range_mode=range_mode,
+        scanned_kernel_rows=kernel_rows,
+        jit_module_loads=jit_module_loads,
+        metrics=metrics,
+        rank_metrics=rank_metrics,
+        forwards=forwards,
+        dp_rank_by_device=dp_rank_by_device,
+        tp_size=tp_size,
+        replica_ranks=replica_ranks or tp_size,
+        top_n=top_n,
+    )
+
+
+def build_parsed_document(
+    ranges: list[RangeStats],
+    *,
+    sqlite: str,
+    iteration_start: int | None,
+    iteration_end: int | None,
+    range_mode: str,
+    scanned_kernel_rows: int,
+    jit_module_loads: int,
+    metrics: dict[int, dict],
+    rank_metrics: dict[tuple[int, int], dict],
+    forwards: ForwardIndex,
+    dp_rank_by_device: dict[int, int],
+    tp_size: int,
+    replica_ranks: int,
+    top_n: int = 12,
+) -> dict:
+    """The normalized document of ranges whose kernels are already attached.
+
+    Everything specific to one trace format ends before this point, so every
+    capture reader (nsys here, `alignment/rocm`) builds its document through it.
+    """
     stages = sorted({r.stage for r in ranges})
     kernel_name_ids, kernel_names = build_kernel_name_index(ranges)
     by_stage = {
@@ -1821,12 +1861,12 @@ def parse_trace(
             },
             "incomplete_steps": alignment.incomplete_steps,
         },
-        "sqlite": str(sqlite_path),
+        "sqlite": sqlite,
         "iteration_start": iteration_start,
         "iteration_end": iteration_end,
         "range_mode": range_mode,
         "iterations": iterations,
-        "scanned_kernel_rows": kernel_rows,
+        "scanned_kernel_rows": scanned_kernel_rows,
         # Total device-code loads inside measured iterations. Nonzero means the
         # capture contains JIT warm-up; see per-iteration `jit_module_loads`.
         "jit_module_loads": jit_module_loads,
@@ -1839,7 +1879,7 @@ def parse_trace(
             str(device): rank for device, rank in sorted(dp_rank_by_device.items())
         },
         "tp_size": tp_size,
-        "replica_ranks": replica_ranks or tp_size,
+        "replica_ranks": replica_ranks,
         "kernel_sequences": kernel_sequences,
         "by_phase": by_phase,
         "by_stage": by_stage,
