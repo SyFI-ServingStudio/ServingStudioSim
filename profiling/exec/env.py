@@ -374,16 +374,36 @@ def read_image_manifest() -> dict[str, Any] | None:
     """The manifest of the profiler image this process runs in; None where there is none.
 
     A path given in ``VIBESIM_PROFILE_IMAGE_MANIFEST`` must hold one: the image's own
-    file is not read in its place.
+    file is not read in its place. A damaged manifest is an error wherever it is.
     """
+    from profiling.container.images import IMAGES
+
     named = os.environ.get(IMAGE_MANIFEST_ENV)
     path = Path(named or IMAGE_MANIFEST)
     if not named and not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("not an object")
+        envs = manifest.get("envs")
+        if not isinstance(envs, list) or not envs or not all(map(_is_name, envs)):
+            raise ValueError("envs is not a list of names")
+        if not _is_name(manifest.get("inputs")):
+            raise ValueError("inputs is not a hash")
+        # Some older images do not record their name; their first env gives it.
+        if "image" in manifest:
+            if not _is_name(manifest["image"]):
+                raise ValueError("image is not a name")
+        elif not any(envs[0] in image.envs for image in IMAGES.values()):
+            raise ValueError(f"no image name, and no image serves {envs[0]}")
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path} is not a profiler image manifest ({exc})") from None
+    return manifest
+
+
+def _is_name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def in_image_env(env_name: str) -> ProfileEnv:

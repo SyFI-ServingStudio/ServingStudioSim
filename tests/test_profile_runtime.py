@@ -253,18 +253,49 @@ def test_a_stored_row_says_when_its_image_is_unknown(stored_image):
     assert stored_image.store().endswith("image unknown")
 
 
-@pytest.mark.parametrize("content", [None, "not json"], ids=["missing", "invalid"])
-def test_a_named_manifest_that_cannot_be_read_stores_no_row(stored_image, monkeypatch, content):
-    stored_image.named.unlink()
-    if content is not None:
-        stored_image.named.write_text(content)
-    monkeypatch.setenv(IMAGE_MANIFEST_ENV, str(stored_image.named))
-    with pytest.raises(ValueError, match="named.json is not a profiler image manifest"):
+def test_a_manifest_without_an_image_name_is_named_by_its_env(stored_image):
+    stored_image.own.write_text('{"inputs": "aaaa", "envs": ["default_env"]}')
+    assert stored_image.store().endswith("image default:aaaa")
+
+
+def _stores_no_row(stored_image, monkeypatch, path: Path) -> None:
+    error = f"{path.name} is not a profiler image manifest"
+    with pytest.raises(ValueError, match=error):
         stored_image.store()
     assert not (stored_image.db / "single_gemm.db").exists()
     monkeypatch.setenv(PROFILE_RUNTIME_ENV, "in-image")
-    with pytest.raises(ValueError, match="named.json is not a profiler image manifest"):
+    with pytest.raises(ValueError, match=error):
         resolve_profile_env("default_env")
+
+
+def test_a_named_manifest_that_is_missing_stores_no_row(stored_image, monkeypatch):
+    stored_image.named.unlink()
+    monkeypatch.setenv(IMAGE_MANIFEST_ENV, str(stored_image.named))
+    _stores_no_row(stored_image, monkeypatch, stored_image.named)
+
+
+@pytest.mark.parametrize("which", ["named", "own"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not json",
+        "null",  # Defect: read as no manifest, so the row said its image was unknown.
+        "[]",
+        "{}",
+        '{"image": "x", "inputs": null, "envs": ["default_env"]}',  # Defect: "image x:None".
+        '{"image": "x", "inputs": "aaaa", "envs": []}',
+        '{"image": "x", "inputs": "aaaa", "envs": [null]}',
+        '{"image": "", "inputs": "aaaa", "envs": ["default_env"]}',
+        '{"image": null, "inputs": "aaaa", "envs": ["default_env"]}',
+        '{"inputs": "aaaa", "envs": ["no_such_env"]}',
+    ],
+)
+def test_a_damaged_manifest_stores_no_row(stored_image, monkeypatch, which, content):
+    path = getattr(stored_image, which)
+    path.write_text(content)
+    if which == "named":
+        monkeypatch.setenv(IMAGE_MANIFEST_ENV, str(path))
+    _stores_no_row(stored_image, monkeypatch, path)
 
 
 def test_an_image_builds_only_from_a_checkout_that_is_exactly_its_gitlink(tmp_path):
