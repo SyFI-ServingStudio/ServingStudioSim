@@ -26,6 +26,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners import tactic_labels
 from profiling.runners.autotune_cache import autotune_cached
+from profiling.runners.cuda_graph import capture_graph
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 from profiling.runners.moe.exact_topk import exact_topk_ids
@@ -351,8 +352,9 @@ def profile_fp8_block_fused_moe_sm100(
         with autotune_cached(autotune, tactic_labels.fp8_block_fused_moe()):
             run_once()
         torch.cuda.synchronize()
-        time_ms = Timer.cupti(run_once, warmup=3, interval_union=True)
-        energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
+        graph, _ = capture_graph(torch, run_once)
+        time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
+        energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise
     except Exception as exc:

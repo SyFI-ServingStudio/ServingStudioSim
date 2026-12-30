@@ -28,6 +28,7 @@ from profiling.db.args import DType, KernelArgs
 from profiling.db.doc import (
     CUPTI_METHOD,
     EP_RANKS_BY_LOAD,
+    MOE_GRAPH_METHOD,
     BackendDoc,
     KernelDoc,
     arg,
@@ -174,11 +175,9 @@ DOC = KernelDoc(
     default_metric="time_ms",
     method=(
         f"{CUPTI_METHOD} "
-        "Overlapping launches count once, by the time the GPU is busy. The vLLM"
-        " backend autotunes the call first, as vLLM does; the SGLang backend "
-        "does not, because SGLang tunes a different signature. The call is then "
-        "captured in a CUDA graph, and replays of the graph are timed, so the GPU "
-        "does not wait for the host between kernels."
+        f"{MOE_GRAPH_METHOD} "
+        "The vLLM backends autotune the call first, as vLLM does; the SGLang "
+        "backend does not, because SGLang tunes a different signature."
     ),
     caveats=(
         "The backends end at different points, so their times cover "

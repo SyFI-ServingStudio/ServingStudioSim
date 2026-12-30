@@ -635,8 +635,6 @@ def _profile_nvfp4_fused_moe_sm100(
         with scope:
             run_once()
             torch.cuda.synchronize()
-            # The eager call takes the host 10 to 25 us between kernels, so the GPU idled for
-            # up to 60% of the window and power-limited rows read fast.
             graph, _ = capture_graph(torch, run_once)
             time_ms = Timer.cupti(graph.replay, warmup=3, interval_union=True)
             energy_j = Energy.perf(graph.replay, per_iter_time_ms=time_ms)
