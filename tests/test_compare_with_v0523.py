@@ -1,0 +1,82 @@
+"""doc/pr/dsv41-flash-sglang/compare_with_v0523.py: what it derives from the captures."""
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "doc/pr/dsv41-flash-sglang/compare_with_v0523.py"
+
+
+@pytest.fixture(scope="module")
+def script():
+    spec = importlib.util.spec_from_file_location("compare_with_v0523", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    yield module
+    del sys.modules[spec.name]
+
+
+def node(depth, kind, ms, slot=None):
+    return {"depth": depth, "kind": kind, "total_ms": ms, "slot": slot}
+
+
+def test_a_max_counts_its_longest_child_and_streams_count_both(script):
+    nodes = [
+        node(0, "sum", 9),
+        node(1, "max", 5),
+        node(2, "leaf", 3, 0),
+        node(2, "sum", 5),
+        node(3, "leaf", 5, 1),
+        node(1, "parallel", 4),
+        node(2, "leaf", 4, 2),
+        node(2, "leaf", 2, 3),
+        node(1, "leaf", 1, 1),
+    ]
+    assert script.leaf_times(nodes) == {1: 6, 2: 4, 3: 2}
+
+
+def test_a_chunk_is_last_when_no_later_step_continues_it(script):
+    def step(iteration, pairs):
+        metrics = {"prefill_chunk_pairs": pairs, "decode_requests": 0, "decode_kv_lens": []}
+        return {"iteration": iteration, "metrics": metrics}
+
+    steps = [step(1, [[0, 512], [0, 512]]), step(2, [[512, 100], [0, 600]]), step(3, [[600, 8]])]
+    done = script.complete({"iteration_details": steps}, 6)["iteration_details"]
+    assert [item["metrics"]["prefill_chunk_is_last"] for item in done] == [
+        [False, True],
+        [True, False],
+        [True],
+    ]
+
+
+def test_acceptance_comes_from_how_far_contexts_move(script):
+    def step(*contexts, prefill=0):
+        return {"decode_kv_lens": list(contexts), "prefill_tokens": prefill}
+
+    steps = [
+        step(10, 20),
+        step(11, 23),
+        step(14, 24),
+        step(15, prefill=5),  # a prefill
+        step(16, 40),
+        step(30, 41),  # another request in the first place
+    ]
+    lengths = script.accepted_lengths(steps, 2)
+    assert lengths == [1, 3, 3, 1]
+    assert script.acceptance(lengths, 2) == [0.5, 1.0]
+
+
+def test_kernels_and_ops_meet_in_one_family(script):
+    for kernel, kind, backend in (
+        ("_w8a8_block_fp8_matmul", "single_gemm", "sglang_triton_block32_fp8"),
+        ("void cutlass::Kernel2<gemm_bf16>", "single_gemm", "sglang_tiny_or_linear"),
+        ("_mhc_post_split_h_kernel", "mhc_post_combine_rms_norm", "sglang_auto"),
+        ("void at::native::mbtopk::gatherTopK<float>", "dense_indexer_select_decode", "x"),
+        ("void at::native::vectorized_elementwise_kernel<4>", "elementwise", "torch_sglang"),
+    ):
+        assert script.family_of_kernel(kernel) == script.family_of_slot(kind, backend)
+    with pytest.raises(SystemExit, match="no family"):
+        script.family_of_slot("some_new_kind", "x")
