@@ -72,8 +72,10 @@ DOC = KernelDoc(
     ),
     caveats=(
         "One request; the engine runs the requests of a batch one after another.",
-        "The gather of the request's cache slots runs once per batch, not per layer, and is "
-        "left out.",
+        "The gather of the requests' cache slots runs once per batch and compression ratio, "
+        "not per layer, and has no row anywhere. On B200 it takes 34 us at 2,048 context "
+        "tokens, 49 us at 65,536 and 213 us at 1,048,576 (ratio 1), below 0.1% of the GPU "
+        "time of a 2,048-row prefill step.",
         "GB/s counts the packed keys and the FP32 scores once; the BF16 per-head products, "
         "which move more bytes than both, are left out.",
     ),
