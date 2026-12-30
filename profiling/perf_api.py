@@ -189,6 +189,24 @@ def measure_kernel(
     )
 
 
+def backends_compute(
+    kernel_kind: str, backends: list[str], compute_dtype: str | None, kv_dtype: str | None
+) -> list[bool]:
+    """Per backend, whether its registration (``BackendSupport``) admits a config of these
+    dtypes: the simulator's guard against pricing a kernel config on a backend that computes
+    another numeric format (an MXFP4 x MXFP8 MoE kernel for an NVFP4 config). The device is
+    not checked here. ``kernel_kind`` is the profile.db kind the backends are registered on."""
+    from profiling.db.args import DType
+    from profiling.db.registry import find_kernel_profiler_spec
+
+    compute = DType.from_value(compute_dtype) if compute_dtype is not None else None
+    kv = DType.from_value(kv_dtype) if kv_dtype is not None else None
+    return [
+        compute is None or find_kernel_profiler_spec(kernel_kind, backend).supports.allows(compute, kv)
+        for backend in backends
+    ]
+
+
 def get_current_gpu_name() -> str:
     return _get_current_gpu_name()
 

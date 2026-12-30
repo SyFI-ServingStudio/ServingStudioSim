@@ -44,7 +44,7 @@ def dequantize_mxfp8(torch: Any, values: Any, scale: Any) -> Any:
 def quantize_dequantize_mxfp8(torch: Any, x: Any) -> Any:
     """Round-trip FP32 rows through OCP MXFP8 (power-of-two scale >= amax/448)."""
 
-    blocks = x.reshape(*x.shape[:-1], -1, MX_BLOCK)
+    blocks = x.reshape(*x.shape[:-1], x.shape[-1] // MX_BLOCK, MX_BLOCK)
     amax = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=2.0**-127)
     scale = torch.exp2(torch.ceil(torch.log2(amax / E4M3_MAX)))
     quantized = (blocks / scale).to(torch.float8_e4m3fn).to(torch.float32)

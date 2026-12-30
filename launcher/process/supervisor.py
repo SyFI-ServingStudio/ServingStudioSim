@@ -36,6 +36,8 @@ class ProcessSupervisor:
             stdin_stream = self._open_stdin(spec, resources)
             process = self._spawn(spec, stdin_stream, stdout_stream, stderr_stream)
             started = time.monotonic()
+            if spec.on_start is not None:
+                spec.on_start(process.pid)
             termination_reason: str | None = None
             try:
                 if spec.timeout_seconds is None:

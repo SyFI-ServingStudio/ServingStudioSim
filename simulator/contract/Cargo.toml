@@ -1,0 +1,18 @@
+[package]
+name = "contract"
+version = "0.1.0"
+edition = "2021"
+description = "What a worker asks a model, and the KV and weight layouts a model reports"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow = "1"
+common = { path = "../common" }
+kernel = { path = "../kernel" }
+schema-derive = { path = "../derive/schema-derive" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }

@@ -5,7 +5,7 @@
 //! config over its batch/free axis** (a GEMM's peak TFLOP/s at its `n,k,dtype`
 //! swept across `m`, etc.). That ceiling is what the sim's `kernel-query peak` op
 //! reads straight off the fitted cache grid — see
-//! `simulator/src/introspect/mod.rs`. This module enumerates the run's unique
+//! `simulator/commands/introspect.rs`. This module enumerates the run's unique
 //! configs, asks the simulator for all their peaks in **one** batched subprocess
 //! (amortizing the PyO3/torch import), and caches the answer as
 //! `raw/kernel_grid_peaks.json` so re-analysis is a pure file read.

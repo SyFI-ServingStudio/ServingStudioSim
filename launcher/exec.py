@@ -20,6 +20,7 @@ import shutil
 import sys
 import sysconfig
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .binaries import PrebuiltBinaryError, build_output_dir, check_prebuilt, prebuilt_dir
@@ -385,8 +386,10 @@ async def run_logged_process(
     env: dict[str, str] | None = None,
     name: str,
     append_log: bool = False,
+    on_start: Callable[[int], None] | None = None,
 ) -> ProcessResult:
-    """Run a stage with combined output written directly to ``stdout.log``."""
+    """Run a stage with combined output written directly to ``stdout.log``.
+    `on_start` gets the root PID once it is spawned."""
 
     log_dir.mkdir(parents=True, exist_ok=True)
     return await _PROCESS_SUPERVISOR.run(
@@ -397,6 +400,7 @@ async def run_logged_process(
             log_path=log_dir / "stdout.log",
             append_log=append_log,
             name=name,
+            on_start=on_start,
         )
     )
 

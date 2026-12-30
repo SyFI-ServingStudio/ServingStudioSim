@@ -44,15 +44,15 @@ NORM_UNFUSED = "rms_norm"
 
 
 def ar_norm(operation, slot, role, unfused_first=None, **first):
-    rule = op(operation, "collective", role, [slot], sync=True)
+    rule = op(operation, "collective", role, [f"{slot}.fused"], sync=True)
     rule(AR_ONE, **first)
     rule(AR_TWO, **first)
     rule(AR_NORM, after=operation)
     op(f"{operation}_all_reduce", "collective", "unfused all-reduce above the fused cap (NCCL)",
-       [f"{slot}_all_reduce"], sync=True)(AR_UNFUSED, **(unfused_first or first))
+       [f"{slot}.all_reduce"], sync=True)(AR_UNFUSED, **(unfused_first or first))
     op(f"{operation}_residual_norm", "model",
        "unfused residual add + RMSNorm above the fused cap (Inductor Triton)",
-       [f"{slot}_residual_norm"])(NORM_UNFUSED, after=f"{operation}_all_reduce")
+       [f"{slot}.norm"])(NORM_UNFUSED, after=f"{operation}_all_reduce")
 
 
 def after_ar_norm(rule, name, *boundaries):
@@ -71,7 +71,7 @@ ar_norm("prologue.embed_ar_norm", "embed.ar_norm",
 quant_role = "FP8 per-token-group activation quant of the QKV input"
 qkv_quant = op("attn.qkv_input_quant", "attention", quant_role, ["attn.qkv_proj.input_quant"])
 after_ar_norm(qkv_quant, "per_token_group_quant_8bit_packed_register_kernel",
-              "prologue.embed_ar_norm", "ffn.ar_norm", "moe.ar_norm")
+              "prologue.embed_ar_norm", "ffn.ar_norm")
 op("attn.qkv_proj", "attention", "fused QKV projection (DeepGEMM FP8 block)",
    ["attn.qkv_proj.gemm"])("sm100_fp8_fp4_gemm_1d1d_impl", after="attn.qkv_input_quant")
 rope = op("attn.rope", "attention", "partial rotary + v scale (Inductor Triton)", ["attn.rope"])
@@ -95,24 +95,25 @@ router = op("moe.router", "moe", "router GEMM with FP32 output (cuBLAS)", ["moe.
 after_ar_norm(router, "nvjet_sm100_tss", "attn.ar_norm")
 router("splitKreduce_kernel", after="moe.router")
 routed = op("moe.routed", "moe",
-            "FlashInfer TRT-LLM MXFP4 x BF16 routed MoE: routing, FC1, FC2, finalize", ["fused_moe"])
+            "FlashInfer TRT-LLM MXFP4 x BF16 routed MoE: routing, FC1, FC2, finalize",
+            [f"moe.routed_rank{rank}" for rank in range(4)])
 routed("moe::dev::routing")
 routed("bmm_Bfloat16_MxE2m1Bfloat16")
 routed("moe::dev::finalize")
-ar_norm("moe.ar_norm", "moe.ar_norm",
-        "MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)", after="moe.routed")
+# One boundary closes the dense FFN and the MoE: they share the simulated slot.
+FFN_AR_ROLE = "dense FFN or MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)"
+ar_norm("ffn.ar_norm", "ffn.ar_norm", FFN_AR_ROLE, after="moe.routed")
 # Added for the pack: `alignment-campaign label` labels the folded inventory, where a
 # layer's repeat body can open on the previous layer's MoE all-reduce (capture 6264's
 # prefill/mixed sequences: finalize ends one body, the AR opens the next). The opening
 # kernel has no predecessor, so `after="moe.routed"` cannot fire there and the whole
 # QKV chain behind it stays unmapped. Only that AR is ever a body's first forward
 # kernel in the capture, so the empty-predecessor sentinel names it.
-moe_ar_at_body_start = op("moe.ar_norm", "collective",
-                          "MoE all-reduce + residual + RMSNorm (FlashInfer MNNVL)", ["moe.ar_norm"], sync=True)
+moe_ar_at_body_start = op("ffn.ar_norm", "collective", FFN_AR_ROLE, ["ffn.ar_norm.fused"], sync=True)
 moe_ar_at_body_start(AR_ONE, after_name="<none>")
 moe_ar_at_body_start(AR_TWO, after_name="<none>")
-op("moe.ar_norm_all_reduce", "collective", "unfused all-reduce above the fused cap (NCCL)",
-   ["moe.ar_norm_all_reduce"], sync=True)(AR_UNFUSED, after_name="<none>")
+op("ffn.ar_norm_all_reduce", "collective", "unfused all-reduce above the fused cap (NCCL)",
+   ["ffn.ar_norm.all_reduce"], sync=True)(AR_UNFUSED, after_name="<none>")
 
 gate_up_quant = op("ffn.gate_up_input_quant", "ffn", "FP8 quant of the dense FFN input",
                    ["ffn.gate_up_input_quant"])
@@ -125,8 +126,11 @@ op("ffn.down_input_quant", "ffn", "FP8 quant of the dense down input",
    ["ffn.down_input_quant"])("per_token_group_quant_8bit_packed_register_kernel", after="ffn.act_and_mul")
 op("ffn.down", "ffn", "dense down GEMM (DeepGEMM FP8 block)",
    ["ffn.down"])("sm100_fp8_fp4_gemm_1d1d_impl", after="ffn.down_input_quant")
-ar_norm("ffn.ar_norm", "ffn.ar_norm",
-        "dense FFN all-reduce + residual + RMSNorm (FlashInfer MNNVL)", after="ffn.down")
+ffn_ar_after_down = op("ffn.ar_norm", "collective", FFN_AR_ROLE, ["ffn.ar_norm.fused"], sync=True)
+ffn_ar_after_down(AR_ONE, after="ffn.down")
+ffn_ar_after_down(AR_TWO, after="ffn.down")
+op("ffn.ar_norm_all_reduce", "collective", "unfused all-reduce above the fused cap (NCCL)",
+   ["ffn.ar_norm.all_reduce"], sync=True)(AR_UNFUSED, after="ffn.down")
 
 select = op("epilogue.logits_select", "model", "gather the rows that need logits", ["logits_select"])
 select("index_elementwise_kernel", phase="sample", before_name="nvjet_sm100_tst")

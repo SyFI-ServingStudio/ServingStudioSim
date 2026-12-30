@@ -17,7 +17,7 @@ each index) and on ``vectorized_gather_kernel`` above; ``index_copy_`` runs
 0.17-1.7x and the strided-copy pass by 0.85-3.7x.
 
 Wire string: ``"indexed_row_copy"`` — matches the Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/indexed_row_copy.rs``.
+``simulator/kernel/kernels/indexed_row_copy.rs``.
 """
 
 from __future__ import annotations

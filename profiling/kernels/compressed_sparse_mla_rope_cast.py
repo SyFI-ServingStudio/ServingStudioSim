@@ -64,11 +64,14 @@ from profiling.db.registry import (
 )
 
 KIND = "compressed_sparse_mla_rope_cast"
+MOVED_BYTES = RunnerRef(
+    "profiling.runners.attention.compressed_sparse_mla_rope_cast", "moved_bytes"
+)
 # Bytes of one cache record per format, as this kind reads them and
 # q_pad_kv_rope_mxfp8_insert writes the window cache. mxfp8: 512 FP8 E4M3
 # values, then 16 UE8M0 scales (one per 32 dims). nvfp4: 512 E2M1 values
 # packed two per byte, then 32 scale bytes. Rust:
-# timing/kernels/compressed_sparse_mla_rope_cast.rs MXFP8_RECORD_BYTES and
+# kernel/kernels/compressed_sparse_mla_rope_cast.rs MXFP8_RECORD_BYTES and
 # NVFP4_RECORD_BYTES.
 MXFP8_RECORD_BYTES = 512 + 16
 NVFP4_RECORD_BYTES = 256 + 32
@@ -127,13 +130,14 @@ DOC = KernelDoc(
     subcategory="Compressed sparse MLA",
     formula=(
         "O = RoPE⁻¹(softmax(RoPE(q) · K_selᵀ / √head_dim, sink) · V_sel), cast to FP8",
-        "T = Σ query tokens; S = window keys + compressed keys selected over all T rows",
+        "T = Σ query tokens; S = window keys + compressed keys selected over all T rows; "
+        "R = distinct keys among them",
         "TFLOPS = 4 · num_heads · head_dim · S / time",
         "decode GB/s = [T · num_heads · (2 · head_dim + head_dim + head_dim/32) "
         "+ 4 · T · (window_size + index_topk if compress_ratio > 0) "
-        "+ record bytes of the S selected keys] / time",
+        "+ record bytes of the R keys] / time",
         "prefill GB/s: the same query and output bytes, plus (record + 1024) bytes "
-        "per gathered row and 1028 bytes per selected key",
+        "per gathered row, 1024 bytes per key in R and 4 bytes per key in S",
     ),
     default_metric="tflops",
     method=(
@@ -145,6 +149,9 @@ DOC = KernelDoc(
         "spread evenly, so no indexer runs."
     ),
     caveats=(
+        "A key that several queries read is counted once per launch in GB/s: after its first "
+        "read it is in L2, or could be: a launch that takes the keys a block at a time keeps "
+        "each block there until every query has read it.",
         "The runner takes head_dim 512, rope_dim 64, window_size 128, index_topk "
         "512, num_heads 64 or 128, compress_ratio 0, 1 or 2, contexts up to 1048576, "
         f"bf16 queries, an MXFP8 window cache ({MXFP8_RECORD_BYTES} B per token) and an "

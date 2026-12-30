@@ -690,9 +690,11 @@ impl KernelLadder {
             ),
         ] {
             // Per-worker anchoring and hierarchy reduction visit the same terms
-            // in different orders. Keep this stricter than the wire decoder's
-            // 1e-6 tolerance while allowing ordinary multi-worker FP summation.
-            let tolerance = expected.abs().max(1.0) * 1e-7;
+            // in different orders, and a timing-prediction case's expected total
+            // comes from an f32 `total_time_ms` (relative precision ~6e-8 per
+            // rounding, and more than one rounding adds up). Match the wire
+            // decoder's 1e-6.
+            let tolerance = expected.abs().max(1.0) * 1e-6;
             if (kernel_sum - expected).abs() > tolerance {
                 bail!(
                     "kernel ladder rung {rung_name:?} does not reconcile: {kernel_sum} vs {expected}"
@@ -887,5 +889,31 @@ mod tests {
         assert_eq!(aggregate.rungs.segmented_necessary, None);
         assert_eq!(aggregate.rungs.scope_fused_necessary, None);
         assert!(aggregate.kernels[0].necessary_work.is_none());
+    }
+
+    #[test]
+    fn f32_prediction_total_reconciles_but_a_real_gap_does_not() {
+        let kernel_sum = 8.578_621_964_2;
+        let ladder_with_total = |total: f64| {
+            let mut ladder = worker(
+                0,
+                kernel("model.gemm", kernel_sum, 3.0, 1.0),
+                NecessaryWorkPolicy::BatchLocked,
+            );
+            ladder.rungs.real = total;
+            ladder.rungs.busy = total;
+            ladder.rungs.balanced = total;
+            ladder.rungs.per_config_best = total;
+            ladder.rungs.sustained_limit = total;
+            ladder.rungs.achievable_limit = total;
+            ladder.rungs.hardware_limit = total;
+            ladder
+        };
+
+        // A measured prefill case: the f32 total is 1.01e-7 (relative) off.
+        ladder_with_total(8.578_621_093_75).validate().unwrap();
+        assert!(ladder_with_total(kernel_sum * (1.0 + 1e-5))
+            .validate()
+            .is_err());
     }
 }

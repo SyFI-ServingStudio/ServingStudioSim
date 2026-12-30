@@ -1041,8 +1041,7 @@ def _measured_key(segment_id: str, item: dict) -> str:
 
 def _simulated_key(segment_id: str, item: dict) -> str:
     operation = item.get("operation") or "unmapped"
-    # A worklet compiled into two tree positions gives its slots the same name
-    # in both, so without this the legend prints two identical rows and the
+    # A call in two tree positions gives its slots the same name in both, so without this the legend prints two identical rows and the
     # arrows into them cannot be told apart. The analyzer sends the shortest
     # label that separates them, and only when there is something to separate.
     context = item.get("context")

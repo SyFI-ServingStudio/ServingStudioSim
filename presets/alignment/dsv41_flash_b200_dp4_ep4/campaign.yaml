@@ -70,6 +70,7 @@ variants:
     worker:
       type: chunked_prefill
       max_batch_tokens: 2048
+      max_num_seqs: 64
       batch_policy: mix
       dp_placement: vllm-least-loaded
     profile_passes:

@@ -1,17 +1,14 @@
-"""DeepInfer's standalone mHC post (TileKernels ``mhc_post_fwd``).
+"""The mHC post alone.
 
 Wire string: ``"mhc_post"`` -- matches Rust ``KernelSpec::KIND`` in
-``simulator/src/timing/kernels/mhc_post.rs``.
+``simulator/kernel/kernels/mhc_post.rs``.
 
-One ``mhc_post_fwd_cuda_kernel`` launch: the finished sub-layer's output is
-mixed into the residual streams, ``streamⱼ ← postⱼ · x + Σᵢ combᵢⱼ · streamᵢ``.
-DeepInfer runs it alone where the next pre cannot fuse with it
-(``v4_modules/hc.py`` ``hc_post``): before an Engram layer's hook and after the
-last layer (``deepseek.py``).
+One launch: the finished sub-layer's output is mixed into the residual streams,
+``streamⱼ ← postⱼ · x + Σᵢ combᵢⱼ · streamᵢ``. Engines run it alone where the next
+pre does not fuse with it: before an Engram layer's hook and after the last layer.
 
-Why a new kind: no existing kind is the post alone; ``mhc_fused_post_pre_rms_norm``
-and ``mega_mhc`` include the next pre, ``hc_combine`` is the gated (not comb-matrix)
-combine of another model.
+``mhc_fused_post_pre_rms_norm`` and ``mega_mhc`` include the next pre;
+``hc_combine`` is the gated (not comb-matrix) combine.
 """
 
 from __future__ import annotations
@@ -37,19 +34,25 @@ DOC = KernelDoc(
         "matrix."
     ),
     description=(
-        "TileKernels' mhc_post_fwd as DeepInfer calls it outside the fused boundary: each new "
-        "stream is the post gate times the sub-layer output plus the comb-weighted sum of the old "
-        "streams. One launch, bf16 streams, fp32 mixes."
+        "The post outside the fused boundary, where no pre follows directly: each new stream is "
+        "the post gate times the sub-layer output plus the comb-weighted sum of the old streams. "
+        "One launch, bf16 streams, fp32 mixes."
     ),
     category="Normalization",
     subcategory="Hyper-connections",
     formula=("streamⱼ ← postⱼ · x + Σᵢ combᵢⱼ · streamᵢ",),
     default_metric="time_ms",
     method=(
-        f"{CUPTI_METHOD} One launch. The output is checked against an fp32 Torch "
+        f"{CUPTI_METHOD} One launch. The output is checked against a Torch "
         "transcription before timing."
     ),
-    caveats=("GB/s counts x, the streams and the mixes read and the streams written once.",),
+    caveats=(
+        "GB/s counts x, the streams and the mixes read and the streams written once.",
+        "Timed after reads have cleared L2, like every CUPTI row. This launch depends on that "
+        "state more than most: right after the kernels that wrote its inputs a small batch is "
+        "faster (Timer.cupti with clear_l2=False), and a large batch is slower when L2 holds "
+        "lines not yet written back.",
+    ),
 )
 
 register(
@@ -73,6 +76,27 @@ register(
         doc=BackendDoc(
             summary="TileKernels mhc_post_fwd, as DeepInfer's HCLayerMixin.hc_post calls it.",
             url="https://github.com/deepseek-ai/TileKernels",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_tilelang",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.mhc.mhc_post_vllm_tilelang",
+            function_name="profile_mhc_post_vllm_tilelang",
+        ),
+        table_name=KIND,
+        args_schema=MhcRmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_env",
+        doc=BackendDoc(
+            summary="vLLM's mhc_post_tilelang (what MHCPostOp dispatches to on NVIDIA GPUs).",
+            url="https://github.com/vllm-project/vllm",
         ),
     )
 )

@@ -359,7 +359,7 @@ def test_stream_breakdown_draws_the_reported_path_on_the_busiest_rank(
             {"phase": "forward", "operation": "attention.o_proj", "duration_ms": 6.0},
             {
                 "phase": "forward",
-                "operation": "moe.routed_experts.fused_moe",
+                "operation": "moe.routed_experts",
                 "duration_ms": 4.0,
             },
         ],
@@ -367,7 +367,7 @@ def test_stream_breakdown_draws_the_reported_path_on_the_busiest_rank(
             {"name": "o", "operation": "attention.o_proj", "critical_path_ms": 7.0},
             {
                 "name": "m",
-                "operation": "moe.routed_experts.fused_moe",
+                "operation": "moe.routed_experts",
                 "critical_path_ms": 5.0,
             },
         ],
@@ -381,7 +381,7 @@ def test_stream_breakdown_draws_the_reported_path_on_the_busiest_rank(
         },
         {
             "ph": "forward",
-            "op": "moe.routed_experts.fused_moe",
+            "op": "moe.routed_experts",
             "occ_ns": 7_000_000,
             "iv": [[1, 6_000_000, 10_000_000, 0, 0]],
         },

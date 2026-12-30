@@ -237,7 +237,7 @@ presets/alignment/
     campaign.yaml           the matrix: variants (topology) × cases (operating points)
                             plus `recorded_on`, the recording machine as facts
     acceptance.yaml         tolerances + a written rationale per exception
-    expert_popularity.json  measured routing demand, if the arch consumes it
+    expert_popularity.json  measured routing demand, if the model consumes it
     label_rules/            manifest.json + the rule files it names
     traces/invariants.json  each trace's sha256; the rows themselves are not
                             committed — `shapes` x `repeats` in campaign.yaml is
@@ -429,7 +429,7 @@ opens `alignment_kernel_inventory.jsonl`, whose largest instance is 338 MB.
 `compare` performs two independent judgements and does not blend them:
 
 - **Acceptance** against `acceptance.yaml`: OK / WARN / FAIL, non-zero exit on
-  FAIL. This is a declared threshold, following `conservation/workload.rs`.
+  FAIL. This is a declared threshold, following `analyzer/rust/src/conservation/workload.rs`.
 - **Drift** against the recorded golden: warn only, per `skills/dev-run-tests`'
   "goldens are monitors, not thresholds".
 

@@ -93,7 +93,8 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "Only the lookup kernel's launches are counted. Each timed launch reads "
+        "Every launch of the call counts: the lookup kernel and, from 36,864 rows on, the "
+        "sort of the ids before it. Each timed launch reads "
         "another id set from a pool of at least about a million distinct rows, "
         "so repeats find no rows left in L2 or the TLBs by an earlier launch. "
         "Before timing, the output must equal a PyTorch gather and dequantize "

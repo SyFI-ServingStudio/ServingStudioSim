@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use cost_tree::is_communication_kind;
 
 use serde_json::Value;
 
@@ -329,51 +330,6 @@ fn r3_uses_compute_throughput(
         && max_arithmetic_intensity_flops_per_byte >= hardware_ridge_flops_per_byte
 }
 
-/// Collective / point-to-point leaves: their resource is the network, so every
-/// rung limits their bytes by a link rate, and R6 counts them as unnecessary.
-///
-/// `sparse_mla_shard_q` is here: it is one Triton kernel that only stores
-/// query / output rows into the peers' symmetric-memory buffers between two
-/// barriers (the ShardQ token/head exchange), with no arithmetic of its own.
-///
-/// A kind that fuses communication into compute (`fused_ag_gemm`,
-/// `cute_gemm_rs`, `mega_moe*`, its DOC's `fuses_communication`) is not: it is
-/// a local leaf whose network bytes only bound it from below (see
-/// `SectionFoldPlan::network_bytes_per_flop_by_slot`).
-///
-/// `moe_alltoall` is here because it is the MoE expert-parallel exchange itself:
-/// leaving it out of this list would limit hundreds of milliseconds of MNNVL
-/// traffic by HBM, as optimizable local compute.
-///
-/// `moe_alltoall_prepare` deliberately stays on the compute side. Its time is
-/// dominated by the local atomics/index kernels that build the send layout
-/// (`computeCountAndIndice` and friends); it only wraps a tiny metadata exchange,
-/// so classifying it as communication would erase real local work.
-pub(super) fn is_communication_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "all_reduce"
-            | "all_reduce_fusion"
-            | "all_reduce_residual_rms_norm"
-            | "all_gather"
-            | "reduce_scatter"
-            | "all_to_all"
-            | "moe_alltoall"
-            | "moe_ep_all_gather"
-            | "moe_ep_quantized_all_gather"
-            | "row_all_gather"
-            | "moe_ep_reduce_scatter"
-            | "broadcast"
-            | "gather"
-            | "scatter"
-            | "send"
-            | "recv"
-            | "sparse_mla_shard_q"
-    ) || kind.starts_with("p2p")
-        || kind.starts_with("nccl")
-        || kind.starts_with("comm")
-}
-
 /// A communication leaf that leaves the node: the `p2p_inter` kind or backend
 /// (the cross-NVLink-domain NIC leg: PD KV transfer, cross-node PP, inter-domain
 /// MoE dispatch), or a collective configured on a NIC fabric. Its link is not
@@ -431,7 +387,8 @@ mod tests {
     use crate::optimality::compute_dtype::ComputeDtypeFields;
     use crate::optimality::grid_peaks::{GridPeakCatalog, GridPeakRates};
     use crate::optimality::spec::GpuSpec;
-    use crate::trace::manifest::{FlatCostNode, LeafDesc, Manifest, ManifestDoc, ManifestSection};
+    use crate::trace::manifest::{FlatCostNode, Manifest, ManifestDoc, ManifestSection};
+    use cost_tree::LeafDesc;
 
     #[test]
     fn cross_node_communication_r5_is_its_measured_rate() {
@@ -456,6 +413,8 @@ mod tests {
                         FlatCostNode::Leaf(2),
                     ],
                     node_labels: vec![None; 4],
+                    contention_rule: cost_tree::ContentionRule::CURRENT,
+                    slot_origins: Vec::new(),
                 },
             }],
         };
@@ -522,13 +481,20 @@ mod tests {
     #[test]
     fn naive_dp_ep_gather_and_scatter_are_communication() {
         for kind in [
+            "fixed_collective",
             "moe_ep_all_gather",
             "moe_ep_quantized_all_gather",
             "moe_ep_reduce_scatter",
             "row_all_gather",
+            "row_scatter_gather",
         ] {
             assert!(is_communication_kind(kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn kda_context_parallel_state_scan_is_communication() {
+        assert!(is_communication_kind("kda_cp_state_exchange"));
     }
 
     #[test]

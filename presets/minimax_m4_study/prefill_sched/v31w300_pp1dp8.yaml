@@ -1,0 +1,75 @@
+# MiniMax-M4 study (B300, report deployment): prefill_sched/v31w300_pp1dp8. Source runs: /home/kanzhu/m4_runs/20261209_sched/b300/runs/v31w300_pp1dp8_c* (minimax-m4 5170fbeb basis).
+deployment: pp
+workload:
+  arrival_mode: saturated
+  duration_ms: 14400000
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: []
+  request_rate: 1.0
+  run_to_end: false
+  system_idle_cap_s: 10.0
+  tick_dt_us: 100
+  trace_files:
+  - trace/m4/v31w300r10.csv
+  tree_idle_cap_s: 300.0
+  max_concurrency: ${concurrency}
+io:
+  log_dir: logs/minimax_m4_study/prefill_sched/v31w300_pp1dp8/c{concurrency}
+  cost_log_mode: full
+  kv_log_stride: 256
+  log_level: warn
+  log_output_token_times: true
+  log_stage_transitions: false
+pools:
+  stage:
+    groups:
+    - arch:
+        dp_size: 8
+        expert_popularity_file: model/expert_popularity/minimax_m4_borrowed_dsv41flash_dspark_k5.popularity.json
+        fp8: true
+        model_config: model/config/minimax_m4.json
+        pp_size: 1
+        routing: popularity
+        type: minimax_m4_pp
+      gpu: NVIDIA B300
+      replicas: 1
+      worker:
+        attn_gpu_memory_gb: 22.5
+        dp_placement: vllm-least-loaded
+        dram_tier_gb: 600
+        dram_tier_gb_per_s: 50.0
+        dram_tier_writes: hbm-evictions-exclusive
+        external_decode: true
+        force_schedule_after_ms: 10000.0
+        kv_block_tokens: 16
+        load_budget_backlog_hi_tokens: 131072
+        load_budget_backlog_lo_tokens: 16384
+        load_budget_low_tokens: 2048
+        max_batch_tokens: 8192
+        microbatch_split: even
+        min_microbatch_tokens: 512
+        pending_order: shortest-prefill-first
+        prefix_tier_balanced_load: true
+        prefix_tier_max_read_wait_ms: 1000.0
+        prefix_tier_read_wait_policy: pass-over
+        srpt: true
+        ssd_tier_gb: 2000.0
+        ssd_tier_gb_per_s: 10.0
+        ssd_tier_writes: dram-evictions
+        type: pipeline_chunked_prefill
+    placement: least-queued
+sweep:
+  concurrency:
+  - 64
+  - 96
+  - 128
+  - 192
+  - 256
+  - 320
+  - 384
+  - 448
+  - 512
+  - 640
+  - 768
+  - 1024
+  - 1536

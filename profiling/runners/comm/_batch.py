@@ -13,8 +13,9 @@ a per-size abort on one rank would desynchronize the collective and deadlock the
 others. Per-rank fns therefore do NOT catch per-size — a failure raises out of
 the whole group. This helper maps that into ``RunnerResult`` errors for the
 *entire* chunk (count preserved for the downstream ``zip(strict=True)``); compute
-runners keep per-item granularity via ``batched``. Per-size comm granularity
-(symmetric try/finally barriers) is a possible later refinement.
+runners keep per-item granularity via ``batched``. A time the timer refuses is no
+failure: every rank gets the same ``RefusedTime``, goes on, and only that spec has an
+error.
 
 Imported only inside the comm runner modules, which are themselves lazy-loaded in
 the worker subprocess — so no torch/launcher import reaches the main process.
@@ -27,14 +28,9 @@ from collections.abc import Callable
 from profiling.runners.comm._launcher import MultiGpuLauncher
 from profiling.runners.metrics import CommMetrics, RunnerResult
 
-# A per-rank batch fn: ``(*, rank, world_size, specs, warmup, rep) -> list[dict] | None``.
+# A per-rank batch fn: ``(*, rank, world_size, specs) -> list[dict] | None``.
 # Rank 0 returns one timing dict per spec (in order); other ranks return None.
 PerRankBatchFn = Callable[..., "list[dict] | None"]
-
-# Framework loop counts. Not part of the coerced spec kwargs (``args_to_spec``
-# emits only schema fields), so they're supplied here uniformly for every size.
-_WARMUP = 50
-_REP = 100
 
 
 def run_comm_batch(
@@ -49,9 +45,7 @@ def run_comm_batch(
     if not kwargs_list:
         return []
     try:
-        payloads = launcher.run(
-            per_rank_batch_fn, specs=kwargs_list, warmup=_WARMUP, rep=_REP
-        )
+        payloads = launcher.run(per_rank_batch_fn, specs=kwargs_list)
     except Exception as exc:  # noqa: BLE001 — the whole rank group tore down; fail the chunk
         return all_error(len(kwargs_list), str(exc))
     if payloads is None or len(payloads) != len(kwargs_list):
@@ -60,7 +54,7 @@ def run_comm_batch(
             len(kwargs_list),
             f"comm batch returned {got} rank-0 payloads for {len(kwargs_list)} specs",
         )
-    return [RunnerResult(metrics=_comm_metrics(payload)) for payload in payloads]
+    return [RunnerResult.of(_comm_metrics(payload)) for payload in payloads]
 
 
 def all_error(count: int, message: str) -> list[RunnerResult]:
@@ -70,7 +64,7 @@ def all_error(count: int, message: str) -> list[RunnerResult]:
 
 def _comm_metrics(payload: dict) -> CommMetrics:
     return CommMetrics(
-        time_ms=float(payload["time_ms"]),
+        time_ms=payload["time_ms"],
         algbw_gbps=float(payload["algbw_gbps"]),
         busbw_gbps=float(payload["busbw_gbps"]),
         energy_j=float(payload.get("energy_j", 0.0)),

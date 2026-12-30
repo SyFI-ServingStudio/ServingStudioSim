@@ -1,4 +1,4 @@
-"""Fixed-pattern MNNVL exchange runners (list-native, one spawn per chunk).
+"""Fixed-pattern MNNVL exchange runners (list-native, one spawn per row format).
 
 Times the repo's fixed-pattern exchange kernels (``mnnvl_fixed_exchange``):
 
@@ -18,13 +18,11 @@ Times the repo's fixed-pattern exchange kernels (``mnnvl_fixed_exchange``):
   mapped region (the producer wrote them there) and every rank copies all of
   them out after the ready flags.
 
-One spawn per chunk maps the workspace once, sized for the chunk's largest
-per-rank count, and loops every shape inside it. Every shape is first checked
+One spawn per row format (hidden_size, top_k) maps the workspace once, sized for
+the format's largest per-rank count, and loops every shape inside it. Every shape is first checked
 bit for bit against a Torch reference (the fused quantization against vLLM's
-own NVFP4 quantization), then timed exactly like the MNNVL
-all-to-all runner (``runners/moe/flashinfer_mnnvl_alltoall.py``): N calls
-captured in one CUDA graph, replayed back to back, CUDA-event time per call; the
-slowest rank is kept (as the PyNCCL and MNNVL all-reduce runners do).
+own NVFP4 quantization), then timed as every multi-GPU
+kernel (``_graph.py``).
 """
 
 from __future__ import annotations
@@ -32,16 +30,12 @@ from __future__ import annotations
 from functools import partial
 
 from profiling.runners.comm._batch import all_error, run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
 
 _LAUNCH_BACKEND = "cpu:gloo,cuda:nccl"
-_GRAPH_BYTE_BUDGET = 8.0 * 1024**3
-_MIN_ITERS_PER_GRAPH = 4
-_MAX_ITERS_PER_GRAPH = 100
-_REPLAYS = 20
-_WARMUP_CALLS = 20
 _SENTINEL = 0xFFFFFFFF
 # The fused quantization's global scale: any positive value exercises the same
 # path; this one keeps N(0, 3) activations inside e4m3 block scales.
@@ -85,7 +79,22 @@ def _run(kwargs_list: list[dict], leg: str) -> list[RunnerResult]:
         if error:
             return all_error(len(kwargs_list), error)
     launcher = TorchMpLauncher(int(kwargs_list[0]["num_gpus"]), backend=_LAUNCH_BACKEND)
-    return run_comm_batch(launcher, partial(_per_rank, leg=leg), kwargs_list)
+    # The workspace is laid out for one row format, so each format gets its own launch.
+    by_format: dict[tuple[int, int], list[int]] = {}
+    for index, spec in enumerate(kwargs_list):
+        by_format.setdefault(_row_format(spec), []).append(index)
+    results: dict[int, RunnerResult] = {}
+    for indices in by_format.values():
+        specs = [kwargs_list[index] for index in indices]
+        results.update(
+            zip(indices, run_comm_batch(launcher, partial(_per_rank, leg=leg), specs), strict=True)
+        )
+    return [results[index] for index in range(len(kwargs_list))]
+
+
+def _row_format(spec: dict) -> tuple[int, int]:
+    """(hidden_size, top_k); rows without expert ids use the workspace's default top_k."""
+    return int(spec["hidden_size"]), int(spec.get("top_k", 8))
 
 
 def spec_error(spec: dict, leg: str) -> str | None:
@@ -120,10 +129,7 @@ def _session(rank: int, world: int, specs: list[dict], bf16_rows: bool):
     except ImportError as exc:
         raise ProfilerNotImplemented(f"fixed exchange needs torch and flashinfer: {exc}") from exc
     max_rows = max(int(t) for spec in specs for t in spec["per_rank_tokens"])
-    hidden = int(specs[0]["hidden_size"])
-    top_k = int(specs[0].get("top_k", 8))
-    if any(int(s["hidden_size"]) != hidden or int(s.get("top_k", top_k)) != top_k for s in specs):
-        raise KernelLaunchFailed("one chunk must share hidden_size and top_k")
+    hidden, top_k = _row_format(specs[0])
     try:
         row = DispatchRow.bf16(hidden) if bf16_rows else None
         exchange = FixedExchange(rank, world, max_rows, hidden, top_k, row=row)
@@ -132,7 +138,7 @@ def _session(rank: int, world: int, specs: list[dict], bf16_rows: bool):
     return torch, exchange
 
 
-def _per_rank(*, rank, world_size, specs, warmup, rep, leg) -> list[dict] | None:
+def _per_rank(*, rank, world_size, specs, leg) -> list[dict] | None:
     time_leg = _TIME_LEG[leg]
     torch, exchange = _session(rank, world_size, specs, leg in _BF16_ROW_LEGS)
     results = []
@@ -150,46 +156,6 @@ def _per_rank(*, rank, world_size, specs, warmup, rep, leg) -> list[dict] | None
 
 
 # ---------------------------------------------------------------------------------- timing
-def _iters_per_graph(bytes_per_call: int) -> int:
-    affordable = int(_GRAPH_BYTE_BUDGET // max(1, bytes_per_call))
-    return max(_MIN_ITERS_PER_GRAPH, min(_MAX_ITERS_PER_GRAPH, affordable))
-
-
-def _graph_time_ms(torch, run_once, bytes_per_call: int) -> float:
-    """Mean per-call time under CUDA-graph replay, slowest rank (see module doc)."""
-    import torch.distributed as dist
-
-    iters = _iters_per_graph(bytes_per_call)
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        for _ in range(_WARMUP_CALLS):
-            run_once()
-    torch.cuda.current_stream().wait_stream(side)
-    torch.cuda.synchronize()
-    dist.barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for _ in range(iters):
-            run_once()
-    for _ in range(2):
-        graph.replay()
-    torch.cuda.synchronize()
-    dist.barrier()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(_REPLAYS):
-        graph.replay()
-    end.record()
-    torch.cuda.synchronize()
-    elapsed = start.elapsed_time(end) / (_REPLAYS * iters)
-    del graph
-    slowest = torch.tensor([elapsed], dtype=torch.float64, device="cuda")
-    dist.all_reduce(slowest, op=dist.ReduceOp.MAX)
-    return float(slowest.item())
-
-
 def _metrics(time_ms: float, received_bytes: int, sent_bytes: int) -> dict:
     """algbw: the busiest direction's bytes on this rank; busbw: the same (point to point)."""
     seconds = time_ms / 1e3
@@ -277,7 +243,7 @@ def _time_dispatch(torch, exchange, counts, rank, world):
     for name, got, ref in zip(("payload", "scales", "weights", "ids"), out, want):
         _expect_equal(torch, f"dispatch {name}", _words(torch, got), ref)
     row_bytes = exchange.row.total
-    time_ms = _graph_time_ms(torch, lambda: exchange.dispatch(*inputs, out), total * row_bytes)
+    time_ms = collective_time_ms(torch, lambda: exchange.dispatch(*inputs, out))
     return _metrics(time_ms, *_busiest_gather_bytes(counts, row_bytes))
 
 
@@ -332,10 +298,8 @@ def _time_quant_dispatch(torch, exchange, counts, rank, world):
             torch, f"quant dispatch {name} (vs vLLM NVFP4 quant)", _words(torch, got), ref
         )
     row_bytes = exchange.row.total
-    time_ms = _graph_time_ms(
-        torch,
-        lambda: exchange.quant_dispatch(x, global_scale, weights, ids, out),
-        total * row_bytes,
+    time_ms = collective_time_ms(
+        torch, lambda: exchange.quant_dispatch(x, global_scale, weights, ids, out)
     )
     return _metrics(time_ms, *_busiest_gather_bytes(counts, row_bytes))
 
@@ -363,7 +327,7 @@ def _time_combine(torch, exchange, counts, rank, world):
     exchange.combine(partials, out)
     torch.cuda.synchronize()
     _expect_equal(torch, "combine", out, _combine_reference(torch, counts, rank, world, hidden))
-    time_ms = _graph_time_ms(torch, lambda: exchange.combine(partials, out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.combine(partials, out))
     return _metrics(time_ms, *_busiest_scatter_bytes(counts, hidden))
 
 
@@ -384,7 +348,7 @@ def _time_pull(torch, exchange, counts, rank, world):
     _expect_equal(
         torch, "pull combine", out, _combine_reference(torch, counts, rank, world, hidden)
     )
-    time_ms = _graph_time_ms(torch, lambda: exchange.pull_combine(out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.pull_combine(out))
     dist.barrier()
     return _metrics(time_ms, *_busiest_scatter_bytes(counts, hidden))
 
@@ -407,7 +371,7 @@ def _time_gather(torch, exchange, counts, rank, world):
     exchange.all_gather(rows, out)
     torch.cuda.synchronize()
     _expect_equal(torch, "all-gather", out, _gather_reference(torch, counts, hidden))
-    time_ms = _graph_time_ms(torch, lambda: exchange.all_gather(rows, out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.all_gather(rows, out))
     return _metrics(time_ms, *_busiest_gather_bytes(counts, 2 * hidden))
 
 
@@ -427,7 +391,7 @@ def _time_pull_gather(torch, exchange, counts, rank, world):
     exchange.pull_gather(out)
     torch.cuda.synchronize()
     _expect_equal(torch, "pull all-gather", out, _gather_reference(torch, counts, hidden))
-    time_ms = _graph_time_ms(torch, lambda: exchange.pull_gather(out), total * hidden * 2)
+    time_ms = collective_time_ms(torch, lambda: exchange.pull_gather(out))
     dist.barrier()
     return _metrics(time_ms, *_busiest_gather_bytes(counts, 2 * hidden))
 

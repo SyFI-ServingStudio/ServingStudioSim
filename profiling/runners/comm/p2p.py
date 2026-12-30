@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import run_comm_batch
+from profiling.runners.comm._graph import collective_time_ms
 from profiling.runners.comm._launcher import TorchMpLauncher
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import RunnerResult
@@ -36,8 +37,6 @@ def _p2p_per_rank_batch(
     rank: int,
     world_size: int,
     specs: list[dict],
-    warmup: int,
-    rep: int,
 ) -> list[dict] | None:
     """Runs inside each spawned rank; rank 0 sends, rank 1 receives. Loops every
     size in the live group (allocate/free per size). No per-size try/except so the
@@ -59,25 +58,13 @@ def _p2p_per_rank_batch(
             actual_bytes = num_elements * element_size
             tensor = torch.randn(num_elements, dtype=torch_dtype, device="cuda")
 
-            for _ in range(warmup):
+            def hop(t=tensor) -> None:
                 if rank == 0:
-                    dist.send(tensor, dst=1)
+                    dist.send(t, dst=1)
                 else:
-                    dist.recv(tensor, src=0)
-            torch.cuda.synchronize()
+                    dist.recv(t, src=0)
 
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            dist.barrier()
-            start.record()
-            for _ in range(rep):
-                if rank == 0:
-                    dist.send(tensor, dst=1)
-                else:
-                    dist.recv(tensor, src=0)
-            end.record()
-            torch.cuda.synchronize()
-            time_ms = start.elapsed_time(end) / rep
+            time_ms = collective_time_ms(torch, hop)
 
             del tensor  # free this size before the next alloc
 

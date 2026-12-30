@@ -63,6 +63,7 @@ def test_conv_verify_matches_sequential_one_token_decode_from_the_accepted_histo
         kernel_size=width,
         dtype=torch.bfloat16,
         state_dtype=torch.bfloat16,
+        weight_dtype=torch.float32,
         device="cpu",
         state_dim_first=True,
     )

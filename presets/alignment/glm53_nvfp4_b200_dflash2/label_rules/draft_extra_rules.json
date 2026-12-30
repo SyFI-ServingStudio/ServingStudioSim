@@ -11,7 +11,7 @@
       "role": "draft attention output projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.o_proj"
+        "dflash2.o_proj"
       ],
       "note": "The projection the attention feeds."
     },
@@ -24,7 +24,7 @@
       "role": "draft FFN down projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.down_proj"
+        "dflash2.down_proj"
       ],
       "note": "The projection the activation feeds."
     },
@@ -37,7 +37,7 @@
       "role": "one GEMM emitting K and V for all six draft layers",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.context_kv.fused_kv_proj"
+        "dflash2.fused_kv_proj"
       ],
       "note": "The context-KV block's only GEMM, between its hidden norm and its grouped key norm."
     },
@@ -50,7 +50,7 @@
       "role": "draft vocabulary projection feeding the candidate selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.selector.lm_head"
+        "dflash2.lm_head"
       ],
       "note": "The selector's vocabulary projection. Its split-K variant puts a reduction between this GEMM and the selection, which the rule below picks up instead."
     },
@@ -63,7 +63,7 @@
       "role": "draft vocabulary projection feeding the candidate selection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.selector.lm_head"
+        "dflash2.lm_head"
       ]
     },
     {
@@ -75,7 +75,7 @@
       "role": "TP reduction of the draft attention output",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "dflash2.layer.attn_allreduce"
+        "dflash2.attn_all_reduce"
       ],
       "note": "Keyed on the projection it reduces. This separates the draft layers' own reductions, which the model does have leaves for, from the draft's input-embedding reduction, which it does not: that one opens a segment body and so has no mapped predecessor at all, which is exactly what this predicate excludes."
     },
@@ -88,7 +88,7 @@
       "role": "TP reduction of the draft FFN output",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "dflash2.layer.ffn_allreduce"
+        "dflash2.ffn_all_reduce"
       ],
       "note": "Keyed on the projection it reduces. This separates the draft layers' own reductions, which the model does have leaves for, from the draft's input-embedding reduction, which it does not: that one opens a segment body and so has no mapped predecessor at all, which is exactly what this predicate excludes."
     },
@@ -101,7 +101,7 @@
       "role": "TP reduction of the draft attention output",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "dflash2.layer.attn_allreduce"
+        "dflash2.attn_all_reduce"
       ],
       "note": "The one-shot variant of the rule above; which path runs is a size decision inside FlashInfer."
     },
@@ -114,7 +114,7 @@
       "role": "TP reduction of the draft FFN output",
       "cross_rank": "synchronizing",
       "slot_suffixes": [
-        "dflash2.layer.ffn_allreduce"
+        "dflash2.ffn_all_reduce"
       ],
       "note": "The one-shot variant of the rule above; which path runs is a size decision inside FlashInfer."
     },
@@ -127,7 +127,7 @@
       "role": "grouped-convolution finish on the draft attention path",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.attn_conv_finish"
+        "dflash2.attn_conv_finish"
       ],
       "note": "The model prices this half of the grouped convolution as one `elementwise` leaf and the capture runs a run of ATen launches for it, so one operation covers the run. That gap is a fidelity question about the leaf, which is exactly what labeling it makes measurable; leaving it unmapped would hide it instead. The run is bracketed by the reduction it follows and the end of the layer body."
     },
@@ -140,7 +140,7 @@
       "role": "grouped-convolution finish on the draft attention path",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.attn_conv_finish"
+        "dflash2.attn_conv_finish"
       ]
     },
     {
@@ -152,7 +152,7 @@
       "role": "grouped-convolution finish on the draft FFN path",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.mlp_conv_finish"
+        "dflash2.mlp_conv_finish"
       ],
       "note": "The model prices this half of the grouped convolution as one `elementwise` leaf and the capture runs a run of ATen launches for it, so one operation covers the run. That gap is a fidelity question about the leaf, which is exactly what labeling it makes measurable; leaving it unmapped would hide it instead. The run is bracketed by the reduction it follows and the end of the layer body."
     },
@@ -165,7 +165,7 @@
       "role": "grouped-convolution finish on the draft FFN path",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.mlp_conv_finish"
+        "dflash2.mlp_conv_finish"
       ]
     },
     {
@@ -177,7 +177,7 @@
       "role": "draft attention key norm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.k_norm"
+        "dflash2.k_norm"
       ],
       "note": "The manifest runs q_norm, then k_norm, then the rope, so the norm immediately before the rope is the key's."
     },
@@ -190,7 +190,7 @@
       "role": "draft attention query norm",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.q_norm"
+        "dflash2.q_norm"
       ],
       "note": "And the one behind the key norm is the query's."
     },
@@ -203,7 +203,7 @@
       "role": "draft fused QKV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.qkv_proj"
+        "dflash2.qkv_proj"
       ],
       "note": "The split-K reduction of the projection the two norms consume."
     },
@@ -216,7 +216,7 @@
       "role": "draft fused QKV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.qkv_proj"
+        "dflash2.qkv_proj"
       ]
     },
     {
@@ -229,7 +229,7 @@
       "role": "draft fused QKV projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.qkv_proj"
+        "dflash2.qkv_proj"
       ]
     },
     {
@@ -240,9 +240,9 @@
       "role": "draft post-attention residual norm and the FFN half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.post_attn_add_rms_norm",
-        "dflash2.layer.ffn.mlp_conv_projection",
-        "dflash2.layer.ffn.mlp_conv_prepare"
+        "dflash2.post_attn_add_rms_norm",
+        "dflash2.mlp_conv_projection",
+        "dflash2.mlp_conv_prepare"
       ],
       "after": "dflash2.layer.ffn.attn_conv_finish",
       "note": "The residual add + RMSNorm after the attention convolution finishes: the `post_attn_add_rms_norm` leaf. (`vllm::_typeConvert` in the demangled name is the kernel's SFINAE guard, not a separate dtype conversion.)"
@@ -255,9 +255,9 @@
       "role": "draft layer input residual norm and the attention half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.input_add_rms_norm",
-        "dflash2.layer.attn.attn_conv_projection",
-        "dflash2.layer.attn.attn_conv_prepare"
+        "dflash2.input_add_rms_norm",
+        "dflash2.attn_conv_projection",
+        "dflash2.attn_conv_prepare"
       ],
       "after": "dflash2.layer.ffn.mlp_conv_finish",
       "note": "The residual add + RMSNorm after the FFN convolution finishes is the next layer's `input_add_rms_norm`. It closes the folded layer body, so the last expansion is the draft's final norm, which the model does not price; one of seven launches."
@@ -271,7 +271,7 @@
       "role": "fused gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.gate_up_proj"
+        "dflash2.gate_up_proj"
       ],
       "note": "The projection the activation consumes."
     },
@@ -284,7 +284,7 @@
       "role": "fused gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.gate_up_proj"
+        "dflash2.gate_up_proj"
       ]
     },
     {
@@ -297,7 +297,7 @@
       "role": "fused gate and up projection",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.gate_up_proj"
+        "dflash2.gate_up_proj"
       ]
     },
     {
@@ -308,9 +308,9 @@
       "role": "draft layer input residual norm and the attention half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.input_add_rms_norm",
-        "dflash2.layer.attn.attn_conv_projection",
-        "dflash2.layer.attn.attn_conv_prepare"
+        "dflash2.input_add_rms_norm",
+        "dflash2.attn_conv_projection",
+        "dflash2.attn_conv_prepare"
       ],
       "after_name": "AUnaryFunctor",
       "note": "The first draft layer's input norm: a plain RMSNorm (no residual yet) after the input embedding is scaled. The later layers' input norms are the fused form above."
@@ -322,9 +322,9 @@
       "role": "draft layer input residual norm and the attention half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.input_add_rms_norm",
-        "dflash2.layer.attn.attn_conv_projection",
-        "dflash2.layer.attn.attn_conv_prepare"
+        "dflash2.input_add_rms_norm",
+        "dflash2.attn_conv_projection",
+        "dflash2.attn_conv_prepare"
       ],
       "name": "nvjet_",
       "after": "<none>",
@@ -337,9 +337,9 @@
       "role": "draft post-attention residual norm and the FFN half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.post_attn_add_rms_norm",
-        "dflash2.layer.ffn.mlp_conv_projection",
-        "dflash2.layer.ffn.mlp_conv_prepare"
+        "dflash2.post_attn_add_rms_norm",
+        "dflash2.mlp_conv_projection",
+        "dflash2.mlp_conv_prepare"
       ],
       "name": "nvjet_",
       "after": "dflash2.layer.ffn.conv_and_norm",
@@ -353,9 +353,9 @@
       "role": "draft layer input residual norm and the attention half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.input_add_rms_norm",
-        "dflash2.layer.attn.attn_conv_projection",
-        "dflash2.layer.attn.attn_conv_prepare"
+        "dflash2.input_add_rms_norm",
+        "dflash2.attn_conv_projection",
+        "dflash2.attn_conv_prepare"
       ],
       "name": "cublasLt::splitKreduce_kernel",
       "after": "dflash2.layer.attn.conv_and_input",
@@ -368,9 +368,9 @@
       "role": "draft layer input residual norm and the attention half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.attn.input_add_rms_norm",
-        "dflash2.layer.attn.attn_conv_projection",
-        "dflash2.layer.attn.attn_conv_prepare"
+        "dflash2.input_add_rms_norm",
+        "dflash2.attn_conv_projection",
+        "dflash2.attn_conv_prepare"
       ],
       "name": "elementwise_kernel",
       "after": "dflash2.layer.attn.conv_and_input",
@@ -383,9 +383,9 @@
       "role": "draft post-attention residual norm and the FFN half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.post_attn_add_rms_norm",
-        "dflash2.layer.ffn.mlp_conv_projection",
-        "dflash2.layer.ffn.mlp_conv_prepare"
+        "dflash2.post_attn_add_rms_norm",
+        "dflash2.mlp_conv_projection",
+        "dflash2.mlp_conv_prepare"
       ],
       "name": "cublasLt::splitKreduce_kernel",
       "after": "dflash2.layer.ffn.conv_and_norm",
@@ -398,9 +398,9 @@
       "role": "draft post-attention residual norm and the FFN half of the grouped convolution, projection and prepare together",
       "cross_rank": "independent",
       "slot_suffixes": [
-        "dflash2.layer.ffn.post_attn_add_rms_norm",
-        "dflash2.layer.ffn.mlp_conv_projection",
-        "dflash2.layer.ffn.mlp_conv_prepare"
+        "dflash2.post_attn_add_rms_norm",
+        "dflash2.mlp_conv_projection",
+        "dflash2.mlp_conv_prepare"
       ],
       "name": "elementwise_kernel",
       "after": "dflash2.layer.ffn.conv_and_norm",

@@ -33,15 +33,64 @@ this module is only ever imported in the profiling worker subprocess (via
 
 from __future__ import annotations
 
+from profiling.profilers.copies import COUNT_COPIES, Copies
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
+# Element widening of the same count of elements, by how many times wider the output is.
+_WIDER_DTYPES = {2: "int16", 4: "int32", 8: "int64"}
 
-def _rounded_fan_in(input_size_bytes: int, output_size_bytes: int) -> int:
-    """Fan-in the triton runner would use, so both backends key the same shape."""
-    return max(1, int(input_size_bytes / output_size_bytes + 0.5))
+
+def prepare_elementwise(torch, input_size_bytes: int, output_size_bytes: int):
+    """One launch of the byte contract, as a callable: it reads and writes exactly those bytes."""
+    widening = output_size_bytes // input_size_bytes if input_size_bytes else 0
+    widens = widening in _WIDER_DTYPES and widening * input_size_bytes == output_size_bytes
+    if input_size_bytes % output_size_bytes and not widens:
+        raise ValueError(
+            "the eager torch op reads a multiple of the output bytes, or 1/2, 1/4 or 1/8 of them; "
+            f"got {input_size_bytes} -> {output_size_bytes}"
+        )
+    input_tensor = torch.empty(max(input_size_bytes, 1), dtype=torch.uint8, device="cuda")
+    if widens:
+        # One output element per input element, in a wider dtype: the eager cast.
+        dtype = getattr(torch, _WIDER_DTYPES[widening])
+        wide_tensor = torch.empty(input_size_bytes, dtype=dtype, device="cuda")
+
+        def run_once():
+            wide_tensor.copy_(input_tensor)
+
+        return run_once
+
+    output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
+    fan_in = input_size_bytes // output_size_bytes
+
+    if fan_in == 0:
+        # Zero-fill: TensorIterator's FillFunctor, one write pass.
+        def run_once():
+            output_tensor.zero_()
+
+    elif fan_in == 1:
+        # Unary map. `bitwise_not` is chosen because it is a genuine
+        # TensorIterator unary that stays in uint8 — no dtype promotion, so
+        # the measured bytes match the requested contract exactly.
+        def run_once():
+            torch.bitwise_not(input_tensor, out=output_tensor)
+
+    else:
+        # Fan-in reduce. `amax` keeps the uint8 output dtype (`sum` would
+        # promote and silently change the write width), and dispatches to
+        # the same `reduce_kernel` a framework-side reduction lands on.
+        # A narrowing map (an int32 compared into a bool) has the bytes of a
+        # four-way reduction, so the arguments cannot tell them apart and it is
+        # timed as one.
+        fan_view = input_tensor.view(fan_in, output_size_bytes)
+
+        def run_once():
+            torch.amax(fan_view, dim=0, out=output_tensor)
+
+    return run_once
 
 
 def profile_elementwise(
@@ -61,36 +110,7 @@ def profile_elementwise(
         raise ProfilerNotImplemented("torch is required for the torch elementwise runner") from exc
 
     try:
-        output_tensor = torch.empty(output_size_bytes, dtype=torch.uint8, device="cuda")
-        fan_in = (
-            0
-            if input_size_bytes == 0
-            else _rounded_fan_in(input_size_bytes, output_size_bytes)
-        )
-        input_tensor = torch.empty(
-            max(fan_in, 1) * output_size_bytes, dtype=torch.uint8, device="cuda"
-        )
-
-        if fan_in == 0:
-            # Zero-fill: TensorIterator's FillFunctor, one write pass.
-            def run_once():
-                output_tensor.zero_()
-
-        elif fan_in == 1:
-            # Unary map. `bitwise_not` is chosen because it is a genuine
-            # TensorIterator unary that stays in uint8 — no dtype promotion, so
-            # the measured bytes match the requested contract exactly.
-            def run_once():
-                torch.bitwise_not(input_tensor, out=output_tensor)
-
-        else:
-            # Fan-in reduce. `amax` keeps the uint8 output dtype (`sum` would
-            # promote and silently change the write width), and dispatches to
-            # the same `reduce_kernel` a framework-side reduction lands on.
-            fan_view = input_tensor.view(fan_in, output_size_bytes)
-
-            def run_once():
-                torch.amax(fan_view, dim=0, out=output_tensor)
+        run_once = prepare_elementwise(torch, input_size_bytes, output_size_bytes)
 
         # No autotune to warm out of the capture window (unlike the Triton
         # runner), but torch still resolves its TensorIterator config and any
@@ -118,16 +138,16 @@ def _copy_elements(input_size_bytes: int, output_size_bytes: int, realization: s
     input_size_bytes = int(input_size_bytes)
     output_size_bytes = int(output_size_bytes)
     if output_size_bytes <= 0 or input_size_bytes != output_size_bytes:
-        raise ValueError(f"{realization} is a copy: input_size_bytes must equal output_size_bytes > 0")
+        raise ValueError(
+            f"{realization} is a copy: input_size_bytes must equal output_size_bytes > 0"
+        )
     if output_size_bytes % 2:
         raise ValueError(f"{realization} copies bf16 elements: output_size_bytes must be even")
     return output_size_bytes // 2
 
 
-def _time_copy(
-    run_once, output_size_bytes: int, *, include_memcpy: bool = False
-) -> ComputeMetrics:
-    time_ms = Timer.cupti(run_once, warmup=5, kernel_name=None, include_memcpy=include_memcpy)
+def _time_copy(run_once, output_size_bytes: int, *, copies: Copies | None = None) -> ComputeMetrics:
+    time_ms = Timer.cupti(run_once, warmup=5, kernel_name=None, copies=copies)
     energy_j = Energy.perf(run_once, warmup=5, per_iter_time_ms=time_ms)
     bytes_accessed = 2 * output_size_bytes
     bandwidth_gbps = (bytes_accessed / (time_ms / 1000.0)) / 1e9 if time_ms > 0 else 0.0
@@ -169,13 +189,16 @@ def profile_elementwise_strided_copy(
     try:
         run_elements = _STRIDED_RUN_ELEMENTS
         rows = elements // run_elements
-        if elements % run_elements == 0 and rows % 2 == 0:
+        if elements % run_elements == 0 and rows % 2 == 0 and rows > 2:
             source = torch.empty(2, rows // 2, run_elements, dtype=torch.bfloat16, device="cuda")
             source.normal_()
             source = source.transpose(0, 1)
-            destination = torch.empty(rows // 2, 2, run_elements, dtype=torch.bfloat16, device="cuda")
+            destination = torch.empty(
+                rows // 2, 2, run_elements, dtype=torch.bfloat16, device="cuda"
+            )
         else:
             # Every other element of a buffer twice the size: same kernel, any count.
+            # Two runs come here too: transposed, they lie one after the other.
             pitched = torch.empty(elements, 2, dtype=torch.bfloat16, device="cuda")
             pitched.normal_()
             source = pitched[:, 0]
@@ -203,7 +226,9 @@ def profile_elementwise_cat(
 
     Eager ``cat`` lands on ``CatArrayBatchedCopy`` (vectorized when aligned), a
     different kernel from the unary map, and noticeably faster per byte at large
-    sizes. The bytes split into two near-equal bf16 inputs.
+    sizes. Past 2^31 elements ``cat`` copies each input on its own instead, with
+    ``cudaMemcpyAsync``, so the memory copies are timed too. The bytes split into
+    two near-equal bf16 inputs.
     """
     elements = _copy_elements(input_size_bytes, output_size_bytes, "cat")
     try:
@@ -225,6 +250,90 @@ def profile_elementwise_cat(
         torch.cuda.synchronize()
         if not torch.equal(destination[:first_elements], first):
             raise AssertionError("cat wrote the wrong values")
+        return _time_copy(run_once, int(output_size_bytes), copies=COUNT_COPIES)
+    except RuntimeError as exc:
+        raise KernelLaunchFailed(str(exc)) from exc
+
+
+# The attention query the two layout copies below move: heads x latent bf16 elements per token.
+_QUERY_HEADS = 16
+_QUERY_LATENT = 512
+
+
+def _query_shape(
+    input_size_bytes: int, output_size_bytes: int, realization: str
+) -> tuple[int, int, int]:
+    """The ``[tokens, heads, latent]`` tensor of these bytes.
+
+    Less than one token of all heads is one token on a rank that holds fewer.
+    """
+    elements = _copy_elements(input_size_bytes, output_size_bytes, realization)
+    heads, rest = divmod(elements, _QUERY_LATENT)
+    tokens = max(heads // _QUERY_HEADS, 1)
+    if rest or (heads > _QUERY_HEADS and heads % _QUERY_HEADS):
+        raise ValueError(
+            f"{realization} needs whole rows of {_QUERY_HEADS} heads x {_QUERY_LATENT} bf16"
+        )
+    return tokens, heads // tokens, _QUERY_LATENT
+
+
+def profile_elementwise_cat_transposed(
+    input_size_bytes: int,
+    output_size_bytes: int,
+) -> ComputeMetrics:
+    """``torch.cat((x.transpose(0, 1), empty), dim=-1)``: a head-major
+    ``[heads, tokens, latent]`` tensor joined with a zero-width one.
+
+    The transposed input of two tokens or more is not contiguous, so ``cat`` launches the strided
+    ``CatArrayBatchedCopy`` rather than the contiguous variant the ``torch_cat``
+    backend times; it computes an address per element and is several times slower
+    than a stream.
+    """
+    tokens, heads, latent = _query_shape(input_size_bytes, output_size_bytes, "transposed cat")
+    try:
+        import torch
+    except ImportError as exc:
+        raise ProfilerNotImplemented("torch is required for the transposed cat runner") from exc
+    try:
+        source = torch.empty(heads, tokens, latent, dtype=torch.bfloat16, device="cuda")
+        source.normal_()
+        source = source.transpose(0, 1)
+        empty = torch.empty(tokens, heads, 0, dtype=torch.bfloat16, device="cuda")
+        destination = torch.empty(tokens, heads, latent, dtype=torch.bfloat16, device="cuda")
+
+        def run_once():
+            torch.cat((source, empty), dim=-1, out=destination)
+
+        run_once()
+        torch.cuda.synchronize()
+        if not torch.equal(destination, source):
+            raise AssertionError("transposed cat wrote the wrong values")
+        return _time_copy(run_once, int(output_size_bytes))
+    except RuntimeError as exc:
+        raise KernelLaunchFailed(str(exc)) from exc
+
+
+def profile_elementwise_masked_fill(
+    input_size_bytes: int,
+    output_size_bytes: int,
+) -> ComputeMetrics:
+    """``x.masked_fill_(mask[:, None, None], 0)`` over ``[tokens, heads, latent]``
+    with no row masked: every element is read and written back.
+    """
+    tokens, heads, latent = _query_shape(input_size_bytes, output_size_bytes, "masked fill")
+    try:
+        import torch
+    except ImportError as exc:
+        raise ProfilerNotImplemented("torch is required for the masked fill runner") from exc
+    try:
+        values = torch.empty(tokens, heads, latent, dtype=torch.bfloat16, device="cuda")
+        values.normal_()
+        mask = torch.zeros(tokens, dtype=torch.bool, device="cuda")[:, None, None]
+
+        def run_once():
+            values.masked_fill_(mask, 0.0)
+
+        run_once()
         return _time_copy(run_once, int(output_size_bytes))
     except RuntimeError as exc:
         raise KernelLaunchFailed(str(exc)) from exc
@@ -257,6 +366,6 @@ def profile_elementwise_memcpy(
         torch.cuda.synchronize()
         if not torch.equal(destination, source):
             raise AssertionError("copy_ wrote the wrong values")
-        return _time_copy(run_once, int(output_size_bytes), include_memcpy=True)
+        return _time_copy(run_once, int(output_size_bytes), copies=COUNT_COPIES)
     except RuntimeError as exc:
         raise KernelLaunchFailed(str(exc)) from exc

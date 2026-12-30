@@ -1,0 +1,9 @@
+{
+  "generator": "trace/m4/agentx_source/extend.py",
+  "source": "agentx.csv",
+  "source_sha256": "1c9938c36e95f2dc3018b374736e48fb4ebb5b5592d933eae1094cd56ad5d72c",
+  "copies": 4,
+  "source_trees": 1572,
+  "rows": 1581232,
+  "sha256": "4ed6f56185616935396c14995b98f171533b5c9d862ea92ef68978f26921a5e8"
+}

@@ -1,7 +1,7 @@
-"""Synthetic indexer selections shared by the sparse-attention runners.
+"""Synthetic indexer selections for the sparse-attention runners.
 
 A row at logical position ``context_len - 1`` sees ``context_len // ratio``
-complete compressed groups (vLLM fork ``qsa_cache.py`` ``visible_blocks``) and
+complete compressed groups (vLLM ``qsa_cache.py`` ``visible_blocks``) and
 selects up to ``token_topk // ratio`` of them. The selection here is a uniform
 random subset in random order, the shape a top-k over unstructured scores gives.
 """
@@ -44,10 +44,24 @@ def random_group_selection(
     return blocks, positions, visible
 
 
+def packed_token_ids(torch: Any, blocks: Any, positions: Any, compress_ratio: int) -> Any:
+    """``[rows, tokens + 1]`` int32: the token ids each row attends, ``-1`` padded,
+    then their count. The selected groups come first, then the row's causal tail."""
+    device = blocks.device
+    within = torch.arange(compress_ratio, dtype=torch.int32, device=device)
+    tokens = torch.where(blocks[..., None] >= 0, blocks[..., None] * compress_ratio + within, -1)
+    # A row at position p completes (p + 1) // ratio groups; its tail is the rest up to p.
+    seen = (positions + 1).to(torch.int32)[:, None]
+    tail = seen // compress_ratio * compress_ratio + within[:-1]
+    ids = torch.cat((tokens.flatten(1), torch.where(tail < seen, tail, -1)), dim=1)
+    order = (ids < 0).to(torch.int8).sort(dim=1, stable=True).indices
+    return torch.cat((ids.gather(1, order), (ids >= 0).sum(1, keepdim=True).to(torch.int32)), dim=1)
+
+
 def selected_tokens(context_len: int, token_topk: int, compress_ratio: int) -> int:
     """Tokens a row attends: selected complete groups plus its open causal tail."""
     groups = min(context_len // compress_ratio, token_topk // compress_ratio)
     return groups * compress_ratio + context_len % compress_ratio
 
 
-__all__ = ["random_group_selection", "selected_tokens"]
+__all__ = ["packed_token_ids", "random_group_selection", "selected_tokens"]

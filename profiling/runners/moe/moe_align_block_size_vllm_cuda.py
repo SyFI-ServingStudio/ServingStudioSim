@@ -132,7 +132,7 @@ def profile_moe_align_block_size_vllm_cuda(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     elapsed_seconds = time_ms / 1000.0
     bandwidth = logical_bytes(shape) / elapsed_seconds / 1e9 if elapsed_seconds else 0.0

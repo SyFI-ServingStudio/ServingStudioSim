@@ -33,7 +33,7 @@ from profiling.exec.pool import ChunkResult, GpuChunk, GpuPool
 from profiling.gpu_policy import require_gpu
 from profiling.instrument import TIMELINE_ENV, span
 from profiling.profilers.energy import energy_enabled
-from profiling.profilers.timer import CUPTI_BUDGET_ENV, CUPTI_TRACE_ENV, TIMER_COMPARE_ENV
+from profiling.profilers.timer import CUPTI_BUDGET_ENV, CUPTI_TRACE_ENV
 from profiling.runners import vllm_tactic_policy
 from profiling.runners.autotune_cache import (
     tactic_cache_dir,
@@ -156,7 +156,7 @@ class LocalGpuChunk(GpuChunk):
             return []
         backend = resolve_chunk_backend(kernel_kind, chunk_specs)
         profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
-        profiler_env = resolve_profile_env(profiler_spec.subprocess_env)
+        profiler_env = resolve_profile_env(profiler_spec.env_for_specs(chunk_specs))
         profiler_env.validate()
 
         policy = autotune_policy()
@@ -263,6 +263,7 @@ class LocalGpuChunk(GpuChunk):
 
             worker_response = json.loads(output_path.read_text(encoding="utf-8"))
             _log_tuning(kernel_kind, backend, worker_response.get("autotune"))
+            _forward_diagnostics(completed.stderr)
             results = [
                 chunk_result_from_payload(result_payload)
                 for result_payload in worker_response["results"]
@@ -375,6 +376,18 @@ def env_flashinfer_version(profile_env: Any) -> str:
         )
     _FLASHINFER_VERSIONS[profile_env] = versions[0]
     return versions[0]
+
+
+# A worker's stderr is kept only when it fails; lines it prints with this prefix
+# (per-spec diagnostics a runner has no DB column for, e.g. a correctness check on
+# every point) are passed on to this process's stderr after a successful chunk too.
+DIAGNOSTIC_PREFIX = "VIBESIM_DIAG "
+
+
+def _forward_diagnostics(stderr: str | None) -> None:
+    for line in (stderr or "").splitlines():
+        if line.startswith(DIAGNOSTIC_PREFIX):
+            print(line, file=sys.stderr, flush=True)
 
 
 def _log_tuning(kernel_kind: KernelKind, backend: str, tuned: list[dict] | None) -> None:
@@ -595,6 +608,17 @@ def image_cache_dir(image: str, gpu_uuids: Sequence[str]) -> Path:
     return cache_dir
 
 
+# What the container's interpreter runs, on the exchange directory mounted at /io.
+_LOCAL_WORKER_ARGUMENTS = (
+    "-m",
+    "profiling.exec.local_worker",
+    "--worker-input",
+    "/io/input.json",
+    "--worker-output",
+    "/io/output.json",
+)
+
+
 def _container_worker_command(
     profiler_env: ContainerProfileEnv,
     gpus: list[int],
@@ -606,6 +630,7 @@ def _container_worker_command(
     cache_dir: Path | None = None,
     gpu_uuids: Sequence[str] | None = None,
     container_name: str | None = None,
+    worker_arguments: Sequence[str] = _LOCAL_WORKER_ARGUMENTS,
 ) -> tuple[list[str], dict[str, str]]:
     # Address the cards by UUID, never by index, and twice: in the runtime's
     # device request and in CUDA_VISIBLE_DEVICES. See gpu_uuids_for_indices.
@@ -626,7 +651,6 @@ def _container_worker_command(
             CUPTI_BUDGET_ENV,
             CUPTI_TRACE_ENV,
             TIMELINE_ENV,
-            TIMER_COMPARE_ENV,
             *vllm_tactic_policy.ENV_NAMES,
         )
         if name in os.environ
@@ -723,12 +747,7 @@ def _container_worker_command(
             *source_volume_args,
             *volume_args,
             profiler_env.image,
-            "-m",
-            "profiling.exec.local_worker",
-            "--worker-input",
-            "/io/input.json",
-            "--worker-output",
-            "/io/output.json",
+            *worker_arguments,
         ],
         os.environ.copy(),
     )

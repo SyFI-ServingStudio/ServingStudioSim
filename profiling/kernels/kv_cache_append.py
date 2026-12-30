@@ -57,13 +57,9 @@ DOC = KernelDoc(
         " of reshape_and_cache_flash_kernel after five warm-ups, with the L2 "
         "cache flushed before each launch. vllm_triton_diffkv: the same for the "
         "Triton reshape_and_cache_kernel_flash_diffkv, after one checked write. "
-        "torch: CUDA-event time around a loop"
-        " of calls after five warm-ups, the median of three loops; the cache is"
-        " not flushed, and the time includes the gap between its two launches."
+        "torch: the same over both of its launches."
     ),
     caveats=(
-        "The two backends are timed differently, cold kernel time against a "
-        "warm loop, so their numbers are not directly comparable.",
         "The torch backend only covers matching input and cache dtypes with one scale per tensor.",
         "vllm_cuda uses K and V scales of 1.",
         "vllm_cuda needs head_dim_v == head_dim; vllm_triton_diffkv writes one packed "

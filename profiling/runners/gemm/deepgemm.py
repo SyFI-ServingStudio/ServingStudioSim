@@ -16,11 +16,16 @@ CLAUDE.md / `just sync`); absent it, they raise ProfilerNotImplemented.
 
 from __future__ import annotations
 
+import importlib
+from dataclasses import dataclass
+from typing import Any
+
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.row_slices import row_slices
 
 
 def _grouped_gemm_logical_bytes(
@@ -144,6 +149,61 @@ def profile_grouped_gemm(
         raise KernelLaunchFailed(str(exc)) from exc
 
 
+def load_deep_gemm() -> tuple[Any, Any]:
+    """``(deep_gemm, deep_gemm.utils)``: the installed wheel, or the copy vLLM
+    vendors, which is the only one an engine image has."""
+    for name in ("deep_gemm", "vllm.third_party.deep_gemm"):
+        try:
+            return importlib.import_module(name), importlib.import_module(f"{name}.utils")
+        except ImportError:
+            continue
+    raise ProfilerNotImplemented(
+        "deep_gemm required for the deepgemm single-GEMM runner (see CLAUDE.md / `just sync`)"
+    )
+
+
+@dataclass(frozen=True)
+class DenseFp8Launch:
+    """One ``fp8_gemm_nt`` launch: each operand is an (FP8 data, scales) pair."""
+
+    deep_gemm: Any
+    a_fp8: tuple[Any, Any]
+    b_fp8: tuple[Any, Any]
+    out: Any
+
+    def run(self) -> Any:
+        self.deep_gemm.fp8_gemm_nt(self.a_fp8, self.b_fp8, self.out)
+        return self.out
+
+
+def prepare_dense_fp8(torch: Any, m: int, n: int, k: int) -> DenseFp8Launch:
+    # NT layout: A is (M, K) row-major, B is (N, K) row-major (i.e. stored
+    # transposed), out is (M, N) bf16. A: per-token FP8, B: per-block FP8
+    # (use_ue8m0=False for SM90/Hopper). Blackwell takes UE8M0 scales; like
+    # vLLM, they are packed into the kernel's layout before timing.
+    deep_gemm, utils = load_deep_gemm()
+    b_bf16 = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+
+    use_ue8m0 = torch.cuda.get_device_capability()[0] >= 10
+    # Every row has its own scales, so the slices join into the whole cast.
+    a_slices = [
+        utils.per_token_cast_to_fp8(
+            torch.randn(rows.stop - rows.start, k, device="cuda", dtype=torch.bfloat16),
+            use_ue8m0=use_ue8m0,
+        )
+        for rows in row_slices(m)
+    ]
+    a_fp8 = tuple(torch.cat(parts) for parts in zip(*a_slices, strict=True))
+    del a_slices
+    b_fp8 = utils.per_block_cast_to_fp8(b_bf16, use_ue8m0=use_ue8m0)
+    if use_ue8m0:
+        layout = deep_gemm.transform_sf_into_required_layout
+        a_fp8 = (a_fp8[0], layout(a_fp8[1], m, k, (1, 128, 128), is_sfa=True))
+        b_fp8 = (b_fp8[0], layout(b_fp8[1], n, k, (1, 128, 128), is_sfa=False))
+    return DenseFp8Launch(deep_gemm, a_fp8, b_fp8, out)
+
+
 def profile_single_gemm(
     m: int,
     n: int,
@@ -165,34 +225,9 @@ def profile_single_gemm(
         import torch
     except ImportError as exc:
         raise ProfilerNotImplemented("torch required for the deepgemm single-GEMM runner") from exc
-    try:
-        import deep_gemm
-        from deep_gemm.utils import per_block_cast_to_fp8, per_token_cast_to_fp8
-    except ImportError as exc:
-        raise ProfilerNotImplemented(
-            "deep_gemm required for the deepgemm single-GEMM runner (see CLAUDE.md / `just sync`)"
-        ) from exc
 
     try:
-        # NT layout: A is (M, K) row-major, B is (N, K) row-major (i.e. stored
-        # transposed), out is (M, N) bf16. A: per-token FP8, B: per-block FP8
-        # (use_ue8m0=False for SM90/Hopper). Blackwell takes UE8M0 scales; like
-        # vLLM, they are packed into the kernel's layout before timing.
-        a_bf16 = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-        b_bf16 = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
-        out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
-
-        use_ue8m0 = torch.cuda.get_device_capability()[0] >= 10
-        a_fp8 = per_token_cast_to_fp8(a_bf16, use_ue8m0=use_ue8m0)
-        b_fp8 = per_block_cast_to_fp8(b_bf16, use_ue8m0=use_ue8m0)
-        if use_ue8m0:
-            layout = deep_gemm.transform_sf_into_required_layout
-            a_fp8 = (a_fp8[0], layout(a_fp8[1], m, k, (1, 128, 128), is_sfa=True))
-            b_fp8 = (b_fp8[0], layout(b_fp8[1], n, k, (1, 128, 128), is_sfa=False))
-
-        def kernel():
-            deep_gemm.fp8_gemm_nt(a_fp8, b_fp8, out)
-            return out
+        kernel = prepare_dense_fp8(torch, m, n, k).run
 
         # DeepGEMM's first launch can transiently fail ("doesn't have storage");
         # prime before timing.

@@ -28,6 +28,17 @@ its location (`KernelNecessaryWork::add_routed`) and to both floors at every
 scope (`Floors::add_routed`, scoped `routed_gpu_s`). Without the kind vocabulary
 R6/R7 are withheld.
 
+A fused EP MoE leaf hides routing imbalance inside one leaf (its time is the
+busiest rank's), so the simulator logs `slot_routing_imbalance_ms`: its time
+above the same call under forced-balance routing, with that balanced call's
+FLOPs/bytes. Every rung from R2 takes `slot_time_ms − slot_routing_imbalance_ms`
+(`fold::balanced_time_ms`); rows carrying a value are folded once more at
+observed times, and the difference is `imbalance_routing`, the routing part of
+`R1 − R2`: cross-rank imbalance plus within-rank expert skew, since the
+reference is uniform over every slot (level field beside `imbalance`, per kernel `routing_imbalance`). See
+`doc/components/optimal_analyze.md`, "Routed-expert imbalance inside a fused EP
+MoE leaf". A log without the column folds as before.
+
 A communication leaf (`prepare::is_communication_kind`, the one list) is an
 ordinary leaf whose resource is the network: its bytes moved per GPU are divided
 by a link rate at every rung, and R6/R7 count it as unnecessary work (an ideal
@@ -56,8 +67,7 @@ Speculative GLM-5.2 uses the executed draft/verify trajectory as its workload:
 rejected candidates remain necessary work. Raw request geometry in `groups`
 preserves query width, per-request sparse saturation and the MTP stages before
 Python derives work from the model config. Speculative shapes bypass the ordinary
-scalar affine approximation. Location maps cover index-share/full-index recurrent
-passes and the single-draft layout, for TP4 and TP8. FP4 target experts, BF16 MTP
+scalar affine approximation. FP4 target experts, BF16 MTP
 experts and FP8 index logits retain distinct hardware peaks through attribution.
 Historical logs without the required geometry remain unavailable rather than
 being interpreted as single-token decode workloads.
@@ -98,10 +108,9 @@ counterfactual, then divides every result by 10,000; it never multiplies sequenc
 
 For an exact iteration, a versioned semantic-location map provides the attribution
 rule. The independent labeler emits minimum FLOPs/bytes per semantic
-operation; the map assigns each row exactly once to an exact manifest location.
-Maps are selected by both model `arch_type` and the exact non-communication
-manifest location set, because unified and PD layouts may share one model arch
-type while using different location namespaces.
+operation; the map assigns each row exactly once to a location: the calls of the
+recorded tree that do its work. The worker takes the one map of its `arch_type` that
+fits its calls and their layers (`call_locations.rs`).
 Only a complete, reconciling map extends the kernel ladder with a
 location-attributed segmented-necessary rung. Otherwise the endpoint remains the
 unchanged R0..R5 ladder and records a caveat. Per-location redundancy is
@@ -130,6 +139,8 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
 - `kernel.rs` — the kernel tier. Per-location bars (`kernel_levels_json`, single-leaf so
   only batching/kernel gap/power gap/hw), the report's `worst_batching`, and the
   per-worker kernel rung ladders.
+- `call_locations.rs` — names each manifest slot after its semantic location, from its
+  call and the layers it prices, or gives the reason a worker has no attribution.
 - `ladder.rs` — typed kernel-ladder/work domain and the sole worker → pool →
   cluster reducer. It serializes at the publication boundary only. Unlocked parents
   recompute R6/R7 from additive work; locked parents add child rooflines that were
@@ -167,9 +178,10 @@ hub (module doc + shared rung constants/helpers + `pub use run::run_optimality`)
   checks that each pipelined pool's stages are exactly `0..N` and tile from layer 0.
 - `location.rs` — strict exact-iteration semantic-location mapping. It validates
   complete coverage, computes per-location `max(FLOPs/TFLOPS, bytes/BW)`, and
-  attaches R6 plus redundant/under-accounted diagnostics atomically. A PP stage uses
-  its arch's whole-pipeline map restricted to the locations the stage ran; the
-  coverage check is unchanged.
+  attaches R6 plus redundant/under-accounted diagnostics atomically.
+- `call_locations.rs` — joins the map (`model/work/location_maps/`) with the slots'
+  origins and the model's layer stacks, and names each slot by its location. A PP stage
+  answers for its own layers only.
 
 ## Offline scoped analysis
 
@@ -183,6 +195,8 @@ When the section is omitted it must resolve unambiguously. `--label` matches
 the node label exactly; `section::label` qualifies a label whose text occurs in
 more than one section. Supplying both flags is allowed only when they resolve
 to the same node. No-match and ambiguous selectors are errors.
+Every layer is labelled `layer` (or `micro_batch`), so select its layers by
+`--path`.
 
 The command recursively includes every descendant leaf, including leaves below
 `Scale` nodes, and writes only
@@ -196,7 +210,7 @@ selected node's CostTree wall fold times its physical-GPU count, read from
 idle), then `r2_balanced`, `r3_per_config_best`,
 `r4a_sustained_limit`, `r4b_achievable_limit` and `r5_hardware_limit`, which
 are the whole-run per-leaf substitution (`fold::leaf_limits`) folded from the
-selected node with the same `BalancedFold`, so a rung means the same at every
+selected node with the same balanced attribution, so a rung means the same at every
 scope, communication leaves included (limited by link rates). Unlocked R3 reads the run's `raw/kernel_grid_peaks.json`;
 locked R3 = R2. `r6_segmented_necessary` and `r7_scope_fused_necessary` require
 an exact semantic location map plus a reconciling `model.work` label for every
@@ -221,9 +235,9 @@ saturated-batch basis as unlocked R3..R5; locked mode labels the actual batch.
 - R0/R1 are exact SQL sums over every row; R2..R5 fold a 1-in-`stride`-iteration
   sample (rates are near-constant across iterations) **anchored to the exact R1**
   by the sampled ratio, so the ladder stays monotone and the buckets stay exact.
-- The balanced fold (`trace::manifest::BalancedFold`) re-evaluates each sampled
+- The balanced fold (`cost_tree::Attribution` with `RankFold::Balanced`) re-evaluates each sampled
   row's tree once for R2..R5: rank `Max` → mean/overlap, stream `Parallel` →
-  max/overlap (its slowest child for that rung). The same walk attributes each
+  its wall time with contention, at that rung's times. The same walk attributes each
   rung to the leaves, so per-worker totals and the per-kernel attribution add up.
   On the 555,785-row GLM-5.2 run (834 slots, 1,035 nodes, 11,115 sampled rows) the
   walk takes ~0.3 s of the fold's ~12 s, which is reading the sampled slot lists.

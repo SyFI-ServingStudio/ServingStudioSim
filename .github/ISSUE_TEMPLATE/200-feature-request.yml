@@ -22,8 +22,8 @@ body:
   attributes:
     label: Which layer does this touch
     description: >
-      Your best guess at where it lands — L1 measured kernels, L2 ops, L3 worklets, L4 model
-      arch, L5 worker, L6 flow, L7 sim loop, launcher, or analyzer. A guess is fine; it tells
+      Your best guess at where it lands — L1 measured kernels, L2 ops, L3 model
+      programs, L4 compiled models, L5 worker, L6 orchestrator, L7 sim loop, launcher, or analyzer. A guess is fine; it tells
       a reader which design doc to open. See `doc/README.md`.
 - type: textarea
   attributes:

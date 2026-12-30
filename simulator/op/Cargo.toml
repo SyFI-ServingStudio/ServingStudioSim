@@ -1,0 +1,18 @@
+[package]
+name = "op"
+version = "0.1.0"
+edition = "2021"
+description = "L2: ops, the calls a model program makes; each connects to one or more L1 kernels"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+common = { path = "../common" }
+contract = { path = "../contract" }
+kernel = { path = "../kernel" }
+language = { path = "../language" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }

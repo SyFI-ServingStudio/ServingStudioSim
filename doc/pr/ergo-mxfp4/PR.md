@@ -18,10 +18,10 @@ What it adds:
 - **Archs and worklets.**
   - `ergo_vllm_mxfp4_tp_attn_ep_moe_dspark` and non-spec
     `ergo_vllm_mxfp4_tp_attn_ep_moe`
-    (`simulator/src/arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs`, 85 CostTree
+    (`simulator/arch/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.rs`, 85 CostTree
     leaves on DSpark k=8), supporting `dp_size >= 1` (`TP8/EP8`, `TP4xDP2/EP8`,
     `TP2xDP4/EP8`, `TP1xDP8/EP8`) across `unified` and `pd` deployments.
-  - `ergo_vllm_mxfp4_pp` (`simulator/src/arch/ergo_vllm_mxfp4_pp.rs`), 8-stage
+  - `ergo_vllm_mxfp4_pp` (`simulator/arch/ergo_vllm_mxfp4_pp.rs`), 8-stage
     pipeline-parallel (`PP8`, `TP=1/EP=1`, `deployment: pp`), splitting 64
     layers uniformly into 8 layers/stage (2 global NoPE + 6 SWA-512 per stage).
   - L3 worklets (`ergo_attn_tp.rs`, `ergo_dense_mlp_tp.rs`,
@@ -30,7 +30,7 @@ What it adds:
       + `--kv-cache-dtype-skip-layers sliding_window` (48 SWA-512 layers in
       BF16, 16 global NoPE layers in FP8, plus 5 DSpark draft SWA-32768 layers
       in BF16; 50.00 GiB/GPU Pool 0 -> `56.39x` @ 131K vs live vLLM `56.34x`)
-      and exact per-GPU weight footprint (88.40 GiB/GPU with TP-sharded
+      and exact per-GPU weight footprint (88.42 GiB/GPU with whole
       `markov_w2` weights);
     - `contract::split_short_appends` (`runs_as_decode`) across all three Ergo
       archs so 1-token cached-prefix appends route through `attn_decode` rather
@@ -61,14 +61,14 @@ What it adds:
 - **Model work and alignment pack.**
   - `model/config/ergo_mxfp4.json`, `model/config/ergo_dspark.json`,
     `model/work/models/ergo.py` (2-matrix non-gated ReLU^2 MXFP4),
-    `model/work/location_maps/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark.json`
+    `model/work/location_maps/ergo.json`
     (all 85 leaves), and `alignment/nsys/evidence.py` label extraction.
   - Alignment pack `presets/alignment/ergo_mxfp4_b200_tp8_ep8/` with
     95 nsys label rules (`label_rules/make_rules.py`, `rules.json`,
     `manifest.json`; 0 subsumptions, 0 conflicts) and measured decode
     (`1.0145`) / piecewise-prefill (`1.0542`) GPU duty-cycle multipliers.
 - **Supporting fixes.**
-  - `simulator/src/timing/kernels/elementwise.rs`: `MAX_ELEMENTWISE_TOTAL_BYTES`
+  - `simulator/timing/kernels/elementwise.rs`: `MAX_ELEMENTWISE_TOTAL_BYTES`
     (128 GiB) `infeasible_mask` guard so infeasible 160 GiB single-GPU sweep
     cells fail as infeasible instead of OOMing during profiling.
   - `profiling/container/enroot_build.py`: unlink `/etc/rc` after `enroot create`
@@ -189,7 +189,7 @@ Each gap is detailed in [`README.md`](README.md#known-gaps).
   support. Existing rows and other archs' predictions are unchanged.
 - `flashinfer_attn_rect` / `fa4_block_rect`: add BF16 support; existing FP8
   identities and rows are unchanged.
-- `simulator/src/timing/kernels/elementwise.rs`: add `infeasible_mask` for
+- `simulator/timing/kernels/elementwise.rs`: add `infeasible_mask` for
   specs whose single-GPU `input + output` buffer exceeds 128 GiB
   (`MAX_ELEMENTWISE_TOTAL_BYTES`). Feasible specs are unaffected.
 - `profiling/container/enroot_build.py`: unlink `/etc/rc` on `enroot create`

@@ -32,8 +32,8 @@ the sim's `Kernel::eval` argmin); report `ratio = interp / truth`.
    where `cfg.json` is the full `KernelConfig` JSON (`backends`, `gpu_name`, dims).
 
 2. **Re-axis / domain-specific kernels** (cache grid is NOT the query space — e.g.
-   `flashinfer_attn_prefill`, whose grid is `(A=k+q/2, B=q)` while queries are
-   physical `(prefix_len, append_len)`): write a thin caller that builds the
+   `mega_moe`, whose grid is the busiest rank's rows and two fill ratios while
+   queries are physical row counts): write a thin caller that builds the
    config and physical probes, then calls `run_fidelity(..., probes=...)`. See
    `flashinfer_attn_fidelity.py` in this folder. The harness sends your physical
    `query_points` to `kernel-query` (which projects them) and physical `specs` to

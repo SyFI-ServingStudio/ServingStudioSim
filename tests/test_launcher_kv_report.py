@@ -105,7 +105,7 @@ def test_flags_parse():
     assert args.kv_report_json and not args.kv_report
 
 
-@pytest.mark.needs_binary
+@pytest.mark.usefixtures("debug_build")
 def test_a_sweep_reports_once_without_profile_db(tmp_path, monkeypatch, capsys):
     import launcher.exec as exec_module
     from launcher import __main__ as main_module

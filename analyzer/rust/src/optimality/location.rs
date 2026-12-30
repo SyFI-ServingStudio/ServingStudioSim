@@ -1,43 +1,37 @@
-//! Strict semantic-work → exact CostTree-location attribution for one iteration.
+//! Strict semantic-work → CostTree-location attribution.
 //!
-//! Mapping files are model-independent of simulator shapes: they connect stable
-//! `model.work` semantic rows to versioned manifest location names. Attribution is
-//! all-or-nothing so an arch change cannot silently turn missing necessary work into
-//! zero. Communication leaves are exempt because necessary model work is local work.
-//!
-//! A pipeline-parallel arch's map covers the whole pipeline, while each stage
-//! worker's manifest holds only its own layers' locations. A stage therefore uses
-//! the one map of its arch that contains all of its locations, restricted to them;
-//! its labeler rows are only the rows it owns, and the same strict check proves the
-//! restricted rules consume exactly those.
+//! `call_locations.rs` gives each worker its locations and the `model.work` semantic
+//! rows of each. Attribution is all-or-nothing so an arch change cannot silently turn
+//! missing necessary work into zero. Communication leaves are exempt because necessary
+//! model work is local work. A pipeline stage's label holds only the rows it owns.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use super::call_locations::CallMaps;
 use super::floors::{Floors, IterationLabel, SemanticWork, WorkerComposition};
 use super::ladder::{
     KernelContribution, KernelLadder, KernelNecessaryWork, KernelRungs, NecessaryWorkPolicy,
 };
-use super::pipeline::read_pipeline_stages;
 use super::prepare::KernelLocation;
 use super::spec::GpuSpec;
 
-#[derive(Clone, Deserialize)]
-struct LocationMap {
-    schema_version: u64,
-    mapping_id: String,
-    arch_types: Vec<String>,
-    locations: Vec<LocationRule>,
+/// One worker's locations: all its non-communication ones.
+#[derive(Clone, Debug)]
+pub(super) struct LocationMap {
+    pub(super) mapping_id: String,
+    pub(super) locations: Vec<LocationRule>,
 }
 
-#[derive(Clone, Deserialize)]
-struct LocationRule {
-    location: String,
-    semantics: Vec<String>,
+#[derive(Clone, Debug)]
+pub(super) struct LocationRule {
+    pub(super) location: String,
+    /// The semantic rows it covers; empty when it has no necessary work.
+    pub(super) semantics: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -63,20 +57,18 @@ struct ArchParams {
     fp8: bool,
 }
 
-struct PoolModelSpec {
-    arch_type: String,
+pub(super) struct PoolModelSpec {
+    pub(super) arch_type: String,
     /// The pool-wide precision rule that predates per-row `compute_dtype`.
     /// Used only for semantic rows whose labeler did not report a dtype.
     fallback_dtype: String,
 }
 
-/// Run-scoped semantic attribution inputs. Params and every mapping file are
-/// parsed once, then reused across workers and exact-iteration projections.
+/// Run-scoped semantic attribution inputs, reused across workers and exact-iteration
+/// projections.
 pub(super) struct LocationCatalog {
-    maps: Vec<LocationMap>,
     pool_specs: BTreeMap<String, PoolModelSpec>,
-    /// Pools whose workers are pipeline stages ([`super::pipeline`]).
-    pipelined_pools: BTreeSet<String>,
+    call_maps: CallMaps,
 }
 
 pub(super) struct LocationAttribution {
@@ -93,56 +85,38 @@ struct NecessaryWork {
     compute_gpu_s: f64,
 }
 
-impl LocationCatalog {
-    pub(super) fn load(repo_root: &Path, log_dir: &Path) -> Result<Self> {
-        let params: ParamsDocument =
-            serde_json::from_slice(&std::fs::read(log_dir.join("raw/params.json"))?)
-                .context("parse raw/params.json for semantic attribution")?;
-        let mut pool_specs = BTreeMap::new();
-        for (pool_tag, pool) in params.pools {
-            let group = pool
-                .groups
-                .into_iter()
-                .next()
-                .with_context(|| format!("params has no group for pool {pool_tag:?}"))?;
-            // The pool's precision is deliberately NOT preferred over the
-            // labeler's per-row compute dtype, which is the only description
-            // that survives a mixed-precision checkpoint. `arch.fp8` remains
-            // only as the fallback for rows from pre-compute_dtype labelers.
-            pool_specs.insert(
-                pool_tag,
-                PoolModelSpec {
-                    arch_type: group.arch.arch_type,
-                    fallback_dtype: if group.arch.fp8 { "fp8" } else { "bf16" }.to_owned(),
-                },
-            );
-        }
+/// Each pool's arch type and fallback precision, from `raw/params.json`.
+pub(super) fn read_pool_specs(log_dir: &Path) -> Result<BTreeMap<String, PoolModelSpec>> {
+    let params: ParamsDocument =
+        serde_json::from_slice(&std::fs::read(log_dir.join("raw/params.json"))?)
+            .context("parse raw/params.json for semantic attribution")?;
+    let mut pool_specs = BTreeMap::new();
+    for (pool_tag, pool) in params.pools {
+        let group = pool
+            .groups
+            .into_iter()
+            .next()
+            .with_context(|| format!("params has no group for pool {pool_tag:?}"))?;
+        // The pool's precision is deliberately NOT preferred over the
+        // labeler's per-row compute dtype, which is the only description
+        // that survives a mixed-precision checkpoint. `arch.fp8` remains
+        // only as the fallback for rows from pre-compute_dtype labelers.
+        pool_specs.insert(
+            pool_tag,
+            PoolModelSpec {
+                arch_type: group.arch.arch_type,
+                fallback_dtype: if group.arch.fp8 { "fp8" } else { "bf16" }.to_owned(),
+            },
+        );
+    }
+    Ok(pool_specs)
+}
 
-        let directory = repo_root.join("model/work/location_maps");
-        let mut maps = Vec::new();
-        for entry in std::fs::read_dir(&directory)
-            .with_context(|| format!("read location-map directory {}", directory.display()))?
-        {
-            let path = entry?.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-                continue;
-            }
-            maps.push(
-                serde_json::from_slice(&std::fs::read(&path)?)
-                    .with_context(|| format!("parse {}", path.display()))?,
-            );
-        }
-        maps.sort_by(|left: &LocationMap, right: &LocationMap| {
-            left.mapping_id.cmp(&right.mapping_id)
-        });
-        let pipelined_pools = read_pipeline_stages(log_dir)?
-            .into_keys()
-            .map(|(pool_tag, _)| pool_tag)
-            .collect();
+impl LocationCatalog {
+    pub(super) fn load(log_dir: &Path, call_maps: CallMaps) -> Result<Self> {
         Ok(Self {
-            maps,
-            pool_specs,
-            pipelined_pools,
+            pool_specs: read_pool_specs(log_dir)?,
+            call_maps,
         })
     }
 
@@ -154,6 +128,7 @@ impl LocationCatalog {
     pub(super) fn attribute_ladder(
         &self,
         pool_tag: &str,
+        worker_id: u16,
         kernel_locations: &[KernelLocation],
         ladder: &mut KernelLadder,
         label: &IterationLabel,
@@ -163,6 +138,7 @@ impl LocationCatalog {
     ) -> Result<LocationAttribution> {
         self.attribute_label_refs(
             pool_tag,
+            worker_id,
             kernel_locations,
             ladder,
             &[(label, 1)],
@@ -179,6 +155,7 @@ impl LocationCatalog {
     pub(super) fn attribute_composed_ladder(
         &self,
         pool_tag: &str,
+        worker_id: u16,
         kernel_locations: &[KernelLocation],
         ladder: &mut KernelLadder,
         composition: &WorkerComposition,
@@ -193,6 +170,7 @@ impl LocationCatalog {
             .collect();
         self.attribute_label_refs(
             pool_tag,
+            worker_id,
             kernel_locations,
             ladder,
             &label_refs,
@@ -206,6 +184,7 @@ impl LocationCatalog {
     fn attribute_label_refs(
         &self,
         pool_tag: &str,
+        worker_id: u16,
         kernel_locations: &[KernelLocation],
         ladder: &mut KernelLadder,
         labels: &[(&IterationLabel, u64)],
@@ -220,12 +199,7 @@ impl LocationCatalog {
             .pool_specs
             .get(pool_tag)
             .with_context(|| format!("semantic attribution missing pool {pool_tag:?}"))?;
-        let location_map = &select_location_map(
-            &self.maps,
-            &pool_spec.arch_type,
-            kernel_locations,
-            self.pipelined_pools.contains(pool_tag),
-        )?;
+        let location_map = self.call_maps.get(pool_tag, worker_id)?;
         let bandwidth_gbps = gpu_spec.mem_bandwidth_gbps;
         if bandwidth_gbps <= 0.0 {
             bail!("GPU spec lacks positive memory bandwidth");
@@ -389,73 +363,11 @@ impl LocationCatalog {
     }
 }
 
-/// The one map of `arch_type` whose locations are exactly the worker's
-/// non-communication locations. A pipeline stage instead takes the one map whose
-/// locations include all of its own, restricted to those rows.
-fn select_location_map(
-    maps: &[LocationMap],
-    arch_type: &str,
-    kernel_locations: &[KernelLocation],
-    pipeline_stage: bool,
-) -> Result<LocationMap> {
-    let expected_locations: BTreeSet<&str> = kernel_locations
-        .iter()
-        .filter(|location| !location.is_communication)
-        .map(|location| location.name.as_str())
-        .collect();
-    let matches: Vec<&LocationMap> = maps
-        .iter()
-        .filter(|location_map| {
-            location_map
-                .arch_types
-                .iter()
-                .any(|candidate| candidate == arch_type)
-        })
-        .filter(|location_map| {
-            let mapped: BTreeSet<&str> = location_map
-                .locations
-                .iter()
-                .map(|rule| rule.location.as_str())
-                .collect();
-            if pipeline_stage {
-                mapped.is_superset(&expected_locations)
-            } else {
-                mapped == expected_locations
-            }
-        })
-        .collect();
-    match matches.as_slice() {
-        [location_map] => {
-            let mut location_map = (*location_map).clone();
-            location_map
-                .locations
-                .retain(|rule| expected_locations.contains(rule.location.as_str()));
-            Ok(location_map)
-        }
-        [] => Err(anyhow!(
-            "no semantic location map matches arch type {arch_type:?} and its exact manifest locations"
-        )),
-        _ => Err(anyhow!(
-            "multiple semantic location maps match arch type {arch_type:?} and its exact manifest locations: {:?}",
-            matches
-                .iter()
-                .map(|location_map| location_map.mapping_id.as_str())
-                .collect::<Vec<_>>()
-        )),
-    }
-}
-
-fn validate_mapping(
+pub(super) fn validate_mapping(
     location_map: &LocationMap,
     kernel_locations: &[KernelLocation],
     segments: &[SemanticWork],
 ) -> Result<()> {
-    if location_map.schema_version != 1 {
-        bail!(
-            "unsupported location-map schema {}",
-            location_map.schema_version
-        );
-    }
     let expected_locations: BTreeSet<&str> = kernel_locations
         .iter()
         .filter(|location| !location.is_communication)
@@ -480,6 +392,14 @@ fn validate_mapping(
     if mapped_locations.len() != location_map.locations.len() {
         bail!("location map contains duplicate location rows");
     }
+    validate_semantics(location_map, segments)
+}
+
+/// The map consumes every semantic row of the label exactly once.
+pub(super) fn validate_semantics(
+    location_map: &LocationMap,
+    segments: &[SemanticWork],
+) -> Result<()> {
     let expected_semantics: BTreeSet<&str> = segments
         .iter()
         .map(|segment| segment.name.as_str())
@@ -505,6 +425,50 @@ fn validate_mapping(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl LocationCatalog {
+    /// Worker 0 of one BF16 pool, with `(location, semantic rows)` as its map.
+    pub(super) fn for_test(pool_tag: &str, rules: &[(&str, &[&str])]) -> Self {
+        let locations = rules.iter().map(|(location, semantics)| LocationRule {
+            location: location.to_string(),
+            semantics: semantics.iter().map(|row| row.to_string()).collect(),
+        });
+        let map = LocationMap {
+            mapping_id: "test".to_string(),
+            locations: locations.collect(),
+        };
+        Self {
+            pool_specs: BTreeMap::from([(
+                pool_tag.to_string(),
+                PoolModelSpec {
+                    arch_type: "test_arch".to_string(),
+                    fallback_dtype: "bf16".to_string(),
+                },
+            )]),
+            call_maps: CallMaps(BTreeMap::from([((pool_tag.to_string(), 0), Ok(map))])),
+        }
+    }
+
+    /// [`Self::for_test`] with one location per semantic row of `label`.
+    pub(super) fn one_location_per_row(
+        pool_tag: &str,
+        label: &IterationLabel,
+    ) -> (Self, Vec<KernelLocation>) {
+        let rows: Vec<[&str; 1]> = label
+            .segments
+            .iter()
+            .map(|segment| [segment.name.as_str()])
+            .collect();
+        let rules: Vec<(&str, &[&str])> = rows.iter().map(|row| (row[0], &row[..])).collect();
+        let locations = rules.iter().map(|(location, _)| KernelLocation {
+            name: location.to_string(),
+            kind: "single_gemm".to_string(),
+            is_communication: false,
+        });
+        (Self::for_test(pool_tag, &rules), locations.collect())
+    }
 }
 
 #[cfg(test)]
@@ -535,9 +499,7 @@ mod tests {
     #[test]
     fn mapping_requires_exact_location_and_semantic_coverage() {
         let complete = LocationMap {
-            schema_version: 1,
             mapping_id: "test".to_string(),
-            arch_types: vec!["test".to_string()],
             locations: vec![LocationRule {
                 location: "model.gemm".to_string(),
                 semantics: vec!["gemm".to_string()],
@@ -599,25 +561,7 @@ mod tests {
                 bounded_segment("norm", 1e15, 2e12, 2.0),
             ],
         };
-        let catalog = LocationCatalog {
-            maps: vec![LocationMap {
-                schema_version: 1,
-                mapping_id: "test".to_string(),
-                arch_types: vec!["test_arch".to_string()],
-                locations: vec![LocationRule {
-                    location: "unified.fused".to_string(),
-                    semantics: vec!["gemm".to_string(), "norm".to_string()],
-                }],
-            }],
-            pool_specs: BTreeMap::from([(
-                "unified".to_string(),
-                PoolModelSpec {
-                    arch_type: "test_arch".to_string(),
-                    fallback_dtype: "bf16".to_string(),
-                },
-            )]),
-            pipelined_pools: BTreeSet::new(),
-        };
+        let catalog = LocationCatalog::for_test("unified", &[("unified.fused", &["gemm", "norm"])]);
         let rungs_gpu_ms = BaseRungs {
             real: 10_000.0,
             busy: 10_000.0,
@@ -626,6 +570,7 @@ mod tests {
             sustained_limit: 8_700.0,
             achievable_limit: 8_500.0,
             hardware_limit: 8_000.0,
+            routing_imbalance: 0.0,
         };
         let mut ladder = KernelLadder::worker(
             "unified",
@@ -635,9 +580,7 @@ mod tests {
                 name: "unified.fused".to_string(),
                 kind: "single_gemm".to_string(),
                 is_comm: false,
-                rungs: KernelRungs::from_gpu_ms([
-                    10_000.0, 9_000.0, 8_700.0, 8_500.0, 8_000.0,
-                ]),
+                rungs: KernelRungs::from_gpu_ms([10_000.0, 9_000.0, 8_700.0, 8_500.0, 8_000.0]),
                 necessary_work: None,
             }],
         );
@@ -645,6 +588,7 @@ mod tests {
         catalog
             .attribute_ladder(
                 "unified",
+                0,
                 &[location("unified.fused")],
                 &mut ladder,
                 &label,
@@ -676,31 +620,10 @@ mod tests {
                 bounded_segment("experts", 0.0, 0.0, 0.0),
             ],
         };
-        let catalog = LocationCatalog {
-            maps: vec![LocationMap {
-                schema_version: 1,
-                mapping_id: "test".to_string(),
-                arch_types: vec!["test_arch".to_string()],
-                locations: vec![
-                    LocationRule {
-                        location: "moe.router".to_string(),
-                        semantics: vec!["router".to_string()],
-                    },
-                    LocationRule {
-                        location: "moe.experts".to_string(),
-                        semantics: vec!["experts".to_string()],
-                    },
-                ],
-            }],
-            pool_specs: BTreeMap::from([(
-                "unified".to_string(),
-                PoolModelSpec {
-                    arch_type: "test_arch".to_string(),
-                    fallback_dtype: "bf16".to_string(),
-                },
-            )]),
-            pipelined_pools: BTreeSet::new(),
-        };
+        let catalog = LocationCatalog::for_test(
+            "unified",
+            &[("moe.router", &["router"]), ("moe.experts", &["experts"])],
+        );
         let kernel = |name: &str, hardware_ms: f64, routed: RoutedWork| KernelContribution {
             name: name.to_string(),
             kind: "single_gemm".to_string(),
@@ -716,6 +639,7 @@ mod tests {
             sustained_limit: 6_000.0,
             achievable_limit: 6_000.0,
             hardware_limit: 6_000.0,
+            routing_imbalance: 0.0,
         };
         let mut ladder = KernelLadder::worker(
             "unified",
@@ -737,6 +661,7 @@ mod tests {
         catalog
             .attribute_ladder(
                 "unified",
+                0,
                 &[location("moe.router"), location("moe.experts")],
                 &mut ladder,
                 &label,
@@ -756,82 +681,5 @@ mod tests {
             .unwrap();
         assert_eq!(experts.necessary_gpu_s(), 5.0);
         assert_eq!(experts.memory_gpu_s, 5.0);
-    }
-
-    #[test]
-    fn map_selection_disambiguates_layouts_that_share_an_arch_type() {
-        let maps = vec![
-            LocationMap {
-                schema_version: 1,
-                mapping_id: "unified".to_string(),
-                arch_types: vec!["llama3_dense".to_string()],
-                locations: vec![LocationRule {
-                    location: "unified.gemm".to_string(),
-                    semantics: vec!["gemm".to_string()],
-                }],
-            },
-            LocationMap {
-                schema_version: 1,
-                mapping_id: "pd".to_string(),
-                arch_types: vec!["llama3_dense".to_string()],
-                locations: vec![LocationRule {
-                    location: "pd.gemm".to_string(),
-                    semantics: vec!["gemm".to_string()],
-                }],
-            },
-        ];
-
-        let selected =
-            select_location_map(&maps, "llama3_dense", &[location("pd.gemm")], false).unwrap();
-        assert_eq!(selected.mapping_id, "pd");
-    }
-
-    /// A PP map lists the whole pipeline; each stage manifest holds its own part.
-    #[test]
-    fn a_pipeline_stage_uses_its_part_of_the_whole_pipeline_map() {
-        let rule = |location: &str, semantics: &[&str]| LocationRule {
-            location: location.to_string(),
-            semantics: semantics.iter().map(|name| name.to_string()).collect(),
-        };
-        let maps = vec![LocationMap {
-            schema_version: 1,
-            mapping_id: "pp".to_string(),
-            arch_types: vec!["pp_arch".to_string()],
-            locations: vec![
-                rule("pp.embedding", &["embedding"]),
-                rule("pp.layer.gemm", &["layer.gemm"]),
-                rule("pp.lm_head", &["lm_head"]),
-            ],
-        }];
-        let first_stage = [location("pp.embedding"), location("pp.layer.gemm")];
-
-        let selected = select_location_map(&maps, "pp_arch", &first_stage, true).unwrap();
-        let locations: Vec<&str> = selected
-            .locations
-            .iter()
-            .map(|rule| rule.location.as_str())
-            .collect();
-        assert_eq!(locations, ["pp.embedding", "pp.layer.gemm"]);
-        // The restricted rules must consume exactly the stage's own rows.
-        assert!(validate_mapping(
-            &selected,
-            &first_stage,
-            &[segment("embedding"), segment("layer.gemm")]
-        )
-        .is_ok());
-        assert!(validate_mapping(
-            &selected,
-            &first_stage,
-            &[
-                segment("embedding"),
-                segment("layer.gemm"),
-                segment("lm_head")
-            ]
-        )
-        .is_err());
-        // A worker that is not a stage still needs the exact location set.
-        assert!(select_location_map(&maps, "pp_arch", &first_stage, false).is_err());
-        // A stage running a location the map lacks has no map.
-        assert!(select_location_map(&maps, "pp_arch", &[location("pp.other")], true).is_err());
     }
 }

@@ -42,6 +42,7 @@ def test_args_fields_are_the_runner_kwargs() -> None:
         "num_heads",
         "head_dim",
         "dtype",
+        "strided_qkv",
     ]
     signature = inspect.signature(runner.profile_kda_chunk_prefill_vllm_triton)
     assert list(signature.parameters) == names

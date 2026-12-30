@@ -195,7 +195,7 @@ def profile_qnorm_rope_kv_insert_vllm_cuda(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
     logical_bytes = (
         2 * num_tokens * (num_heads * head_dim + head_dim + padded_heads * head_dim)
         + 8 * (num_tokens + num_insert_tokens)

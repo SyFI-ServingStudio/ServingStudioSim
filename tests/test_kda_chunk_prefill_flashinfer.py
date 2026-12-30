@@ -68,11 +68,13 @@ def test_invoke_reproduces_the_vllm_flashinfer_call(backend) -> None:
 
     runner.invoke(fake, backend, operands)
     for name in ("q", "k", "v"):
-        packed = seen[name]
-        strided = getattr(operands, name)
-        assert not strided.is_contiguous() and packed.is_contiguous()
-        assert packed.untyped_storage().data_ptr() != operands.qkv.untyped_storage().data_ptr()
-        assert torch.equal(packed, strided)
+        # Dense planes of one [3, T, H*K] buffer: the call's .contiguous() copies nothing.
+        plane = getattr(operands, name)
+        assert plane.is_contiguous() and seen[name].data_ptr() == plane.data_ptr()
+        assert plane.untyped_storage().data_ptr() == operands.qkv.untyped_storage().data_ptr()
+    base = runner._layout.build_operands(torch, shape, device=torch.device("cpu"))
+    for name in ("q", "k", "v"):
+        assert torch.equal(getattr(operands, name), getattr(base, name))
     assert seen["g"].shape == (1, 70, 8, 128) and seen["g"].dtype is torch.bfloat16
     beta = seen["beta"]
     assert beta.shape == (1, 70, 8) and beta.dtype is torch.bfloat16

@@ -18,10 +18,11 @@ streams back from global memory (``ld_evict_first`` in
 ``epilogue/sm100_mega_mhc.cuh:run_normal_worker``); the shifted variant
 (``deepgemm_mega``) collapses with a mix known up front and skips that read.
 
-The call is DeepGEMM's public ``mega_mhc``, as vLLM re-exports it from
-``vllm.utils.deep_gemm``. No vLLM model dispatches the non-shifted form yet; the
-alignment fork (rebased on upstream 04730e8) vendors the DeepGEMM build that
-has it, hence ``vllm_env``.
+The call is DeepGEMM's public ``mega_mhc``, through vLLM's wrapper
+``vllm.utils.deep_gemm``. SSEngine runs this form; vLLM never dispatches it, and
+later DeepGEMM revisions require ``shifted_prev_mix``. It is therefore measured at
+the revision SSEngine pins (vllm-project/DeepGEMM e1f418c2a4f2, the
+``vllm-deepgemm`` image), whatever ``vllm_env`` vendors.
 
 DeepGEMM picks the split count (the second template argument) on the host from
 ``num_tokens``, so one args schema covers every specialization; the time steps
@@ -158,7 +159,7 @@ def profile_mhc_fused_post_pre_rms_norm_deepgemm_mega_nonshifted(
         from vllm.utils.deep_gemm import _import_deep_gemm, is_deep_gemm_supported, mega_mhc
     except ImportError as exc:
         raise ProfilerNotImplemented(
-            f"{_KIND} requires the upstream-rebased vLLM fork (vllm_env)"
+            f"{_KIND} requires the vllm-deepgemm image (vllm_deepgemm_e1f418c2_env)"
         ) from exc
 
     try:
@@ -168,7 +169,7 @@ def profile_mhc_fused_post_pre_rms_norm_deepgemm_mega_nonshifted(
             and deep_gemm is not None
             and callable(getattr(deep_gemm, "mega_mhc", None))
         ):
-            raise ProfilerNotImplemented(f"{_KIND}: the fork's DeepGEMM has no usable mega_mhc")
+            raise ProfilerNotImplemented(f"{_KIND}: this DeepGEMM has no usable mega_mhc")
         inputs, x = _prepare(torch, shape)
         post_mix, comb_mix, _ = reference_pre(torch, inputs)
         launch = _Launch(mega_mhc, torch, x, post_mix.contiguous(), comb_mix.contiguous(), inputs)

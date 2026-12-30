@@ -113,7 +113,7 @@ def profile_fp32_row_split_layer_norm_triton(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
     seconds = time_ms / 1000.0
     moved = logical_bytes(num_tokens, bf16_lead_cols, norm_cols, bf16_trail_cols)
     return ComputeMetrics(float(time_ms), 0.0, moved / seconds / 1e9, float(energy_j))

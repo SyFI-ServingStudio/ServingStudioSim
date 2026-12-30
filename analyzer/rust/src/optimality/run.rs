@@ -21,7 +21,7 @@ use crate::session::{register_cost_log, require_columns, COST_LOG_TABLE};
 use super::compute_dtype::ComputeDtypeFields;
 use super::ladder::NecessaryWorkPolicy;
 use super::spec::{self, GpuSpec};
-use super::{achievable, floors, fold, grid_peaks, kernel, levels, location, prepare};
+use super::{achievable, call_locations, floors, fold, grid_peaks, kernel, levels, location, prepare};
 use super::{
     bucket_keys, ms_to_s, ratio, rung_keys, BUCKET_KEYS, FLOORS_TARGET_SAMPLED_ITERS,
     FLOORS_TARGET_SAMPLED_PREFILL_ITERS, KERNEL_RUNG_KEYS, RUNG_KEYS,
@@ -54,7 +54,7 @@ pub async fn run_optimality(
         ));
     }
     require_columns(ctx, COST_LOG_TABLE, COST_COLS).await?;
-    let manifests_by_worker = match read_cost_manifests(log_dir) {
+    let mut manifests_by_worker = match read_cost_manifests(log_dir) {
         Ok(manifests_by_worker) => manifests_by_worker,
         Err(error) => {
             let reason =
@@ -98,6 +98,12 @@ pub async fn run_optimality(
     // Model configs, location maps, and `gpu/spec.json` belong to the checkout
     // that produced this run, which the service's own cwd need not be.
     let repository_root = owning_repo_root(log_dir).ok();
+    // Everything below keys kernels by location name.
+    let call_maps = call_locations::name_call_locations(
+        repository_root.as_deref(),
+        log_dir,
+        &mut manifests_by_worker,
+    );
     let matched_gpu_spec = repository_root
         .as_deref()
         .and_then(|root| spec::load_gpu_spec(root, &gpu_name));
@@ -327,11 +333,7 @@ pub async fn run_optimality(
     let mut composed_location_mapping_ids = BTreeSet::new();
     let mut attributed_worker_count = 0usize;
     if let Some(labels) = run_labels.as_ref() {
-        let catalog = repository_root
-            .as_deref()
-            .context("repo root unavailable for semantic-location maps")
-            .and_then(|repository_root| location::LocationCatalog::load(repository_root, log_dir));
-        match catalog {
+        match location::LocationCatalog::load(log_dir, call_maps) {
             Ok(catalog) => {
                 for ladder in &mut worker_kernel_ladders {
                     let (pool_tag, worker_id) = ladder
@@ -358,6 +360,7 @@ pub async fn run_optimality(
                             .unwrap_or(1.0);
                         catalog.attribute_composed_ladder(
                             &pool_tag,
+                            worker_id,
                             locations,
                             ladder,
                             composition,
@@ -407,7 +410,16 @@ pub async fn run_optimality(
     );
 
     let level_entries = levels::levels_json(&tier_aggregates, necessary_work_floors);
-    let kernel_entries = kernel::kernel_levels_json(&kernel_locations, &kernel_rungs_by_location);
+    let routing_imbalance_by_location = kernel::aggregate_kernel_routing_imbalance(
+        &sampled_rungs_by_location_worker,
+        &tier_aggregates.worker_anchor_factors,
+        kernel_locations.len(),
+    );
+    let kernel_entries = kernel::kernel_levels_json(
+        &kernel_locations,
+        &kernel_rungs_by_location,
+        &routing_imbalance_by_location,
+    );
 
     let analysis_meta = json!({
         "log_dir": log_dir.display().to_string(),
@@ -464,6 +476,7 @@ pub async fn run_optimality(
         "worst_batching_kernels": kernel::worst_batching_json(
             &kernel_locations,
             &kernel_rungs_by_location,
+            &routing_imbalance_by_location,
         ),
         "definitions": definitions(lock_batch_size),
     });
@@ -510,7 +523,8 @@ fn definitions(lock_batch_size: bool) -> Value {
         "ladder": {
             "real": "span × G — GPU·s actually held (includes idle)",
             "busy": "Σ total_time_ms × G — no scheduler idle; gap vs real = idle",
-            "balanced": "real slot times, Max folded to mean — perfect load balance; gap = imbalance",
+            "balanced": "real slot times, Max folded to mean — perfect load balance; a leaf that logs slot_routing_imbalance_ms (a fused EP MoE call priced at its busiest rank) enters at its time under forced-balance routing (uniform over every slot), with that call's FLOPs/bytes; gap = imbalance",
+            "imbalance_routing": "the part of imbalance that is routed-expert imbalance inside such leaves, against a reference uniform over every slot, so it is cross-rank imbalance plus within-rank expert skew: the fold at observed leaf times minus balanced; present only when non-zero (a kernels[] entry carries its share as routing_imbalance)",
             "per_config_best": per_config_best,
             "network": "communication leaves are limited like local ones, by their bytes moved per GPU: R3 at the config's grid bus bandwidth, R4a and R4b at the best grid bus bandwidth among the configs of the kind in this run's manifests (no sustained link rate is measured, so R4a = R4b for them), R5 at the one-way interconnect (half gpu/spec.json's bidirectional interconnect_bandwidth_gbps), except cross-node leaves (p2p_inter, NIC fabrics), whose R5 is their R4b because gpu/spec.json has no inter-node bandwidth; necessary work counts none of them",
             "sustained_limit": "R4a: active compute work / the back-to-back (power-capped) GEMM TFLOP/s of the leaf's dtype class, or active memory work / the back-to-back large-copy GB/s, from gpu/spec.json sustained; capped at achievable_limit's rate; same regime as hardware_limit; gap vs per_config_best = kernel_gap",
@@ -522,7 +536,11 @@ fn definitions(lock_batch_size: bool) -> Value {
         "sampling": "R0/R1 exact over all rows; R2..R5 folded over 1-in-sample_stride iterations \
                      and anchored to the exact R1 by their sampled ratio",
         "kernel_level": "per manifest location (name); Max siblings + DP replicas pool; \
-                         single-leaf so no idle/imbalance — only batching/kernel/power/hw gaps",
+                         single-leaf so no idle/imbalance — only batching/kernel/power/hw gaps; \
+                         a kernel's real is its balanced (R2) GPU·s, so for a routed leaf that logs \
+                         slot_routing_imbalance_ms it is the call under its forced-balance reference, \
+                         not the time it was priced at: that is observed_gpu_s = real + routing_imbalance, \
+                         present only on such kernels",
         "kernel_ladders": "the analyzer emits complete worker/pool/cluster ladders: R0/R1 reuse \
                            the attributable R2 kernel baseline plus aggregate idle/imbalance; \
                            R2..R6 carry per-location values; R7 is aggregate-only; unlocked parents \

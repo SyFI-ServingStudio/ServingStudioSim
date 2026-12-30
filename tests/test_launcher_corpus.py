@@ -154,7 +154,8 @@ def test_emit_backends_hands_the_builder_a_path_not_a_reference(hub, tmp_path, m
     monkeypatch.setattr(backends_module, "emit_roles", fake_emit_roles)
     monkeypatch.setattr(backends_module, "render_skeleton", lambda *_: "")
 
-    assert launcher_main(["--emit-backends", "-", str(_corpus_preset(tmp_path))]) == 0
+    build = ["--build-type", "debug", "--no-analyze"]
+    assert launcher_main([*build, "--emit-backends", "-", str(_corpus_preset(tmp_path))]) == 0
     assert seen and "hf://" not in json.dumps(seen)
 
 

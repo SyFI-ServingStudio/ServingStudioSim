@@ -54,6 +54,7 @@ class _ValidatedArgs:
     kernel_size: int
     dtype: DType
     state_dtype: DType
+    weight_dtype: DType
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,7 @@ def _validate_args(
     kernel_size: int,
     dtype: DType | str,
     state_dtype: DType | str,
+    weight_dtype: DType | str | None = None,
 ) -> _ValidatedArgs:
     validated = _ValidatedArgs(
         batch_size=int(batch_size),
@@ -106,6 +108,7 @@ def _validate_args(
         kernel_size=int(kernel_size),
         dtype=DType.from_value(dtype),
         state_dtype=DType.from_value(state_dtype),
+        weight_dtype=DType.from_value(dtype if weight_dtype is None else weight_dtype),
     )
     if validated.batch_size <= 0 or validated.sequence_length <= 0 or validated.channels <= 0:
         raise ValueError(
@@ -125,6 +128,10 @@ def _validate_args(
             "vllm_triton gdn_causal_conv_prefill requires dtype=bf16 and "
             "state_dtype=bf16, got "
             f"{validated.dtype.value} and {validated.state_dtype.value}"
+        )
+    if validated.weight_dtype not in (DType.BF16, DType.FP32):
+        raise ValueError(
+            f"{_BACKEND} requires weight_dtype=bf16 or fp32, got {validated.weight_dtype.value}"
         )
     return validated
 
@@ -215,7 +222,7 @@ def _build_operands(
     )
     weight = torch.empty(
         shapes.weight,
-        dtype=args.dtype.torch(),
+        dtype=args.weight_dtype.torch(),
         device=device,
     ).uniform_(-0.125, 0.125, generator=generator)
     state = conv_state_pool(
@@ -439,6 +446,7 @@ def profile_gdn_causal_conv_prefill_vllm_triton(
     kernel_size: int,
     dtype: DType | str,
     state_dtype: DType | str,
+    weight_dtype: DType | str | None = None,
 ) -> ComputeMetrics:
     """Profile vLLM's fused fresh-prefill convolution."""
     args = _validate_args(
@@ -448,6 +456,7 @@ def profile_gdn_causal_conv_prefill_vllm_triton(
         kernel_size,
         dtype,
         state_dtype,
+        weight_dtype,
     )
     try:
         import torch
@@ -483,7 +492,7 @@ def profile_gdn_causal_conv_prefill_vllm_triton(
     except ProfilerNotImplemented:
         raise
     except Exception as exc:
-        raise KernelLaunchFailed(f"{_BACKEND} failed") from exc
+        raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
     flops = _semantic_flops(
         batch_size=args.batch_size,
@@ -498,6 +507,7 @@ def profile_gdn_causal_conv_prefill_vllm_triton(
         kernel_size=args.kernel_size,
         dtype=args.dtype,
         state_dtype=args.state_dtype,
+        weight_dtype=args.weight_dtype,
     )
     elapsed_s = time_ms / 1000.0
     return ComputeMetrics(

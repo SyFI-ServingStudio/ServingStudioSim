@@ -63,6 +63,7 @@ def aggregate_workload(totals: dict, proposer: str | None = "mtp") -> Workload:
     if not geometries:
         raise ValueError("speculative floors require per-stage workload geometry")
     target = defaultdict(float)
+    # MTP only: the passes after the first, one row per request.
     recurrent = defaultdict(float)
     # DFlash2: one block per request, keyed by the context it drafts against.
     endpoints = defaultdict(float)
@@ -102,9 +103,10 @@ def aggregate_workload(totals: dict, proposer: str | None = "mtp") -> Workload:
                     raise ValueError("request context exceeds max_model_len")
                 target[(phase, q, cached)] += count
                 endpoints[final] += count
-                for advance in range(1, k):
-                    endpoint = min(final + advance, maximum)
-                    recurrent[("decode", 1, endpoint - 1)] += count
+                if proposer == "mtp":
+                    for advance in range(1, k):
+                        endpoint = min(final + advance, maximum)
+                        recurrent[("decode", 1, endpoint - 1)] += count
 
     def workload(histogram, *, endpoint_head=False):
         interactions = [

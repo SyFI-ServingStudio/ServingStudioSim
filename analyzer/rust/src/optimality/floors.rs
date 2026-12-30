@@ -39,12 +39,12 @@ use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, Context, Result};
 use datafusion::prelude::SessionContext;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::conservation::workload::{
     collect_iteration_workload, collect_workload_by_worker, collect_workload_shapes_by_worker,
-    WeightedWorkload, WorkloadTotals,
+    RequestCounts, WeightedWorkload, WorkloadTotals,
 };
 use crate::kernel_query::owning_repo_root;
 
@@ -142,6 +142,43 @@ struct ParsedLabels {
     labels: HashMap<String, IterationLabel>,
     errors: BTreeMap<String, String>,
     composition_stats: HashMap<String, CompositionStats>,
+}
+
+/// One layer stack of a pool's model: the semantic rows named `<tag>.…` cover it.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct LayerStack {
+    pub(super) tag: String,
+    /// Its layers, when the model definition names them; an MTP pass counts as one past
+    /// the decoder's. Empty for a stack this deployment never runs.
+    pub(super) layers: Option<Vec<u32>>,
+}
+
+/// Each pool's layer stacks, or why its model has none.
+pub(super) fn layer_stacks(
+    log_dir: &Path,
+    pools: &[&str],
+) -> Result<BTreeMap<String, Result<Vec<LayerStack>, String>>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Pool {
+        Error { error: String },
+        Stacks { stacks: Vec<LayerStack> },
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        pools: BTreeMap<String, Pool>,
+    }
+    let response = run_labeler_request(log_dir, &json!({ "layer_stacks": pools }))?;
+    let response: Response =
+        serde_json::from_value(response).context("parse the labeler's layer stacks")?;
+    Ok(response
+        .pools
+        .into_iter()
+        .map(|(pool_tag, pool)| match pool {
+            Pool::Stacks { stacks } => (pool_tag, Ok(stacks)),
+            Pool::Error { error } => (pool_tag, Err(error)),
+        })
+        .collect())
 }
 
 /// Per-level floors keyed exactly like `levels.rs`'s level `key`:
@@ -703,7 +740,7 @@ struct WorkloadColumns<'a> {
     prefill_requests: Vec<f64>,
     prefill_stateful_requests: Vec<f64>,
     speculative_geometry: Vec<&'a BTreeMap<String, f64>>,
-    request_geometry: Vec<&'a BTreeMap<String, f64>>,
+    request_geometry: Vec<&'a RequestCounts>,
 }
 
 #[derive(Serialize)]

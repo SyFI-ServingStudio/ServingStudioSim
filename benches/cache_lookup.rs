@@ -18,18 +18,18 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
-use simulator::timing::bridge::KernelMetrics;
-use simulator::timing::cache::{Cache, Cache1DDirect, Cache1DLinear, Cache2DLinear};
-use simulator::timing::{Axis, SweepGrid};
+use kernel::bridge::KernelMetrics;
+use kernel::cache::{Cache, Cache1DLinear, Cache2DLinear};
+use kernel::{Axis, SweepGrid};
 
 fn sample(time_ms: f64) -> KernelMetrics {
     KernelMetrics {
+        exposed_time_ms: None,
         time_ms,
         tflops: Some(1.0),
         memory_bandwidth_gbps: Some(2.0),
         algbw_gbps: None,
         busbw_gbps: None,
-        message_size_bytes: None,
         energy_j: time_ms * 0.1,
     }
 }
@@ -83,17 +83,6 @@ fn cache_lookup(c: &mut Criterion) {
     assert!(w.is_empty());
     let probes_1d = [16.0, 48.0, 300.0, 5000.0, 40000.0, 70000.0];
     bench_1d(c, "1d_linear", &cache_1d, &probes_1d);
-
-    // 1D direct: 512 buckets, spacing 64.
-    let axis_d = Axis::arithmetic(0, 64 * 511, 64);
-    let grid_d = SweepGrid::new(vec![axis_d.clone()]);
-    let samples_d: Vec<KernelMetrics> = (0..axis_d.len())
-        .map(|idx| sample(1.0 + idx as f64 * 0.5))
-        .collect();
-    let (cache_d, w) = Cache1DDirect::from_samples(&grid_d, &samples_d);
-    assert!(w.is_empty());
-    let probes_d = [100.0, 3000.0, 12345.0, 20000.0, 32000.0, 99999.0];
-    bench_1d(c, "1d_direct", &cache_d, &probes_d);
 
     // 2D: the three real attention grids.
     let prefill = make_2d(
