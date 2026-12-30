@@ -3,6 +3,7 @@
 mod llama3_dense;
 mod llama3_dense_tp;
 mod llama3_dp_attn_tp_ffn;
+mod llama3_vllm_neuron_tp;
 
 use std::path::Path;
 
@@ -12,6 +13,7 @@ use model_shared::spec::{CheckpointFormat, ModelSpec};
 pub use llama3_dense::Llama3Dense;
 pub use llama3_dense_tp::Llama3DenseTp;
 pub use llama3_dp_attn_tp_ffn::Llama3DpAttnTpFfn;
+pub use llama3_vllm_neuron_tp::Llama3VllmNeuronTp;
 
 use crate::config::ModelCfg;
 

@@ -78,6 +78,7 @@ pub enum IterArchSel {
     Llama3Dense(llama3::archs::Llama3Dense),
     Llama3DenseTp(llama3::archs::Llama3DenseTp),
     Llama3DpAttnTpFfn(llama3::archs::Llama3DpAttnTpFfn),
+    Llama3VllmNeuronTp(llama3::archs::Llama3VllmNeuronTp),
     Qwen3MoeDpAttnEpFfn(qwen3_moe::archs::Qwen3MoeDpAttnEpFfn),
     Qwen3MoeFp8DpAttnEpFfn(qwen3_moe::archs::Qwen3MoeFp8DpAttnEpFfn),
     Qwen3VllmMoeDpAttnEpFfn(qwen3_moe::archs::Qwen3VllmMoeDpAttnEpFfn),
@@ -129,6 +130,7 @@ impl IterArchSel {
             Self::Llama3Dense(arch) => arch,
             Self::Llama3DenseTp(arch) => arch,
             Self::Llama3DpAttnTpFfn(arch) => arch,
+            Self::Llama3VllmNeuronTp(arch) => arch,
             Self::Qwen3MoeDpAttnEpFfn(arch) => arch,
             Self::Qwen3MoeFp8DpAttnEpFfn(arch) => arch,
             Self::Qwen3VllmMoeDpAttnEpFfn(arch) => arch,
@@ -182,6 +184,11 @@ impl IterArchSel {
     /// Whether this arch is split into pipeline stages (deployment `pp`, or the prefill pool of a `pd`).
     pub fn is_pipeline(&self) -> bool {
         self.arch().is_pipeline()
+    }
+
+    /// Whether an iteration is one whole prompt or decodes only.
+    pub fn runs_prompts_alone(&self) -> bool {
+        self.arch().runs_prompts_alone()
     }
 
     /// The model identity/dims this arch operates on.
@@ -448,7 +455,7 @@ mod iter_tests {
     }
 
     /// Archs that route nothing: the dense ones, and the attention side of a split deployment.
-    const ROUTE_NOTHING: [&str; 5] = ["llama3_dense", "llama3_dense_tp", "llama3_dp_attn_tp_ffn", "qwen35_vllm_nvfp4_gdn_dense", "qwen3_attn_tp"];
+    const ROUTE_NOTHING: [&str; 6] = ["llama3_dense", "llama3_dense_tp", "llama3_dp_attn_tp_ffn", "llama3_vllm_neuron_tp", "qwen35_vllm_nvfp4_gdn_dense", "qwen3_attn_tp"];
 
     fn check_routing_is_required<Selector: serde::de::DeserializeOwned + std::fmt::Debug>(schema: &[(&str, &[ParamDef])]) {
         for (tag, params) in schema {

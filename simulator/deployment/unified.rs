@@ -127,6 +127,11 @@ fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<(
         !arch.is_pipeline(),
         "unified: a pipeline arch runs its stages under deployment `pp`, got {arch:?}"
     );
+    ensure!(
+        !arch.runs_prompts_alone(),
+        "unified: every worker runs prompts beside the decodes, and this arch's engine runs one \
+         prompt alone: only timing-predict prices it, got {arch:?}"
+    );
     match worker {
         IterWorkerSel::WholePrompt { .. } | IterWorkerSel::ChunkedPrefill { .. } => Ok(()),
         IterWorkerSel::Speculative { .. } => {
@@ -569,6 +574,19 @@ mod tests {
         for worker in [whole_prompt_worker(), chunked_prefill_worker()] {
             let error = ensure_worker(&arch, &worker).unwrap_err();
             assert!(error.to_string().contains("pipeline arch"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_arch_that_runs_prompts_alone_is_refused() {
+        let arch: IterArchSel = serde_yaml::from_str(
+            "{type: llama3_vllm_neuron_tp, model_config: m.json, fp8: false, tp_size: 4, block_size: 32, \
+             prefill_token_buckets: [512], decode_request_buckets: [1, 8], kv_blocks: 6782}",
+        )
+        .unwrap();
+        for worker in [whole_prompt_worker(), chunked_prefill_worker()] {
+            let error = ensure_worker(&arch, &worker).unwrap_err();
+            assert!(error.to_string().contains("one prompt alone"), "{error}");
         }
     }
 

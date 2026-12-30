@@ -24,6 +24,7 @@ pub fn iterwise(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBridge
         IterArchSel::Llama3Dense(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Llama3DenseTp(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Llama3DpAttnTpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Llama3VllmNeuronTp(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen3MoeDpAttnEpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen3MoeFp8DpAttnEpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen3VllmMoeDpAttnEpFfn(arch) => Arc::new(arch.build(name, gpu, bridge)?),

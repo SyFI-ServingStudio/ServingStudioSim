@@ -145,6 +145,11 @@ pub trait ArchParams {
     fn is_pipeline(&self) -> bool {
         false
     }
+
+    /// Whether its engine runs one whole prompt per iteration, and never together with decodes.
+    fn runs_prompts_alone(&self) -> bool {
+        false
+    }
 }
 
 /// The error context of building an arch's model.

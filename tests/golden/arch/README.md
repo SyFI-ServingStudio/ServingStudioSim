@@ -69,7 +69,7 @@ sets no limit has none.
 The files:
 
 - `<arch type>.json.zst`: every deployment under `presets/`, listed in `deployments.json` with the preset's `backends`.
-- `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp` and `ergo_vllm_mxfp4_tp_attn_ep_moe`: no preset uses them.
+- `deepseek_v41_vllm_pp`, `ergo_vllm_mxfp4_pp`, `ergo_vllm_mxfp4_tp_attn_ep_moe` and `llama3_vllm_neuron_tp`: no preset uses them.
 
 `glm53_flash_split_chunks` holds batches these do not have: prefill chunks split over ranks (`simulator/models/glm53_flash/programs/data_parallel/speculative_tests.rs`).
 

@@ -42,6 +42,9 @@ struct Deployment {
     #[serde(default)]
     worker_limits: WorkerLimits,
     presets: Vec<String>,
+    /// profile.db has no row of it yet, so it is compared without prices. The first capture must take the mark away.
+    #[serde(skip)]
+    no_rows_yet: bool,
 }
 
 /// The largest value any run gives its worker; `None` when a run sets none.
@@ -247,12 +250,17 @@ fn open_golden(tag: &str, name: &str) -> Golden {
     }
 }
 
-/// Holds the launches every slot states to its price, in what `run` evaluates of a deployment built with `bridge`.
-fn audited(name: &str, bridge: &PerfApiBridge, run: impl FnOnce()) {
+/// Holds the launches every slot states to its price, in what `run` evaluates of `deployment` built with `bridge`.
+fn audited(name: &str, deployment: &Deployment, bridge: &PerfApiBridge, run: impl FnOnce()) {
     let audit = audit_launches(bridge, run);
     println!("AUDIT {name}: compared {}, by rule {}, without data {}", audit.compared, audit.by_rule, audit.without_data);
     assert!(audit.mismatched.is_empty(), "{name}: the launches these slots state do not match their price: {:#?}", audit.mismatched);
-    assert!(audit.compared > 0, "{name}: no slot's launches were compared with its price");
+    if deployment.no_rows_yet {
+        // `compared` is not 0 here: the branch a step does not take costs 0, and that agrees.
+        assert!(audit.without_data > 0, "{name}: it has rows now: remove its `no_rows_yet`");
+    } else {
+        assert!(audit.compared > 0, "{name}: no slot's launches were compared with its price");
+    }
 }
 
 /// Holds a deployment to the golden file.
@@ -262,16 +270,16 @@ fn compare(golden: &mut Golden, name: &str, deployment: &Deployment) {
             let build = |bridge: &PerfApiBridge| build_attn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
             let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
             let limits = unbudgeted(deployment.selector::<AttnArchSel>().max_model_len().unwrap());
-            audited(name, &bridge, || compare_attention_side(golden, name, &*build(&bridge), &limits));
+            audited(name, deployment, &bridge, || compare_attention_side(golden, name, &*build(&bridge), &limits));
         }
         "qwen3_ffn_moe" | "qwen3_fp8_ffn_moe" => {
             let build = |bridge: &PerfApiBridge| build_ffn_model(&deployment.selector(), &deployment.gpu, "afd", bridge).unwrap();
             let bridge = bridge_for(golden, name, |bridge| drop(build(bridge)));
-            audited(name, &bridge, || compare_ffn_side(golden, name, &*build(&bridge)));
+            audited(name, deployment, &bridge, || compare_ffn_side(golden, name, &*build(&bridge)));
         }
         _ => {
             let bridge = bridge_for(golden, name, |bridge| visit(name, deployment, bridge, None));
-            audited(name, &bridge, || visit(name, deployment, &bridge, Some(golden)));
+            audited(name, deployment, &bridge, || visit(name, deployment, &bridge, Some(golden)));
         }
     }
 }
@@ -288,22 +296,26 @@ fn compare_type(tag: &str) {
     golden.finish();
 }
 
-/// Archs no preset uses, with their model config and graph sizes that some batches fit and some do not. The Ergo one also runs the fused collectives, which no preset turns on.
-fn unlisted() -> [(&'static str, Value); 3] {
+/// Archs no preset uses, with graph sizes that some batches fit and some do not. The Ergo one also runs the fused collectives, which no preset turns on.
+fn unlisted() -> [Deployment; 4] {
+    let deployment = |gpu: &str, model_config: &str, params: Value| {
+        let mut arch = params.as_object().unwrap().clone();
+        arch.insert("model_config".into(), local_file(&json!(model_config)));
+        Deployment { gpu: gpu.into(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new(), no_rows_yet: false }
+    };
     [
-        ("model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64, "cudagraph_capture_sizes": [8, 64, 256] })),
-        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64] })),
-        ("model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64], "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
+        deployment("NVIDIA B200", "model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64, "cudagraph_capture_sizes": [8, 64, 256] })),
+        deployment("NVIDIA B200", "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64] })),
+        deployment("NVIDIA B200", "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64], "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
+        // The deployment profiling/README.md asks to measure first.
+        Deployment { no_rows_yet: true, ..deployment("AWS Trainium2 LNC2", "model/config/llama3_8b.json", json!({ "type": "llama3_vllm_neuron_tp", "fp8": false, "prefill_token_buckets": [512], "decode_request_buckets": [1, 2, 4, 8, 16, 32, 64, 128], "kv_blocks": 6782 })) },
     ]
 }
 
 #[test]
 #[ignore = "needs profile.db, the Python perf_api and the presets' captures: just test-arch-golden deployment_tests"]
 fn without_a_preset() {
-    for (model_config, params) in unlisted() {
-        let mut arch = params.as_object().unwrap().clone();
-        arch.insert("model_config".into(), local_file(&json!(model_config)));
-        let deployment = Deployment { gpu: "NVIDIA B200".into(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new() };
+    for deployment in unlisted() {
         let tag = deployment.tag();
         let mut golden = open_golden(tag, &format!("deployments/{tag}"));
         compare(&mut golden, tag, &deployment);
@@ -329,7 +341,7 @@ fn archs_refuse_options_they_do_not_model() {
         let mut arch = preset.arch.clone();
         arch.retain(|name, _| !["expert_popularity_file", "token_corpus_file"].contains(&name.as_str()));
         arch.insert("routing".into(), json!("uniform"));
-        let mut deployment = Deployment { gpu: preset.gpu.clone(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new() };
+        let mut deployment = Deployment { gpu: preset.gpu.clone(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new(), no_rows_yet: false };
         let builds = |deployment: &Deployment| {
             let selector: IterArchSel = deployment.selector();
             if builds_speculative_model(&selector) {
@@ -367,7 +379,7 @@ macro_rules! arch_types {
         fn every_arch_type_has_a_test() {
             let unlisted = unlisted();
             let mut tested = std::collections::BTreeSet::from([$(stringify!($tag)),*]);
-            tested.extend(unlisted.iter().map(|(_, params)| params["type"].as_str().unwrap()));
+            tested.extend(unlisted.iter().map(Deployment::tag));
             let tags = IterArchSel::SCHEMA.iter().chain(AttnArchSel::SCHEMA).chain(FfnArchSel::SCHEMA).map(|(tag, _)| *tag);
             assert_eq!(tags.collect::<std::collections::BTreeSet<_>>(), tested);
         }

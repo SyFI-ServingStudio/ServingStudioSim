@@ -38,7 +38,7 @@ impl StepLimits {
         let left = (budget - decodes * decode_cost).saturating_sub(chunks.len() as u32 * self.drafting_slots);
         let tokens: u32 = chunks.clone().map(|&(_, tokens)| tokens).sum();
         let share = |chunk: u32| if tokens <= left { chunk } else { (u64::from(chunk) * u64::from(left) / u64::from(tokens)) as u32 };
-        let chunks: Vec<_> = chunks.map(|&(prefix, chunk)| (prefix.min(self.max_model_len / 2), share(chunk))).filter(|&(_, chunk)| chunk > 0).collect();
+        let chunks: Vec<_> = chunks.map(|&(prefix, chunk)| (prefix.min(self.max_model_len / 2), chunk)).map(|(prefix, chunk)| (prefix, share(chunk).min(self.max_model_len - 1 - prefix))).filter(|&(_, chunk)| chunk > 0).collect();
         let contexts: Vec<_> = wanted.decode_kv_lens[..decodes as usize].iter().map(|&context| context.min(self.max_model_len - 1)).collect();
         group(&chunks, &contexts)
     }
@@ -97,6 +97,12 @@ mod tests {
         for work in [group(&[(7000, 700), (0, 300)], &[9000; 6]), group(&[(0, 1), (0, 9000)], &[1; 9]), group(&[(0, 5); 40], &[])] {
             assert_eq!(LIMITS.exceeded(&LIMITS.fit(&work)), None, "{work:?}");
         }
+    }
+
+    #[test]
+    fn a_chunk_stops_at_the_longest_context() {
+        let short = StepLimits { max_batch_tokens: None, max_model_len: 512, ..LIMITS };
+        assert_same(&short.fit(&group(&[(0, 1500), (3000, 500)], &[900])), &group(&[(0, 511), (256, 255)], &[511]));
     }
 
     #[test]
