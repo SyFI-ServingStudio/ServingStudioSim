@@ -540,6 +540,72 @@ def build_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workloa
     return work, run
 
 
+def _sglang_decode_sm_count(
+    shape: _DecodeShape, sms: int, workspace_bytes: int, counter_bytes: int
+) -> int:
+    """SGLang 9d547e19, trtllm_mha_backend._full_attn_kv_split_scope.
+
+    Only full attention requests 32 splits. Leave a larger native split
+    unchanged. Partial accumulators may use half the workspace, and counters
+    hold one int32 semaphore per CTA, in groups of eight.
+    """
+    if shape.sliding_window:
+        return sms
+    scratch = 128 * (8 + 4 * shape.geometry.head_dim)
+    max_ctas = min(workspace_bytes // 2 // scratch, counter_bytes // 32 * 8)
+    base = shape.batch_size * shape.geometry.num_kv_heads
+    splits = min(32, max_ctas // base)
+    return sms if splits < 2 else max(sms, base * splits)
+
+
+def build_sglang_decode(torch: Any, shape: _DecodeShape, device: Any) -> tuple[_Workload, Any]:
+    """SGLang Ergo decode and fixed-width target verify, separate P64 K/V."""
+    from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+
+    decode, _ = _import_flashinfer(_DECODE)
+    geometry = shape.geometry
+    work = _build_workload(
+        torch, geometry, shape.lengths, shape.query_tokens, device, sglang=True
+    )
+    workspace = _workspace(torch, device, _SGLANG_WORKSPACE_BYTES)
+    native_sms = decode.get_device_sm_count(device)
+    # make_persistent_multi_ctas_kv_counter_buffer reserves at least 8192
+    # rows and uses the model's (unsharded) 64 heads on Ergo.
+    size = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+        max(8192, shape.query_tokens), max(64, geometry.num_qo_heads), native_sms
+    )
+    counters = torch.zeros(size, dtype=torch.uint8, device=device)
+    sms = _sglang_decode_sm_count(shape, native_sms, workspace.numel(), size)
+    kwargs = {"q_len_per_req": shape.q_len} if shape.q_len > 1 else {}
+
+    def run() -> Any:
+        # Match SGLang's scoped override in the isolated profiling worker.
+        original = decode.get_device_sm_count
+        if sms != native_sms:
+            decode.get_device_sm_count = lambda device: sms
+        try:
+            return decode.trtllm_batch_decode_with_kv_cache(
+                query=work.q,
+                kv_cache=work.kv_cache,
+                workspace_buffer=workspace,
+                block_tables=work.block_table,
+                seq_lens=work.seq_lens,
+                max_seq_len=max(_SGLANG_CONTEXT, shape.max_kv_len),
+                bmm1_scale=geometry.head_dim**-0.5,
+                bmm2_scale=1.0,
+                window_left=shape.window_left,
+                sinks=None,
+                out=work.out,
+                multi_ctas_kv_counter_buffer=counters,
+                **kwargs,
+            )
+        finally:
+            if sms != native_sms:
+                decode.get_device_sm_count = original
+
+    return work, run
+
+
 def build_prefill(
     torch: Any, shape: _PrefillShape, device: Any, *, sglang: bool = False
 ) -> tuple[_Workload, Any]:
@@ -675,9 +741,20 @@ def _torch(kind: str) -> Any:
 
 def profile_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
     """Time trtllm_batch_decode_with_kv_cache over the canonical decode batch."""
+    return _profile_decode(build_decode, validate_decode_args(**kwargs))
+
+
+def profile_sglang_paged_attn_batch_decode(**kwargs: Any) -> ComputeMetrics:
+    """SGLang FP8 decode or fixed-width target verification with 32 full KV splits."""
     shape = validate_decode_args(**kwargs)
+    if shape.geometry.q_dtype != DType.FP8_E4M3:
+        raise ProfilerNotImplemented("sglang_trtllm_gen_kv_splits32 requires FP8 Q and KV")
+    return _profile_decode(build_sglang_decode, shape)
+
+
+def _profile_decode(build: Any, shape: _DecodeShape) -> ComputeMetrics:
     torch = _torch(_DECODE)
-    time_ms, energy_j = _time(torch, _DECODE, build_decode, check_decode, shape)
+    time_ms, energy_j = _time(torch, _DECODE, build, check_decode, shape)
     geometry = shape.geometry
     return _metrics(
         geometry,

@@ -101,7 +101,7 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "Both launches of the call count: FlashInfer's counter memset and the "
+        "For vLLM both launches count: FlashInfer's counter memset and the "
         "decode kernel. The planning bound max_seq_len is the larger of max_kv_len "
         "and 512 tokens per SM, which saturates the split choice as vLLM's FULL "
         "CUDA graph captured at max_model_len does. Before timing, the output is "
@@ -109,8 +109,8 @@ DOC = KernelDoc(
     ),
     caveats=(
         "Queries, keys and values are random; the quantization scales are 1.",
-        "Pages hold 32 tokens: 16, 32 and 64 measured within 1%, so the page size "
-        "is not part of the key.",
+        "vLLM uses 32-token pages, SGLang uses 64-token pages. Page size "
+        "is fixed by the backend.",
         "An eager mixed step passes the whole batch's longest context as the "
         "bound; below the saturating bound that is up to about 3 us faster for "
         "batches of at most 4 requests with contexts of at most 4096 tokens.",
@@ -149,6 +149,34 @@ register(
             summary=(
                 "FlashInfer's trtllm_batch_decode_with_kv_cache(backend='trtllm-gen') "
                 "as vLLM's FlashInferImpl.forward calls it for the decode requests."
+            ),
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_trtllm_gen_kv_splits32",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.paged_attn_batch_trtllm_gen",
+            function_name="profile_sglang_paged_attn_batch_decode",
+        ),
+        table_name=KIND,
+        args_schema=PagedAttnBatchDecodeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            kv=frozenset({DType.FP8_E4M3}),
+            sm_targets=_SUPPORT.sm_targets,
+        ),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang trtllm_mha FP8 paged decode with separate K/V pools, "
+                "64-token pages, persistent counters, BF16 output and 32 KV splits "
+                "on global layers subject to workspace and native splitting."
             ),
         ),
     )
