@@ -97,6 +97,11 @@ DOC = KernelDoc(
         "times the GEMM alone. deepgemm_mxfp8 is the same operand format "
         "through DeepGEMM's fp8_fp4_gemm_nt on a prequantized activation, the "
         "GEMM alone.",
+        "A time holds for a GPU below its power limit: L2 is cleared between two calls, and the "
+        "GPU rests meanwhile. On one B200, flashinfer_fp8_tensor run back to back without the "
+        "clears took 15 to 26% longer at 512 to 4,608 tokens, 11% at 6,784 tokens, and 4 to 11% "
+        "with a 16,384 x 5,120 weight, from a sample of 18 shapes. The other backends were not "
+        "compared this way.",
     ),
     method=(
         f"{CUPTI_METHOD} The torch and SGLang backends count overlapping launches "
