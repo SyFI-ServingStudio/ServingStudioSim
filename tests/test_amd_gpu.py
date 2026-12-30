@@ -18,7 +18,7 @@ from profiling import perf_api, plan
 from profiling.cli import main as cli_main
 from profiling.container import images
 from profiling.db import table as table_module
-from profiling.db.registry import find_kernel_profiler_spec
+from profiling.db.registry import find_kernel_profiler_spec, iter_kernel_profiler_specs
 from profiling.db.table import Table
 from profiling.exec import amd_smi, local, local_worker
 from profiling.exec.env import ContainerProfileEnv, ProfileEnv
@@ -161,6 +161,13 @@ def test_a_worker_that_saw_another_card_stores_no_row(tmp_path, monkeypatch, wor
     with pytest.raises((RuntimeError, ValueError, KeyError)):
         _cache_build(tmp_path / "db")
     assert _rows(tmp_path / "db") in ([], [0])
+
+
+def test_every_amd_backend_names_the_rocm_image_and_only_it():
+    amd = [spec for spec in iter_kernel_profiler_specs() if spec.supports.vendor == "AMD"]
+    assert amd
+    for spec in amd:
+        assert images.IMAGES["vllm-rocm"].envs == (spec.subprocess_env,), spec.backend
 
 
 def test_a_cuda_unit_and_an_amd_unit_are_not_issued_together():
