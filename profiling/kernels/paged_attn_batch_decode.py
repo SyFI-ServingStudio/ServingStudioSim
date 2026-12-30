@@ -205,7 +205,9 @@ register(
                 "SGLang trtllm_mha FP8 paged decode with separate K/V pools, "
                 "64-token pages, persistent counters and BF16 output. FlashInfer "
                 "chooses the KV splits, max(1, SMs // (batch * KV heads)), as SGLang "
-                "does unless SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS is set."
+                "does unless SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS is set. On a B200, 14 "
+                "full-attention rows of at least 5 requests measured again in another "
+                "process were off by a median of 0.8% and at most 7.5%."
             ),
         ),
     )

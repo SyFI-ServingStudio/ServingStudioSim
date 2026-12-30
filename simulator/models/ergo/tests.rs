@@ -40,6 +40,7 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
         residual: Default::default(),
         attention: Default::default(),
+        decode_kv_splits: None,
         backends: ErgoBackends::default(),
     }
 }

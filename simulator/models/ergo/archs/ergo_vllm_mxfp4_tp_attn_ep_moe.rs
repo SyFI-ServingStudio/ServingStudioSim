@@ -69,6 +69,13 @@ pub struct ErgoVllmMxfp4TpAttnEpMoe {
     #[serde(default)]
     #[param(string, choices = ATTENTION, default = "mixed_kv", cache_key)]
     pub attention: crate::config::TargetAttention,
+    /// How many CTAs a `paged_fp8` decode call splits each request's KV over on global-attention layers. `flashinfer_count`:
+    /// FlashInfer's own count, `max(1, SMs / (batch · KV heads))`. `raised_to_32` (its default): 32 where that count
+    /// is lower, as SGLang does with `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS=32` and `..._MIN_BS=1`. Refused with `mixed_kv`, which
+    /// has no such choice.
+    #[serde(default)]
+    #[param(string, choices = super::DECODE_KV_SPLITS, cache_key)]
+    pub decode_kv_splits: Option<crate::config::DecodeKvSplits>,
     /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
     /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
     #[param(string, choices = ROUTING_KINDS, cache_key)]
@@ -112,6 +119,7 @@ impl ErgoVllmMxfp4TpAttnEpMoe {
             gpu_name: gpu.to_string(),
             max_model_len: self.max_model_len,
             max_batch_tokens: self.max_batch_tokens,
+            decode_kv_splits: self.decode_kv_splits,
             graphs: CudaGraphs::from_split_sizes(&self.prefill_cudagraph_capture_token_sizes, &self.decode_cudagraph_capture_request_sizes, 1),
             draft_tokens: 0,
             fused_ag_min_rows: self.fused_ag_min_rows,

@@ -60,6 +60,7 @@ impl Pipeline {
             fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
             residual: Default::default(),
             attention: Default::default(),
+            decode_kv_splits: None,
             backends: pipeline.backends,
         };
         let mut sent_bytes_per_token = 0;
