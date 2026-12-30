@@ -37,6 +37,27 @@ pub fn layered_kv_norm_rope_cache_write(name: &str, key_value: Tensor, key_norm_
     dsl::record_op(name, Box::new(op_description), vec![key_value, key_norm_weight], vec![], vec![]);
 }
 
+/// The same launch for one layer whose key and value are one latent: latent [rows, head_dim], rotated in its last `rope_dim` elements → L1
+/// `layered_kv_norm_rope_cache_write` with one layer of one head.
+pub fn latent_norm_rope_cache_write(name: &str, latent: Tensor, norm_weight: Tensor, rope_dim: u32, kv_dtype: DType, page_tokens: u32) {
+    let latent_info = dsl::tensor_info(latent);
+    let op_description = LayeredKvNormRopeCacheWrite {
+        config: LayeredKvNormRopeCacheWriteKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_layers: 1,
+            num_kv_heads: Dim::lit(1),
+            head_dim: latent_info.last_fixed_dimension().clone(),
+            page_size: page_tokens,
+            input_dtype: latent_info.dtype,
+            kv_dtype,
+            rope_dim: Some(rope_dim),
+        },
+        row_count_source: latent_info.row_count_source(),
+    };
+    dsl::record_op(name, Box::new(op_description), vec![latent, norm_weight], vec![], vec![]);
+}
+
 #[derive(Clone, Debug)]
 struct LayeredKvNormRopeCacheWrite {
     config: LayeredKvNormRopeCacheWriteKernelConfig,

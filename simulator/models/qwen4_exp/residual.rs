@@ -101,6 +101,7 @@ impl NgramEmbedding {
                 table: dsl::parameter(&format!("layers.{layer}.ple.table"), vec![table_rows.into(), (model.ple_embed_dim / heads).into()], model.ple_table_dtype),
                 heads,
                 residency: residency.as_str().to_string(),
+                id_rows: None,
             },
             residency,
             key_value_proj: linear_weight(&format!("layers.{layer}.ple.kv_proj"), streams + hidden, model.ple_embed_dim.into()),

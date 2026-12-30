@@ -17,9 +17,14 @@ pub struct EngramTable {
     /// Where the table lives (L1's `residency`, e.g. host_uva).
     pub residency: &'static str,
     pub weight_dtype: DType,
+    /// Hash columns of the ids when the call also gets other ranks' columns: it writes zeros for those, for an all-reduce after it to fill.
+    /// None: the ids are this rank's `local_heads` columns.
+    pub hash_heads: Option<u32>,
+    /// Most rows of one call in this deployment; None leaves L1's row axis unbounded.
+    pub max_rows: Option<u32>,
 }
 
-/// Looks up hash ids: local_heads entries of width head_dim per row, dequantized to bf16. Returns [rows, local_heads, head_dim].
+/// Looks up hash ids: one entry of width head_dim per row and hash column, dequantized to bf16. Returns [rows, columns of the ids, head_dim].
 /// The table is not a DSL tensor (it is in host memory and takes no GPU memory).
 pub fn engram_lookup(name: &str, hash_ids: Tensor, table: &EngramTable) -> Tensor {
     let ids_info = dsl::tensor_info(hash_ids);
@@ -33,12 +38,12 @@ pub fn engram_lookup(name: &str, hash_ids: Tensor, table: &EngramTable) -> Tenso
             table_rows: table.table_rows,
             residency: table.residency.to_string(),
             weight_dtype: table.weight_dtype,
-            hash_heads: None,
-            max_tokens_per_rank: None,
+            hash_heads: table.hash_heads,
+            max_tokens_per_rank: table.max_rows,
         },
         row_count_source: ids_info.row_count_source(),
     };
-    let shape = vec![ids_info.shape[0].clone(), Extent::Fixed(table.local_heads.into()), Extent::Fixed(table.head_dim.into())];
+    let shape = vec![ids_info.shape[0].clone(), Extent::Fixed(table.hash_heads.unwrap_or(table.local_heads).into()), Extent::Fixed(table.head_dim.into())];
     dsl::record_op(name, Box::new(description), vec![hash_ids], vec![NewOutput { name: format!("{name}.output"), shape, dtype: DType::Bf16 }], vec![])[0]
 }
 
