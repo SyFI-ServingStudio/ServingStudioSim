@@ -37,7 +37,8 @@ The GPU's compute capability in `gpu/spec.json` picks the program. Only 9.0 and 
 | NVFP4 linears (MLP, lm_head) | `flashinfer_cutedsl` after an NVFP4 activation quant | `vllm_marlin_nvfp4` (Marlin W4A16) on the BF16 activation; the three quant launches do not exist |
 | FP8 linears | `flashinfer_fp8_tensor` | `vllm_cutlass_fp8_tensor` |
 | Attention | `gqa.prefill_attention` + `gqa.decode_attention` (trtllm-gen) | one `gqa.attention`: `fa3_varlen_attention` over the step's decode and prefill rows |
-| GDN, norms, copies, KV append | Triton / FlashInfer / Inductor | same kinds and backends |
+| KV append | `vllm_cuda`: 16-token pages, K and V in separate halves of a page | `vllm_cuda_packed_kv`: the engine's 1,568-token page, K and V packed in the last dimension |
+| GDN, norms, copies | Triton / FlashInfer / Inductor | same kinds and backends |
 
 **Why attention is one kind.** In all eight captures each GQA layer runs KV append, then one FA3 main kernel, then its
 combine, whatever the step holds. PR #111 priced the call as separate prefill and decode rows keyed by batch, longest
@@ -54,12 +55,35 @@ where FA3 picks another kernel. Query, grid and rows follow that sum: 2,047 pref
 **One weight is still a starting value.** `SHARED_WORK_WEIGHT` (0.1) was fitted to PR #111's rows, which passed another split
 count and held no batch of mixed lengths. Between 0 and 0.25 it moves a decode step by +4% to -5%. The new rows judge it
 on engine-like batches the grid does not hold, per GPU: a median error within 5% in every group and 10% on every batch.
+A second set of batches in the same groups stays sealed, to judge a refit.
 
-**KV page.** The hybrid allocator grows a page to 1,568 tokens. FlashAttention accepts any multiple of 16, so on SM90 vLLM
-views the page whole, for the KV append as well as for attention, and both are keyed on 1,568. On B200 FlashInfer accepts
-16, 32, 64 and larger powers of two, so vLLM views the page as 32-token ones: the B200 capture ran the `P32` attention
-kernels and logged the LBHNC layout. That model's append rows are keyed on 16 and NHD. The append is 0.58% of the B200
-kernel time, and rows of equal width differ by 0-2% (median) between pages of 16, 32 and 64 tokens; HND has no rows.
+**Many prompts in one step past the graph.** Past 2,048 tokens the grid holds at most two prompts, and a step with more is
+priced as one chunk of equal work. On invented rows one such step, of many 128-token prompts, read 68% high (about 80 us per
+attention layer), so the measured errors of these steps are reported beside the verdict. How often they occur:
+
+- In both Hopper packs (`diverse_100` and cases 03, 04, 05, 11) and in the B200 public preset: never. The chunk budget and the
+  largest graph are both 2,048 tokens, so no step passes the graph. The B200 workload captures of the same five cases agree: 0 of
+  21,287 steps. Up to 2,048 tokens, 16 of those steps held more than two prompts (`diverse_100` 1, case 04 4, case 05 11).
+- With a larger chunk budget they do occur. In the B200 captures at 4,096 and 8,192 tokens (cases 16 to 20), 0.2% to 14% of the
+  steps passed the graph with more than two prompts, at most seven, and in none were all prompts 256 tokens or shorter. Four of
+  these recorded steps are among the batches to measure.
+
+**KV cache view.** The hybrid allocator grows a page to 1,568 tokens. FlashAttention accepts any multiple of 16, so on SM90 vLLM
+views the page whole, for the KV append as well as for attention. K and V are the two halves of the last dimension, so a
+head's rows are 512 elements apart and V starts 256 after K. vLLM's append kernel copies a row as one run only when the heads
+are contiguous; on this view it goes head by head. The `vllm_cuda` rows hold K and V apart and time the other branch, so SM90
+has its own backend, `vllm_cuda_packed_kv`, on the view the attention rows read.
+
+**The B200 append rows differ from the engine in three ways**, and are not changed here. The append is 0.58% of the B200 kernel
+time.
+
+| | B200 engine | B200 rows (`vllm_cuda`) |
+|---|---|---|
+| Page of the view | 32 tokens (FlashInfer accepts 16, 32, 64 and larger powers of two; the capture ran the `P32` kernels) | 16 tokens |
+| Layout | HND (the capture logged LBHNC) | NHD |
+| K and V | packed in the last dimension | separate halves of a page |
+
+Rows of equal width differ by 0-2% (median) between pages of 16, 32 and 64 tokens. The effect of the other two is not measured.
 
 **FlashAttention version.** vLLM v0.36 picks FlashAttention 4 for an FP8 cache with 256-wide heads on SM90 unless
 `flash_attn_version` is set. The captured fork ran version 3, which is what the program prices, so both alignment
