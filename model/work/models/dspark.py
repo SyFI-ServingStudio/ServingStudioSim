@@ -4,8 +4,9 @@ Sources: DeepSeek's reference ``inference/model.py`` (``DSparkBlock``,
 ``DSparkAttention``, ``DSparkMarkovHead``, ``Transformer.forward_spec``) and the
 checkpoint's safetensors dtypes; vLLM's ``deepseek_v41/nvidia/dspark.py`` and the
 DSpark speculator only confirm the semantics. One speculative step drafts
-``k = dspark_block_size`` tokens per request in one block pass, then fixes them
-by a short sequential Markov chain. Three stages with different row counts:
+``k`` tokens per request in one block pass, then fixes them by a short sequential
+Markov chain. ``k`` is the depth the engine ran: ``dspark_block_size`` unless it was
+asked for another. Three stages with different row counts:
 
 - **context** (``dspark_context``), over the ``C`` target rows the step
   scheduled: the target's ``dspark_target_layer_ids`` layers hand down the mean
@@ -164,7 +165,6 @@ def stacks(
     hc = raw_config["hc_mult"]
     layers = raw_config["num_nextn_predict_layers"]
     body = raw_config["num_hidden_layers"]
-    block = raw_config["dspark_block_size"]
     targets = raw_config["dspark_target_layer_ids"]
     ratios = raw_config["compress_ratios"]
     if len(ratios) != body + layers or any(ratios[body + i] for i in range(layers)):
@@ -190,7 +190,6 @@ def stacks(
         index_head_dim=raw_config["index_head_dim"],
         index_topk=raw_config["index_topk"],
         candidate_positions=0,
-        block_size=block,
     )
     moe = MoE(
         hidden=hidden,
