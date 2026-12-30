@@ -259,17 +259,17 @@ pub fn mega_moe_relu2_postnorm(name: &str, activations: Tensor, shared_activatio
 }
 
 /// [`mega_moe_relu2_postnorm`] without a shared expert, and every rank gets the output of all ranks' rows: the combine writes to all of
-/// them, so no all-gather or all-reduce follows. activations are this rank's rows; the output has gathered_rows rows.
+/// them, so no all-gather or all-reduce follows. activations are this rank's rows, routed_rows of them real; the output has gathered_rows rows.
 ///
 /// The engine's buffer holds experts.max_rows_per_rank rows per rank. More rows run as several launches one after another, each of that
 /// many rows and the last with the rest.
 #[allow(clippy::too_many_arguments)]
 pub fn mega_moe_relu2_postnorm_gathered(name: &str, activations: Tensor, selected: Tensor, experts_weight: Tensor, output_norm: Tensor,
-    gathered_rows: RowCountSource, experts: &ExpertGroup) -> Tensor {
+    routed_rows: RowCountSource, gathered_rows: RowCountSource, experts: &ExpertGroup) -> Tensor {
     let activation_info = dsl::tensor_info(activations);
     let description = GatheredMegaMoeRelu2Postnorm {
         config: relu2_postnorm_config(activations, experts_weight, None, experts),
-        own_rows: activation_info.row_count_source(),
+        own_rows: routed_rows,
     };
     let mut shape = activation_info.shape;
     shape[0] = Extent::BatchRows(gathered_rows);

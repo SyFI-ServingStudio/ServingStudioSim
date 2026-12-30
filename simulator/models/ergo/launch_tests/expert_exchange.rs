@@ -64,12 +64,12 @@ fn one_kernel_exchanges_the_experts_and_only_the_shared_expert_is_reduced() {
     assert_eq!(config("batch_sharded_all_to_all")["backends"], serde_json::json!(["nccl"]));
 }
 
-/// A padded row is routed like any other: 7 requests of 9 rows run as 8.
+/// 7 requests of 9 rows run as 8. The router and the shared expert see the padding, the expert kernel is priced for its real rows.
 #[test]
-fn padded_rows_go_to_experts() {
+fn the_expert_kernel_is_priced_for_real_rows() {
     let model = built(deployment(ResidualLayout::Replicated, Some(ExpertExchange::InMoeKernel), 8192)).unwrap();
     let calls = launched(&model, step(vec![], vec![128; 7]));
-    assert_eq!((rows_of(&calls, "mega_moe"), rows_of(&calls, "shared_up")), (&[9][..], &[72][..]));
+    assert_eq!((rows_of(&calls, "mega_moe"), rows_of(&calls, "router"), rows_of(&calls, "shared_up")), (&[8][..], &[9][..], &[72][..]));
 }
 
 /// The kernel's buffer holds 1,920 rows per rank. A deployment whose steps fit has no copy slot at all.

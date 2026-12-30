@@ -150,11 +150,12 @@ impl ReplicatedMoe {
 }
 
 impl ExchangingMoe {
-    /// SGLang's `forward_ergo_mega_moe`: a rank routes its share of the padded rows. No row is marked as padding, so all of them go to
-    /// experts. The launches of one step are priced as one, except the expert kernel's: it splits there, and the router does not notice.
+    /// SGLang's `forward_ergo_mega_moe`: a rank routes its share of the padded rows. The router gives graph padding no experts
+    /// (`srt/layers/moe/topk.py`, `num_token_non_padded`), so the expert kernel is priced for the real rows: in SGLang's B300 capture a step
+    /// padded to 8 requests spends 5.7 ms in it with one request and 10.7 ms with eight. The other launches of one step are priced as one.
     fn forward(&self, hidden: Tensor, sum: TensorParallelSum) -> ExpertSums {
         let shared = reduce("shared_ar", self.shared.project(hidden), sum);
-        let gathered = self.routed.gathered_output(dsl::view_with_rows(hidden, SHARD_ROWS, "own_rows"), RowCountSource::PaddedTokens);
+        let gathered = self.routed.gathered_output(dsl::view_with_rows(hidden, SHARD_ROWS, "own_rows"), ROUTED_ROWS, RowCountSource::PaddedTokens);
         if !self.splits_a_step {
             return ExpertSums { shared, routed: gathered };
         }

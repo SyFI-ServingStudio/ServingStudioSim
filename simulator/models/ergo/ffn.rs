@@ -105,10 +105,10 @@ impl RoutedExperts {
         RoutedRows { selected, quantized }
     }
 
-    /// hidden: this rank's rows. Returns gathered_rows rows, those of every rank.
-    pub(super) fn gathered_output(&self, hidden: Tensor, gathered_rows: RowCountSource) -> Tensor {
+    /// hidden: this rank's rows, routed_rows of them real. Returns gathered_rows rows, those of every rank.
+    pub(super) fn gathered_output(&self, hidden: Tensor, routed_rows: RowCountSource, gathered_rows: RowCountSource) -> Tensor {
         let RoutedRows { selected, quantized } = self.route(hidden);
-        op::mega_moe_relu2_postnorm_gathered("mega_moe", quantized, selected, self.experts_weight, self.output_norm, gathered_rows, &self.experts)
+        op::mega_moe_relu2_postnorm_gathered("mega_moe", quantized, selected, self.experts_weight, self.output_norm, routed_rows, gathered_rows, &self.experts)
     }
 }
 
