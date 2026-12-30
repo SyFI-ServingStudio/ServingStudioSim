@@ -40,12 +40,12 @@ side on 8 B200s, 10 of the rows left the limits below that each group kept when 
 refused, and some calls stood still for milliseconds. The cause is not known.
 
 CUPTI gives the records of all GPUs on one clock, the host's. Its error between two GPUs is in
-the row: on 8 B200s it was mostly within 1 us, and up to 3 us for one GPU in some processes.
-A time that needs one GPU's clock only bounds it too: (call, call, meeting) less (call, meeting), by events and without CUPTI, for
-calls in which every rank holds the same amount. On 8 B200s 21 such calls of 4-970 us came
-to the row within 1.0 us or 0.5%. ``all_reduce/nccl`` came out 4-6 us longer at two of three
-sizes, on 4 B200s as well. Its second call follows a call instead of a meeting, which
-lengthens the meeting, an NCCL all-reduce too, by as much.
+the row: on 8 B200s it was mostly within 1 us, and up to 3 us for one GPU in some processes. A
+time that needs one GPU's clock only bounds it too: (call, call, meeting) less (call, meeting),
+by events and without CUPTI, for calls in which every rank holds the same amount. On 8 B200s 21
+such calls of 4-970 us came to the row within 1.0 us or 0.5%. ``all_reduce/nccl`` came out 4-6
+us longer at two of three sizes, on 4 B200s as well. Its second call follows a call instead of a
+meeting, which lengthens the meeting, an NCCL all-reduce too, by as much.
 
 A call that only moves data finds its buffers in L2, as in a step, where the exchange reads
 what the kernel before it just wrote. One that also computes with a layer's weights
