@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import json
 import pickle
 import sys
 import types
@@ -27,7 +28,8 @@ _LATE_US, _MEETING_US = 40.0, 17.0
 class _Cuda:
     """Runs a captured graph as a list of nodes; every kernel advances this rank's clock."""
 
-    def __init__(self, call_us):
+    def __init__(self, call_us, meeting_us):
+        self.meeting_us = meeting_us
         self.clock_us, self.capture, self.call_us = 0.0, None, call_us
         self.replays, self.records, self.met = 0, None, False
         cuda = self
@@ -74,7 +76,8 @@ class _Cuda:
 
     def meet(self):
         """The first time the other rank arrives late."""
-        self.launch("meeting", _MEETING_US if self.met else _LATE_US)
+        us = self.meeting_us(self.records is not None) if self.met else _LATE_US
+        self.launch("meeting", us)
         self.met = True
 
     def call(self):
@@ -97,8 +100,15 @@ class _Cuda:
         return records
 
 
-def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine, reads_weights=False):
-    cuda, barriers, meetings = _Cuda(call_us), [], []
+def _time(
+    monkeypatch,
+    call_us,
+    joins=True,
+    other_rank=lambda mine: mine,
+    reads_weights=False,
+    meeting_us=lambda cupti: _MEETING_US,
+):
+    cuda, barriers, meetings = _Cuda(call_us, meeting_us), [], []
     _graph._group.cache_clear()
 
     def all_reduce(values, op=None, group=None):
@@ -119,6 +129,7 @@ def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine, reads_
         all_reduce=all_reduce,
         all_gather_object=all_gather_object,
         get_world_size=lambda group: 2,
+        get_rank=lambda group: 0,
         get_process_group_ranks=lambda group: [0, 1],
         new_group=lambda ranks, backend, **_: f"{backend} g",
     )
@@ -135,21 +146,28 @@ def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine, reads_
         torch, cuda.call if joins else None, group="g", reads_weights=reads_weights
     )
     # Every rank takes part in the same meetings, whether it has a call or not: once from the
-    # host, around every call, and in the two graphs that show how many kernels that is.
+    # host, around every call, as often without the calls, and in the two graphs that show
+    # how many kernels that is.
     each = 2 if reads_weights else 1
-    assert meetings == [False] * each + [True] * (each * (_graph.GRAPH_CALLS + 2) + 1)
+    assert meetings == [False] * each + [True] * (each * (2 * _graph.GRAPH_CALLS + 3) + 1)
     assert rests == [2]
     return time_ms if isinstance(time_ms, RefusedTime) else 1e3 * time_ms
 
 
+def _edited(edit, calls=True):
+    """The other rank as this one, with ``edit`` applied to each of its turns."""
+    return lambda mine: mine._replace(
+        calls=calls, replays=[[edit(turn) for turn in replay] for replay in mine.replays]
+    )
+
+
 def _slower_by(us):
-    """The other rank ends each call later, and so both start the next meeting later."""
-
-    def other_rank(mine):
-        without, slowed, replays = mine
-        return without, slowed, [[(a, m, (e or m) + 1e3 * us) for a, m, e in r] for r in replays]
-
-    return other_rank
+    """The other rank has a call, which ends later: both then start the next meeting later."""
+    return _edited(
+        lambda turn: turn._replace(
+            started=turn.started or turn.met, done=(turn.done or turn.met) + 1e3 * us
+        )
+    )
 
 
 def test_time_is_the_median_call(monkeypatch):
@@ -192,35 +210,89 @@ def test_a_rank_without_work_takes_part(monkeypatch):
     assert time_us == pytest.approx(9.0)
 
 
+def test_a_rank_without_a_call_does_not_move_the_start(monkeypatch):
+    """It left the meeting 6 us after the others: the call still takes 25 us, not 19."""
+    late = _edited(lambda turn: turn._replace(met=turn.met + 6e3, started=None, done=None), False)
+    assert _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=late) == pytest.approx(25.0)
+
+
+def test_a_call_without_kernels_has_no_row(monkeypatch):
+    none = _edited(lambda turn: turn._replace(started=None, done=None))
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=none)
+    assert "no kernel of a rank's call" in time.reason
+    # Nor does a call that no rank makes.
+    assert "no rank" in _time(monkeypatch, None, joins=False).reason
+
+
+def test_a_call_that_ends_before_it_starts_has_no_row(monkeypatch):
+    """One such turn is enough: the median would hide it."""
+
+    def other_rank(mine):
+        first, *rest = [list(replay) for replay in mine.replays]
+        first[3] = first[3]._replace(met=first[3].done + 1)
+        return mine._replace(replays=[first, *rest])
+
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other_rank)
+    assert "a call of" in time.reason
+
+
 @pytest.mark.parametrize(
     ("call_us", "added_us", "kept"), [(25.0, 2.4, True), (25.0, 2.6, False), (500.0, 9.0, True)]
 )
 def test_a_call_cupti_slows_has_no_row(monkeypatch, call_us, added_us, kept):
     time = _time(monkeypatch, lambda replay, cupti: call_us + added_us * cupti)
     assert isinstance(time, RefusedTime) != kept
-    assert kept or "under CUPTI" in time.reason
+    assert kept or "CUPTI changes a call" in time.reason
+
+
+@pytest.mark.parametrize(("added_us", "kept"), [(0.0, True), (2.6, False)])
+def test_a_meeting_cupti_slows_is_not_the_calls(monkeypatch, tmp_path, added_us, kept):
+    monkeypatch.setenv("VIBESIM_PROFILE_CUPTI_TRACE", str(tmp_path / "trace"))
+    time = _time(
+        monkeypatch,
+        lambda replay, cupti: 25.0 + added_us * cupti,
+        meeting_us=lambda cupti: _MEETING_US + 4.0 * cupti,
+    )
+    assert isinstance(time, RefusedTime) != kept
+    # The row is what CUPTI recorded; only the check takes the meeting's share off.
+    assert not kept or time == pytest.approx(25.0)
+    (line,) = (tmp_path / "trace").read_text().splitlines()
+    trace = json.loads(line)
+    assert trace["cupti_adds_to_a_turn_us"] == pytest.approx(4.0 + added_us)
+    assert trace["cupti_adds_to_a_turn_without_the_call_us"] == pytest.approx(4.0)
+    assert trace["cupti_adds_to_the_call_us"] == pytest.approx(added_us)
+    assert trace["kept_by_the_difference_only"] == kept
+
+
+def test_the_trace_tells_how_far_apart_the_ranks_start(monkeypatch, tmp_path):
+    monkeypatch.setenv("VIBESIM_PROFILE_CUPTI_TRACE", str(tmp_path / "trace"))
+    late = _edited(lambda turn: turn._replace(met=turn.met + 2e3, started=turn.started + 3e3))
+    assert _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=late) == pytest.approx(23.0)
+    trace = json.loads((tmp_path / "trace").read_text())
+    assert trace["ranks_leave_the_meeting_within_us"] == pytest.approx([2.0, 2.0])
+    assert trace["ranks_start_the_call_within_us"] == pytest.approx([3.0, 3.0])
 
 
 def test_clocks_that_disagree_have_no_row(monkeypatch):
-    def other_rank(mine):
-        without, slowed, replays = mine
-        early = 1e3 * (_MEETING_US + 1)
-        return (
-            without,
-            slowed,
-            [[(a - early, m - early, e - early) for a, m, e in r] for r in replays],
-        )
-
+    early = 1e3 * (_MEETING_US + 1)
+    other_rank = _edited(lambda turn: _graph._Turn(*(at - early for at in turn)))
     time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other_rank)
     assert "clocks disagree" in time.reason
 
 
-def test_records_that_do_not_fit_the_graph_are_an_error():
+def test_records_that_do_not_fit_the_graph_have_no_row(monkeypatch):
     turn = [{"name": name, "start_ns": 0, "end_ns": 1} for name in ("meeting", "call")]
     fit = turn * _graph.GRAPH_CALLS + turn[:1]
-    assert _graph._spans(fit, 1, 1) == [(0, 1, 1)] * _graph.GRAPH_CALLS
-    assert "records in" in _graph._spans(fit[1:], 1, 1)
-    assert "should be" in _graph._spans([turn[1], turn[0]] * _graph.GRAPH_CALLS + turn[:1], 1, 1)
+    assert _graph._turns(fit, 1, 1) == [(0, 1, 0, 1)] * _graph.GRAPH_CALLS
+    assert "records in" in _graph._turns(fit[1:], 1, 1)
+    assert "should be" in _graph._turns([turn[1], turn[0]] * _graph.GRAPH_CALLS + turn[:1], 1, 1)
+    # A record too many or too few in the window of several replays: no telling whose.
+    for records in (fit * 7 + turn[:1], fit * 6 + fit[1:]):
+        assert _graph._replays(records, 7, 1, 1) == [f"{len(records)} records in 7 replays"] * 7
+    # Every rank refuses when one has such records.
+    broken = lambda mine: mine._replace(replays=["50 records in 7 replays"] * 5)  # noqa: E731
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=broken)
+    assert "50 records in 7 replays" in time.reason
 
 
 def test_every_replay_ends_where_the_next_starts():
