@@ -388,6 +388,52 @@ side): skill `top-add-kernel`; the Python registration alone is skill
 `impl-register-kernel`. To fill/refresh rows for an existing kernel: skill
 `operate-profile-existing-kernel`.
 
+## Timing a compiled graph on Trainium2
+
+`compiled_decoder_graph` has no rows yet, and the runner has not run on a Trainium host. Nine rows make the
+first deployment usable: Llama 3.1 8B at TP4 (one chip), 512 tokens of context, 128 request slots, 6782 KV
+blocks of 32 tokens.
+
+| Graph | Buckets | Rows |
+|---|---|---|
+| prefill | 512 tokens | 1 |
+| decode | 1, 2, 4, 8, 16, 32, 64, 128 requests | 8 |
+
+The arch `llama3_vllm_neuron_tp` with `tp_size: 4`, `block_size: 32`, `kv_blocks: 6782`, `prefill_token_buckets: [512]`
+and these decode buckets reads exactly these rows; `timing-predict --dry-run` of it lists the ones still missing.
+They take eight engine runs, each of which compiles its programs. On the Trainium host, build the image, then
+run the rest inside it from the checkout:
+
+```bash
+just profile-container-build vllm-neuron
+
+python - > specs.json <<'EOP'
+import json
+shared = dict(max_model_len=512, max_num_seqs=128, kv_blocks=6782, block_size=32, num_layers=32, hidden_size=4096,
+              num_heads=32, num_kv_heads=8, head_dim=128, intermediate_size=14336, vocab_size=128256, tp_size=4, dtype="bf16")
+graphs = [("prefill", 512)] + [("decode", 2**i) for i in range(8)]
+print(json.dumps([dict(phase=phase, bucket=bucket, **shared) for phase, bucket in graphs]))
+EOP
+export VIBESIM_PROFILE_RUNTIME=in-image
+export VIBESIM_PROFILE_CHUNK_TIMEOUT_FLOOR_S=28800         # eight engine starts with compilation; the default is 900
+export VIBESIM_COMPILED_GRAPH_CHECKPOINT=/path/to/Llama-3.1-8B
+export VIBESIM_COMPILED_GRAPH_ARTIFACTS=/path/to/artifacts
+python -m profiling run compiled_decoder_graph --backend vllm_neuron --gpu-name "AWS Trainium2 LNC2" --specs specs.json
+```
+
+Keep with the rows: the artifacts directory (per run the raw runtime profile, its JSON export and `engine.json`),
+the engine's log with its compiled graphs and KV pool size, `neuron-ls -j`, the driver and package versions, and
+the host's load. Time the host side of a step in the same runs (inputs built and copied before the graph, sampled
+tokens read after it): it is outside the graph, and the simulator does not price it yet.
+
+**The decode rows time a Torch fallback.** (Read in the engine's source, not seen in a trace yet.) The released
+0.29.0.1.2.0 engine has a compiled attention kernel for decode, and Llama does not reach it at TP4. With more
+than one KV head per rank (two here) the kernel needs a block table per head
+(`vllm_neuron/functional/attention/attention_decode.py:12-17`, `_can_use_attention_block_kernel` in the same
+file), and Llama passes one table per request (`vllm_neuron/model/llama3/model.py:907,935`), so
+`attention_decode` runs its Torch fallback, `_torch_attention_decode_impl`. The rows are still right: they are
+what the release does. An engine with the table changed is another backend, never a row of `vllm_neuron`.
+
 ## CLI
 
 The supported operator surface is `python -m launcher kernel-profile`. Its
