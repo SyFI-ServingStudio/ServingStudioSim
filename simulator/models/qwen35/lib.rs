@@ -94,11 +94,13 @@ impl KernelPath {
                 .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["flashinfer_cutedsl"])
                 .kind::<Nvfp4QuantSpec>(&["vllm_cuda"])
                 .kind::<PagedAttnBatchPrefillSpec>(&["flashinfer_trtllm_gen"])
-                .kind::<PagedAttnBatchDecodeSpec>(&["flashinfer_trtllm_gen"]),
+                .kind::<PagedAttnBatchDecodeSpec>(&["flashinfer_trtllm_gen"])
+                .kind::<KvCacheAppendSpec>(&["vllm_cuda"]),
             KernelPath::Sm90 => defaults
                 .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["vllm_cutlass_fp8_tensor"])
                 .kind_with_dtype::<SingleGemmSpec>(DType::Nvfp4E2m1, &["vllm_marlin_nvfp4"])
-                .kind::<Fa3VarlenAttentionSpec>(&["vllm_fa3"]),
+                .kind::<Fa3VarlenAttentionSpec>(&["vllm_fa3"])
+                .kind::<KvCacheAppendSpec>(&["vllm_cuda_packed_kv"]),
         }
     }
 }
@@ -118,8 +120,7 @@ fn backend_defaults(model: &Qwen35ModelCfg, path: KernelPath) -> BackendDefaults
         .kind::<GdnCausalConvDecodeSpec>(&["vllm_triton"])
         .kind::<GdnRecurrentDecodeSpec>(&["vllm_triton"])
         .kind::<GdnGatedRmsNormSpec>(&["vllm_triton"])
-        .kind::<QkRmsNormRopeGateSpec>(&["vllm_triton"])
-        .kind::<KvCacheAppendSpec>(&["vllm_cuda"]);
+        .kind::<QkRmsNormRopeGateSpec>(&["vllm_triton"]);
     if model.mixers.contains(&Qwen35Mixer::Gdn) {
         for (call, backend) in [
             ("gdn.core_output_zero", "triton"),
@@ -271,7 +272,8 @@ struct GatedAttention {
     page_tokens: u32,
     /// Tokens of a page of the cache view the KV append writes. FlashAttention takes any multiple of 16, so on SM90 the append and
     /// the attention both see the whole page. On SM100 FlashInfer takes 16, 32, 64 or a larger power of two and vLLM views the
-    /// 1568-token page as 32-token ones; the rows are keyed on 16.
+    /// 1568-token page as 32-token ones; the rows are keyed on 16. vLLM also packs K and V in the last dimension on both: the SM90
+    /// rows do, the SM100 rows (`vllm_cuda`, NHD where the engine has HND) do not.
     append_page_tokens: u32,
     /// Tokens of the longest step the deployment replays as a CUDA graph.
     graph_tokens: u32,
@@ -573,7 +575,7 @@ mod tests {
     fn sm90_runs_marlin_cutlass_and_one_attention_call_per_step() {
         let calls = |model: &UnisonIterwiseModel| model.forward.tree().slots.iter().map(|slot| slot.name.trim_start_matches("qwen35.").to_string()).collect::<BTreeSet<_>>();
         let b200 = build_config("qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only()).unwrap();
-        assert_eq!(call_configs(b200.forward.tree(), "gqa.kv_append", &["block_size"]), json!([[16]]));
+        assert_eq!(call_configs(b200.forward.tree(), "gqa.kv_append", &["block_size", "backends"]), json!([[16, ["vllm_cuda"]]]));
         let sm100 = calls(&b200);
         for gpu in ["NVIDIA H100", "NVIDIA H200"] {
             let model = build_on(gpu, "qwen3_8_27b_nvfp4.json", &PerfApiBridge::structure_only().answering_misses()).unwrap();
@@ -587,7 +589,7 @@ mod tests {
                 assert_eq!(backends(call), json!([[["vllm_marlin_nvfp4"]]]), "{call}");
             }
             // One page holds a GDN layer's state: 1568 tokens, as the engine logs. The append and the attention share the view.
-            assert_eq!(call_configs(model.forward.tree(), "gqa.kv_append", &["block_size"]), json!([[1568]]));
+            assert_eq!(call_configs(model.forward.tree(), "gqa.kv_append", &["block_size", "backends"]), json!([[1568, ["vllm_cuda_packed_kv"]]]));
             assert_eq!(call_configs(model.forward.tree(), "gqa.attention", &["page_size", "graph_tokens", "q_dtype"]), json!([[1568, 2048, "fp8_e4m3"]]));
             let evaluated = Evaluated::iterwise(&model, model.forward.tree().clone(), &iteration(1, &[group(&[(0, 629)], &[400, 500])]));
             assert_eq!(call_inputs(&evaluated, "gqa.attention", "query_context_pairs")[0], json!([[1, 400], [1, 500], [629, 629]]));
