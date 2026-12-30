@@ -147,7 +147,11 @@ def kernel_category(name: str) -> str:
         return "attention"
     if "act_and_mul" in lowered or "silu" in lowered:
         return "activation"
-    if "fillfunctor" in lowered or "_zero_kv_blocks_kernel" in lowered:
+    if (
+        "fillfunctor" in lowered
+        or "_zero_kv_blocks_kernel" in lowered
+        or "__amd_rocclr_fillbuffer" in lowered
+    ):
         return "fill"
     if (
         "moe_align" in lowered
@@ -168,7 +172,9 @@ def kernel_category(name: str) -> str:
         or "rotary_embedding_kernel" in lowered
     ):
         return "norm_reduce"
-    if "nvjet" in lowered or "cutlass" in lowered:
+    # `Cijk_...` is how Tensile, the GEMM generator of rocBLAS and hipBLASLt, names
+    # its kernels.
+    if "nvjet" in lowered or "cutlass" in lowered or lowered.startswith("cijk_"):
         return "gemm_or_cutlass"
     if (
         "_gumbel_sample" in lowered
