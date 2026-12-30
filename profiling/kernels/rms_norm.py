@@ -53,7 +53,7 @@ DOC = KernelDoc(
         "fuses in. Models use it wherever a tensor is normalized alone, for "
         "example before the attention projections. The input has m token rows "
         "of hidden features; input and weight are random normal. ε is 1e-6 "
-        "for flashinfer and vllm_gemma_native, 1e-5 for vllm_cuda."
+        "for flashinfer and vllm_gemma_native, 1e-5 for vllm_cuda, 1e-12 for sglang_triton."
     ),
     category="Normalization",
     subcategory="RMSNorm",
@@ -64,12 +64,13 @@ DOC = KernelDoc(
         "GB/s = (2·m·hidden + hidden)·bytes per element / time",
         "vllm_gemma_native: y = x / √(mean(x²) + ε) · (1 + weight); same TFLOPS and GB/s "
         "counts as vllm_cuda",
+        "sglang_triton: counts as vllm_cuda, with a 4-byte weight",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
-        f"{CUPTI_METHOD} flashinfer and vllm_cuda count only their norm kernel "
-        "(RMSNormKernel, rms_norm_kernel); vllm_gemma_native counts every eager launch "
-        "of the call. vllm_cuda and vllm_gemma_native check one output against a "
+        f"{CUPTI_METHOD} flashinfer, vllm_cuda and sglang_triton count only their norm kernel "
+        "(RMSNormKernel, rms_norm_kernel, fused_rmsnorm_kernel); vllm_gemma_native counts "
+        "every eager launch of the call. All but flashinfer check one output against a "
         "PyTorch RMSNorm before timing."
     ),
     caveats=(
@@ -161,6 +162,29 @@ register(
                 "native implementation with an fp32 1 + weight."
             ),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/layernorm.py",
+        ),
+    )
+)
+
+# SGLang's Triton norm of contiguous rows, in place, in SGLang's Ergo image.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton",
+        # Triton compiles for the GPU it runs on: no capability rule.
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.norm.rms_norm_sglang_triton",
+            function_name="profile_rms_norm_sglang_triton",
+        ),
+        table_name=KIND,
+        args_schema=RmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_ergo_env",
+        doc=BackendDoc(
+            summary="SGLang's Triton fused_rmsnorm of contiguous rows, in place and without a residual.",
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/layernorm/fused_rmsnorm.py",
         ),
     )
 )
