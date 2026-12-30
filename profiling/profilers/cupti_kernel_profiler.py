@@ -222,6 +222,12 @@ def _get_extension() -> Any:
     return _CUPTI_EXT
 
 
+def kernel_activity_profiler() -> Any:
+    """CUPTI's own records of what runs between ``start()`` and ``stop()``: one dict for each
+    kernel, copy and fill, on one clock for all GPUs of the host."""
+    return _get_extension().CuptiKernelActivityProfiler()
+
+
 def default_l2_flush_bytes(device: int | str | Any = 0) -> int:
     torch_mod = _require_torch()
     props = torch_mod.cuda.get_device_properties(device)
@@ -604,7 +610,7 @@ class CuptiKernelProfiler:
         if self.device.type != "cuda":
             raise ValueError(f"Expected a CUDA device, got {self.device}")
 
-        self._profiler = _get_extension().CuptiKernelActivityProfiler()
+        self._profiler = kernel_activity_profiler()
         self.copies = copies
         self.other_kernels_left_out = other_kernels_left_out
         self.captured_call = captured_call

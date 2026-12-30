@@ -9,15 +9,18 @@ import types
 
 import pytest
 
+from profiling.profilers import cupti_kernel_profiler
 from profiling.runners.comm import _graph
+
+_LATE_US, _MEETING_US = 40.0, 17.0
 
 
 class _Cuda:
-    """Runs a captured graph as a list of nodes; every node advances the device clock."""
+    """Runs a captured graph as a list of nodes; every kernel advances this rank's clock."""
 
-    def __init__(self, replay_ms):
-        self.clock, self.capture, self.replay_ms, self.replays = 0.0, None, replay_ms, 0
-        self.met = False
+    def __init__(self, call_us):
+        self.clock_us, self.capture, self.call_us = 0.0, None, call_us
+        self.replays, self.records, self.met = 0, None, False
         cuda = self
 
         class Event:
@@ -28,10 +31,10 @@ class _Cuda:
                 cuda.capture.append(self.stamp)
 
             def stamp(self):
-                self.at = cuda.clock
+                self.at_us = cuda.clock_us
 
             def elapsed_time(self, end):
-                return end.at - self.at
+                return (end.at_us - self.at_us) / 1e3
 
         class CUDAGraph:
             def replay(self):
@@ -52,78 +55,131 @@ class _Cuda:
         yield
         self.capture = None
 
+    def launch(self, name, us):
+        start = self.clock_us
+        self.clock_us += us
+        if self.records is not None:
+            self.records.append(
+                {"name": name, "start_ns": start * 1e3, "end_ns": self.clock_us * 1e3}
+            )
+
     def meet(self):
-        """The first time the other rank arrives late; a meeting takes a while itself."""
-        self.clock += 0.125 if self.met else 40.0
+        """The first time the other rank arrives late."""
+        self.launch("meeting", _MEETING_US if self.met else _LATE_US)
         self.met = True
 
     def call(self):
         def node():
-            self.clock += self.replay_ms(self.replays)
+            self.launch("call", self.call_us(self.replays, self.records is not None))
 
         node() if self.capture is None else self.capture.append(node)
 
+    def start(self):
+        assert self.records is None
+        self.records = []
 
-class _Tensor(list):
-    def median(self):
-        return sorted(self)[(len(self) - 1) // 2]
+    def stop(self):
+        records, self.records = self.records, None
+        return records
 
 
-def _time(monkeypatch, replay_ms, other_rank=None, joins=True):
-    cuda, barriers, meetings = _Cuda(replay_ms), [], []
+def _time(monkeypatch, call_us, joins=True, other_rank=lambda mine: mine):
+    cuda, barriers, meetings = _Cuda(call_us), [], []
     _graph._nccl_group.cache_clear()
 
     def all_reduce(values, op=None, group=None):
-        if group == "nccl g":  # the meeting: the ranks leave it together, after the last one
-            assert values == [1.0]
-            meetings.append(cuda.capture is not None)
-            if cuda.capture is not None:
-                cuda.capture.append(cuda.meet)
-        elif other_rank is not None:
-            values[:] = [max(value, other_rank) for value in values]
+        assert values == [1.0] and group == "nccl g"
+        meetings.append(cuda.capture is not None)
+        if cuda.capture is not None:
+            cuda.capture.append(cuda.meet)
+
+    def all_gather_object(ranks, mine, group):
+        ranks[:] = [mine, other_rank(mine)]
 
     dist = types.SimpleNamespace(
         barrier=lambda group: barriers.append(group),
         all_reduce=all_reduce,
+        all_gather_object=all_gather_object,
+        get_world_size=lambda group: 2,
         get_process_group_ranks=lambda group: [0, 1],
         new_group=lambda ranks, backend, **_: f"{backend} g",
-        ReduceOp=types.SimpleNamespace(MAX="max"),
     )
     torch = types.ModuleType("torch")
-    torch.cuda, torch.float64, torch.distributed = cuda, None, dist
-    torch.ones = lambda count, device: _Tensor([1.0] * count)
-    torch.tensor = lambda values, dtype, device: _Tensor(values)
+    torch.cuda, torch.distributed = cuda, dist
+    torch.ones = lambda count, device: [1.0] * count
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    monkeypatch.setattr(cupti_kernel_profiler, "kernel_activity_profiler", lambda: cuda)
     rests = []
     monkeypatch.setattr(_graph, "wait_for_full_clock", lambda: rests.append(len(barriers)))
     time_ms = _graph.collective_time_ms(torch, cuda.call if joins else None, group="g")
-    assert barriers == ["g"] * 2 * _graph._REPLAYS
-    # Once to connect, then after every call and as often alone, on every rank.
-    assert meetings == [False] + [True] * 2 * _graph.GRAPH_CALLS
-    # Every rank waits for its own GPU before the ranks meet for each of the two graphs.
-    assert rests == [0, _graph._REPLAYS]
-    return time_ms
+    # Every rank takes part in the same barriers and meetings, whether it has a call or not.
+    assert barriers == ["g"] * (2 * _graph._REPLAYS + _graph._DROPPED_REPLAYS + 1)
+    assert meetings == [False] + [True] * (_graph.GRAPH_CALLS + 1) + [True]
+    assert rests == [0]
+    return 1e3 * time_ms
 
 
-def test_time_is_the_median_replay_per_call(monkeypatch):
-    # The first two replays and one late one do not move the median.
-    slow = {1: 9.0, 2: 9.0, 7: 5.0}
-    assert _time(monkeypatch, lambda replay: slow.get(replay, 0.25)) == pytest.approx(0.25)
+def _slower_by(us):
+    """The other rank ends each call later, and so both start the next meeting later."""
+
+    def other_rank(mine):
+        without, slowed, replays = mine
+        return without, slowed, [[(a, m, (e or m) + 1e3 * us) for a, m, e in r] for r in replays]
+
+    return other_rank
+
+
+def test_time_is_the_median_call(monkeypatch):
+    # The first replays under CUPTI and one late one do not move the median.
+    slow = {_graph._REPLAYS + 1: 90.0, _graph._REPLAYS + 2: 90.0, _graph._REPLAYS + 4: 50.0}
+    assert _time(monkeypatch, lambda replay, cupti: slow.get(replay, 25.0)) == pytest.approx(25.0)
 
 
 def test_the_slowest_rank_sets_the_time(monkeypatch):
-    assert _time(monkeypatch, lambda replay: 0.25, other_rank=0.75) == pytest.approx(0.75)
+    time_us = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=_slower_by(9.0))
+    assert time_us == pytest.approx(34.0)
 
 
-def test_a_rank_without_work_joins_every_barrier(monkeypatch):
-    assert _time(monkeypatch, None, other_rank=0.5, joins=False) == pytest.approx(0.5)
+def test_a_rank_without_work_takes_part(monkeypatch):
+    time_us = _time(monkeypatch, None, joins=False, other_rank=_slower_by(9.0))
+    assert time_us == pytest.approx(9.0)
+
+
+@pytest.mark.parametrize(
+    ("call_us", "added_us", "kept"), [(25.0, 2.4, True), (25.0, 2.6, False), (500.0, 9.0, True)]
+)
+def test_a_call_cupti_slows_has_no_row(monkeypatch, call_us, added_us, kept):
+    refused = contextlib.nullcontext() if kept else pytest.raises(RuntimeError, match="under CUPTI")
+    with refused:
+        _time(monkeypatch, lambda replay, cupti: call_us + added_us * cupti)
+
+
+def test_clocks_that_disagree_are_an_error(monkeypatch):
+    def other_rank(mine):
+        without, slowed, replays = mine
+        early = 1e3 * (_MEETING_US + 1)
+        return (
+            without,
+            slowed,
+            [[(a - early, m - early, e - early) for a, m, e in r] for r in replays],
+        )
+
+    with pytest.raises(RuntimeError, match="clocks disagree"):
+        _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other_rank)
+
+
+def test_records_that_do_not_fit_the_graph_are_an_error():
+    turn = [{"name": name, "start_ns": 0, "end_ns": 1} for name in ("meeting", "call")]
+    fit = turn * _graph.GRAPH_CALLS + turn[:1]
+    assert _graph._spans(fit, 1) == [(0, 1, 1)] * _graph.GRAPH_CALLS
+    assert "records in" in _graph._spans(fit[1:], 1)
+    assert "should be" in _graph._spans([turn[1], turn[0]] * _graph.GRAPH_CALLS + turn[:1], 1)
 
 
 def test_every_replay_ends_where_the_next_starts():
     """Collectives rotate through two or three buffer sets chosen at capture."""
     assert _graph.GRAPH_CALLS % 6 == 0 and _graph._EAGER_CALLS % 6 == 0
-    assert _graph.CALLS == _graph.GRAPH_CALLS - 1
 
 
 def test_the_call_count_is_no_argument():
