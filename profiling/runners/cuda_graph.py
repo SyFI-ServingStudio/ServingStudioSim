@@ -32,8 +32,9 @@ def capture_graph(torch: Any, launch: Any, *, rows_from: int | None = None) -> t
     # uses, or the largest shapes, which fit once, run out of memory here.
     torch.cuda.empty_cache()
     with torch.cuda.stream(side):
-        for _ in range(2):
-            expected = launch()
+        # The first output is dropped before the second call: two of the largest do not fit.
+        launch()
+        expected = launch()
     torch.cuda.current_stream().wait_stream(side)
     torch.cuda.synchronize()
     # In host memory: the next call may write to the same memory, and needs the room.
