@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment};
+use crate::programs::whole_model::{DeepseekV41SpeculativeModel, Deployment, DpSpeculation};
 use crate::programs::whole_model::test_support::check_launches;
 use crate::programs::whole_model::tests::{corpus_demand, deepinfer_engine, model_cfg, uniform_demand, DSPARK_CAPTURE, GPU};
 use crate::rules::vllm;
@@ -102,7 +102,16 @@ fn build_model(case: &Case, demand: &ExpertDemand, bridge: &PerfApiBridge) -> De
     let (model, dspark, draft) = (model_cfg(), dspark(), draft_demand());
     let deployment = match &case.parallel {
         Parallel::Tensor(parallel) => Deployment::tensor_parallel_dspark(&model, parallel, demand, &dspark, &draft, DRAFT_TOKENS),
-        Parallel::Data(parallel, fetch, dflash) => Deployment::data_parallel_dspark(&model, parallel, demand, *fetch, &dspark, &draft, DRAFT_TOKENS, *dflash),
+        Parallel::Data(parallel, fetch, dflash) => Deployment::data_parallel_dspark(
+            &model,
+            parallel,
+            demand,
+            *fetch,
+            &dspark,
+            &draft,
+            DRAFT_TOKENS,
+            dflash.map_or(DpSpeculation::Dspark, DpSpeculation::Dflash),
+        ),
     };
     DeepseekV41SpeculativeModel::build("v41", deployment.unwrap(), bridge).unwrap()
 }
@@ -208,6 +217,131 @@ fn refuses_bad_speculative_steps() {
             assert!(model.check_input(batch).is_err(), "{} refused {index}", case.name);
         }
     }
+}
+
+/// Build through the YAML selector so the same tests cover the public options.
+fn dp_dspark(options: serde_json::Value) -> anyhow::Result<DeepseekV41SpeculativeModel> {
+    let mut config = serde_json::json!({
+        "model_config": config_file("deepseek_v41_flash.json"), "fp8": true, "routing": "uniform",
+        "max_num_batched_tokens": 2048, "max_num_seqs": 64, "decoder_swa_bounded_replay": false,
+        "cudagraph_capture_sizes": vllm::vllm_default_cudagraph_capture_sizes(2048)
+    });
+    config.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+    let arch: crate::archs::DeepseekV41VllmDpAttnEpMoeDspark = serde_json::from_value(config)?;
+    arch.build("v41".into(), GPU, &PerfApiBridge::structure_only())
+}
+
+#[test]
+fn dspark_records_the_selected_exchange_on_target_and_draft() {
+    use language::dsl;
+    use serde_json::json;
+
+    for (options, expected) in [(json!({}), "GatherScatter"), (json!({"moe_backend": "deep_gemm_mega_moe"}), "MegaMoe")] {
+        let deployment = dp_dspark(options).unwrap().deployment;
+        let recording = dsl::record(GPU, || {
+            dsl::provide_row_counts(crate::rules::batch::PROVIDED_ROW_COUNTS);
+            super::DeepseekV41::new(deployment).forward();
+        });
+        let exchanges: Vec<_> = recording.segment_variants.iter().filter(|entry| entry.segment == "moe").collect();
+        assert_eq!(exchanges.len(), 40 + 3);
+        for exchange in exchanges {
+            assert_eq!(exchange.chosen, expected);
+            assert_eq!(exchange.options, ["GatherScatter", "MegaMoe"]);
+        }
+    }
+}
+
+#[test]
+fn dspark_mega_moe_defaults_to_contiguous_placement() {
+    use crate::layers::ffn::MoeExchange;
+    use kernel::expert_placement::SlotPlacement;
+
+    let model = dp_dspark(serde_json::json!({"moe_backend": "deep_gemm_mega_moe"})).unwrap();
+    for exchange in [&model.deployment.moe, &model.deployment.speculation.as_ref().unwrap().moe] {
+        let MoeExchange::MegaMoe(group) = exchange else { panic!("both models must use MegaMoE") };
+        assert_eq!(group.placement, SlotPlacement::Contiguous);
+    }
+}
+
+#[test]
+fn dspark_mega_moe_rejects_unused_options_and_invalid_ep_splits() {
+    use serde_json::json;
+    let rejects = |options, field: &str| {
+        let error = dp_dspark(options).err().expect("invalid option must fail");
+        assert!(format!("{error:#}").contains(field), "{error:#}");
+    };
+    for field in ["num_redundant_experts", "draft_num_redundant_experts"] {
+        rejects(json!({ (field): 4 }), field);
+    }
+    let backend = "deep_gemm_mega_moe";
+    rejects(json!({"engine": "deepinfer", "moe_backend": backend, "decoder_swa_bounded_replay": null, "cudagraph_capture_sizes": []}), "moe_backend");
+    rejects(json!({"moe_backend": backend, "num_redundant_experts": 1}), "385 target expert slots");
+    rejects(json!({"moe_backend": backend, "draft_num_redundant_experts": 1}), "129 draft expert slots");
+}
+
+#[test]
+fn dspark_mega_moe_fuses_both_exchanges_and_keeps_vllm_mhc() {
+    use super::launch_tests::launches;
+    use serde_json::json;
+
+    let regular = dp_dspark(json!({})).unwrap();
+    let mega = dp_dspark(json!({
+        "moe_backend": "deep_gemm_mega_moe",
+        "num_redundant_experts": 32,
+        "draft_num_redundant_experts": 8
+    }))
+    .unwrap();
+    let idle = || group(&[], vec![]);
+    // Expected pairs are (padded rows per rank, total routed rows). Empty ranks
+    // participate in the target with no routed rows and draft one dummy block.
+    for (input, target, draft) in [
+        (step(vec![group(&[], verifies(1, 512)), idle(), idle(), idle()]), (6, 6), (5, 20)),
+        (step(vec![group(&[(0, 1000)], vec![]), idle(), idle(), idle()]), (1008, 1000), (5, 20)),
+        (step(vec![group(&[(0, 200)], verifies(2, 300)), group(&[], verifies(3, 900)), idle(), idle()]), (216, 230), (15, 40)),
+    ] {
+        let run = |model: &DeepseekV41SpeculativeModel| launches(&model.compiled, &model.valid_batch(&input));
+        let plain = run(&regular);
+        let fused = run(&mega);
+        // Other launches, including the entry and side-stream mHC, keep their
+        // vLLM backend, shape and multiplicity.
+        let unchanged = |calls: &[super::launch_tests::Launch]| {
+            calls
+                .iter()
+                .filter(|call| !["ffn.routed.", "ffn.shared.", "ffn.residual_add"].iter().any(|scope| call.name.contains(scope)))
+                .map(|call| (call.name.clone(), call.kind.clone(), call.count, call.config.clone(), call.input.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert!(plain.iter().any(|call| call.name.contains("ffn.entry.")));
+        assert_eq!(unchanged(&fused), unchanged(&plain));
+        assert!(plain.iter().any(|call| call.name.ends_with("ffn.routed.all_gather")));
+        assert!(plain.iter().all(|call| call.kind != "mega_moe"));
+        assert!(fused.iter().all(|call| !call.name.contains("ffn.shared.")
+            && !call.name.ends_with("ffn.residual_add")
+            && !call.name.ends_with("ffn.routed.all_gather")
+            && !call.name.ends_with("ffn.routed.reduce_scatter")
+            && call.kind != "mega_mhc"));
+        for (prefix, layers, slots, (entered, routed)) in [("v41.", 40, 416, target), ("v41.draft.", 3, 136, draft)] {
+            let exchanges: Vec<_> = fused.iter().filter(|call| call.name == format!("{prefix}ffn.routed.mega_moe")).collect();
+            assert_eq!(exchanges.iter().map(|call| call.count).sum::<u64>(), layers);
+            for call in exchanges {
+                assert_eq!(call.config["num_experts"], slots);
+                assert_eq!(call.config["num_shared_experts"], 1);
+                assert_eq!(call.config["backends"], json!(["deepgemm_sm100"]));
+                assert_eq!(call.input, json!({"num_tokens": entered, "min_tokens": entered, "group_tokens": routed}));
+            }
+            let gates = fused.iter().filter(|call| call.name == format!("{prefix}ffn.routed.mega_gate"));
+            assert_eq!(gates.map(|call| call.count).sum::<u64>(), 4 * layers);
+        }
+    }
+}
+
+#[test]
+fn dspark_mega_moe_eager_prefill_preserves_the_rank_spread() {
+    let model = dp_dspark(serde_json::json!({"moe_backend": "deep_gemm_mega_moe", "cudagraph_capture_sizes": []})).unwrap();
+    let input = step([800, 200, 75, 25].map(|tokens| group(&[(0, tokens)], vec![])).to_vec());
+    let calls = super::launch_tests::launches(&model.compiled, &model.valid_batch(&input));
+    let exchange = calls.iter().find(|call| call.name == "v41.ffn.routed.mega_moe").unwrap();
+    assert_eq!(exchange.input, serde_json::json!({"num_tokens": 800, "min_tokens": 25, "group_tokens": 1100}));
 }
 
 /// Every request, prefill included, drafts a full block, padded to the graph; context KV has all rows the target scheduled, replay or not.
