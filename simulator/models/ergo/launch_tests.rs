@@ -1,6 +1,8 @@
 //! Which collectives and decode launches an iteration takes, and how a pipeline splits the layers, against the engine's rules.
 
 mod attention;
+mod expert_exchange;
+mod logits;
 
 use super::*;
 use super::config::{ErgoBackends, DEFAULT_FUSED_AG_MIN_ROWS, DEFAULT_FUSED_RS_MIN_ROWS};
@@ -34,7 +36,11 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         fused_ag_min_rows: DEFAULT_FUSED_AG_MIN_ROWS,
         fused_rs_min_rows: DEFAULT_FUSED_RS_MIN_ROWS,
         residual: Default::default(),
+        expert_exchange: None,
         attention: Default::default(),
+        decode_kv_splits: None,
+        all_reduce: Default::default(),
+        logits_exchange: Default::default(),
         backends: ErgoBackends::default(),
     }
 }

@@ -256,6 +256,7 @@
       "vendor": "NVIDIA",
       "architecture": "Blackwell",
       "compute_capability": "10.3",
+      "sm_count": 148,
       "year": 2025,
       "mem_size_gb": 288,
       "mem_type": "HBM3e",

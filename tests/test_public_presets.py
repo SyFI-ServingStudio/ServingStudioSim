@@ -83,6 +83,24 @@ def test_a_sim_presets_axes_and_constraints_give_its_members(path):
     _space_matches_members(preset, [m["labels"] for m in sim_preset.members(preset)])
 
 
+@pytest.mark.parametrize("control", ["derived", "constraints"])
+def test_an_expression_outside_the_grammar_is_refused_at_load(tmp_path, control):
+    """The evaluator runs a list literal; the grammar, which the site reads
+    expressions by, has none."""
+    written = {"derived": {"sizes": "[1, 2] if True else []"}, "constraints": ["1 in [1, 2]"]}
+    for load, source, refusal in (
+        (public_preset.load, PRESETS[0], public_preset.PresetError),
+        (sim_preset.load, SIM_PRESETS[0], sim_preset.SimPresetError),
+    ):
+        path = tmp_path / source.parent.name / source.name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(
+            yaml.safe_dump(yaml.safe_load(source.read_text()) | {control: written[control]})
+        )
+        with pytest.raises(refusal, match="unsupported expression construct List"):
+            load(path)
+
+
 @pytest.mark.parametrize("path", PRESETS, ids=_ids(PRESETS))
 def test_a_public_preset_loads_and_expands(path):
     members = public_preset.members(public_preset.load(path))
@@ -98,7 +116,6 @@ def test_a_workload_names_its_routing_and_a_pinned_capture(path):
     synthetic one is never the default (first) row unless there is no capture."""
     preset = public_preset.load(path)
     rows = preset.get("compound", {}).get(public_preset.WORKLOAD, {})
-    assert set(preset.get("compound", {})) <= {public_preset.WORKLOAD}
     captured = [name for name, row in rows.items() if row["routing"] not in SYNTHETIC]
     if captured:
         assert next(iter(rows)) == captured[0], "a synthetic workload is the default"

@@ -13,10 +13,13 @@ use schema_derive::ParamStruct;
 use serde::Deserialize;
 
 use super::{model_cfg, ATTENTION};
-use crate::config::ErgoParallel;
+use crate::config::{ErgoBackends, ErgoParallel};
 use crate::UnisonErgoModel;
 
 const RESIDUALS: [&str; 2] = ["sequence_parallel", "replicated"];
+const EXPERT_EXCHANGES: [&str; 2] = ["all_reduce_after_experts", "in_moe_kernel"];
+const LOGITS_EXCHANGES: [&str; 2] = ["trade_for_requests", "gather_on_every_rank"];
+const ALL_REDUCES: [&str; 2] = ["flashinfer_then_nccl", "sglang_communicator"];
 
 const fn default_tp_size() -> u16 {
     8
@@ -81,16 +84,41 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[param(default = 1024, cache_key)]
     pub fused_rs_min_rows: u32,
     /// Keep a shard of the residual on each TP rank, or all rows on every
-    /// rank with TP all-reduces. The replicated layout requires DP1
-    /// and measured one- and two-shot IPC curves (available on 8x B200).
+    /// rank with TP all-reduces. The replicated layout requires DP1; with
+    /// `all_reduce: flashinfer_then_nccl` it also needs measured one- and two-shot IPC curves
+    /// (available on 8x B200).
     #[serde(default)]
     #[param(string, choices = RESIDUALS, default = "sequence_parallel", cache_key)]
     pub residual: crate::config::ResidualLayout,
+    /// How the routed experts' output reaches every rank of a replicated residual. `all_reduce_after_experts` (its default): each rank
+    /// runs its own experts, then an all-reduce. `in_moe_kernel`: one kernel sends rows to the experts, computes, and writes to every
+    /// rank; the shared expert runs outside it. Refused with a sequence-parallel residual, which has no such choice.
+    #[serde(default)]
+    #[param(string, choices = EXPERT_EXCHANGES, cache_key)]
+    pub expert_exchange: Option<crate::config::ExpertExchange>,
+    /// What the TP all-reduces run on (the draft's; the target's too with a replicated residual). `flashinfer_then_nccl`: FlashInfer's
+    /// kernels for small messages. `sglang_communicator`: SGLang's own kernels to 16 MiB, NCCL above, one measured curve.
+    #[serde(default)]
+    #[param(string, choices = ALL_REDUCES, default = "flashinfer_then_nccl", cache_key)]
+    pub all_reduce: crate::config::AllReduceKernels,
+    /// How the target's and the draft's logits, split by vocabulary over the TP ranks, reach the ranks that sample them.
+    /// `trade_for_requests`: an all-to-all, and each rank samples its share of the requests (vLLM). `gather_on_every_rank`: an
+    /// all-gather, and every rank samples every request (SGLang without `--enable-tp-lm-head-all-to-all`).
+    #[serde(default)]
+    #[param(string, choices = LOGITS_EXCHANGES, default = "trade_for_requests", cache_key)]
+    pub logits_exchange: model_shared::logits_exchange::LogitsExchange,
     /// Target attention. `mixed_kv` uses 32-token pages with BF16 sliding-window and FP8 global KV.
     /// `paged_fp8` fuses Q quantization and KV writes and uses 64-token pages with FP8 Q/K/V throughout.
     #[serde(default)]
     #[param(string, choices = ATTENTION, default = "mixed_kv", cache_key)]
     pub attention: crate::config::TargetAttention,
+    /// How many CTAs a `paged_fp8` decode call splits each request's KV over on global-attention layers. `flashinfer_count` (its
+    /// default): FlashInfer's own count, `max(1, SMs / (batch · KV heads))`. `raised_to_32`: 32 where that count
+    /// is lower, as SGLang does with `SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS=32` and `..._MIN_BS=1`. Refused with `mixed_kv`, which
+    /// has no such choice.
+    #[serde(default)]
+    #[param(string, choices = super::DECODE_KV_SPLITS, cache_key)]
+    pub decode_kv_splits: Option<crate::config::DecodeKvSplits>,
     /// Which experts tokens go to: `uniform` (synthetic, even load), `random` (synthetic, skewed by `routing_seed`),
     /// `popularity` (measured loads, `expert_popularity_file`) or `corpus` (recorded routes, `token_corpus_file`).
     #[param(string, choices = ROUTING_KINDS, cache_key)]
@@ -141,13 +169,17 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             gpu_name: gpu.to_string(),
             max_model_len: self.max_model_len,
             max_batch_tokens: self.max_batch_tokens,
+            decode_kv_splits: self.decode_kv_splits,
             graphs: CudaGraphs::from_split_sizes(&self.prefill_cudagraph_capture_token_sizes, &self.decode_cudagraph_capture_request_sizes, self.draft_tokens + 1),
             draft_tokens: self.draft_tokens,
             fused_ag_min_rows: self.fused_ag_min_rows,
             fused_rs_min_rows: self.fused_rs_min_rows,
             residual: self.residual,
+            expert_exchange: self.expert_exchange,
             attention: self.attention,
-            backends: Default::default(),
+            all_reduce: self.all_reduce,
+            logits_exchange: self.logits_exchange,
+            backends: ErgoBackends::default(),
         };
         crate::build(name, &model, Some(&draft), parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)
     }

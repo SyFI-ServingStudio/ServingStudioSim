@@ -1619,6 +1619,7 @@ def test_documented_profile_env_registry_complete():
         "flashinfer_kda_env",
         "msa2_env",
         "sglang_env",
+        "sglang_ergo_env",
         "vllm_deepgemm_e1f418c2_env",
         "vllm_env",
     }

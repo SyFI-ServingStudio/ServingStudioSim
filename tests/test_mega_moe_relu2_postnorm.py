@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import fields
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -11,6 +13,7 @@ from profiling.db.batch import coerce_args
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.kernels.mega_moe_relu2_postnorm import KIND, MegaMoeRelu2PostnormArgs
 from profiling.runners.moe import mega_moe_relu2_postnorm as runner
+from profiling.runners.moe import mega_moe_relu2_postnorm_gathered as gathered
 from profiling.runners.moe import mega_moe_relu2_postnorm_reference as reference
 
 
@@ -184,3 +187,54 @@ def test_reference_nongated_relu2_and_post_expert_rmsnorm() -> None:
         torch, x.to(torch.bfloat16), s1, s2 * 4.0, s_scale, eps
     )
     torch.testing.assert_close(shared_scaled, shared_out, rtol=1e-5, atol=1e-5)
+
+
+def _sglang(monkeypatch, capacity: int) -> None:
+    envs = SimpleNamespace(
+        SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=SimpleNamespace(get=lambda: capacity)
+    )
+    for name in ("sglang", "sglang.srt"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    environ = ModuleType("sglang.srt.environ")
+    environ.envs = envs
+    monkeypatch.setitem(sys.modules, "sglang.srt.environ", environ)
+
+
+def test_the_gathered_output_runs_at_the_engines_buffer_capacity(monkeypatch) -> None:
+    """The capacity picks the kernel's M block, so the largest spec of a chunk must not set it."""
+    _sglang(monkeypatch, 1920)
+    seen = []
+    monkeypatch.setattr(runner, "run_batch", lambda *args: seen.append(args) or ["rows"])
+    specs = [
+        _base_spec(num_tokens=n, num_shared_experts=0, shared_intermediate_size=0) for n in (8, 64)
+    ]
+    assert gathered.profile_mega_moe_relu2_postnorm_gathered_batch(specs) == ["rows"]
+    assert seen == [(specs, [1920, 1920], gathered._GatheredLayer)]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({}, "shared expert"),
+        (
+            {"num_tokens": 1921, "num_shared_experts": 0, "shared_intermediate_size": 0},
+            "at most 1920",
+        ),
+    ],
+)
+def test_the_gathered_output_refuses_what_no_launch_has(monkeypatch, overrides, reason) -> None:
+    _sglang(monkeypatch, 1920)
+    (result,) = gathered.profile_mega_moe_relu2_postnorm_gathered_batch([_base_spec(**overrides)])
+    assert reason in result.error
+
+
+def test_the_gathered_output_holds_every_ranks_rows() -> None:
+    layer = object.__new__(gathered._GatheredLayer)
+    layer.world_size, layer.rank = 4, 1
+    layer.buffer = SimpleNamespace(gathered_y=list(range(100)))
+    rows = list(range(12))
+    assert layer._output(3) == rows
+    assert rows[layer._output_rows(3)] == rows
+    own = object.__new__(runner._Layer)
+    own.rank = 1
+    assert rows[own._output_rows(3)] == [3, 4, 5]

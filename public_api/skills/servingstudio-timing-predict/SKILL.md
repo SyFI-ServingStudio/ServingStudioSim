@@ -96,6 +96,10 @@ When several members fit the question:
   passes after it.
   Pick the one the user's deployment runs; otherwise report both, from
   members that share every other axis value.
+- A preset with a `gpu` axis is offered on several GPUs; `params` must give one,
+  spelled as the axis does (`"gpu": "NVIDIA B200"`). There is no default. The
+  Ergo preset has this axis since it runs on the B300 too: add
+  `"gpu": "NVIDIA B200"` to an older request for it.
 - A preset with no `axes` has one member; post `"params": {}`.
 - Prefer an `iter` preset for "how long is one step": it times the whole
   replica. `attn` and `ffn` presets time one side of a disaggregated
@@ -345,7 +349,7 @@ batch's, so prefill rows in the case raise it. A fraction outside 0 to 1, or
 the field on a member that does not draft, answers 400, by `GET` or `POST`.
 
 ```bash
-curl -s "$API/predict?preset=Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark&max_model_len=131072&workload=diverse_100&decode_count=8&average_decode_length=4096&accepted_draft_fraction=0.5" \
+curl -s "$API/predict?preset=Ergo/ergo_vllm_mxfp4_tp_attn_ep_moe_dspark&gpu=NVIDIA%20B200&max_model_len=131072&target=sequence_parallel_mixed_kv&workload=diverse_100&decode_count=8&average_decode_length=4096&accepted_draft_fraction=0.5" \
   | jq '.cases[0].speculative'
 ```
 

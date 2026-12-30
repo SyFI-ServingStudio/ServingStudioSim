@@ -1,10 +1,12 @@
 # vLLM (amazon-fmr-ergo) Ergo MXFP4 + DSpark (8 draft tokens), chunked prefill
-# at 8192 tokens, on one B200 NVL8 node as case 01_tp8_ep8_diverse_100 of
-# presets/alignment/ergo_mxfp4_b200_tp8_ep8 ran it.
+# at 8192 tokens, on one B200 or B300 NVL8 node as case 01_tp8_ep8_diverse_100
+# of presets/alignment/ergo_mxfp4_b200_tp8_ep8 or ergo_mxfp4_b300_tp8_ep8 ran it.
 # attn_gpu_memory_gb is the target KV pool per GPU that the case's workload pass
-# measured (--max-model-len 131072, 204800 blocks, 50.00 GiB).
-# gpu_time_multiplier (decode) and prefill_gpu_time_multiplier are that
-# capture's measured duty-cycle multipliers (the pack's campaign.yaml).
+# measured (--max-model-len 131072; 204800 blocks, 50.00 GiB on B200; 534144
+# blocks, 130.41 GiB on B300).
+# gpu_time_multiplier (decode) and prefill_gpu_time_multiplier are the B200
+# capture's measured duty-cycle multipliers (the pack's campaign.yaml); the B300
+# runs without one.
 deployment: unified
 pools:
   main:
@@ -12,6 +14,7 @@ pools:
       - replicas: ${replicas}
         arch:
           preset: ergo_vllm_mxfp4_tp_attn_ep_moe_dspark
+          gpu: ${gpu}
           max_model_len: 131072
           target: sequence_parallel_mixed_kv
         worker:
@@ -20,8 +23,12 @@ pools:
           batch_policy: mix
           draft_tokens: 8
           acceptance_seed: 73
-          gpu_time_multiplier: 1.0145
-          prefill_gpu_time_multiplier: 1.0542
-          attn_gpu_memory_gb: 53.687091
+          gpu_time_multiplier: ${gpu_time_multiplier}
+          prefill_gpu_time_multiplier: ${prefill_gpu_time_multiplier}
+          attn_gpu_memory_gb: ${attn_gpu_memory_gb}
 sweep:
   replicas: [1]
+compound:
+  gpu:
+    NVIDIA B200: {attn_gpu_memory_gb: 53.687091, gpu_time_multiplier: 1.0145, prefill_gpu_time_multiplier: 1.0542}
+    NVIDIA B300: {attn_gpu_memory_gb: 140.026671, gpu_time_multiplier: null, prefill_gpu_time_multiplier: null}

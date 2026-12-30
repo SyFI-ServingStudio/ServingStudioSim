@@ -285,6 +285,8 @@ fn llama3_calls_have_locations() {
 #[test]
 fn ergo_calls_have_locations() {
     assert_covers("ergo", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark", B200, "ergo_mxfp4.json", &[], json!({"routing": "uniform", "residual": "replicated"}));
+    assert_covers("ergo", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark", B300, "ergo_mxfp4.json", &[],
+        json!({"routing": "uniform", "residual": "replicated", "expert_exchange": "in_moe_kernel", "all_reduce": "sglang_communicator", "max_batch_tokens": 16384}));
     assert_covers("ergo", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark", B200, "ergo_mxfp4.json", &[], json!({"routing": "uniform"}));
 }
 

@@ -124,7 +124,7 @@ pub use kda_spec_verify::{
 };
 pub use logits_sampling::{fused_sample, select_logits_topk, SamplingFilters};
 pub use marlin_moe::{clamped_swiglu, marlin_expert_fc1, marlin_expert_fc2, sqrt_softplus_topk, sum_expert_outputs, LocalExperts};
-pub use mega_moe::{mega_gate, mega_moe, mega_moe_relu2_postnorm, moe_fused_topk, ExpertGroup, FusedSharedExperts, MegaMoeRankInputs, Relu2SharedExperts};
+pub use mega_moe::{mega_gate, mega_moe, mega_moe_relu2_postnorm, mega_moe_relu2_postnorm_gathered, moe_fused_topk, ExpertGroup, FusedSharedExperts, MegaMoeRankInputs, Relu2SharedExperts};
 pub use mhc::{
     mega_mhc, mhc_fused_post_pre_rms_norm, mhc_fused_sum_post_pre_rms_norm, mhc_post, mhc_pre_rms_norm, mhc_pre_rms_norm_without_weights, mhc_shifted_pre, mhc_sum_post, mhc_terminal_head,
     residual_stream_shape, MhcBoundary, MhcHeadWeights, MhcMix, StreamUpdate,

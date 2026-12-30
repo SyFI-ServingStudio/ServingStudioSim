@@ -559,10 +559,11 @@ impl SingleKernelOp for PartialOutputAllToAll {
 /// Which implementation the TP all-reduce takes; set by the deployment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllReducePath {
-    /// `all_reduce_fusion` when the message fits FlashInfer's workspace, NCCL (`all_reduce`) when it does not. max_rows is the
-    /// most rows the deployment sends at once; when all of them fit, the NCCL slot is not created.
-    FusionThenNccl { max_rows: u32 },
-    Nccl,
+    /// The shared-memory kernels (`all_reduce_fusion`) when the message fits their workspace, the communicator (`all_reduce`) when it does
+    /// not. max_rows is the most rows the deployment sends at once; when all of them fit, the communicator's slot is not created.
+    FusionThenCommunicator { max_rows: u32 },
+    /// The communicator for every size. The `all_reduce` backend says whose it is.
+    Communicator,
 }
 
 /// Sums input within the group. The message is all of input's bytes and the row count picks the implementation (see
@@ -572,13 +573,15 @@ pub enum AllReducePath {
 /// it can go inside [`repeat`](crate::repeat) and does not create slots that are never used.
 pub fn tensor_parallel_all_reduce(name: &str, input: Tensor, path: AllReducePath, group: CommunicationGroup) -> Tensor {
     let input_info = dsl::tensor_info(input);
-    let fused = (path != AllReducePath::Nccl)
-        .then(|| all_reduce_fusion_config(input_info.last_fixed_dimension().get(), input_info.dtype, group, FusedAllReduceLimit::VllmMessageSize));
+    let fusion_config = || all_reduce_fusion_config(input_info.last_fixed_dimension().get(), input_info.dtype, group, FusedAllReduceLimit::VllmMessageSize);
+    let (fused, max_rows) = match path {
+        AllReducePath::FusionThenCommunicator { max_rows } => (Some(fusion_config()), max_rows),
+        AllReducePath::Communicator => (None, u32::MAX),
+    };
     let max_fused_rows = fused.as_ref().map_or(0, |config| config.fused_token_limit);
-    let needs_nccl = !matches!(path, AllReducePath::FusionThenNccl { max_rows } if max_rows <= max_fused_rows);
     let description = TensorParallelAllReduceOpDescription {
         fused,
-        nccl: needs_nccl.then(|| AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric }),
+        communicator: (max_rows > max_fused_rows).then(|| AllReduceKernelConfig { backends: Vec::new(), gpu_name: dsl::gpu_name(), num_gpus: group.rank_count, fabric: group.fabric }),
         max_fused_rows,
         bytes_per_row: input_info.bytes_per_row(),
         row_count_source: input_info.row_count_source(),
@@ -589,7 +592,7 @@ pub fn tensor_parallel_all_reduce(name: &str, input: Tensor, path: AllReducePath
 
 struct TensorParallelAllReduceOpDescription {
     fused: Option<AllReduceFusionKernelConfig>,
-    nccl: Option<AllReduceKernelConfig>,
+    communicator: Option<AllReduceKernelConfig>,
     max_fused_rows: u32,
     bytes_per_row: u64,
     row_count_source: RowCountSource,
@@ -597,35 +600,35 @@ struct TensorParallelAllReduceOpDescription {
 
 impl OpDescription for TensorParallelAllReduceOpDescription {
     fn fold_key(&self) -> String {
-        format!("tensor_parallel_all_reduce {:?} {:?} max_fused_rows={} rows={:?}*{}", self.fused, self.nccl, self.max_fused_rows, self.row_count_source, self.bytes_per_row)
+        format!("tensor_parallel_all_reduce {:?} {:?} max_fused_rows={} rows={:?}*{}", self.fused, self.communicator, self.max_fused_rows, self.row_count_source, self.bytes_per_row)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let fused = self.fused.clone().map(|mut config| {
             config.backends = backend_defaults.backends_for::<AllReduceFusionSpec>(call_name, config.compute_dtype())?;
             AllReduceFusionKernel::build(name.clone(), config, bridge)
         }).transpose()?;
-        let nccl = self.nccl.clone().map(|mut config| {
+        let communicator = self.communicator.clone().map(|mut config| {
             config.backends = backend_defaults.backends_for::<AllReduceSpec>(call_name, config.compute_dtype())?;
             AllReduceKernel::build(format!("{name}_large"), config, bridge)
         }).transpose()?;
-        Ok(Box::new(BuiltTensorParallelAllReduceOp { name, fused, nccl, max_fused_rows: self.max_fused_rows, bytes_per_row: self.bytes_per_row, row_count_source: self.row_count_source }))
+        Ok(Box::new(BuiltTensorParallelAllReduceOp { name, fused, communicator, max_fused_rows: self.max_fused_rows, bytes_per_row: self.bytes_per_row, row_count_source: self.row_count_source }))
     }
 }
 
 struct BuiltTensorParallelAllReduceOp {
     name: String,
     fused: Option<AllReduceFusionKernel>,
-    nccl: Option<AllReduceKernel>,
+    communicator: Option<AllReduceKernel>,
     max_fused_rows: u32,
     bytes_per_row: u64,
     row_count_source: RowCountSource,
 }
 
 impl BuiltTensorParallelAllReduceOp {
-    /// Without an NCCL slot the deployment said that every step fits the fused kernel. A step that does not is still priced by it. The answer
+    /// Without a communicator slot the deployment said that every step fits the fused kernel. A step that does not is still priced by it. The answer
     /// says `EXTRAPOLATED` only where the backend's grid ends at the same limit: a backend measured past the engine's workspace has the row.
     fn uses_fused(&self, rows: u32) -> bool {
-        self.fused.is_some() && (rows <= self.max_fused_rows || self.nccl.is_none())
+        self.fused.is_some() && (rows <= self.max_fused_rows || self.communicator.is_none())
     }
 }
 
@@ -633,7 +636,7 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
     fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
         let mut leaves = Vec::new();
         leaves.extend(self.fused.as_ref().map(|kernel| builder.leaf(self.name.clone(), kernel.kind(), kernel.describe_config())));
-        leaves.extend(self.nccl.as_ref().map(|kernel| builder.leaf(format!("{}_large", self.name), kernel.kind(), kernel.describe_config())));
+        leaves.extend(self.communicator.as_ref().map(|kernel| builder.leaf(format!("{}_large", self.name), kernel.kind(), kernel.describe_config())));
         CostNode::Sum(leaves)
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
@@ -643,7 +646,7 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
         if let Some(kernel) = &self.fused {
             eval_atomic_op(kernel, AllReduceFusionKernelInput { num_tokens: rows }, active && use_fused, evaluator);
         }
-        if let Some(kernel) = &self.nccl {
+        if let Some(kernel) = &self.communicator {
             eval_atomic_op(kernel, AllReduceKernelInput { message_size_bytes: u64::from(rows) * self.bytes_per_row }, active && !use_fused, evaluator);
         }
     }
@@ -652,7 +655,7 @@ impl BuiltOp for BuiltTensorParallelAllReduceOp {
         let is_fused_slot = self.fused.is_some() && slot == 0;
         rows > 0 && is_fused_slot == self.uses_fused(rows)
     }
-    /// The fused kernel's, see [`vllm_mnnvl_all_reduce_workspace`]; NCCL's own buffers are not known.
+    /// The fused kernel's, see [`vllm_mnnvl_all_reduce_workspace`]; the communicator's own buffers are not known.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
         self.fused.as_ref().filter(|_| query.slot == 0).and_then(|kernel| vllm_mnnvl_all_reduce_workspace(&kernel.config, query.backend))
     }

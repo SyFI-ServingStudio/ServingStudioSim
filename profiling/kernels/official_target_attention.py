@@ -42,8 +42,8 @@ DOC = KernelDoc(
     ),
     default_metric="time_ms",
     method="Profile each rank during a replay of the official full-depth CUDA graphs. "
-    "Average durations of the source-matched launches with identical roles within a step.",
-    reference="MSA nv_dev 8d4b5a10, inference/high_tps/msa_v2/tp8",
+    "Average durations of the source-matched launches with identical roles within a step. "
+    "The graphs are those of MSA nv_dev 8d4b5a10, inference/high_tps/msa_v2/tp8.",
 )
 
 register(
