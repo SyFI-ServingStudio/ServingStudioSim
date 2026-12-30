@@ -20,7 +20,7 @@ from profiling.kernels.all_reduce import AllReduceArgs
 from profiling.profilers import cupti_kernel_profiler
 from profiling.runners.comm import _graph, _launcher
 from profiling.runners.comm._batch import run_comm_batch
-from profiling.runners.metrics import CommMetrics, RefusedTime, RunnerResult
+from profiling.runners.metrics import CommMetrics, RefusedTime, RunnerResult, TracedTime
 
 _LATE_US, _MEETING_US = 40.0, 17.0
 
@@ -151,7 +151,9 @@ def _time(
     each = 2 if reads_weights else 1
     assert meetings == [False] * each + [True] * (each * (2 * _graph.GRAPH_CALLS + 3) + 1)
     assert rests == [2]
-    return time_ms if isinstance(time_ms, RefusedTime) else 1e3 * time_ms
+    if isinstance(time_ms, RefusedTime):
+        return time_ms
+    return TracedTime(1e3 * time_ms, time_ms.trace)
 
 
 def _edited(edit, calls=True):
@@ -236,6 +238,19 @@ def test_a_call_that_ends_before_it_starts_has_no_row(monkeypatch):
     assert "a call of" in time.reason
 
 
+def test_a_rank_whose_call_ends_before_it_starts_has_no_row(monkeypatch):
+    """The other rank ends last, so the time of the group shows nothing."""
+    odd = _edited(lambda turn: turn._replace(started=turn.done, done=turn.done - 5e3))
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=odd)
+    assert "ends before it starts" in time.reason
+
+
+def test_a_rank_without_a_call_has_no_kernels_of_one(monkeypatch):
+    other = _edited(lambda turn: turn, calls=False)
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=other)
+    assert "a rank without a call has kernels" in time.reason
+
+
 @pytest.mark.parametrize(
     ("call_us", "added_us", "kept"), [(25.0, 2.4, True), (25.0, 2.6, False), (500.0, 9.0, True)]
 )
@@ -246,8 +261,7 @@ def test_a_call_cupti_slows_has_no_row(monkeypatch, call_us, added_us, kept):
 
 
 @pytest.mark.parametrize(("added_us", "kept"), [(0.0, True), (2.6, False)])
-def test_a_meeting_cupti_slows_is_not_the_calls(monkeypatch, tmp_path, added_us, kept):
-    monkeypatch.setenv("VIBESIM_PROFILE_CUPTI_TRACE", str(tmp_path / "trace"))
+def test_a_meeting_cupti_slows_is_not_the_calls(monkeypatch, added_us, kept):
     time = _time(
         monkeypatch,
         lambda replay, cupti: 25.0 + added_us * cupti,
@@ -256,19 +270,18 @@ def test_a_meeting_cupti_slows_is_not_the_calls(monkeypatch, tmp_path, added_us,
     assert isinstance(time, RefusedTime) != kept
     # The row is what CUPTI recorded; only the check takes the meeting's share off.
     assert not kept or time == pytest.approx(25.0)
-    (line,) = (tmp_path / "trace").read_text().splitlines()
-    trace = json.loads(line)
+    trace = time.trace
     assert trace["cupti_adds_to_a_turn_us"] == pytest.approx(4.0 + added_us)
     assert trace["cupti_adds_to_a_turn_without_the_call_us"] == pytest.approx(4.0)
     assert trace["cupti_adds_to_the_call_us"] == pytest.approx(added_us)
     assert trace["kept_by_the_difference_only"] == kept
 
 
-def test_the_trace_tells_how_far_apart_the_ranks_start(monkeypatch, tmp_path):
-    monkeypatch.setenv("VIBESIM_PROFILE_CUPTI_TRACE", str(tmp_path / "trace"))
+def test_the_trace_tells_how_far_apart_the_ranks_start(monkeypatch):
     late = _edited(lambda turn: turn._replace(met=turn.met + 2e3, started=turn.started + 3e3))
-    assert _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=late) == pytest.approx(23.0)
-    trace = json.loads((tmp_path / "trace").read_text())
+    time = _time(monkeypatch, lambda replay, cupti: 25.0, other_rank=late)
+    assert time == pytest.approx(23.0)
+    trace = time.trace
     assert trace["ranks_leave_the_meeting_within_us"] == pytest.approx([2.0, 2.0])
     assert trace["ranks_start_the_call_within_us"] == pytest.approx([3.0, 3.0])
 
@@ -307,8 +320,11 @@ def test_the_call_count_is_no_argument():
 
 
 def test_a_refused_call_costs_no_other_row():
-    refused = pickle.loads(pickle.dumps(RefusedTime("too slow")))  # As it comes from rank 0.
-    times = [0.5, refused, 0.25]
+    # As they come from rank 0.
+    refused, traced = pickle.loads(
+        pickle.dumps((RefusedTime("too slow", {"n": 1}), TracedTime(0.25, {"n": 2})))
+    )
+    times = [0.5, refused, traced]
     payloads = [
         {"time_ms": t, "algbw_gbps": 1 / (t / 1e3), "busbw_gbps": 1 / (t / 1e3)} for t in times
     ]
@@ -316,6 +332,7 @@ def test_a_refused_call_costs_no_other_row():
     results = run_comm_batch(launcher, None, [{}, {}, {}])
     assert [r.error for r in results] == [None, "too slow", None]
     assert [r.metrics and r.metrics.time_ms for r in results] == [0.5, None, 0.25]
+    assert [r.trace for r in results] == [None, {"n": 1}, {"n": 2}]
 
 
 def test_a_failed_rank_lets_go_of_its_graph_before_it_leaves():
@@ -339,6 +356,44 @@ def test_a_failed_rank_lets_go_of_its_graph_before_it_leaves():
         assert alive[0]() is not None
         _launcher._drop_locals(exc)
         assert alive[0]() is None
+
+
+def test_the_trace_names_the_row_of_every_record(monkeypatch, tmp_path):
+    times = [TracedTime(0.5, {"row_us": 500.0}), RefusedTime("too slow", {"row_us": 7.0}), 0.25]
+    spec = types.SimpleNamespace(
+        supports=(),
+        args_schema=AllReduceArgs,
+        load_list_runner=lambda: (
+            lambda specs: [
+                RunnerResult.of(CommMetrics(time_ms=t, algbw_gbps=1.0, busbw_gbps=1.0))
+                for t in times
+            ]
+        ),
+        load_row_provenance=lambda: None,
+    )
+    for name, value in {
+        "find_kernel_profiler_spec": lambda kind, backend: spec,
+        "unsupported_device": lambda *_: None,
+        "_current_gpu_name": lambda: "TestGPU",
+        "_runtime_versions": lambda backend: {},
+        "_visible_gpu_uuids": lambda: [],
+    }.items():
+        monkeypatch.setattr(local_worker, name, value)
+    monkeypatch.setattr(local_worker.autotune_guard, "install", lambda: None)
+    monkeypatch.setenv("VIBESIM_PROFILE_CUPTI_TRACE", str(tmp_path / "trace"))
+    args = [
+        dict(message_size_bytes=n, num_gpus=2, dtype="fp32", fabric="nvlink") for n in (8, 16, 32)
+    ]
+    request = {"kernel_kind": "all_reduce", "specs": [arg | {"backend": "nccl"} for arg in args]}
+    (tmp_path / "in").write_text(json.dumps(request))
+    local_worker._worker_main(tmp_path / "in", tmp_path / "out")
+
+    lines = [json.loads(line) for line in (tmp_path / "trace").read_text().splitlines()]
+    assert [(line["args"]["message_size_bytes"], line["row_us"]) for line in lines] == [
+        (8, 500.0),
+        (16, 7.0),
+    ]
+    assert {(line["kernel_kind"], line["backend"]) for line in lines} == {("all_reduce", "nccl")}
 
 
 @pytest.mark.parametrize("time_ms", [float("nan"), float("inf"), 0.0, -1.0])

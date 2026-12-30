@@ -6,7 +6,9 @@ and query policy.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -34,7 +36,21 @@ class CommMetrics:
 Metrics = ComputeMetrics | CommMetrics
 
 
-class RefusedTime(float):
+class TracedTime(float):
+    """Milliseconds, with what else the timer saw of the call, for the trace file."""
+
+    trace: dict[str, Any]
+
+    def __new__(cls, time_ms: float, trace: dict[str, Any]) -> TracedTime:
+        self = super().__new__(cls, time_ms)
+        self.trace = trace
+        return self
+
+    def __reduce__(self):
+        return type(self), (float(self), self.trace)
+
+
+class RefusedTime(TracedTime):
     """Not a number, with the reason: what a timer returns for a call it cannot time.
 
     The ranks of a group measure many calls in a row. An exception would end the group and
@@ -43,13 +59,13 @@ class RefusedTime(float):
 
     reason: str
 
-    def __new__(cls, reason: str) -> RefusedTime:
-        self = super().__new__(cls, "nan")
+    def __new__(cls, reason: str, trace: dict[str, Any] | None = None) -> RefusedTime:
+        self = super().__new__(cls, math.nan, trace or {})
         self.reason = reason
         return self
 
     def __reduce__(self):
-        return type(self), (self.reason,)
+        return type(self), (self.reason, self.trace)
 
 
 @dataclass(frozen=True)
@@ -66,10 +82,13 @@ class RunnerResult:
 
     metrics: Metrics | None = None
     error: str | None = None
+    # What the timer saw of the call beyond its time (``TracedTime``); it is not stored.
+    trace: dict[str, Any] | None = None
 
     @classmethod
     def of(cls, metrics: Metrics) -> RunnerResult:
         """The metrics, or the reason why their time was refused."""
+        trace = getattr(metrics.time_ms, "trace", None)
         if isinstance(metrics.time_ms, RefusedTime):
-            return cls(error=metrics.time_ms.reason)
-        return cls(metrics=metrics)
+            return cls(error=metrics.time_ms.reason, trace=trace)
+        return cls(metrics=metrics, trace=trace)

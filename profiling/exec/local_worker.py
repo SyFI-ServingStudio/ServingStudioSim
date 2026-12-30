@@ -32,6 +32,7 @@ from profiling.profilers.measure_context import (
     clear_measure_context,
     set_measure_context,
 )
+from profiling.profilers.timer import append_trace
 from profiling.runners.device import unsupported_device
 from profiling.runners.metrics import RunnerResult
 from reference_engines import autotune_guard
@@ -97,6 +98,10 @@ def _worker_main(input_path: Path, output_path: Path) -> None:
     finally:
         if measure_context is not None:
             clear_measure_context()
+    for result, kwargs in zip(results, kwargs_list, strict=True):
+        if result.trace:
+            row = {"kernel_kind": str(kernel_kind), "backend": backend, "args": kwargs}
+            append_trace(row | result.trace)
     gpu_name = _current_gpu_name()
     runtime_versions = _runtime_versions(backend)
     row_provenance = profiler_spec.load_row_provenance()
