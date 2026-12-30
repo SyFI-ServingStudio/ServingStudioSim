@@ -9,19 +9,22 @@ use language::batch::{IterationBatch, RowCountSource};
 use language::dsl::{self, Approximation, Extent, Tensor};
 use op::{self, AllReducePath, AttentionHeads, CommunicationGroup, GemmOutput};
 
+use crate::logits_exchange::{gather_logits, LogitsExchange};
+
 use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-/// Row counts the deployment gives through [`with_draft_rows`]: the draft's query rows (requests · k), its KV length, and the requests and
-/// query rows whose tokens one rank picks.
+/// Row counts the deployment gives through [`with_draft_rows`]: the draft's query rows (requests · k), its KV length, its requests, and the
+/// requests and query rows whose tokens one rank picks when the ranks split them.
 pub const DRAFT_QUERY_ROWS: RowCountSource = RowCountSource::Named("draft_query_rows");
 pub const DRAFT_KV_LEN: RowCountSource = RowCountSource::Named("draft_kv_len");
+const DRAFT_REQUESTS: RowCountSource = RowCountSource::Named("draft_requests");
 const DRAFT_OWN_REQUESTS: RowCountSource = RowCountSource::Named("draft_own_requests");
 const DRAFT_OWN_QUERY_ROWS: RowCountSource = RowCountSource::Named("draft_own_query_rows");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
-    DRAFT_QUERY_ROWS, DRAFT_KV_LEN, DRAFT_OWN_REQUESTS, DRAFT_OWN_QUERY_ROWS,
+    DRAFT_QUERY_ROWS, DRAFT_KV_LEN, DRAFT_REQUESTS, DRAFT_OWN_REQUESTS, DRAFT_OWN_QUERY_ROWS,
 ];
 
 /// The context the draft reads for all requests together: each request's context after this step, clipped to the sliding window.
@@ -61,6 +64,7 @@ pub fn with_draft_rows(batch: IterationBatch, context_in_window: u64, draft_toke
     batch
         .with_row_count("draft_query_rows", query_rows)
         .with_row_count("draft_kv_len", kv_len)
+        .with_row_count("draft_requests", requests)
         .with_row_count("draft_own_requests", own_requests)
         .with_row_count("draft_own_query_rows", own_requests * draft_tokens)
 }
@@ -89,6 +93,7 @@ pub struct DsparkDraft {
     draft_tokens: u32,
     group: CommunicationGroup,
     all_reduce_path: AllReducePath,
+    logits_exchange: LogitsExchange,
     hidden: Dim,
     heads: AttentionHeads,
     intermediate: Dim,
@@ -116,7 +121,7 @@ struct DraftLayer {
 
 impl DsparkDraft {
     /// The caller has already run [`check_draft`].
-    pub fn new(config: &DsparkConfig, draft_tokens: u32, group: CommunicationGroup, all_reduce_path: AllReducePath) -> Self {
+    pub fn new(config: &DsparkConfig, draft_tokens: u32, group: CommunicationGroup, all_reduce_path: AllReducePath, logits_exchange: LogitsExchange) -> Self {
         let ranks = Dim::param("tp", group.rank_count);
         let hidden = Dim::param("draft_hidden", config.hidden_size);
         let heads = AttentionHeads {
@@ -153,6 +158,7 @@ impl DsparkDraft {
             draft_tokens,
             group,
             all_reduce_path,
+            logits_exchange,
             hidden,
             heads,
             intermediate,
@@ -170,11 +176,19 @@ impl DsparkDraft {
         let first_input = op::rms_norm("draft.first_input_norm", embedded, self.layer.input_norm, None);
         let normed = op::repeat("draft.layers", self.config.num_hidden_layers, || self.layer(embedded, first_input, context));
         let logits = op::gemm("draft.lm_head", normed, self.lm_head.transposed(), GemmOutput::New);
-        // The ranks trade vocabulary shards for requests, then each picks its own requests' tokens.
-        let logits = op::all_to_all_as_all_reduce("draft.logits_all_to_all", logits, DRAFT_OWN_QUERY_ROWS, self.group);
-        let token = op::repeat("draft.markov", self.draft_tokens, || self.markov_step(logits));
-        dsl::omitted_launch("draft.gather_tokens", &[token], "gathers the token ids every rank picked; measured 16 µs on B300 with TP8");
-        token
+        match self.logits_exchange {
+            // The ranks trade vocabulary shards for requests, then each picks its own requests' tokens.
+            LogitsExchange::TradeForRequests => {
+                let logits = op::all_to_all_as_all_reduce("draft.logits_all_to_all", logits, DRAFT_OWN_QUERY_ROWS, self.group);
+                let token = op::repeat("draft.markov", self.draft_tokens, || self.markov_step(logits));
+                dsl::omitted_launch("draft.gather_tokens", &[token], "gathers the token ids every rank picked; measured 16 µs on B300 with TP8");
+                token
+            }
+            LogitsExchange::GatherOnEveryRank => {
+                let logits = gather_logits("draft.", logits, self.group);
+                op::repeat("draft.markov", self.draft_tokens, || self.markov_step_of_every_request(logits))
+            }
+        }
     }
 
     fn all_reduce(&self, name: &str, input: Tensor) -> Tensor {
@@ -213,16 +227,33 @@ impl DsparkDraft {
 
     /// One row for each of this rank's requests: the previous token's rank-wide vector → a vocabulary-wide bias, added to this position's logits, then argmax.
     fn markov_step(&self, logits: Tensor) -> Tensor {
-        let row = |width: Dim| vec![Extent::BatchRows(DRAFT_OWN_REQUESTS), Extent::Fixed(width)];
         let vocab = Dim::param("vocab", self.config.vocab_size);
-        // A token id is int64, which the sim's DType lacks; two 4-byte columns stand for it.
-        let previous_token = dsl::omitted_writer("previous_token", &[], row(Dim::lit(2)), DType::Fp32, "the token the step before picked; for the first step, the one the target sampled");
-        let factor = op::embedding_with_token_ids("markov_w1_gather", previous_token, self.markov_embedding);
-        let bias = op::gemm("markov_w2", factor, self.markov_head.transposed(), GemmOutput::New);
-        let logits = op::approximate_view("position_logits", logits, row(vocab.clone()), DType::Fp32,
+        let bias = self.markov_bias(DRAFT_OWN_REQUESTS);
+        let logits = op::approximate_view("position_logits", logits, vec![Extent::BatchRows(DRAFT_OWN_REQUESTS), Extent::Fixed(vocab.clone())], DType::Fp32,
             Approximation::Undefined("the row of one position of each request"));
         let biased = op::elementwise("bias_add", &[logits, bias], vec![vocab], DType::Fp32);
         op::row_reduction("greedy_argmax", biased, Dim::lit(2), DType::Fp32)
+    }
+
+    /// [`Self::markov_step`] when every rank has every request's logits. One launch adds the bias and picks the token
+    /// (SGLang `_markov_sample_partial_kernel`; the 2 us launch that writes the token is not priced).
+    fn markov_step_of_every_request(&self, logits: Tensor) -> Tensor {
+        let bias = self.markov_bias(DRAFT_REQUESTS);
+        let logits = op::approximate_view("position_logits", logits, vec![Extent::BatchRows(DRAFT_REQUESTS), Extent::Fixed(logits.last_dim())], logits.dtype(),
+            Approximation::Undefined("the row of one position of each request"));
+        // Priced like an argmax over the same bytes (`op::row_reduction`): half read, half written.
+        let token_bytes = 2 * DType::Fp32.size_bytes();
+        let half = (logits.last_dim().get() * (logits.dtype().size_bytes() + bias.dtype().size_bytes()) + token_bytes).div_ceil(2);
+        op::elementwise_in_units("biased_argmax", &[logits, bias], vec![Dim::lit(2)], DType::Fp32, (half, half))
+    }
+
+    /// The vocabulary-wide bias of each request's previous token.
+    fn markov_bias(&self, requests: RowCountSource) -> Tensor {
+        // A token id is int64, which the sim's DType lacks; two 4-byte columns stand for it.
+        let previous_token = dsl::omitted_writer("previous_token", &[], vec![Extent::BatchRows(requests), Extent::Fixed(Dim::lit(2))], DType::Fp32,
+            "the token the step before picked; for the first step, the one the target sampled");
+        let factor = op::embedding_with_token_ids("markov_w1_gather", previous_token, self.markov_embedding);
+        op::gemm("markov_w2", factor, self.markov_head.transposed(), GemmOutput::New)
     }
 }
 

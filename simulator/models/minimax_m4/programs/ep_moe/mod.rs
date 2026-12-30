@@ -38,6 +38,7 @@ use language::batch::IterationBatch;
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl;
 use model_shared::dspark_draft::{DsparkDraft, DsparkConfig, check_draft};
+use model_shared::logits_exchange::LogitsExchange;
 use op::AllReducePath;
 
 use self::batch::BatchRules;
@@ -161,7 +162,7 @@ fn compile_layers(name: &str, deployment: &Deployment, draft_config: &DsparkConf
         dsl::provide_row_counts(model_shared::dspark_draft::PROVIDED_ROW_COUNTS);
         let draft = (parallel.draft_tokens > 0).then(|| {
             let path = if parallel.draft_nccl_all_reduce { AllReducePath::Communicator } else { AllReducePath::FusionThenCommunicator { max_rows: parallel.max_step_rows() } };
-            DsparkDraft::new(draft_config, parallel.draft_tokens, deployment.group(), path)
+            DsparkDraft::new(draft_config, parallel.draft_tokens, deployment.group(), path, LogitsExchange::TradeForRequests)
         });
         let redistributed_cache = (parallel.prefix_redistribution() != PrefixRedistribution::None).then(|| kv_cache_layout.parts.clone());
         MinimaxM4::new(deployment.clone(), demand, layers, draft_config.num_aux_layers, draft, redistributed_cache).forward();

@@ -12,10 +12,11 @@ use kernel::Dim;
 use language::batch::RowCountSource;
 use language::dsl::{self, Approximation, Extent, Tensor};
 use model_shared::dspark_draft::DsparkDraft;
+use model_shared::logits_exchange::{gather_logits, LogitsExchange};
 use op::{self, AllReducePath, CommunicationGroup, ExpertGroup, ExpertParallelGroup, GemmOutput, SandwichNormWeights};
 
 use super::attention::AttentionBlock;
-use super::batch::{has_rows, LOGITS_ROWS, SAMPLED_REQUESTS, SAMPLED_ROWS};
+use super::batch::{has_rows, GRAPH_LOGITS_ROWS, LOGITS_ROWS, SAMPLED_REQUESTS, SAMPLED_ROWS};
 use super::ffn::DenseMlpBlock;
 
 /// What recording knows of the deployment: group sizes and the ends of the profile grids.
@@ -28,6 +29,7 @@ pub struct Deployment {
     pub attention: TargetAttention,
     pub expert_exchange: ExpertExchange,
     pub all_reduce: AllReducePath,
+    pub logits_exchange: LogitsExchange,
     pub hidden: Dim,
     pub row_group: ExpertParallelGroup,
 }
@@ -43,6 +45,7 @@ impl Deployment {
             attention: parallel.attention,
             expert_exchange: parallel.expert_exchange.unwrap_or_default(),
             all_reduce: parallel.all_reduce_path(),
+            logits_exchange: parallel.logits_exchange,
             hidden: Dim::param("hidden", model.hidden_size),
             row_group: ExpertParallelGroup {
                 rank_count: tensor_parallel_size,
@@ -193,9 +196,31 @@ impl<Moe> Ergo<Moe> {
         )
     }
 
-    /// LM head split by vocabulary, sampling split by batch: an all-to-all turns [L, V/tp] into [L/tp, V], each rank samples, and the token
-    /// ids are gathered. The final norm is the hidden that the last layer's sandwich norm wrote.
+    /// LM head split by vocabulary, then sampling. The final norm is the hidden that the last layer's sandwich norm wrote.
     pub(super) fn sample(&self, lm_head: Tensor, rows: Tensor) -> Tensor {
+        match self.deployment.logits_exchange {
+            LogitsExchange::TradeForRequests => self.sample_own_requests(lm_head, rows),
+            LogitsExchange::GatherOnEveryRank => self.sample_every_row(lm_head, rows),
+        }
+    }
+
+    /// Every rank gathers all the logits and picks every row's token (SGLang `srt/layers/logits_processor.py`, `_get_logits`). The gather is
+    /// in the CUDA graph and takes its padded rows; sampling comes after it, on the real rows.
+    fn sample_every_row(&self, lm_head: Tensor, rows: Tensor) -> Tensor {
+        dsl::when(&has_rows(LOGITS_ROWS), || {
+            let logits = op::gemm("lm_head", dsl::view_with_rows(rows, GRAPH_LOGITS_ROWS, "logits_input"), lm_head.transposed(), GemmOutput::New);
+            let logits = op::approximate_dtype("fp32_logits", logits, DType::Fp32,
+                Approximation::PriceOnly("--enable-fp32-lm-head writes fp32 logits; the GEMM is priced with bf16 output"));
+            let gathered = gather_logits("", logits, self.deployment.group());
+            let logits = dsl::view_leading_rows(gathered, LOGITS_ROWS, "real_logits");
+            dsl::omitted_launch("grammar_mask", &[logits], "masks every row's logits while a grammar is active; measured 23 µs for 99 rows on B300 with TP8");
+            // One int64 token id: two 4-byte columns.
+            op::row_reduction("greedy_argmax", logits, Dim::lit(2), DType::Fp32)
+        })
+    }
+
+    /// Sampling split by batch: an all-to-all turns [L, V/tp] into [L/tp, V], each rank samples, and the token ids are gathered.
+    fn sample_own_requests(&self, lm_head: Tensor, rows: Tensor) -> Tensor {
         let deployment = &self.deployment;
         let has_tensor_parallel = deployment.tensor_parallel_size > 1;
         dsl::when(&has_rows(LOGITS_ROWS), || {

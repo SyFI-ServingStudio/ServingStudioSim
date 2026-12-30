@@ -44,13 +44,15 @@ pub const FUSED_SCATTER_ROWS: RowCountSource = RowCountSource::Named("fused_scat
 pub const CACHED_PREFIX_ROWS: RowCountSource = RowCountSource::Named("cached_prefix_rows");
 /// Rows that need logits: every decode verify row, plus one row per prefill request.
 pub const LOGITS_ROWS: RowCountSource = RowCountSource::Named("logits_rows");
+/// [`LOGITS_ROWS`] where the LM head and the gather of its logits run inside the CUDA graph: a decode-only step takes the graph's rows.
+pub const GRAPH_LOGITS_ROWS: RowCountSource = RowCountSource::Named("graph_logits_rows");
 /// Sampling is split over the group's ranks by batch: rows sampled and requests reported by the busiest rank.
 pub const SAMPLED_ROWS: RowCountSource = RowCountSource::Named("sampled_rows");
 pub const SAMPLED_REQUESTS: RowCountSource = RowCountSource::Named("sampled_requests");
 /// Row counts the batches built here give (some only the named batch they are counted on).
 pub const PROVIDED_ROW_COUNTS: &[RowCountSource] = &[
     SHARD_ROWS, ROUTED_ROWS, PACKED_ROWS, GATHERED_SHARD_ROWS, GATHERED_ROWS, FUSED_GATHER_ROWS, SCATTERED_ROWS, SCATTERED_SHARD_ROWS, FUSED_SCATTER_ROWS,
-    CACHED_PREFIX_ROWS, LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS,
+    CACHED_PREFIX_ROWS, LOGITS_ROWS, GRAPH_LOGITS_ROWS, SAMPLED_ROWS, SAMPLED_REQUESTS,
 ];
 
 /// The current batch has rows (a group without requests, or a path not taken, writes zero throughout).
@@ -168,6 +170,7 @@ impl BatchRules {
         let ranks = u32::from(parallel.tp_size);
         let rows_per_request = logits_rows_per_request(&batch);
         let logits_rows = rows_per_request.iter().sum();
+        let decodes_only = logits_rows > 0 && batch.prefill_chunk_pairs.is_empty();
         let draft_context = context_in_window(&batch, self.draft_window);
 
         batch.padded_token_count = padded_rows;
@@ -197,6 +200,7 @@ impl BatchRules {
         let batch = batch
             .with_row_count("shard_rows", shard_rows)
             .with_row_count("logits_rows", logits_rows)
+            .with_row_count("graph_logits_rows", if decodes_only { rows } else { logits_rows })
             .with_row_count("sampled_rows", busiest_rank_sampled_rows(rows_per_request, ranks))
             .with_row_count("sampled_requests", sampled_requests);
         with_draft_rows(batch, draft_context, parallel.draft_tokens, ranks)

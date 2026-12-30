@@ -32,6 +32,7 @@ pools:
           decode_kv_splits: raised_to_32  # this image sets SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS=32 on B300
           expert_exchange: in_moe_kernel
           all_reduce: sglang_communicator
+          logits_exchange: gather_on_every_rank
           draft_tokens: 8
           tp_size: 8
           dp_size: 1

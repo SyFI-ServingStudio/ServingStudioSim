@@ -7,6 +7,7 @@ use kernel::bridge::DType;
 use op::AllReducePath;
 use model_shared::cuda_graphs::CudaGraphs;
 use model_shared::dspark_draft::DsparkConfig;
+use model_shared::logits_exchange::LogitsExchange;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -274,6 +275,8 @@ pub struct ErgoParallel {
     /// Only `paged_fp8` has this choice; None is its default.
     pub decode_kv_splits: Option<DecodeKvSplits>,
     pub all_reduce: AllReduceKernels,
+    /// The target's and the draft's.
+    pub logits_exchange: LogitsExchange,
     pub backends: ErgoBackends,
 }
 

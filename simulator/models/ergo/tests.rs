@@ -43,6 +43,7 @@ fn parallel(tp: u16, dp: u16, draft_tokens: u32) -> ErgoParallel {
         attention: Default::default(),
         decode_kv_splits: None,
         all_reduce: Default::default(),
+        logits_exchange: Default::default(),
         backends: ErgoBackends::default(),
     }
 }

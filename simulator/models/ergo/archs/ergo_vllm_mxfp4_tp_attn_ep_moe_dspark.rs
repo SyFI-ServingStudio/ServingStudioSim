@@ -18,6 +18,7 @@ use crate::UnisonErgoModel;
 
 const RESIDUALS: [&str; 2] = ["sequence_parallel", "replicated"];
 const EXPERT_EXCHANGES: [&str; 2] = ["all_reduce_after_experts", "in_moe_kernel"];
+const LOGITS_EXCHANGES: [&str; 2] = ["trade_for_requests", "gather_on_every_rank"];
 const ALL_REDUCES: [&str; 2] = ["flashinfer_then_nccl", "sglang_communicator"];
 
 const fn default_tp_size() -> u16 {
@@ -100,6 +101,12 @@ pub struct ErgoVllmMxfp4TpAttnEpMoeDspark {
     #[serde(default)]
     #[param(string, choices = ALL_REDUCES, default = "flashinfer_then_nccl", cache_key)]
     pub all_reduce: crate::config::AllReduceKernels,
+    /// How the target's and the draft's logits, split by vocabulary over the TP ranks, reach the ranks that sample them.
+    /// `trade_for_requests`: an all-to-all, and each rank samples its share of the requests (vLLM). `gather_on_every_rank`: an
+    /// all-gather, and every rank samples every request (SGLang without `--enable-tp-lm-head-all-to-all`).
+    #[serde(default)]
+    #[param(string, choices = LOGITS_EXCHANGES, default = "trade_for_requests", cache_key)]
+    pub logits_exchange: model_shared::logits_exchange::LogitsExchange,
     /// Target attention. `mixed_kv` uses 32-token pages with BF16 sliding-window and FP8 global KV.
     /// `paged_fp8` fuses Q quantization and KV writes and uses 64-token pages with FP8 Q/K/V throughout.
     #[serde(default)]
@@ -171,6 +178,7 @@ impl ErgoVllmMxfp4TpAttnEpMoeDspark {
             expert_exchange: self.expert_exchange,
             attention: self.attention,
             all_reduce: self.all_reduce,
+            logits_exchange: self.logits_exchange,
             backends: ErgoBackends::default(),
         };
         crate::build(name, &model, Some(&draft), parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)

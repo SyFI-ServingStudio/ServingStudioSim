@@ -260,8 +260,8 @@ def test_ergo_names_its_gpu_and_the_b200_keeps_its_deployments(bound):
     offered on, a request is refused."""
     sims, _ = bound
     b200, b300 = "NVIDIA B200", "NVIDIA B300"
-    sglang_b300 = ("in_moe_kernel", "sglang_communicator", "raised_to_32")
-    as_before = (None, "flashinfer_then_nccl", None)
+    sglang_b300 = ("in_moe_kernel", "sglang_communicator", "raised_to_32", "gather_on_every_rank")
+    as_before = (None, "flashinfer_then_nccl", None, "trade_for_requests")
     for gpu, target, max_model_len, layout, choices in (
         (b200, MIXED, 131072, ("sequence_parallel", "mixed_kv"), as_before),
         (b200, PAGED, 131072, ("replicated", "paged_fp8"), as_before),
@@ -272,7 +272,7 @@ def test_ergo_names_its_gpu_and_the_b200_keeps_its_deployments(bound):
         _, member = sims.index.member(ERGO, {"gpu": gpu, **params})
         assert member.gpu == gpu and member.error is None
         assert (member.arch["residual"], member.arch["attention"]) == layout
-        names = ("expert_exchange", "all_reduce", "decode_kv_splits")
+        names = ("expert_exchange", "all_reduce", "decode_kv_splits", "logits_exchange")
         assert tuple(member.arch.get(name) for name in names) == choices
         with pytest.raises(BadMember, match="missing .'gpu'."):
             sims.index.member(ERGO, params)

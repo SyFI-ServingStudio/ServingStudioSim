@@ -54,6 +54,7 @@ use language::batch::IterationBatch;
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, Recording};
 use model_shared::dspark_draft::{DsparkDraft, DsparkConfig, check_draft};
+use model_shared::logits_exchange::LogitsExchange;
 
 use self::batch::BatchRules;
 use self::model::{Deployment, Ergo};
@@ -118,12 +119,25 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
         // (SGLang `srt/layers/moe/ergo_mega_moe.py`), which Torch runs on the kernel this backend measures.
         defaults = defaults.call("gathered_copy", &["torch_strided_copy_vllm"]);
     }
-    if samples {
-        defaults = defaults.call("batch_sharded_sample", &["torch_vllm"]);
-        if parallel.tp_size > 1 {
-            // Not one of the TP all-reduces: SGLang gathers the logits with NCCL whatever its all-reduce is.
-            defaults = defaults.call("batch_sharded_all_to_all", &["nccl"]);
+    if !samples {
+        return defaults;
+    }
+    let splits_vocabulary = parallel.tp_size > 1;
+    match parallel.logits_exchange {
+        LogitsExchange::TradeForRequests => {
+            defaults = defaults.call("batch_sharded_sample", &["torch_vllm"]);
+            if splits_vocabulary {
+                defaults = defaults.call("batch_sharded_all_to_all", &["nccl"]);
+            }
         }
+        LogitsExchange::GatherOnEveryRank if splits_vocabulary => {
+            // Not among the TP all-reduces: SGLang gathers logits with NCCL whatever its all-reduce is.
+            defaults = defaults.call("logits_all_gather", &["nccl"]).call("logits_layout_copy", &["torch_strided_copy_vllm"]);
+            if parallel.draft_tokens > 0 {
+                defaults = defaults.call("draft.logits_all_gather", &["nccl"]).call("draft.logits_layout_copy", &["torch_strided_copy_vllm"]);
+            }
+        }
+        LogitsExchange::GatherOnEveryRank => {}
     }
     defaults
 }
@@ -155,7 +169,7 @@ fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &
         dsl::provide_row_counts(batch::PROVIDED_ROW_COUNTS);
         dsl::provide_row_counts(model_shared::dspark_draft::PROVIDED_ROW_COUNTS);
         let draft = draft.map(|config| {
-            (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), deployment.all_reduce), config.num_aux_layers)
+            (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), deployment.all_reduce, deployment.logits_exchange), config.num_aux_layers)
         });
         match parallel.layout() {
             ResidualLayout::SequenceParallel => {

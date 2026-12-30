@@ -20,6 +20,7 @@ arch:
   expert_exchange: ${expert_exchange}
   all_reduce: ${all_reduce}
   decode_kv_splits: ${decode_kv_splits}
+  logits_exchange: ${logits_exchange}
   draft_tokens: 8
   tp_size: 8
   dp_size: 1
@@ -40,6 +41,8 @@ derived:
   expert_exchange: "'in_moe_kernel' if sglang_b300 else None"
   all_reduce: "'sglang_communicator' if sglang_b300 else 'flashinfer_then_nccl'"
   decode_kv_splits: "'raised_to_32' if sglang_b300 else None"
+  # SGLang gathers the logits on every rank on B200 too. The all-gather is not measured there, so B200 keeps vLLM's exchange.
+  logits_exchange: "'gather_on_every_rank' if sglang_b300 else 'trade_for_requests'"
   prefill_cudagraph_capture_token_sizes: "sglang_prefill_sizes if target == 'replicated_paged_fp8' else vllm_prefill_sizes"
   decode_cudagraph_capture_request_sizes: "sglang_decode_sizes if target == 'replicated_paged_fp8' else vllm_decode_sizes"
 constraints: [(max_model_len == 262144) == (gpu == "NVIDIA B300" and target == "replicated_paged_fp8")]
