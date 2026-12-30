@@ -119,6 +119,7 @@ impl ErgoVllmMxfp4TpAttnEpMoe {
             residual: Default::default(),
             expert_exchange: None,
             attention: self.attention,
+            all_reduce: Default::default(),
             backends: Default::default(),
         };
         crate::build(name, &model, None, parallel, &demand, LayerFolding::AllIdentical, bridge).context(BUILD_CONTEXT)

@@ -10,7 +10,7 @@ fn deployment(residual: ResidualLayout, exchange: Option<ExpertExchange>, max_ba
         attention: TargetAttention::PagedFp8,
         max_batch_tokens,
         graphs: CudaGraphs::from_split_sizes(&[], &[4, 8], 9),
-        backends: ErgoBackends::with_all_reduce(AllReduceKernels::SglangCommunicator),
+        all_reduce: AllReduceKernels::SglangCommunicator,
         ..parallel(8, 1, 8)
     }
 }

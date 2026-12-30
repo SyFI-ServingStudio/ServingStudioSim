@@ -61,6 +61,7 @@ impl Pipeline {
             residual: Default::default(),
         expert_exchange: None,
             attention: Default::default(),
+            all_reduce: Default::default(),
             backends: pipeline.backends,
         };
         let mut sent_bytes_per_token = 0;

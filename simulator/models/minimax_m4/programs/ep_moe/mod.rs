@@ -160,7 +160,7 @@ fn compile_layers(name: &str, deployment: &Deployment, draft_config: &DsparkConf
         dsl::provide_row_counts(batch::PROVIDED_ROW_COUNTS);
         dsl::provide_row_counts(model_shared::dspark_draft::PROVIDED_ROW_COUNTS);
         let draft = (parallel.draft_tokens > 0).then(|| {
-            let path = if parallel.draft_nccl_all_reduce { AllReducePath::Nccl } else { AllReducePath::FusionThenNccl { max_rows: parallel.max_step_rows() } };
+            let path = if parallel.draft_nccl_all_reduce { AllReducePath::Communicator } else { AllReducePath::FusionThenCommunicator { max_rows: parallel.max_step_rows() } };
             DsparkDraft::new(draft_config, parallel.draft_tokens, deployment.group(), path)
         });
         let redistributed_cache = (parallel.prefix_redistribution() != PrefixRedistribution::None).then(|| kv_cache_layout.parts.clone());

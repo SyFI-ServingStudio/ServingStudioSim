@@ -40,7 +40,7 @@ mod tests;
 use std::ops::Range;
 
 use contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
-use crate::config::{ErgoModelCfg, ErgoParallel, ExpertExchange, TargetAttention, kv_cache_layout};
+use crate::config::{AllReduceKernels, ErgoModelCfg, ErgoParallel, ExpertExchange, ResidualLayout, TargetAttention, kv_cache_layout};
 use contract::kv_layout::KvCacheLayout;
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
@@ -82,7 +82,6 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
         .kind::<MoeFusedTopkSpec>(&backends.topk)
         .kind::<MegaMoeRelu2PostnormSpec>(mega_moe)
         .kind::<FlashinferAttnRectSpec>(&backends.draft_attn)
-        .kind::<AllReduceSpec>(&backends.draft_ar_large)
         // This shape is measured on the other build of the same kernel.
         .call("moe_input_mxfp8", &["triton"]);
     defaults = match parallel.attention {
@@ -95,14 +94,18 @@ fn backend_defaults(parallel: &ErgoParallel, samples: bool) -> BackendDefaults {
             .kind::<PagedAttnBatchDecodeSpec>(&["sglang_trtllm_gen_kv_splits32"])
             .kind::<PagedAttnBatchPrefillSpec>(&["sglang_trtllm_gen"]),
     };
-    if !backends.draft_ar_fusion.is_empty() {
-        defaults = defaults.kind::<AllReduceFusionSpec>(&backends.draft_ar_fusion);
-    }
-    if parallel.layout() == config::ResidualLayout::Replicated && !backends.draft_ar_fusion.is_empty() {
-        defaults = defaults
-            .call("oneshot", &["flashinfer_mnnvl"])
-            .call("twoshot", &["flashinfer_mnnvl_unbudgeted_twoshot"]);
-    }
+    defaults = match parallel.all_reduce {
+        AllReduceKernels::FlashinferThenNccl => {
+            let defaults = defaults.kind::<AllReduceFusionSpec>(&backends.all_reduce_fusion).kind::<AllReduceSpec>(&backends.all_reduce);
+            match parallel.layout() {
+                ResidualLayout::SequenceParallel => defaults,
+                ResidualLayout::Replicated => defaults
+                    .call("oneshot", &["flashinfer_mnnvl"])
+                    .call("twoshot", &["flashinfer_mnnvl_unbudgeted_twoshot"]),
+            }
+        }
+        AllReduceKernels::SglangCommunicator => defaults.kind::<AllReduceSpec>(&["sglang_communicator"]),
+    };
     if parallel.expert_exchange == Some(ExpertExchange::InMoeKernel) && replicated::exceeds_one_launch(parallel.max_step_rows().div_ceil(u32::from(parallel.tp_size))) {
         // Each launch's rows go into a slice of every rank's part of the output: a copy between unlike strides
         // (SGLang `srt/layers/moe/ergo_mega_moe.py`), which Torch runs on the kernel this backend measures.
@@ -148,10 +151,10 @@ fn record_layers(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel: &
             (DsparkDraft::new(config, parallel.draft_tokens, deployment.group(), deployment.all_reduce), config.num_aux_layers)
         });
         match parallel.layout() {
-            config::ResidualLayout::SequenceParallel => {
+            ResidualLayout::SequenceParallel => {
                 Ergo::new(deployment, demand, layers, draft, sequence_parallel::moe).forward()
             }
-            config::ResidualLayout::Replicated => {
+            ResidualLayout::Replicated => {
                 Ergo::new(deployment, demand, layers, draft, replicated::moe).forward()
             }
         }
@@ -164,10 +167,10 @@ fn check_deployment(model: &ErgoModelCfg, draft: Option<&DsparkConfig>, parallel
     if tp == 0 || dp == 0 {
         return Err(format!("tp_size ({tp}) and dp_size ({dp}) must be >= 1"));
     }
-    if parallel.residual == config::ResidualLayout::Replicated && dp != 1 {
+    if parallel.residual == ResidualLayout::Replicated && dp != 1 {
         return Err("replicated residual requires dp_size = 1".into());
     }
-    if parallel.expert_exchange.is_some() && parallel.layout() != config::ResidualLayout::Replicated {
+    if parallel.expert_exchange.is_some() && parallel.layout() != ResidualLayout::Replicated {
         return Err("expert_exchange is a choice of the replicated residual over more than one TP rank; leave it out otherwise".into());
     }
     let widths = [
