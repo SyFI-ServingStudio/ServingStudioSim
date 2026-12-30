@@ -112,6 +112,25 @@ def test_every_sim_member_builds_and_is_measured(sims):
     assert not unavailable
 
 
+def test_each_gpu_of_qwen38_27b_runs_with_its_own_servers_settings():
+    """The KV pool comes from each GPU's server log. Only B200 has a calibrated GPU time
+    multiplier."""
+    [path] = [p for p in sim_preset.sim_preset_paths() if p.parent.name == "Qwen3.8-27B-NVFP4"]
+    shared = {"type": "chunked_prefill", "max_batch_tokens": 2048, "batch_policy": "mix"}
+    expected = {
+        "NVIDIA B200": {"attn_gpu_memory_gb": 134.7761, "gpu_time_multiplier": 1.0483},
+        "NVIDIA H200": {"attn_gpu_memory_gb": 102.585294, "gpu_time_multiplier": 1.0},
+    }
+    found = {}
+    for member in sim_preset.members(sim_preset.load(path)):
+        [pool] = member["pools"].values()
+        gpu = member["labels"]["gpu"]
+        assert pool["arch_params"] == {"gpu": gpu}
+        assert pool["replicas"] == member["labels"]["replicas"]
+        found.setdefault(gpu, []).append(pool["worker"])
+    assert found == {gpu: [{**shared, **own}] * 2 for gpu, own in expected.items()}
+
+
 @pytest.mark.presets
 @ONE_WORKER
 @pytest.mark.needs_binary

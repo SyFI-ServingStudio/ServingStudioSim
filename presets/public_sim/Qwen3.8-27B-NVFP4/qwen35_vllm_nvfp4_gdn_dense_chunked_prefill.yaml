@@ -1,9 +1,14 @@
-# vLLM nvidia/Qwen3.8-27B-NVFP4 on one B200, chunked prefill at 2048 tokens, as the
+# vLLM nvidia/Qwen3.8-27B-NVFP4 on one GPU, chunked prefill at 2048 tokens. B200: as the
 # diverse_100 capture's server ran (vLLM fork 892da082, --max-model-len 131072,
 # --max-num-batched-tokens 2048, --gpu-memory-utilization 0.85, prefix caching on).
 # attn_gpu_memory_gb is the KV pool, measured from `Available KV cache memory: 125.52 GiB`
 # in the capture's server log (x 1.073741824). gpu_time_multiplier is that capture's kernel alignment
 # recommendation (recommended_gpu_time_multiplier 1.0483, nsys job 6443), as the alignment pack declares it.
+# H200: as the servers of PR #111's captures ran (vLLM e1423a4d7, FlashAttention 3), with the pool their logs give,
+# 95.54 GiB at --gpu-memory-utilization 0.85. No gpu_time_multiplier is calibrated there, so it is 1.0
+# (doc/pr/qwen38-27b-hopper/README.md has the measured ratios).
+# The step budget equals the largest CUDA graph, 2048 tokens. A larger budget is allowed, but on H200 the attention
+# of a step past the graph that mixes many short prompts can read tens of percent high (same README).
 deployment: unified
 pools:
   main:
@@ -11,11 +16,16 @@ pools:
       - replicas: ${replicas}
         arch:
           preset: qwen35_vllm_nvfp4_gdn_dense
+          gpu: ${gpu}
         worker:
           type: chunked_prefill
           max_batch_tokens: 2048
           batch_policy: mix
-          attn_gpu_memory_gb: 134.7761
-          gpu_time_multiplier: 1.0483
+          attn_gpu_memory_gb: ${attn_gpu_memory_gb}
+          gpu_time_multiplier: ${gpu_time_multiplier}
 sweep:
   replicas: [1, 2]
+compound:
+  gpu:
+    NVIDIA B200: {attn_gpu_memory_gb: 134.7761, gpu_time_multiplier: 1.0483}
+    NVIDIA H200: {attn_gpu_memory_gb: 102.585294, gpu_time_multiplier: 1.0}

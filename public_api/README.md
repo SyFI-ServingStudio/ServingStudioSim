@@ -104,6 +104,11 @@ A query that names no member answers 400 with `{message, axes, derived,
 constraints}`, the message naming the axis value that is off its axis or the
 constraints that drop the combination.
 
+A preset that serves several GPUs has a `gpu` axis, and a request names one:
+there is no default. `Qwen3.8-27B-NVFP4` gained H200 this way, in its arch and
+sim presets, so a request written before then must add
+`"gpu": "NVIDIA B200"` to its `params` (`gpu=NVIDIA%20B200` in a query).
+
 A config's `id` hashes its kind, GPU and identity (`KernelConfig::identity`:
 every field but `gpu_name` and `backends`, each `Dim` at its value, and a routing
 corpus named by its path in the dataset repo). The service builds every preset
