@@ -20,6 +20,7 @@ from typing import Any
 
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec
+from profiling.exec import neuron_ls
 from profiling.exec.amd_smi import AmdGpu, list_amd_gpus
 from profiling.exec.container_user import container_user
 from profiling.exec.env import (
@@ -163,6 +164,8 @@ class LocalGpuChunk(GpuChunk):
     def gpu_names(self) -> list[str]:
         if self.vendor == "AMD":
             return [gpu.name for gpu in _amd_gpus(self.gpus)]
+        if self.vendor == "AWS":
+            return [core.name for core in neuron_ls.whole_chips(self.gpus)]
         return [row[0] for row in _nvidia_smi_query("name", self.gpus)]
 
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
@@ -197,7 +200,7 @@ class LocalGpuChunk(GpuChunk):
                     if cache_dir is not None
                     else tactic_cache_dir()
                 ),
-                device=gpu_name_of(self.gpus),
+                device=self.gpu_names()[0],
                 flashinfer_version=(
                     None if container else functools.partial(env_flashinfer_version, profiler_env)
                 ),
@@ -241,10 +244,16 @@ class LocalGpuChunk(GpuChunk):
                     container_name=container_name,
                 )
             else:
+                visible: Sequence[int | str] = self.gpus
+                if self.vendor == "AMD":
+                    # HIP's index depends on its other visibility variables; a UUID does not.
+                    visible = gpu_uuids_for_indices(self.gpus, "AMD")
+                elif self.vendor == "AWS":
+                    visible = []  # no CUDA device; the cores have variables of their own
+                    worker_env |= neuron_ls.worker_environment(self.gpus)
                 cmd, env = _host_worker_command(
                     profiler_env,
-                    # HIP's index depends on its other visibility variables; a UUID does not.
-                    gpu_uuids_for_indices(self.gpus, "AMD") if self.vendor == "AMD" else self.gpus,
+                    visible,
                     input_path,
                     output_path,
                     worker_env=worker_env,
@@ -517,6 +526,8 @@ def _host_worker_command(
     env["CUDA_VISIBLE_DEVICES"] = ",".join(str(gpu) for gpu in gpus)
     env.pop("HIP_VISIBLE_DEVICES", None)
     env.pop("ROCR_VISIBLE_DEVICES", None)
+    # The Neuron engine gives each rank its core through this one and refuses a preset value.
+    env.pop("NEURON_RT_VISIBLE_CORES", None)
     set_worker_python_env(profiler_env, env)
     if profiler_env.additional_library_paths:
         env["LD_LIBRARY_PATH"] = compose_library_path(profiler_env, env.get("LD_LIBRARY_PATH"))
@@ -602,12 +613,6 @@ def gpu_arch(gpus: Sequence[str | int]) -> str:
     if len(caps) != 1:
         raise RuntimeError(f"GPUs {list(gpus)} report compute capabilities {sorted(caps)}")
     return "sm" + caps.pop().replace(".", "")
-
-
-def gpu_name_of(gpus: Sequence[int]) -> str:
-    """The CUDA device name of the first of ``gpus``, as the worker's torch spells it."""
-
-    return _nvidia_smi_query("name", [str(gpus[0])])[0][0]
 
 
 # A cache directory no run has used for this long belongs to a superseded image.
@@ -851,6 +856,8 @@ def gpu_uuids_for_indices(gpu_indices: Sequence[int], vendor: str = "NVIDIA") ->
 
     if vendor == "AMD":
         return [gpu.uuid for gpu in _amd_gpus(gpu_indices)]
+    if vendor == "AWS":
+        return [core.uuid for core in neuron_ls.whole_chips(gpu_indices)]
     root = _nvidia_smi_xml()
     if root is None:
         raise RuntimeError("nvidia-smi is required to address container GPUs by UUID")
@@ -897,6 +904,8 @@ def find_idle_gpus(
     if vendor == "AMD":
         gpus = [(gpu.index, gpu.uuid, gpu.used_mb, gpu.busy_pct) for gpu in list_amd_gpus()]
         restrictions = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+    elif vendor == "AWS":
+        return [core.index for core in neuron_ls.visible_neuron_cores() if not core.busy]
     else:
         root = _nvidia_smi_xml()
         gpus = [

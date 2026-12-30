@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 from profiling.db.registry import BackendSupport
+from profiling.exec.neuron_ls import visible_neuron_cores
 from profiling.runners.exceptions import ProfilerNotImplemented
 
 
@@ -55,6 +56,11 @@ def unsupported_device(supports: BackendSupport, label: str) -> str | None:
     Reads the real device rather than resolving the requested GPU name through
     the catalog, so a GPU the catalog does not know is still checked.
     """
+    if supports.vendor == "AWS":
+        # torch has no name for a Trainium core; ``neuron-ls`` lists them.
+        if visible_neuron_cores():
+            return None
+        return f"{label} needs {supports.device_rule()}, and neuron-ls lists no core"
     try:
         import torch
     except ImportError:

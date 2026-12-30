@@ -13,7 +13,7 @@ import weakref
 import pytest
 
 from profiling.db.args import DType
-from profiling.db.registry import find_kernel_profiler_spec
+from profiling.db.registry import BackendSupport, find_kernel_profiler_spec
 from profiling.db.table import ProfileRow, Table
 from profiling.exec import local_worker
 from profiling.exec.payload import chunk_result_from_payload
@@ -457,7 +457,7 @@ def test_a_failed_rank_lets_go_of_its_graph_before_it_leaves():
 def test_the_trace_names_the_row_of_every_record(monkeypatch, tmp_path):
     times = [TracedTime(0.5, {"row_us": 500.0}), RefusedTime("too slow", {"row_us": 7.0}), 0.25]
     spec = types.SimpleNamespace(
-        supports=(),
+        supports=BackendSupport(compute=None),
         args_schema=AllReduceArgs,
         load_list_runner=lambda: (
             lambda specs: [

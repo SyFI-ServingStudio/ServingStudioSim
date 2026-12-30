@@ -759,9 +759,12 @@ def _driver_version() -> str | None:
             check=True,
         )
     except (FileNotFoundError, subprocess.CalledProcessError):
-        # An AMD host: the version of the amdgpu kernel module.
-        amdgpu = Path("/sys/module/amdgpu/version")
-        return amdgpu.read_text().strip() if amdgpu.is_file() else None
+        # An AMD or a Trainium host: the version of its kernel module.
+        for module in ("amdgpu", "neuron"):
+            version = Path(f"/sys/module/{module}/version")
+            if version.is_file():
+                return version.read_text().strip()
+        return None
     first_line = result.stdout.splitlines()[0].strip() if result.stdout.splitlines() else ""
     return first_line or None
 

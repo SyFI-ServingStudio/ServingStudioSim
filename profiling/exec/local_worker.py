@@ -24,6 +24,7 @@ from profiling.db.batch import args_to_spec, coerce_args
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.exec.env import IMAGE_MANIFEST
+from profiling.exec.neuron_ls import visible_neuron_cores
 from profiling.exec.payload import metrics_to_payload, resolve_chunk_backend
 from profiling.instrument import emit, span
 from profiling.profilers.energy import set_energy_enabled
@@ -102,7 +103,8 @@ def _worker_main(input_path: Path, output_path: Path) -> None:
         if result.trace:
             row = {"kernel_kind": str(kernel_kind), "backend": backend, "args": kwargs}
             append_trace(row | result.trace)
-    gpu_name = _current_gpu_name()
+    neuron = visible_neuron_cores() if profiler_spec.supports.vendor == "AWS" else []
+    gpu_name = neuron[0].name if neuron else _current_gpu_name()
     runtime_versions = _runtime_versions(backend)
     row_provenance = profiler_spec.load_row_provenance()
     worker_results = [
@@ -116,7 +118,8 @@ def _worker_main(input_path: Path, output_path: Path) -> None:
 
     # The cards this worker actually measured on; the controller rejects the
     # chunk unless they are exactly the ones it reserved (worker_gpu_mismatch).
-    output: dict = {"results": worker_results, "gpu_uuids": _visible_gpu_uuids()}
+    gpu_uuids = [core.uuid for core in neuron] if neuron else _visible_gpu_uuids()
+    output: dict = {"results": worker_results, "gpu_uuids": gpu_uuids}
     # What an allowed run tuned, for the parent's per-kernel log; the guard of
     # whichever copy installed first holds the tally.
     output["autotune"] = _tuned()
