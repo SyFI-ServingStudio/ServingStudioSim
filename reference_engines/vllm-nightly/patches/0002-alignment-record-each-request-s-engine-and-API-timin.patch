@@ -18,10 +18,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  vllm/entrypoints/openai/completion/serving.py | 102 +++++++++++++++++-
  .../scale_out/token_in_token_out/serving.py   |  91 +++++++++++++++-
  vllm/entrypoints/serve/utils/api_utils.py     |  92 ++++++++++++++++
- vllm/v1/engine/async_llm.py                   |  14 +++
- vllm/v1/engine/output_processor.py            |  88 +++++++++++++++
+ vllm/v1/engine/async_llm.py                   |  18 ++++
+ vllm/v1/engine/output_processor.py            |  90 ++++++++++++++++
  vllm/v1/metrics/stats.py                      |   9 ++
- 9 files changed, 566 insertions(+), 8 deletions(-)
+ 9 files changed, 572 insertions(+), 8 deletions(-)
  create mode 100644 tests/entrypoints/unit_tests/openai/completion/test_alignment_api_timing.py
 
 diff --git a/tests/entrypoints/unit_tests/openai/completion/test_alignment_api_timing.py b/tests/entrypoints/unit_tests/openai/completion/test_alignment_api_timing.py
@@ -725,7 +725,7 @@ index bbc474bbc67def90147cfc638a24d575815fadd0..f6d59ff62457c570ac659c823fd2d7a3
      """Returns if a disconnect message is received."""
      while True:
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 052b3b98c28d961aa9d1ddf5f85fad4f6940f695..b3cb68cc45ed6a7b836b7dc9ac7e8a241ee7d7c9 100644
+index 052b3b98c28d961aa9d1ddf5f85fad4f6940f695..dc5b4d4930ef6c17c5ca8e8a5f2198d31d76de56 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -820,6 +820,7 @@ class AsyncLLM(EngineClient):
@@ -736,30 +736,34 @@ index 052b3b98c28d961aa9d1ddf5f85fad4f6940f695..b3cb68cc45ed6a7b836b7dc9ac7e8a24
          q: RequestOutputCollector | None = None
          try:
              q = await self.add_request(
-@@ -837,6 +838,7 @@ class AsyncLLM(EngineClient):
+@@ -837,6 +838,8 @@ class AsyncLLM(EngineClient):
                  reasoning_ended=reasoning_ended,
                  reasoning_parser_kwargs=reasoning_parser_kwargs,
              )
 +            api_add_request_done_monotonic = time.monotonic()
++            api_first_dequeued_monotonic = 0.0
  
              # The output_handler task pushes items into the queue.
              # This task pulls from the queue and yields to caller.
-@@ -849,6 +851,14 @@ class AsyncLLM(EngineClient):
+@@ -849,6 +852,17 @@ class AsyncLLM(EngineClient):
                  # Note: both OutputProcessor and EngineCore handle their
                  # own request cleanup based on finished.
                  assert isinstance(out, RequestOutput)
-+                if (
-+                    out.metrics is not None
-+                    and out.metrics.api_first_output_dequeued_ts == 0.0
-+                    and any(completion.token_ids for completion in out.outputs)
-+                ):
++                if out.metrics is not None:
++                    # Every output carries its own copy of the request's stats.
++                    if api_first_dequeued_monotonic == 0.0 and any(
++                        completion.token_ids for completion in out.outputs
++                    ):
++                        api_first_dequeued_monotonic = time.monotonic()
 +                    out.metrics.api_generate_start_ts = api_generate_start_monotonic
 +                    out.metrics.api_add_request_done_ts = api_add_request_done_monotonic
-+                    out.metrics.api_first_output_dequeued_ts = time.monotonic()
++                    out.metrics.api_first_output_dequeued_ts = (
++                        api_first_dequeued_monotonic
++                    )
                  finished = out.finished
                  if out is not STREAM_FINISHED:
                      yield out
-@@ -930,6 +940,7 @@ class AsyncLLM(EngineClient):
+@@ -930,6 +944,7 @@ class AsyncLLM(EngineClient):
                  while True:
                      # 1) Pull EngineCoreOutputs from the EngineCore.
                      outputs = await engine_core.get_output_async()
@@ -767,7 +771,7 @@ index 052b3b98c28d961aa9d1ddf5f85fad4f6940f695..b3cb68cc45ed6a7b836b7dc9ac7e8a24
                      num_outputs = len(outputs.outputs)
  
                      iteration_stats = (
-@@ -961,6 +972,9 @@ class AsyncLLM(EngineClient):
+@@ -961,6 +976,9 @@ class AsyncLLM(EngineClient):
                              weight_version=outputs.weight_version,
                              packed_logprobs=outputs.packed_logprobs,
                              first_output_idx=start,
@@ -778,7 +782,7 @@ index 052b3b98c28d961aa9d1ddf5f85fad4f6940f695..b3cb68cc45ed6a7b836b7dc9ac7e8a24
                          # NOTE: RequestOutputs are pushed to their queues.
                          assert not processed_outputs.request_outputs
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index f33f7ae7081a05c6258646ef90d8cebc29af0956..4924d3d44edc1043bf1293a6481063a559539a46 100644
+index f33f7ae7081a05c6258646ef90d8cebc29af0956..9d74a2844aa76ee881c775d23f106c0c5ab7a80c 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -3,6 +3,8 @@
@@ -807,21 +811,28 @@ index f33f7ae7081a05c6258646ef90d8cebc29af0956..4924d3d44edc1043bf1293a6481063a5
  
  
  class RequestOutputCollector:
-@@ -72,6 +77,13 @@ class RequestOutputCollector:
+@@ -67,11 +72,20 @@ class RequestOutputCollector:
+         # Raised once the pending output has been consumed.
+         self.error: Exception | None = None
+         self.ready = asyncio.Event()
++        # Each output carries its own copy of the request's stats, so the first
++        # put is remembered here and written on every one of them.
++        self._first_put_ts = 0.0
+ 
+         self._input_stream_task: asyncio.Task | None = None
  
      def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
          """Non-blocking put operation."""
-+        if (
-+            isinstance(output, RequestOutput)
-+            and output.metrics is not None
-+            and output.metrics.api_first_output_collector_put_ts == 0.0
-+            and any(completion.token_ids for completion in output.outputs)
-+        ):
-+            output.metrics.api_first_output_collector_put_ts = time.monotonic()
++        if isinstance(output, RequestOutput) and output.metrics is not None:
++            if self._first_put_ts == 0.0 and any(
++                completion.token_ids for completion in output.outputs
++            ):
++                self._first_put_ts = time.monotonic()
++            output.metrics.api_first_output_collector_put_ts = self._first_put_ts
          if isinstance(output, Exception):
              self.error = output
              self.ready.set()
-@@ -812,6 +824,7 @@ class OutputProcessor:
+@@ -812,6 +826,7 @@ class OutputProcessor:
          weight_version: str | None = None,
          packed_logprobs: LogprobsLists | None = None,
          first_output_idx: int = 0,
@@ -829,7 +840,7 @@ index f33f7ae7081a05c6258646ef90d8cebc29af0956..4924d3d44edc1043bf1293a6481063a5
      ) -> OutputProcessorOutput:
          """Process the EngineCoreOutputs:
          1) Compute stats for logging
-@@ -867,6 +880,18 @@ class OutputProcessor:
+@@ -867,6 +882,18 @@ class OutputProcessor:
                  # Prefill progress only; carries no output.
                  continue
  
@@ -848,7 +859,7 @@ index f33f7ae7081a05c6258646ef90d8cebc29af0956..4924d3d44edc1043bf1293a6481063a5
              # 1) Compute stats for this iteration.
              self._update_stats_from_output(
                  req_state, engine_core_output, engine_core_timestamp, iteration_stats
-@@ -1139,8 +1164,71 @@ class OutputProcessor:
+@@ -1139,8 +1166,71 @@ class OutputProcessor:
              req_stats=req_state.stats,
              num_cached_tokens=req_state.num_cached_tokens,
          )
