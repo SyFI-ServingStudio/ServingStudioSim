@@ -5060,3 +5060,226 @@ def test_minimax_m4_location_maps_consume_every_semantic_once(mapping, arch_type
     else:
         # The fused attention prologue writes the pooled index keys.
         assert [f"moe.{name}" for name in fused] in rows
+
+
+# --- GLM-5.4: GLM-5.2's layers with a middle span that runs twice ---------------------
+#
+# 26 prelude + 28 loop x 2 cycles + 24 coda: 78 layers, 106 visits. 3 dense and 103 MoE
+# visits; 21 visits with an indexer; 28 in the later cycle. Matrix sizes are GLM-5.2's.
+GLM54 = GLM52.with_name("glm54_nvfp4.json")
+GLM54_SNAPSHOT = Path(
+    "/raid/hf/hub/models--Inferact--GLM-5.4-NVFP4/snapshots/4f25c919c6d9465c592683b95c01ca1befa288b7"
+)
+G54_VISITS, G54_MOE_VISITS, G54_LATER = 106, 103, 28
+G54_WINDOW = 128
+G54_ROW = 256 + 64 + 32  # 512 E2M1 latent values, 64 E4M3 RoPE values, 32 E4M3 scales
+G54_INDEX_ROW = 128 + 4
+G54_PAIR_FLOPS = 2 * 64 * (576 + 512)
+#: Learned vectors: GLM-5.2's norms, the index key LayerNorms' biases, the routers'
+#: FP32 selection biases, and each cycle's gate (a 6144-wide row and a bias).
+G54_TOTAL = 743_376_998_016 + 21 * 128 + 75 * 256 + 2 * (6144 + 1)
+
+
+@pytest.fixture(scope="module")
+def glm54():
+    return load_model(GLM54)
+
+
+def _by_name(label):
+    return {segment.name: segment for segment in label.segments}
+
+
+def test_glm54_visits_and_params(glm54):
+    assert {stack.tag: stack.count for stack in glm54.layers} == {
+        "dense_full_index": 3,
+        "sparse_full_index": 18,
+        "sparse_index_share": 57,
+        "sparse_later_cycle": 28,
+    }
+    assert (glm54.num_layers, glm54.executed_layers) == (78, G54_VISITS)
+    visits = {stack.tag: stack.layers for stack in glm54.layers}
+    assert visits["sparse_later_cycle"] == tuple(range(54, 82))
+    # The coda's first layer (54 in the checkpoint) has an indexer and runs at 82.
+    assert visits["sparse_full_index"] == (
+        *range(6, 54, 4),
+        *range(82, 106, 4),
+    )
+    label = glm54.label(Workload(matmul_tokens=0, head_positions=0))
+    assert label.params["total"] == G54_TOTAL == 743_377_032_194
+    assert label.params["breakdown"]["loop_gate"] == 2 * 6145
+    assert label.params["breakdown"]["experts"] == 75 * GLM_EXPERT_PARAMS
+
+
+@pytest.mark.skipif(not GLM54_SNAPSHOT.exists(), reason="GLM-5.4 checkpoint not present")
+def test_glm54_params_and_weight_bytes_match_the_checkpoint(glm54):
+    """Text tensors without the MTP layer. NVFP4's FP32 per-matrix global scales are the
+    only bytes the label leaves out."""
+    import struct
+
+    element_bytes = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "U8": 1}
+    elements = stored_bytes = global_scale_bytes = 0
+    for shard in GLM54_SNAPSHOT.glob("*.safetensors"):
+        with open(shard, "rb") as handle:
+            header = json.loads(handle.read(struct.unpack("<Q", handle.read(8))[0]))
+        for name, tensor in header.items():
+            if name == "__metadata__" or "visual" in name or ".layers.78." in name:
+                continue
+            count = math.prod(tensor["shape"])
+            size = count * element_bytes[tensor["dtype"]]
+            if name.endswith("global_scale"):
+                global_scale_bytes += size
+                continue
+            stored_bytes += size
+            if name.endswith("weight_packed"):
+                elements += 2 * count
+            elif not name.endswith(("weight_scale_inv", "weight_scale")):
+                elements += count
+    assert elements == G54_TOTAL
+    assert global_scale_bytes == 4 * 6 * 75 * 256
+
+    label_bytes = 2 * 2 * GLM_VOCAB * GLM_HIDDEN
+    label_bytes += sum(
+        stack.distinct_instances * group.total_count * glm54.weight_bytes_per_instance(group)
+        for stack in glm54.layers
+        for group in (*stack.attn.matmul_groups(), *stack.ffn.matmul_groups())
+    )
+    label_bytes += sum(map(glm54.weight_bytes_per_instance, glm54.between_layer_matmuls))
+    for norm in glm54.norm_weights:
+        copies = norm.count if norm.param_count is None else norm.param_count
+        label_bytes += copies * norm.elements * (norm.dtype_bytes or 2)
+    assert label_bytes == stored_bytes
+
+
+def test_glm54_precision_follows_the_checkpoint(glm54):
+    segments = _by_name(glm54.label(Workload.causal_lm(prefill=[(4, 0)], decode=[9])))
+    bf16 = {"indexer.weights_proj", "router"}
+    fp4 = {"expert_gate_up", "expert_down"}
+    for stack in glm54.layers:
+        for group in (*stack.attn.matmul_groups(), *stack.ffn.matmul_groups()):
+            expected = "bf16" if group.name in bf16 else "fp4" if group.name in fp4 else "fp8"
+            assert segments[f"{stack.tag}.{group.name}"].compute_dtype == expected, group.name
+    for name in ("loop_gate.0", "loop_gate.1", "lm_head", "embedding"):
+        assert segments[name].compute_dtype == "bf16"
+    # MXFP8: one scale byte per 32 weights along K.
+    assert segments["dense_full_index.o_proj"].bytes == 6144 * 16384 * 33 / 32
+    assert segments["sparse_later_cycle.router_bias"].bytes == 256 * 4
+
+
+def _glm54_matmul_flops(tokens: int) -> dict[str, int]:
+    routed = 8 * 3 * 2048 * 6144
+    return {
+        "attn_proj": 2 * tokens * (G54_VISITS * GLM_ATTN_PARAMS + 21 * GLM_INDEX_PARAMS),
+        "ffn": 2
+        * tokens
+        * (3 * GLM_DENSE_FFN_PARAMS + G54_MOE_VISITS * (routed + GLM_SHARED_PARAMS)),
+        "router": 2 * tokens * G54_MOE_VISITS * GLM_ROUTER_PARAMS,
+        "lm_head": 2 * GLM_HIDDEN * GLM_VOCAB,
+        "loop_gate": 2 * tokens * 2 * 6144,
+    }
+
+
+#: One read of every non-routed matrix and vector per visit, plus the output head.
+G54_WEIGHT_BYTES = (
+    (G54_VISITS * GLM_ATTN_PARAMS + 21 * (4096 * 2048 + 128 * 6144)) * 33 // 32
+    + (3 * GLM_DENSE_FFN_PARAMS + G54_MOE_VISITS * GLM_SHARED_PARAMS) * 33 // 32
+    + 21 * 32 * 6144 * 2
+    + G54_MOE_VISITS * (256 * 6144 * 2 + 256 * 4)
+    + G54_VISITS * (6144 + 2048 + 512 + 6144) * 2
+    + 21 * 256 * 2
+    + 6144 * 2
+    + 2 * 6145 * 2
+    + GLM_VOCAB * GLM_HIDDEN * 2
+)
+
+
+def test_glm54_prefill_goldens(glm54):
+    label = glm54.label(Workload.causal_lm(prefill=[(2048, 0)], sampled=1))
+    # Every query is below the top-k: the causal triangle. The window saturates at 128.
+    triangle = 2048 * 2049 // 2
+    window = 128 * 129 // 2 + (2048 - 128) * 128
+    pairs = G54_VISITS * triangle + G54_LATER * window
+    internal = G54_PAIR_FLOPS * pairs + 21 * 2 * 32 * 128 * triangle
+    assert (triangle, window) == (2_098_176, 254_016)
+    assert label.flops == {**_glm54_matmul_flops(2048), "attn_internal": internal}
+    # Nothing is cached yet; a later cycle keeps the 127 rows the next step can see.
+    writes = 2048 * (78 * G54_ROW + 21 * G54_INDEX_ROW) + G54_LATER * 127 * G54_ROW
+    assert label.bytes["kv"] == writes == 63_158_656
+    assert label.bytes["weights"] == G54_WEIGHT_BYTES + 2048 * 6144 * 2
+
+
+def test_glm54_decode_goldens(glm54):
+    label = glm54.label(Workload.causal_lm(decode=[32768]))
+    pairs = G54_VISITS * 2048 + G54_LATER * 128
+    internal = G54_PAIR_FLOPS * pairs + 21 * 2 * 32 * 128 * 32768
+    assert label.flops == {**_glm54_matmul_flops(1), "attn_internal": internal}
+    reads = (G54_VISITS * 2047 + G54_LATER * 127) * G54_ROW + 21 * 32767 * G54_INDEX_ROW
+    writes = G54_VISITS * G54_ROW + 21 * G54_INDEX_ROW
+    assert label.bytes["kv"] == reads + writes
+    assert label.bytes["weights"] == G54_WEIGHT_BYTES + 6144 * 2
+
+    # A later-cycle visit reads both banks and scores no keys.
+    segments = _by_name(label)
+    later = segments["sparse_later_cycle.attn.decode"]
+    assert later.flops == G54_PAIR_FLOPS * (2048 + 128)
+    assert later.bytes == (2047 + 127) * G54_ROW
+    assert not any("later_cycle.index" in name for name in segments)
+
+
+@pytest.mark.parametrize(
+    ("append", "prefix"), [(1, 0), (5, 125), (300, 0), (300, 1900), (64, 9000)]
+)
+def test_glm54_attention_matches_brute_force(glm54, append, prefix):
+    segments = _by_name(glm54.label(Workload.causal_lm(prefill=[(append, prefix)])))
+    contexts = range(prefix + 1, prefix + append + 1)
+    bank = sum(min(k, 2048) for k in contexts)
+    window = sum(min(k, G54_WINDOW) for k in contexts)
+    first = segments["sparse_index_share.attn.prefill"]
+    later = segments["sparse_later_cycle.attn.prefill"]
+    assert first.flops == G54_PAIR_FLOPS * bank
+    assert later.flops == G54_PAIR_FLOPS * (bank + window)
+    assert first.bytes == min(prefix, 2047) * G54_ROW
+    assert later.bytes == (min(prefix, 2047) + min(prefix, 127)) * G54_ROW
+    assert segments["sparse_later_cycle.mla_cache_append"].bytes == min(append, 127) * G54_ROW
+    indexer = segments["sparse_full_index.indexer.prefill"]
+    assert indexer.flops == 2 * 32 * 128 * sum(contexts)
+    assert indexer.bytes == prefix * G54_INDEX_ROW
+
+
+def test_glm54_batches_and_phases_add_up(glm54):
+    prefill = [(100 + i, 37 * i) for i in range(70)]
+    decode = [1 + 97 * i for i in range(70)]
+    batch = _by_name(glm54.label(Workload.causal_lm(prefill=prefill, decode=decode)))
+    singles = [
+        _by_name(glm54.label(workload))
+        for workload in (
+            *(Workload.causal_lm(prefill=[request]) for request in prefill),
+            *(Workload.causal_lm(decode=[context]) for context in decode),
+        )
+    ]
+    for name, segment in batch.items():
+        if segment.byte_kind == "kv":
+            assert segment.flops == sum(one[name].flops for one in singles), name
+            assert segment.bytes == sum(one[name].bytes for one in singles), name
+
+
+def test_glm54_refuses_what_it_cannot_label(glm54):
+    summed = AttnInteraction(1, 9000, 9000, "full", phase="decode")
+    with pytest.raises(ValueError, match="exact per-request"):
+        glm54.label(Workload(matmul_tokens=2, head_positions=2, attn=[summed]))
+    # The gates run between layers, so no layer range owns them.
+    gate = _by_name(glm54.label(Workload.causal_lm(decode=[8])))["loop_gate.1"]
+    with pytest.raises(ValueError, match="cannot be placed"):
+        glm54.pipeline_stage_share(gate, (0, 54))
+
+    config = json.loads(GLM54.read_text())
+    config["quantization_config"]["moe_nvfp4_layers"].pop()
+    with pytest.raises(ValueError, match="moe_nvfp4_layers"):
+        build_model(config)
+    config = json.loads(GLM54.read_text())
+    config["quantization_config"]["moe_quant_algo"] = "MXFP4"
+    with pytest.raises(ValueError, match="moe_quant_algo"):
+        build_model(config)
+    config = json.loads(GLM54.read_text())
+    config["quantization_config"]["weight_block_size"] = [128, 128]
+    with pytest.raises(ValueError, match="mxfp8 needs"):
+        build_model(config)

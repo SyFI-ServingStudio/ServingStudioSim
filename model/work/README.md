@@ -157,6 +157,8 @@ attention/linear.py  Gated DeltaNet (O(T))     ffn/moe.py     router + routed/sh
 attention/glm52_dsa.py  GLM MLA/DSA             (future: fine-grained experts)
 models/llama3.py     compose(GQA, dense)       models/qwen3_moe.py  compose(GQA, MoE)
 models/qwen3_6.py    hybrid [GDN×3, GQA×1] + dense    registry.py  architectures[0] -> builder
+attention/glm54_loop_dsa.py  GLM-5.4: one key bank, or cycle-0 keys + own window
+models/glm54.py            GLM-5.2 layers over a looped schedule (visits, gates)
 models/glm52.py      dense/full-index + sparse/index-share stacks + shared MoE
 attention/deepseek_v41.py  DeepSeek-V4.1 window + compressed sparse attention
 models/deepseek_v41.py     10 role stacks + MXFP4 MoE + FP32 mHC mixing + engram
@@ -253,6 +255,20 @@ counts as parameters only. Text-path parameters reconcile exactly with both
 checkpoints' safetensors headers (263,655,199,274 Small, 947,025,564,226 large).
 The simulator's model logs per-request decode geometry (`logs_decode_kv_lens`), because the window, the extent and
 the short-conv states make the minimum non-linear in context.
+
+GLM-5.4 (`GlmLoopForConditionalGeneration`, text decoder only) is GLM-5.2's layers with
+a middle span that runs twice: 26 prelude layers, 28 loop layers x 2 cycles and 24 coda
+layers, so 78 layers and 106 visits. `LayerStack.layers` names visits (0..105); a program's
+recording must number its layers the same way. The later cycle's stack has
+`param_count=0`: its FLOPs and weight reads count, its parameters do not. Its queries
+attend the cycle-0 keys at the cycle-0 top-k plus their own last 128 keys, and it runs
+no indexer (`attention/glm54_loop_dsa.py`). A KV row is 352 bytes (`nvfp4_ds_mla`).
+Cached rows are charged once per request, not once per query as in GLM-5.2's spec.
+That and the caps make the work non-linear in context, so the program must log
+`decode_kv_lens`. The per-cycle gates are `Model.between_layer_matmuls` rows
+(`loop_gate.<cycle>`): a program must run them outside its layers. Parameters and
+weight bytes reconcile exactly with the checkpoint's headers (743,377,032,194; the
+routed experts' FP32 global scales are left out). It has no location map yet.
 
 MiMo-V2.6-Flash (`MiMoV2ForCausalLM`, text decoder only) composes generic pieces.
 `GQA` takes a `v_head_dim` (QK 192, V 128: a pair costs `2*H*(d_qk + d_v)` FLOPs and
