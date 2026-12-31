@@ -750,10 +750,10 @@ class _PipelineStages:
                 f"pipeline replicas"
             )
         ends = [0, *(end for _start, end in ranges)]
-        if [start for start, _end in ranges] != ends[:-1] or ends[-1] != model.num_layers:
+        if [start for start, _end in ranges] != ends[:-1] or ends[-1] != model.executed_layers:
             raise ValueError(
                 f"pool {pool_tag!r} stage layer ranges {ranges} do not tile the model's "
-                f"{model.num_layers} decoder layers"
+                f"{model.executed_layers} decoder layers"
             )
         self._tiled.add(pool_tag)
 
@@ -1844,7 +1844,7 @@ def layer_stacks(log_dir: Path, pools: list[str]) -> dict[str, dict]:
     """Which layers each semantic row prefix covers, per pool.
 
     A row is named ``<stack tag>.<row>``; ``layers`` are that stack's checkpoint
-    layers. An MTP proposer's pass ``p`` counts as layer ``num_layers + p``, the number
+    layers. An MTP proposer's pass ``p`` counts as layer ``executed_layers + p``, the number
     a recording gives it. ``layers`` is null for a stack that names none: another
     proposer's, or a model's that does not declare them. It is empty for a stage the
     deployment never runs (recurrent passes at one draft token).
@@ -1857,7 +1857,9 @@ def layer_stacks(log_dir: Path, pools: list[str]) -> dict[str, dict]:
         try:
             spec = pool_specs[pool_tag]
             model = _model_for_spec(spec)
-            passes = range(model.num_layers, model.num_layers + (spec.get("draft_tokens") or 0))
+            passes = range(
+                model.executed_layers, model.executed_layers + (spec.get("draft_tokens") or 0)
+            )
             stage_layers = {DRAFT_FIRST_STAGE: passes[:1], DRAFT_RECURRENT_STAGE: passes[1:]}
             stacks = []
             for stack in model.layers:

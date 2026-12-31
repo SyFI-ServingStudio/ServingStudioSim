@@ -36,6 +36,10 @@ which stores routed experts as packed E2M1 with one E8M0 scale per
 ``mxfp4_block_size`` weights along K. Those experts take unquantized activations,
 so they compute at the master dtype.
 
+GLM-5.4 names the FP8 scheme with 1x32 blocks and ``ue8m0`` scales ``quant_method:
+"mxfp8"`` (vLLM loads it as its ``fp8`` method), and ``moe_quant_algo: "NVFP4"``
+stores its routed experts as NVFP4.
+
 For FP8, ``modules_to_not_convert`` (or ``ignored_layers``) is the authority for which
 is which. It is stated as fully-qualified checkpoint paths (``model.layers.7.mlp.gate``); a
 :class:`~model.work.core.MatmulGroup` names itself with the layer-relative path
@@ -53,7 +57,7 @@ _LAYER_PREFIX = re.compile(r"^model\.(?:language_model\.)?layers\.\d+\.")
 _MODEL_PREFIX = re.compile(r"^model\.")
 _LAYER_INDEX = re.compile(r"^model\.(?:language_model\.)?layers\.(\d+)\.(.+)$")
 
-_SUPPORTED_QUANT_METHODS = ("fp8", "modelopt", "modelopt_mixed", "mxfp4")
+_SUPPORTED_QUANT_METHODS = ("fp8", "mxfp8", "modelopt", "modelopt_mixed", "mxfp4")
 # A ModelOpt MIXED_PRECISION export that vLLM loads as ``modelopt_mixed``
 # (Kimi-K3.1-Pro NVFP4) names a layer three ways; all are one checkpoint path.
 _MIXED_KEY_ALIASES = re.compile(r"^(?:language_model\.model\.|model\.)?layers\.(?=\d+\.)")
@@ -520,6 +524,16 @@ def parse_quantization_config(
                 ),
             ),
         )
+    moe_quant_algo = quant.get("moe_quant_algo")
+    if moe_quant_algo is not None:
+        if moe_quant_algo != "NVFP4" or module_schemes:
+            raise ValueError(
+                f"unsupported moe_quant_algo {moe_quant_algo!r} (expert_dtype {expert_dtype!r}, "
+                f"store_dtype {store_dtype!r}); model.work knows only NVFP4 experts"
+            )
+        module_schemes = (("mlp.experts", _nvfp4_scheme(16)),)
+    if method == "mxfp8" and (block_shape != (1, 32) or scale_fmt != "ue8m0"):
+        raise ValueError(f"mxfp8 needs 1x32 blocks and ue8m0 scales, got {block} and {scale_fmt!r}")
     # vLLM reads `ignored_layers` first and falls back to `modules_to_not_convert`.
     excluded = quant.get("ignored_layers") or quant.get("modules_to_not_convert") or ()
     qualified = [entry for entry in excluded if _LAYER_PREFIX.match(entry)]
