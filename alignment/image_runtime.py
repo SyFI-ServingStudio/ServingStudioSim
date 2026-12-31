@@ -441,7 +441,13 @@ def run_profile_in_image(
     if startup_timeout is not None:
         document["server"]["startup_timeout"] = float(startup_timeout)
     tag = image or image_tag(cfg.image_engine)
-    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
+    # In a Slurm job this first docker call can start podman's helper processes.
+    # Its own session keeps them out of our process group, where the launcher
+    # would count them as leftovers and fail a finished capture.
+    inspected = subprocess.run(
+        ["docker", "image", "inspect", tag], capture_output=True, start_new_session=True
+    )
+    if inspected.returncode:
         raise ImageRunError(
             f"image {tag} is not on this host; build it with `just ref build-image {cfg.image_engine}`"
         )
