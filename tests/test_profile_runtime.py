@@ -134,12 +134,14 @@ def test_an_unknown_runtime_is_rejected(monkeypatch):
         resolve_profile_env("default_env")
 
 
-def test_the_selfcheck_needs_an_env_with_backends(capsys):
+def test_the_selfcheck_refuses_an_unknown_env_but_not_a_capture_only_one(monkeypatch, capsys):
     from profiling.container import selfcheck
 
     assert selfcheck.main([]) == 2
     assert selfcheck.main(["no_such_env"]) == 1
-    assert "no backend runs in no_such_env" in capsys.readouterr().err
+    assert "unknown profile envs: no_such_env" in capsys.readouterr().err
+    monkeypatch.setattr(selfcheck, "iter_kernel_profiler_specs", lambda: [])
+    assert selfcheck.main(["vllm_nightly_env"]) == 0
 
 
 def _manifest(tmp_path, monkeypatch, **fields):
