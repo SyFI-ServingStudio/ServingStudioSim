@@ -1,0 +1,186 @@
+//! GLM-5.4's checkpoint: the layers of GLM-5.2 with a middle span that runs more than once.
+//!
+//! ```text
+//! prelude (26) → loop span (28) × 2 cycles, each followed by a gate → coda (24)
+//! ```
+//! A later cycle reuses the weights and the top-k of the first one. It attends to two caches: the first cycle's, at that top-k, and its
+//! own, over a short window.
+
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+use kernel::bridge::DType;
+use kernel::Dim;
+use serde::Deserialize;
+
+use crate::config::Glm52ModelCfg;
+
+#[derive(Clone, Debug)]
+pub struct LoopedModelCfg {
+    /// The checkpoint's own layers, each counted once.
+    pub layers: Glm52ModelCfg,
+    pub schedule: LoopSchedule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopSchedule {
+    pub prelude_layers: u32,
+    pub loop_layers: u32,
+    pub coda_layers: u32,
+    pub cycles: u32,
+    /// Tokens a later cycle keeps in its own cache.
+    pub window: u32,
+}
+
+/// One execution of a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerVisit {
+    /// The checkpoint layer whose weights run.
+    pub layer: u32,
+    /// 0 outside the loop and in its first cycle.
+    pub cycle: u32,
+    /// The cycle's gate runs after this layer.
+    pub ends_cycle: bool,
+}
+
+impl LoopSchedule {
+    /// Every layer execution of one forward, in order.
+    pub fn visits(&self) -> Vec<LayerVisit> {
+        let outside = |layer| LayerVisit { layer, cycle: 0, ends_cycle: false };
+        let (start, end) = (self.prelude_layers, self.prelude_layers + self.loop_layers);
+        let mut visits: Vec<LayerVisit> = (0..start).map(outside).collect();
+        for cycle in 0..self.cycles {
+            visits.extend((start..end).map(|layer| LayerVisit { layer, cycle, ends_cycle: layer + 1 == end }));
+        }
+        visits.extend((end..end + self.coda_layers).map(outside));
+        visits
+    }
+
+    /// Layer executions that keep only a window of KV.
+    pub fn windowed_visits(&self) -> u32 {
+        self.loop_layers * (self.cycles - 1)
+    }
+}
+
+#[derive(Deserialize)]
+struct JsonCheckpoint {
+    architectures: Vec<String>,
+    text_config: JsonText,
+}
+
+#[derive(Deserialize)]
+struct JsonText {
+    model_type: String,
+    dtype: String,
+    hidden_size: u32,
+    intermediate_size: u32,
+    num_hidden_layers: u32,
+    mlp_layer_types: Vec<String>,
+    indexer_types: Vec<String>,
+    num_attention_heads: u32,
+    q_lora_rank: u32,
+    kv_lora_rank: u32,
+    qk_nope_head_dim: u32,
+    qk_rope_head_dim: u32,
+    v_head_dim: u32,
+    index_n_heads: u32,
+    index_head_dim: u32,
+    index_topk: u32,
+    index_share_for_mtp_iteration: bool,
+    max_position_embeddings: u32,
+    n_routed_experts: u32,
+    num_experts_per_tok: u32,
+    moe_intermediate_size: u32,
+    n_shared_experts: u32,
+    scoring_func: String,
+    n_group: u32,
+    topk_group: u32,
+    routed_scaling_factor: f64,
+    vocab_size: u32,
+    loop_prelude_layers: u32,
+    loop_layers: u32,
+    loop_coda_layers: u32,
+    loop_cycles: u32,
+    loop_swa_window: u32,
+}
+
+impl LoopedModelCfg {
+    pub fn from_json(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        parse(&text).with_context(|| format!("validating {}", path.display()))
+    }
+}
+
+fn parse(text: &str) -> Result<LoopedModelCfg> {
+    let checkpoint: JsonCheckpoint = serde_json::from_str(text).context("parsing JSON")?;
+    ensure!(checkpoint.architectures == ["GlmLoopForConditionalGeneration"], "architectures must be [GlmLoopForConditionalGeneration]");
+    let raw = checkpoint.text_config;
+    ensure!(raw.model_type == "glm_loop_text", "model_type must be glm_loop_text");
+    ensure!(raw.dtype == "bfloat16", "dtype must be bfloat16");
+    // What the shared routing rule prices (layers/ffn.rs).
+    ensure!(raw.scoring_func == "sigmoid" && raw.n_group == 1 && raw.topk_group == 1 && raw.routed_scaling_factor == 2.5,
+        "the router must score with a sigmoid, use one group and scale the output by 2.5");
+    let schedule = LoopSchedule {
+        prelude_layers: raw.loop_prelude_layers,
+        loop_layers: raw.loop_layers,
+        coda_layers: raw.loop_coda_layers,
+        cycles: raw.loop_cycles,
+        window: raw.loop_swa_window,
+    };
+    let layer_count = raw.num_hidden_layers;
+    ensure!(schedule.cycles > 0 && schedule.loop_layers > 0, "the loop must have layers and cycles");
+    ensure!(schedule.prelude_layers + schedule.loop_layers + schedule.coda_layers == layer_count, "prelude, loop and coda must add up to {layer_count} layers");
+    for (name, kinds, allowed) in [("mlp_layer_types", &raw.mlp_layer_types, ["dense", "sparse"]), ("indexer_types", &raw.indexer_types, ["full", "shared"])] {
+        ensure!(kinds.len() == layer_count as usize, "{name} must have {layer_count} entries");
+        ensure!(kinds.iter().all(|kind| allowed.contains(&kind.as_str())), "{name} must be one of {allowed:?}");
+    }
+    ensure!(raw.indexer_types[0] == "full", "the first layer must compute its own top-k");
+    let full_index_layers = (0..layer_count).filter(|&layer| raw.indexer_types[layer as usize] == "full").collect();
+    let layers = Glm52ModelCfg {
+        hidden_dim: Dim::param("hidden_size", raw.hidden_size),
+        dense_intermediate_dim: Dim::param("intermediate_size", raw.intermediate_size),
+        num_attention_heads: Dim::param("num_attention_heads", raw.num_attention_heads),
+        q_lora_rank: Dim::param("q_lora_rank", raw.q_lora_rank),
+        kv_lora_rank: Dim::param("kv_lora_rank", raw.kv_lora_rank),
+        qk_nope_head_dim: Dim::param("qk_nope_head_dim", raw.qk_nope_head_dim),
+        rope_dim: Dim::param("qk_rope_head_dim", raw.qk_rope_head_dim),
+        v_head_dim: Dim::param("v_head_dim", raw.v_head_dim),
+        model_num_index_heads: Dim::param("index_n_heads", raw.index_n_heads),
+        index_head_dim: Dim::param("index_head_dim", raw.index_head_dim),
+        index_top_k: raw.index_topk,
+        max_context: Dim::param("max_position_embeddings", raw.max_position_embeddings),
+        num_experts: Dim::param("n_routed_experts", raw.n_routed_experts),
+        router_top_k: raw.num_experts_per_tok,
+        moe_intermediate_dim: Dim::param("moe_intermediate_size", raw.moe_intermediate_size),
+        num_shared_experts: raw.n_shared_experts,
+        vocab_size: Dim::param("vocab_size", raw.vocab_size),
+        num_layers: layer_count,
+        dtype: DType::Bf16,
+        full_index_layers,
+        indexer_types: raw.indexer_types,
+        mlp_layer_types: raw.mlp_layer_types,
+        index_share_for_mtp_iteration: raw.index_share_for_mtp_iteration,
+    };
+    Ok(LoopedModelCfg { layers, schedule })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checkpoint_runs_106_layers_from_78() {
+        let model = LoopedModelCfg::from_json(&model_testing::test_support::config_file("glm54_nvfp4.json")).unwrap();
+        let visits = model.schedule.visits();
+        assert_eq!((visits.len(), model.layers.num_layers), (106, 78));
+        assert_eq!(visits.iter().filter(|visit| model.layers.mlp_layer_types[visit.layer as usize] == "sparse").count(), 103);
+        assert_eq!(visits.iter().filter(|visit| visit.cycle == 1).count() as u32, model.schedule.windowed_visits());
+        assert_eq!(visits[53], LayerVisit { layer: 53, cycle: 0, ends_cycle: true });
+        assert_eq!(visits[54], LayerVisit { layer: 26, cycle: 1, ends_cycle: false });
+        assert_eq!(visits[81], LayerVisit { layer: 53, cycle: 1, ends_cycle: true });
+        assert_eq!(visits[82], LayerVisit { layer: 54, cycle: 0, ends_cycle: false });
+        assert_eq!(model.layers.full_index_layers.len(), 21);
+        // The loop span starts on a layer with an indexer, so a cycle never needs the prelude's top-k.
+        assert!(model.layers.full_index_layers.contains(&model.schedule.prelude_layers));
+    }
+}
