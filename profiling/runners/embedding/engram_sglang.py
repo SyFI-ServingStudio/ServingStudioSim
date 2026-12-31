@@ -37,6 +37,8 @@ from __future__ import annotations
 import atexit
 import gc
 import os
+import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -121,7 +123,9 @@ def _get_table(torch: Any, device: Any, table_rows: int, replication: str) -> di
     group = SimpleNamespace(
         rank_in_group=0, barrier=lambda: None, broadcast_object=lambda value, src: value
     )
+    began = time.perf_counter()
     host = _HostTable(replication, nbytes, "engram_table", group)
+    allocated = time.perf_counter()
     raw = host.bytes
     _TABLE.update(
         replication=replication,
@@ -133,6 +137,14 @@ def _get_table(torch: Any, device: Any, table_rows: int, replication: str) -> di
     host.dirty = True
     host.finish_load("engram_lookup")
     mapped_kb, huge_kb = _huge_pages_backing(raw.data_ptr())
+    print(
+        f"VIBESIM_DIAG engram_lookup: {nbytes / 2**30:.1f} GiB table, "
+        f"{huge_kb / max(mapped_kb, 1):.1%} huge: "
+        f"pages and registration {allocated - began:.1f} s, "
+        f"fill and check {time.perf_counter() - allocated:.1f} s",
+        file=sys.stderr,
+        flush=True,
+    )
     del raw
     try:
         _require_huge_pages(replication, mode, mapped_kb, huge_kb)

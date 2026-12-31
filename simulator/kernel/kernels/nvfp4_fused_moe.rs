@@ -272,8 +272,9 @@ fn rows_per_expert(backend: &str) -> Option<u64> {
 /// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public.
 ///
 /// The SM120 CUTLASS backend is limited by its workspace (`CutlassMoeFCRunner::getWorkspaceDeviceBufferSizes`): 60.6 GiB for
-/// 3,145,728 rows of hidden size 5120, 87.3 GiB with the call's other tensors at top-3 (measured, 1,048,576 tokens). A 96 GB card
-/// holds that and not twice as many. `None` for the rest.
+/// 3,145,728 rows of hidden size 5120. With the call's other tensors at top-3 (1,048,576 tokens) that was a peak of 87.3 GiB on a
+/// B200 held to 94.1 GiB of PyTorch memory. An RTX PRO 6000 (96 GB) is expected to hold it, and not twice as many rows; the point
+/// at the limit has not run there yet. `None` for the rest.
 pub(super) fn routed_rows_per_call(backend: &str, weights: DType) -> Option<u64> {
     if backend == "flashinfer_cutlass_sm120_mxfp4" {
         return Some(3_145_728);
