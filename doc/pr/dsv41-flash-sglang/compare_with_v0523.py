@@ -8,9 +8,13 @@ with patches. `--kernels` is a case with a profiler pass (`profile_nsys/`): its 
 with `timing-predict`. `--requests` is a case with a pass without the profiler
 (`profile_workload/`): its requests are replayed, with the acceptance that pass measured. PR #128's
 `07_balanced_anchor_c16` has both, of one host (`pcie`). Its `20_balanced_anchor_c16_p2p` has
-kernels only (`pcie_p2p`): its requests waited for the profiler. Ours runs with `--no-gpu`: where
-`profile.db` lacks a row the script stops and measures nothing. `--measured-only` needs no rows and
+kernels only (`pcie_p2p`): its requests waited for the profiler. `--measured-only` needs no rows and
 prints the captures' side alone. Writes `comparison.md` and `comparison.json`.
+
+Ours runs with `--no-gpu` and measures nothing. `profile.db` may lack rows for a case's fabric and
+context length. The families that need them then say "N rows missing, not compared", in the steps
+that launch them, and so do those steps' GPU busy time and the case's requests. The other families
+use none of those rows; they are priced on the draft preset as it is.
 """
 
 from __future__ import annotations
@@ -25,7 +29,8 @@ import subprocess
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -221,6 +226,8 @@ class Step:
     case: dict
     ours: dict[str, float] | None = None
     ours_total: float | None = None
+    #: families whose rows `profile.db` lacks for this case, and how many
+    missing: dict[str, int] = field(default_factory=dict)
 
 
 def step_kind(metrics: dict) -> str:
@@ -294,10 +301,11 @@ def leaf_times(nodes: list[dict]) -> dict[int, float]:
     return times
 
 
-def read_prediction(out: Path, steps: list[Step]) -> None:
-    """Our time of each step, from a `timing-predict` run on their cases."""
+def read_prediction(out: Path, steps: list[Step], missing: dict[str, int]) -> None:
+    """Our time of each step, from a `timing-predict` run on their cases; `missing` rows by kind."""
     manifest = json.loads((out / "raw/cost_manifest/worker_predict_0.json").read_text())
     (section,) = manifest["sections"]
+    kinds = [slot["kind"] for slot in section["slots"]]
     families = [
         family_of_slot(slot["kind"], slot["kernel_config"]["backends"][0])
         for slot in section["slots"]
@@ -310,6 +318,8 @@ def read_prediction(out: Path, steps: list[Step]) -> None:
         step.ours = dict.fromkeys((family.name for family in FAMILIES), 0.0)
         for slot, time in leaf_times(entry["nodes"]).items():
             step.ours[families[slot]] += time
+            if time and kinds[slot] in missing:
+                step.missing[families[slot]] = missing[kinds[slot]]
         step.ours_total = entry["nodes"][0]["total_ms"]
 
 
@@ -319,28 +329,48 @@ def launcher(*arguments: str) -> None:
         raise SystemExit(f"stopped: {' '.join(command[1:])} failed; see its message above")
 
 
+def missing_rows(preset: dict, out: Path) -> dict[str, int]:
+    """How many rows of each kind `profile.db` lacks for this deployment."""
+    config, work = out / "deployment.yaml", out / "missing.json"
+    config.write_text(yaml.safe_dump(preset, sort_keys=False))
+    launcher(str(config), "--export-missing", str(work))
+    missing: dict[str, int] = defaultdict(int)
+    for unit in json.loads(work.read_text())["units"]:
+        missing[unit["kernel_kind"]] += len(unit["specs"])
+    return dict(missing)
+
+
+def database_version() -> str:
+    command = ["git", "log", "-1", "--format=%h of %cs", "--", "profiling/profile_db"]
+    return subprocess.run(
+        command, cwd=REPO, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
 def context_length(case: Path, run: str) -> int:
     """The case's `--context-length`. The decode index selection works on that many columns."""
     arguments = yaml.safe_load((case / f"{run}.yaml").read_text())["server"]["extra_args"]
     return int(arguments[arguments.index("--context-length") + 1])
 
 
-def our_deployment(fabric: str, max_model_len: int) -> dict:
-    """The draft preset on one fabric and context length, its paths absolute."""
+def our_deployment(**arch: object) -> dict:
+    """The draft preset with these arch values, its paths absolute."""
     preset = yaml.safe_load(PRESET.read_text())
     preset["backends_file"] = str(PRESET.parent / preset["backends_file"])
-    preset["pools"]["main"]["groups"][0]["arch"].update(fabric=fabric, max_model_len=max_model_len)
+    preset["pools"]["main"]["groups"][0]["arch"].update(arch)
     return preset
 
 
-def predict(steps: list[Step], preset: dict, out: Path) -> None:
+def predict(steps: list[Step], preset: dict, missing: dict[str, int], out: Path) -> None:
     (group,) = preset["pools"]["main"]["groups"]
     worker = group["worker"]
     arch = group["arch"] | {
         "max_running_requests": worker["max_num_seqs"],
         "chunked_prefill_size": worker["max_batch_tokens"],
     }
-    backends = yaml.safe_load(Path(preset["backends_file"]).read_text())["backends"] | preset["backends"]
+    backends = (
+        yaml.safe_load(Path(preset["backends_file"]).read_text())["backends"] | preset["backends"]
+    )
     config = {
         "arch": {"speculative_iter": arch},
         "gpu": group["gpu"],
@@ -353,7 +383,7 @@ def predict(steps: list[Step], preset: dict, out: Path) -> None:
     launcher(
         "timing-predict", str(out / "timing_predict.json"), "--analyzer-essential-only", "--no-plot"
     )
-    read_prediction(out / "timing_predict", steps)
+    read_prediction(out / "timing_predict", steps, missing)
 
 
 def accepted_lengths(steps: list[dict], draft_tokens: int) -> list[int]:
@@ -491,6 +521,10 @@ def kernel_table(steps: list[Step], apart: dict[str, str]) -> list[dict]:
             values = [value(step) for step in members]
             return None if None in values else statistics.median(values)
 
+        missing = {name: rows for step in members for name, rows in step.missing.items()}
+        left_out = apart | {
+            name: f"{count} rows missing, not compared" for name, count in missing.items()
+        }
         for family in FAMILIES:
             rows.append(
                 {
@@ -498,11 +532,13 @@ def kernel_table(steps: list[Step], apart: dict[str, str]) -> list[dict]:
                     "steps": len(members),
                     "kernels": family.name,
                     "measured_ms": middle(lambda step: step.measured[family.name]),
-                    "ours_ms": middle(lambda step: step.ours and step.ours[family.name]),
-                    "incomparable": apart.get(family.name, ""),
+                    "ours_ms": None
+                    if family.name in missing
+                    else middle(lambda step: step.ours and step.ours[family.name]),
+                    "incomparable": left_out.get(family.name, ""),
                 }
             )
-        comparable = [family.name for family in FAMILIES if family.name not in apart]
+        comparable = [family.name for family in FAMILIES if family.name not in left_out]
         rows.append(
             {
                 "step": kind,
@@ -519,8 +555,10 @@ def kernel_table(steps: list[Step], apart: dict[str, str]) -> list[dict]:
                 "steps": len(members),
                 "kernels": "GPU busy, every row",
                 "measured_ms": middle(lambda step: step.busy),
-                "ours_ms": middle(lambda step: step.ours_total),
-                "incomparable": "",
+                "ours_ms": None if missing else middle(lambda step: step.ours_total),
+                "incomparable": f"{sum(missing.values())} rows missing, not compared"
+                if missing
+                else "",
             }
         )
     return rows
@@ -557,6 +595,8 @@ def render(
     served: Served,
     fabrics: tuple[str, str],
     apart: dict[str, str],
+    priced_on: str,
+    requests_missing: int,
 ) -> str:
     lines = [
         "# History: our prices against SGLang v0.5.23 on four RTX PRO 6000",
@@ -564,6 +604,8 @@ def render(
         "The captures are PR #128's, of v0.5.23 with patches. The program follows 9d547e19. The",
         "numbers show where the two versions stand; they accept or reject nothing. The kernels are",
         f"of a host with `{fabrics[0]}`, the requests of one with `{fabrics[1]}`.",
+        "",
+        f"Ours: {priced_on}.",
         "",
         "Rows that cannot be compared:",
         "",
@@ -590,11 +632,10 @@ def render(
         for row in rows:
             if not row["measured_ms"] and not row["ours_ms"]:
                 continue
-            shown = (
-                "not comparable"
-                if row["incomparable"]
-                else difference(row["measured_ms"], row["ours_ms"])
-            )
+            shown = difference(row["measured_ms"], row["ours_ms"])
+            if row["incomparable"]:
+                missing = "missing" in row["incomparable"]
+                shown = row["incomparable"] if missing else "not comparable"
             lines.append(
                 f"| {row['kernels']} | {number(row['measured_ms'])} | "
                 f"{number(row['ours_ms'])} | {shown} |"
@@ -609,6 +650,11 @@ def render(
         "the slowest one. Our acceptance is what this pass measured,",
         f"{served.accept_rate} by draft position over {served.verifications} verifications.",
         "",
+        *(
+            [f"**Ours: {requests_missing} rows missing, not compared.**", ""]
+            if requests_missing
+            else []
+        ),
         "| Requests | Metric | v0.5.23, ms | Ours, ms | Difference |",
         "| --- | --- | ---: | ---: | ---: |",
     ]
@@ -646,31 +692,38 @@ def main() -> None:
     out = options.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    preset = our_deployment(options.kernels_fabric, context_length(options.kernels, "profile_nsys"))
+    preset = our_deployment()
     draft_tokens = preset["pools"]["main"]["groups"][0]["arch"]["draft_tokens"]
     parsed = complete(read_parsed(options.kernels / "profile_nsys/parsed.json"), draft_tokens)
     steps, left_out = measured_steps(parsed, draft_tokens)
     served = served_requests(options.requests, draft_tokens)
-    ours = None
+    ours, priced_on, requests_missing = None, "not priced (`--measured-only`)", 0
     if not options.measured_only:
-        predict(steps, preset, out)
-        ours = simulate(
-            our_deployment(
-                options.requests_fabric, context_length(options.requests, "profile_workload")
-            ),
-            options.requests,
-            served,
-            out,
+        kernels_case = our_deployment(
+            fabric=options.kernels_fabric,
+            max_model_len=context_length(options.kernels, "profile_nsys"),
         )
-        if set(ours) != set(served.times):
-            raise SystemExit("the replay and the pass have different requests")
+        missing = missing_rows(kernels_case, out)
+        predict(steps, preset if missing else kernels_case, missing, out)
+        requests_case = our_deployment(
+            fabric=options.requests_fabric,
+            max_model_len=context_length(options.requests, "profile_workload"),
+        )
+        requests_missing = sum(missing_rows(requests_case, out).values())
+        if not requests_missing:
+            ours = simulate(requests_case, options.requests, served, out)
+            if set(ours) != set(served.times):
+                raise SystemExit("the replay and the pass have different requests")
+        priced_on = f"priced on {date.today()} with the profile.db of commit {database_version()}"
     apart = not_comparable(options.kernels)
     kernels, requests = kernel_table(steps, apart), request_table(served, ours)
     (out / "comparison.json").write_text(
         json.dumps(
             {
+                "ours": priced_on,
                 "kernels": kernels,
                 "requests": requests,
+                "requests_rows_missing": requests_missing,
                 "accept_rate": served.accept_rate,
                 "left_out": [step.iteration for step in left_out],
             },
@@ -685,6 +738,8 @@ def main() -> None:
             served,
             (options.kernels_fabric, options.requests_fabric),
             apart,
+            priced_on,
+            requests_missing,
         )
     )
     print(out / "comparison.md")

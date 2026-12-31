@@ -99,5 +99,23 @@ def test_our_side_takes_the_context_length_of_the_capture(script, tmp_path):
         "server: {extra_args: [--max-running-requests, '16', --context-length, '16384']}"
     )
     length = script.context_length(tmp_path, "profile_nsys")
-    (group,) = script.our_deployment("pcie", length)["pools"]["main"]["groups"]
+    (group,) = script.our_deployment(fabric="pcie", max_model_len=length)["pools"]["main"]["groups"]
     assert (group["arch"]["max_model_len"], group["arch"]["fabric"]) == (16384, "pcie")
+
+
+def test_a_family_with_missing_rows_is_named_and_left_out_of_the_sums(script):
+    def step(kind, missing):
+        times = dict.fromkeys((family.name for family in script.FAMILIES), 1.0)
+        return script.Step(1, kind, 9, times, 5.0, {}, times, 5.0, missing)
+
+    steps = [step("decode, 16 requests", {"index select": 72}), step("prefill, 2048 tokens", {})]
+    rows = {
+        (row["step"].split(",")[0], row["kernels"]): row for row in script.kernel_table(steps, {})
+    }
+    select = rows["decode", "index select"]
+    assert (select["ours_ms"], select["incomparable"]) == (None, "72 rows missing, not compared")
+    assert rows["decode", "GPU busy, every row"]["ours_ms"] is None
+    families = len(script.FAMILIES)
+    assert rows["decode", "all comparable rows"]["ours_ms"] == families - 1
+    assert rows["prefill", "all comparable rows"]["ours_ms"] == families
+    assert rows["prefill", "GPU busy, every row"]["ours_ms"] == 5.0
