@@ -174,3 +174,34 @@ register(
 )
 
 __all__ = ["DsaSparseMlaPrefillArgs", "KIND"]
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_nvfp4_gather_flash_attention",
+        # vLLM `_supports_nvfp4_fa4_prefill`: SM100 only.
+        supports=BackendSupport(
+            compute=frozenset({DType.FP8_E4M3}),
+            kv=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_sparse_mla_prefill_nvfp4",
+            function_name="profile_dsa_sparse_mla_prefill_vllm_nvfp4",
+        ),
+        table_name=KIND,
+        args_schema=DsaSparseMlaPrefillArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_nightly_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's nightly (c314ea5e) over an NVFP4 cache: gather every request's rows"
+                " into an FP8 workspace, remap the top-k ids to it, run FlashAttention's"
+                " one-CTA FP8 sparse MLA kernel, and zero the rows that selected nothing."
+                " A window is a pair whose context is the span it reaches."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/ops/nvfp4_kv_gather.py",
+        ),
+    )
+)

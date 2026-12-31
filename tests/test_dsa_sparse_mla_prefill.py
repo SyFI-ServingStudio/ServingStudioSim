@@ -39,7 +39,11 @@ def test_args_and_registration_preserve_varlen_request_boundaries():
     assert args.q_dtype is args.cache_dtype is DType.FP8_E4M3
     assert args.output_dtype is DType.BF16
 
-    assert known_backends(KIND) == ["flashinfer_trtllm_fp8", "vllm_flashmla_upconvert_bf16"]
+    assert known_backends(KIND) == [
+        "flashinfer_trtllm_fp8",
+        "vllm_flashmla_upconvert_bf16",
+        "vllm_nvfp4_gather_flash_attention",
+    ]
     spec = find_kernel_profiler_spec(KIND, "flashinfer_trtllm_fp8")
     assert spec.args_schema is DsaSparseMlaPrefillArgs
     assert spec.subprocess_env == "vllm_env"
@@ -285,3 +289,35 @@ def test_flashmla_chunks_follow_vllms_prefill_workspace():
         shape.valid_counts[4:],
     ]
     assert runner._chunks(_flashmla_shape(((2, 3), (3, 70))))[0].pairs == ((2, 3), (3, 70))
+
+
+_NVFP4_SPEC = {
+    **_BASE_SPEC,
+    "num_heads": 64,
+    "cache_dtype": "nvfp4_e2m1",
+    "cache_layout": "paged_mqa_nvfp4_latent_fp8_rope",
+}
+
+
+def test_nvfp4_backend_takes_only_its_cache_and_widths():
+    from profiling.runners.attention import dsa_sparse_mla_prefill_nvfp4 as nvfp4
+
+    assert nvfp4._validate(**_NVFP4_SPEC).num_queries == 3
+    for bad in ({"cache_dtype": "fp8_e4m3"}, {"num_heads": 128}, {"selected_k": 2000}):
+        with pytest.raises(ProfilerNotImplemented):
+            nvfp4._validate(**{**_NVFP4_SPEC, **bad})
+    with pytest.raises(ProfilerNotImplemented, match="one workspace"):
+        nvfp4._validate(**{**_NVFP4_SPEC, "query_context_pairs": ((1, 300_000), (1, 300_000))})
+
+
+def test_nvfp4_rows_decode_to_the_fp8_rows_the_gather_writes():
+    from profiling.runners.attention.dsa_sparse_mla_prefill_nvfp4 import template
+
+    stored, fp8 = template(torch, "cpu")
+    values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    byte = stored[:, 100].long()  # latent values 200 (low nibble) and 201 (high)
+    for dim, code in ((200, byte & 15), (201, byte >> 4)):
+        s = dim // 16
+        scale = stored[:, 320 + 8 * (s & 3) + (s >> 2)].contiguous().view(torch.float8_e4m3fn)
+        want = values[code & 7] * (1 - 2.0 * (code >> 3)) * scale.float()
+        assert torch.equal(want.to(torch.float8_e4m3fn).float(), fp8[:, dim].float())
