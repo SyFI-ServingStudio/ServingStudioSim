@@ -23,7 +23,7 @@ L = 131072  # --max-model-len
 CHUNK = 2048  # --max-num-batched-tokens per DP rank
 MAX_NUM_SEQS = 64
 SNAPSHOT = "models--Inferact--GLM-5.4-NVFP4/snapshots/4f25c919c6d9465c592683b95c01ca1befa288b7"
-CORPUS = "logs/20261231_0_glm54_dp8_capture/01_dp8_diverse_100/profile_corpus/token_corpus/manifest.json"  # this pack's own token_corpus pass
+CORPUS = "hf://datasets/UW-SyFI/servingstudio-workload@8029263771d1dbe32dacf0845359f32f379700aa/glm54_nvfp4/vllm/diverse_100/capture/20261231/manifest.json"
 
 
 def capture_sizes(chunk: int) -> list[int]:
