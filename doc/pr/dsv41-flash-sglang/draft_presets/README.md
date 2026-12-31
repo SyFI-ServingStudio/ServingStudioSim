@@ -4,10 +4,12 @@
 checkout of this repository, without a GPU:
 
 ```bash
+git submodule update --init --recursive   # the build needs it
+uv sync
 P=doc/pr/dsv41-flash-sglang/draft_presets/rtxpro6000_sglang_tp4_ep4_dspark.yaml
-python -m launcher --no-gpu $P --export-missing missing.json   # 0 specs
-python -m launcher --no-gpu $P --dry-run
-python -m launcher --no-gpu $P                                  # logs/dsv41_flash_sglang_rtxpro6000/pcie
+uv run python -m launcher --no-gpu $P --export-missing missing.json   # 0 specs
+uv run python -m launcher --no-gpu $P --dry-run
+uv run python -m launcher --no-gpu $P   # writes logs/dsv41_flash_sglang_rtxpro6000/pcie
 ```
 
 `--no-gpu` makes a missing row an error. Without it the launcher would measure that row on the local GPU.
@@ -35,11 +37,13 @@ Edition" cards without NVLink: TP4 attention, EP4 experts, DSpark with 6 draft t
 
 **The Engram lookup is priced only by an explicit approximation**, `sglang_triton_anonymous_table`, which
 `rtxpro6000_sglang_tp4_ep4_dspark.yaml` names for its two Engram roles. The engine's own placement, one table in
-shared memory (190 GB) for the four ranks, needs `/sys/kernel/mm/transparent_hugepage/shmem_enabled` at `advise`,
+shared memory (189 GiB) for the four ranks, needs `/sys/kernel/mm/transparent_hugepage/shmem_enabled` at `advise`,
 `within_size` or `always`, and `sglang_triton` has not been measured on such a host. It stays the arch's default: a
 preset that names no backend fails for its 36 rows.
 
-`fabric` has two values. The prices of each rest on their own collective rows. What PR #128's two hosts can check:
+`fabric` is `pcie`: collectives go through host memory. `pcie_p2p`, where GPUs read each other's memory, has no rows and
+no price here, and a `pcie` number never stands for it. `pcie` depends on the host too: PR #128's first host needs 1.6
+times our time for a 16 MiB all-reduce ([`../PR.md`](../PR.md#hosts)). What PR #128's two hosts can check:
 
 | | `pcie`: Massed Compute, NCCL through host memory | `pcie_p2p`: RunPod, GPUs read each other's memory |
 | --- | --- | --- |
@@ -50,8 +54,8 @@ preset that names no backend fails for its 36 rows.
 
 - Both hosts ran v0.5.23 with patches, not 9d547e19. The comparison is history and accepts nothing.
 - Both cases ran with `--context-length 16384`; the presets here have the model's 1,048,576. The decode index selection
-  works on a table as wide as that length, so the script prices our side at the capture's length. That needs 72 more
-  `dense_indexer_select_decode` rows.
+  works on a table as wide as that length. The 72 `dense_indexer_select_decode` rows of that length are missing, so
+  the script reports the index selection of decode steps and all requests as not compared, and compares the rest.
 - For `pcie_p2p` there is no measured TTFT or TPOT.
 - The two hosts differ in more than the fabric, so the difference between them is not the effect of P2P alone.
 - On the 4 KiB host the engine warns of lookups about ten times slower. The capture does not show that: 370 us in a
@@ -61,7 +65,8 @@ preset that names no backend fails for its 36 rows.
 ## What each number rests on
 
 Measured:
-- kernel times, once the rows are merged (one card for single-GPU kernels, four cards for communication);
+- kernel times (one card for single-GPU kernels, four cards for communication). `../PR.md` says which rows have no
+  evidence of the loaded clock;
 - the target's expert routing: tokens captured on vLLM with 5 draft tokens, 2026-11-06. The routes belong to
   the model and the text, but the capture's verify width is one row narrower than here;
 - `attn_gpu_memory_gb` 6.0: it gives the 2,908,672 tokens, to one page, that a v0.5.23 server printed on this
@@ -88,9 +93,9 @@ Free parameters:
 
 ## Before these become public
 
-1. The rows are merged and `--export-missing` lists nothing for either fabric.
-2. `sglang_triton` is measured on a four-card host with huge pages in shared memory. The approximation is not
-   registered for public use.
-3. A published workload with the acceptance of 6 draft tokens: the published diverse_100 trace has five values
-   per request and cannot run with six. Until then users give `accept_rate` themselves.
-4. `tests/golden/arch` is recorded, and the arch presets pass `just test-presets`.
+1. One of the two real Engram deployments is measured: `host_private` (36 rows, one card, on hosts like those already
+   used) or `host_shared` (36 rows, a host with huge pages in shared memory). [`../PR.md`](../PR.md) compares them. The
+   approximation is not registered for public use.
+2. A published workload with the acceptance of 6 draft tokens: the published diverse_100 trace has five values per
+   request and cannot run with six. Until then users give `accept_rate` themselves.
+3. The arch presets pass `just test-presets`.

@@ -1,0 +1,423 @@
+kernel	backend	args_hash	loaded_probe	session	part	card	sm_mhz_median	sm_mhz_min	sm_mhz_max	time_us	args
+clamped_swiglu	sglang_jit	04257D15050BA7E7	none	three	0002	0	2325.0	2325.0	2332.0	12.460	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 7168}
+clamped_swiglu	sglang_jit	06634351BE1C7D06	none	three	0002	0	2325.0	2325.0	2325.0	119.119	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 65536}
+clamped_swiglu	sglang_jit	1CD8D5A461640E75	none	three	0002	0	2325.0	2325.0	2332.0	21.605	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 13312}
+clamped_swiglu	sglang_jit	232CD1D48D0561CC	none	three	0002	0	2332.0	2325.0	2332.0	18.544	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 11264}
+clamped_swiglu	sglang_jit	34F2781911A44344	none	three	0002	0	2328.5	2325.0	2332.0	12.854	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 7424}
+clamped_swiglu	sglang_jit	373BD9A9C2E6983D	none	three	0002	0	2325.0	2325.0	2332.0	44.552	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 28672}
+clamped_swiglu	sglang_jit	3B2347808EAD7411	none	three	0002	0	2325.0	2325.0	2325.0	23.144	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 14336}
+clamped_swiglu	sglang_jit	4597F356A1608089	none	three	0002	0	2325.0	2325.0	2332.0	13.997	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 8192}
+clamped_swiglu	sglang_jit	49BF16752D01067A	none	three	0002	0	2325.0	2325.0	2325.0	32.325	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 20480}
+clamped_swiglu	sglang_jit	5B4303418F435DE9	none	three	0002	0	no sample			1174.890	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 524288}
+clamped_swiglu	sglang_jit	67C89365F6D2D5BA	none	three	0002	0	2325.0	2325.0	2332.0	17.051	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 10240}
+clamped_swiglu	sglang_jit	8AE29BD986D54701	none	three	0002	0	2325.0	2325.0	2325.0	13.205	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 7680}
+clamped_swiglu	sglang_jit	AAD3AD29FF1D35EF	none	three	0002	0	2332.0	2332.0	2332.0	2381.081	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 1048576}
+clamped_swiglu	sglang_jit	AD635AE3CD6860B5	none	three	0002	0	2325.0	2325.0	2332.0	26.217	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 16384}
+clamped_swiglu	sglang_jit	AFE794E56F583E83	none	three	0002	0	2328.5	2325.0	2347.0	11.687	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 6656}
+clamped_swiglu	sglang_jit	B8B182D17690F2CB	none	three	0002	0	2325.0	2325.0	2332.0	24.678	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 15360}
+clamped_swiglu	sglang_jit	BC88E3E17536022E	none	three	0002	0	2325.0	2325.0	2332.0	15.547	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 9216}
+clamped_swiglu	sglang_jit	C2793FA634C08D6D	none	three	0002	0	2332.0	2332.0	2332.0	570.198	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 262144}
+clamped_swiglu	sglang_jit	D460E7269E884637	none	three	0002	0	2325.0	2325.0	2325.0	38.443	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 24576}
+clamped_swiglu	sglang_jit	D6378AE095503FC9	none	three	0002	0	2332.0	2332.0	2332.0	266.665	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 131072}
+clamped_swiglu	sglang_jit	D9CE6F2810A04B5A	none	three	0002	0	2325.0	2325.0	2332.0	12.062	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 6912}
+clamped_swiglu	sglang_jit	DF33638234BDD402	none	three	0002	0	2325.0	2325.0	2325.0	50.713	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 32768}
+clamped_swiglu	sglang_jit	E278A82ACE7C72E3	none	three	0002	0	2325.0	2325.0	2332.0	20.063	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 12288}
+clamped_swiglu	sglang_jit	F07C81D84028C5C2	none	three	0002	0	2328.5	2325.0	2332.0	13.594	{"dtype": "bf16", "hidden_dim": 576, "num_rows": 7936}
+elementwise	torch_sglang	026ACC3530547716	none	three	0005	0	2370.0	2317.0	2422.0	216.896	{"input_size_bytes": 162529280, "output_size_bytes": 81264640}
+elementwise	torch_sglang	0BE0D7DFA4DB6B70	none	three	0005	0	2325.0	2325.0	2325.0	85.038	{"input_size_bytes": 96468992, "output_size_bytes": 96468992}
+elementwise	torch_sglang	0D204602F9BB56DE	none	three	0005	0	2328.5	2325.0	2332.0	127.360	{"input_size_bytes": 134217728, "output_size_bytes": 134217728}
+elementwise	torch_sglang	0E21EF2B485FF004	none	three	0005	0	2310.0	2310.0	2310.0	82.590	{"input_size_bytes": 62914560, "output_size_bytes": 31457280}
+elementwise	torch_sglang	113BE77FEA48CDCB	none	three	0005	0	2422.0	2422.0	2422.0	568.617	{"input_size_bytes": 419430400, "output_size_bytes": 209715200}
+elementwise	torch_sglang	188AFA5908C9BE15	none	three	0005	0	2328.5	2325.0	2332.0	74.756	{"input_size_bytes": 88080384, "output_size_bytes": 88080384}
+elementwise	torch_sglang	1CCC74076086E4B1	none	three	0005	0	2313.5	2310.0	2317.0	105.995	{"input_size_bytes": 81264640, "output_size_bytes": 40632320}
+elementwise	torch_sglang	1F8806F36E0240DC	none	three	0005	0	2325.0	2325.0	2325.0	260.847	{"input_size_bytes": 234881024, "output_size_bytes": 234881024}
+elementwise	torch_sglang	20B6FAE16DCB7A41	none	three	0005	0	2332.0	2332.0	2332.0	11671.122	{"input_size_bytes": 8589934592, "output_size_bytes": 8589934592}
+elementwise	torch_sglang	21D9757E70678E20	none	three	0005	0	2422.0	2415.0	2422.0	278.578	{"input_size_bytes": 209715200, "output_size_bytes": 104857600}
+elementwise	torch_sglang	22D234323C67A6BD	none	three	0005	0	2362.0	2362.0	2362.0	6213.411	{"input_size_bytes": 2684354560, "output_size_bytes": 1342177280}
+elementwise	torch_sglang	24A950F75B143C0D	none	three	0005	0	2325.0	2325.0	2325.0	113.329	{"input_size_bytes": 121634816, "output_size_bytes": 121634816}
+elementwise	torch_sglang	24BC5F603BB5F964	none	three	0005	0	2313.5	2310.0	2317.0	130.252	{"input_size_bytes": 99614720, "output_size_bytes": 49807360}
+elementwise	torch_sglang	26F55C294A36C4F6	none	three	0005	0	2422.0	2370.0	2422.0	251.428	{"input_size_bytes": 188743680, "output_size_bytes": 94371840}
+elementwise	torch_sglang	283079C3B6F2F5EC	none	three	0005	0	2310.0	2310.0	2310.0	99.132	{"input_size_bytes": 76021760, "output_size_bytes": 38010880}
+elementwise	torch_sglang	30B0357702C85714	none	three	0005	0	2422.0	2422.0	2422.0	12427.620	{"input_size_bytes": 5368709120, "output_size_bytes": 2684354560}
+elementwise	torch_sglang	3216163E4DBD6B72	none	three	0005	0	2313.5	2310.0	2317.0	89.731	{"input_size_bytes": 68157440, "output_size_bytes": 34078720}
+elementwise	torch_sglang	3E6627EC88923B5D	none	three	0005	0	2321.0	2317.0	2325.0	190.404	{"input_size_bytes": 141557760, "output_size_bytes": 70778880}
+elementwise	torch_sglang	43F05BE5EA5A7FC9	none	three	0005	0	2422.0	2400.0	2422.0	308.344	{"input_size_bytes": 230686720, "output_size_bytes": 115343360}
+elementwise	torch_sglang	446CCBF2A58841BB	none	three	0005	0	2317.0	2310.0	2325.0	76.229	{"input_size_bytes": 57671680, "output_size_bytes": 28835840}
+elementwise	torch_sglang	44A88BA6FD201350	none	three	0005	0	2317.0	2310.0	2317.0	69.458	{"input_size_bytes": 52428800, "output_size_bytes": 26214400}
+elementwise	torch_sglang	49AA50D211862C62	none	three	0005	0	2317.0	2317.0	2317.0	154.168	{"input_size_bytes": 115343360, "output_size_bytes": 57671680}
+elementwise	torch_sglang	4A053D92F6D4428F	none	three	0005	0	2310.0	2310.0	2332.0	86.027	{"input_size_bytes": 65536000, "output_size_bytes": 32768000}
+elementwise	torch_sglang	56E20DADBA369F0C	none	three	0005	0	2388.5	2355.0	2422.0	24868.434	{"input_size_bytes": 10737418240, "output_size_bytes": 5368709120}
+elementwise	torch_sglang	58B83A408466D13C	none	three	0005	0	2328.5	2325.0	2332.0	123.205	{"input_size_bytes": 130023424, "output_size_bytes": 130023424}
+elementwise	torch_sglang	5C06F049F68E2CB6	none	three	0005	0	2362.0	2362.0	2362.0	800.529	{"input_size_bytes": 587202560, "output_size_bytes": 293601280}
+elementwise	torch_sglang	5E18BA0539A92E2C	none	three	0005	0	2325.0	2325.0	2325.0	99.166	{"input_size_bytes": 109051904, "output_size_bytes": 109051904}
+elementwise	torch_sglang	5EE726FA07752A37	none	three	0005	0	2317.5	2310.0	2325.0	109.229	{"input_size_bytes": 83886080, "output_size_bytes": 41943040}
+elementwise	torch_sglang	5FB6297486E91FC6	none	three	0005	0	2310.0	2310.0	2310.0	92.825	{"input_size_bytes": 70778880, "output_size_bytes": 35389440}
+elementwise	torch_sglang	600A2BEDE29DB133	none	three	0005	0	2370.0	2370.0	2370.0	685.217	{"input_size_bytes": 503316480, "output_size_bytes": 251658240}
+elementwise	torch_sglang	611678D2466A5EED	none	three	0005	0	2321.0	2317.0	2325.0	213.105	{"input_size_bytes": 157286400, "output_size_bytes": 78643200}
+elementwise	torch_sglang	6362A195D97B04CB	none	three	0005	0	2362.0	2362.0	2362.0	1837.240	{"input_size_bytes": 1342177280, "output_size_bytes": 671088640}
+elementwise	torch_sglang	651BAC950AF5B389	none	three	0005	0	2332.0	2332.0	2332.0	5802.651	{"input_size_bytes": 4294967296, "output_size_bytes": 4294967296}
+elementwise	torch_sglang	6C549A199338D728	none	three	0005	0	2324.5	2317.0	2332.0	146.328	{"input_size_bytes": 110100480, "output_size_bytes": 55050240}
+elementwise	torch_sglang	6C73BC3135DB5756	none	three	0005	0	2328.5	2325.0	2332.0	109.196	{"input_size_bytes": 117440512, "output_size_bytes": 117440512}
+elementwise	torch_sglang	6F08BB6D5060B7A5	none	three	0005	0	2422.0	2355.0	2422.0	49774.592	{"input_size_bytes": 21474836480, "output_size_bytes": 10737418240}
+elementwise	torch_sglang	6F09AC7203D24590	none	three	0005	0	2325.0	2325.0	2325.0	398.151	{"input_size_bytes": 335544320, "output_size_bytes": 335544320}
+elementwise	torch_sglang	725D5E34A45E9AF0	none	three	0005	0	2325.0	2325.0	2325.0	283.897	{"input_size_bytes": 251658240, "output_size_bytes": 251658240}
+elementwise	torch_sglang	72921EE76841DA37	none	three	0005	0	2325.0	2325.0	2325.0	191.897	{"input_size_bytes": 184549376, "output_size_bytes": 184549376}
+elementwise	torch_sglang	74D3AD3E5A89E703	none	three	0005	0	2317.0	2317.0	2317.0	160.536	{"input_size_bytes": 120586240, "output_size_bytes": 60293120}
+elementwise	torch_sglang	77B2DADA054C54CE	none	three	0005	0	2422.0	2400.0	2422.0	221.201	{"input_size_bytes": 167772160, "output_size_bytes": 83886080}
+elementwise	torch_sglang	830FDC83B361FC05	none	three	0005	0	2332.0	2317.0	2347.0	59.567	{"input_size_bytes": 44564480, "output_size_bytes": 22282240}
+elementwise	torch_sglang	862C84CF3B876C51	none	three	0005	0	2324.5	2317.0	2332.0	138.160	{"input_size_bytes": 104857600, "output_size_bytes": 52428800}
+elementwise	torch_sglang	86F31FB0F5894564	none	three	0005	0	2325.0	2325.0	2325.0	23412.401	{"input_size_bytes": 17179869184, "output_size_bytes": 17179869184}
+elementwise	torch_sglang	8841B85775CF7E33	none	three	0005	0	2325.0	2325.0	2325.0	488.913	{"input_size_bytes": 402653184, "output_size_bytes": 402653184}
+elementwise	torch_sglang	8BCC711C9E1FC4F6	none	three	0005	0	2325.0	2325.0	2325.0	149.957	{"input_size_bytes": 150994944, "output_size_bytes": 150994944}
+elementwise	torch_sglang	94D29B0CDE593373	none	three	0005	0	2332.0	2332.0	2332.0	306.106	{"input_size_bytes": 268435456, "output_size_bytes": 268435456}
+elementwise	torch_sglang	958B44E9F7A63D48	none	three	0005	0	2422.0	2422.0	2422.0	422.120	{"input_size_bytes": 314572800, "output_size_bytes": 157286400}
+elementwise	torch_sglang	9CBDF7CA0E662F83	none	three	0005	0	2325.0	2325.0	2325.0	104.725	{"input_size_bytes": 113246208, "output_size_bytes": 113246208}
+elementwise	torch_sglang	9D9525204879A5B9	none	three	0005	0	2321.0	2310.0	2332.0	102.470	{"input_size_bytes": 78643200, "output_size_bytes": 39321600}
+elementwise	torch_sglang	A269DB76E39D8554	none	three	0005	0	2332.0	2332.0	2332.0	581.968	{"input_size_bytes": 469762048, "output_size_bytes": 469762048}
+elementwise	torch_sglang	A380FC1DCED3A5BF	none	three	0005	0	2325.0	2325.0	2325.0	88.126	{"input_size_bytes": 100663296, "output_size_bytes": 100663296}
+elementwise	torch_sglang	A88ED8A6020E1346	none	three	0005	0	2321.0	2317.0	2325.0	206.043	{"input_size_bytes": 152043520, "output_size_bytes": 76021760}
+elementwise	torch_sglang	AADA6EFE98CE6ED1	none	three	0005	0	2324.5	2317.0	2332.0	115.681	{"input_size_bytes": 89128960, "output_size_bytes": 44564480}
+elementwise	torch_sglang	AB221891908D09FA	none	three	0005	0	2317.0	2317.0	2317.0	169.287	{"input_size_bytes": 125829120, "output_size_bytes": 62914560}
+elementwise	torch_sglang	ABE7E36E0616319B	none	three	0005	0	2317.0	2310.0	2317.0	66.178	{"input_size_bytes": 49807360, "output_size_bytes": 24903680}
+elementwise	torch_sglang	ACB0D790B8B28AEB	none	three	0005	0	2321.0	2317.0	2325.0	124.052	{"input_size_bytes": 94371840, "output_size_bytes": 47185920}
+elementwise	torch_sglang	AE1B22C2CBBEEB9C	none	three	0005	0	2332.0	2332.0	2332.0	1404.852	{"input_size_bytes": 1073741824, "output_size_bytes": 1073741824}
+elementwise	torch_sglang	B0604BC2E5DFF183	none	three	0005	0	2325.0	2325.0	2325.0	80.027	{"input_size_bytes": 92274688, "output_size_bytes": 92274688}
+elementwise	torch_sglang	B686628196C9570F	none	three	0005	0	2325.0	2325.0	2325.0	238.392	{"input_size_bytes": 218103808, "output_size_bytes": 218103808}
+elementwise	torch_sglang	C5A559FC3925A556	none	three	0005	0	2321.0	2310.0	2332.0	95.734	{"input_size_bytes": 73400320, "output_size_bytes": 36700160}
+elementwise	torch_sglang	CBA955F955CAD002	none	three	0005	0	2422.0	2422.0	2422.0	914.649	{"input_size_bytes": 671088640, "output_size_bytes": 335544320}
+elementwise	torch_sglang	D687AB5ED02378CB	none	three	0005	0	2321.0	2317.0	2325.0	182.752	{"input_size_bytes": 136314880, "output_size_bytes": 68157440}
+elementwise	torch_sglang	D77560A46D1FC686	none	three	0005	0	2325.0	2325.0	2325.0	672.005	{"input_size_bytes": 536870912, "output_size_bytes": 536870912}
+elementwise	torch_sglang	D903B68A4BF18D98	none	three	0005	0	2422.0	2392.0	2422.0	1.712	{"input_size_bytes": 16384, "output_size_bytes": 16384}
+elementwise	torch_sglang	E1F2DE94C8D37468	none	three	0005	0	2328.5	2325.0	2332.0	117.191	{"input_size_bytes": 125829120, "output_size_bytes": 125829120}
+elementwise	torch_sglang	E4828FD623E5B60C	none	three	0005	0	2422.0	2415.0	2422.0	365.668	{"input_size_bytes": 272629760, "output_size_bytes": 136314880}
+elementwise	torch_sglang	E54FF260EF98AB25	none	three	0005	0	2317.0	2317.0	2317.0	73.096	{"input_size_bytes": 55050240, "output_size_bytes": 27525120}
+elementwise	torch_sglang	E6B92872DE61D89F	none	three	0005	0	2332.0	2332.0	2332.0	214.381	{"input_size_bytes": 201326592, "output_size_bytes": 201326592}
+elementwise	torch_sglang	E81FF95340E368E1	none	three	0005	0	2317.0	2317.0	2317.0	79.359	{"input_size_bytes": 60293120, "output_size_bytes": 30146560}
+elementwise	torch_sglang	E9A5DCA178DB1118	none	three	0005	0	2325.0	2325.0	2325.0	170.549	{"input_size_bytes": 167772160, "output_size_bytes": 167772160}
+elementwise	torch_sglang	E9CBD35B501DE109	none	three	0005	0	2328.5	2325.0	2332.0	94.427	{"input_size_bytes": 104857600, "output_size_bytes": 104857600}
+elementwise	torch_sglang	E9DCD4ED11CBD3AF	none	three	0005	0	2317.0	2310.0	2332.0	62.714	{"input_size_bytes": 47185920, "output_size_bytes": 23592960}
+elementwise	torch_sglang	EB516708D441990A	none	three	0005	0	2332.0	2332.0	2332.0	452.318	{"input_size_bytes": 335544320, "output_size_bytes": 167772160}
+elementwise	torch_sglang	ED502A60FA507F3B	none	three	0005	0	2321.0	2317.0	2325.0	198.615	{"input_size_bytes": 146800640, "output_size_bytes": 73400320}
+elementwise	torch_sglang	EE009BBAAEB0ED1B	none	three	0005	0	2422.0	2400.0	2422.0	393.929	{"input_size_bytes": 293601280, "output_size_bytes": 146800640}
+elementwise	torch_sglang	F05482E0BECB1237	none	three	0005	0	2321.0	2317.0	2325.0	176.924	{"input_size_bytes": 131072000, "output_size_bytes": 65536000}
+elementwise	torch_sglang	F8E9E644B1591F4A	none	three	0005	0	2422.0	2392.0	2422.0	334.859	{"input_size_bytes": 251658240, "output_size_bytes": 125829120}
+elementwise	torch_sglang	FF3D0FD9BEB00659	none	three	0005	0	2332.0	2332.0	2332.0	2871.426	{"input_size_bytes": 2147483648, "output_size_bytes": 2147483648}
+engram_lookup	sglang_triton_anonymous_table	0A291E9CE560A824	none	one	0000	0	2370.0	2370.0	2377.0	16.808	{"head_dim": 256, "local_heads": 24, "num_tokens": 2, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	18EDFED7FED1F937	none	one	0000	0	2370.0	2370.0	2370.0	21.356	{"head_dim": 256, "local_heads": 24, "num_tokens": 4, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	3400B66929B767A3	none	one	0000	0	2362.0	2362.0	2370.0	46.137	{"head_dim": 256, "local_heads": 24, "num_tokens": 8, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	3E49C787A689F1D8	none	one	0000	0	2370.0	2370.0	2370.0	2001.782	{"head_dim": 256, "local_heads": 24, "num_tokens": 1536, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	406DFE57B011581A	none	one	0000	0	2377.0	2377.0	2377.0	120.883	{"head_dim": 256, "local_heads": 24, "num_tokens": 48, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	42751A16CBD83556	none	one	0000	0	2370.0	2370.0	2370.0	2473.351	{"head_dim": 256, "local_heads": 24, "num_tokens": 2048, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	4511E0718CE7578C	none	one	0000	0	2370.0	2370.0	2370.0	847.249	{"head_dim": 256, "local_heads": 24, "num_tokens": 512, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	4AB69234BCAC7C48	none	one	0000	0	2370.0	2362.0	2377.0	46.081	{"head_dim": 256, "local_heads": 24, "num_tokens": 8, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	4C6FBBB0E105832E	none	one	0000	0	2377.0	2377.0	2377.0	389.372	{"head_dim": 256, "local_heads": 24, "num_tokens": 192, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	51B8AD29B223A308	none	one	0000	0	2377.0	2377.0	2377.0	2472.856	{"head_dim": 256, "local_heads": 24, "num_tokens": 2048, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	5505429330FA5F49	none	one	0000	0	2370.0	2370.0	2370.0	92.071	{"head_dim": 256, "local_heads": 24, "num_tokens": 32, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	55C33E607CB6D374	none	one	0000	0	2377.0	2377.0	2377.0	846.893	{"head_dim": 256, "local_heads": 24, "num_tokens": 512, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	581FAE41FCE3967F	none	one	0000	0	2377.0	2377.0	2377.0	502.006	{"head_dim": 256, "local_heads": 24, "num_tokens": 256, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	59617F6417F6655D	none	one	0000	0	2373.5	2370.0	2377.0	91.987	{"head_dim": 256, "local_heads": 24, "num_tokens": 32, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	5D2B1E0FCC5079D0	none	one	0000	0	no sample			1463.495	{"head_dim": 256, "local_heads": 24, "num_tokens": 1024, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	6178ED21754BB70F	none	one	0000	0	2370.0	2370.0	2370.0	61.812	{"head_dim": 256, "local_heads": 24, "num_tokens": 16, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	6662F94A4F084071	none	one	0000	0	2370.0	2370.0	2370.0	492.773	{"head_dim": 256, "local_heads": 24, "num_tokens": 256, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	6BF8CEFA3CE12ECB	none	one	0000	0	2377.0	2377.0	2377.0	671.817	{"head_dim": 256, "local_heads": 24, "num_tokens": 384, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	708ABC7DF30372F5	none	one	0000	0	2370.0	2370.0	2377.0	21.331	{"head_dim": 256, "local_heads": 24, "num_tokens": 4, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	7EA798E9A350845D	none	one	0000	0	2370.0	2370.0	2370.0	209.745	{"head_dim": 256, "local_heads": 24, "num_tokens": 96, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	9227D4C31C9F142F	none	one	0000	0	2377.0	2377.0	2377.0	148.650	{"head_dim": 256, "local_heads": 24, "num_tokens": 64, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	935F37F34B91D849	none	one	0000	0	2370.0	2370.0	2370.0	148.758	{"head_dim": 256, "local_heads": 24, "num_tokens": 64, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	96B8AD188441DA56	none	one	0000	0	2377.0	2377.0	2377.0	1165.507	{"head_dim": 256, "local_heads": 24, "num_tokens": 768, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	9E53E04ACECDE40A	none	one	0000	0	2370.0	2370.0	2370.0	1165.883	{"head_dim": 256, "local_heads": 24, "num_tokens": 768, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	A2906E23CE73B5C1	none	one	0000	0	2370.0	2370.0	2370.0	120.946	{"head_dim": 256, "local_heads": 24, "num_tokens": 48, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	A82A1C22D19A763C	none	one	0000	0	2377.0	2370.0	2377.0	16.808	{"head_dim": 256, "local_heads": 24, "num_tokens": 2, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	B80FC157AC67FD7E	none	one	0000	0	2370.0	2370.0	2377.0	15.134	{"head_dim": 256, "local_heads": 24, "num_tokens": 1, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	BA43F6755033A91D	none	one	0000	0	2370.0	2370.0	2370.0	265.535	{"head_dim": 256, "local_heads": 24, "num_tokens": 128, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	C48060D0AFDC3C18	none	one	0000	0	2377.0	2377.0	2377.0	2001.671	{"head_dim": 256, "local_heads": 24, "num_tokens": 1536, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	C7995FCAA487C4B3	none	one	0000	0	2373.5	2370.0	2377.0	61.746	{"head_dim": 256, "local_heads": 24, "num_tokens": 16, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	CCCDFD2063B20D73	none	one	0000	0	2377.0	2377.0	2377.0	209.528	{"head_dim": 256, "local_heads": 24, "num_tokens": 96, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	D1CC4FB305F78209	none	one	0000	0	no sample			1463.187	{"head_dim": 256, "local_heads": 24, "num_tokens": 1024, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	D594978066EBD6D0	none	one	0000	0	2377.0	2377.0	2377.0	15.101	{"head_dim": 256, "local_heads": 24, "num_tokens": 1, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	E12D877363F6F336	none	one	0000	0	2377.0	2370.0	2377.0	265.422	{"head_dim": 256, "local_heads": 24, "num_tokens": 128, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384016682, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	E9E79A51CAC7E487	none	one	0000	0	2370.0	2370.0	2370.0	672.086	{"head_dim": 256, "local_heads": 24, "num_tokens": 384, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+engram_lookup	sglang_triton_anonymous_table	EA7DD2CA513F46C9	none	one	0000	0	2370.0	2370.0	2370.0	389.639	{"head_dim": 256, "local_heads": 24, "num_tokens": 192, "quant_block_size": 32, "residency": "host_shared", "table_rows": 384006168, "weight_dtype": "fp8_e4m3"}
+mhc_post	sglang_auto	0954E08E66CF76CB	none	three	0000	0	2340.0	2340.0	2340.0	2.490	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 16}
+mhc_post	sglang_auto	09726503D3875859	none	three	0000	0	2325.0	2325.0	2325.0	169.197	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3584}
+mhc_post	sglang_auto	0C23E630A7AE3734	none	three	0000	0	2332.0	2332.0	2332.0	2001.535	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 32768}
+mhc_post	sglang_auto	13E13B2381AF57D0	none	three	0000	0	2332.0	2332.0	2332.0	716.548	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 12288}
+mhc_post	sglang_auto	1597F4549783BEBC	none	three	0000	0	2317.0	2317.0	2317.0	410.348	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 7424}
+mhc_post	sglang_auto	17414FD78234F7B5	none	three	0000	0	2317.0	2317.0	2317.0	151.708	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3328}
+mhc_post	sglang_auto	199E1340B98D40A5	none	three	0000	0	2325.0	2325.0	2325.0	362.354	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 6656}
+mhc_post	sglang_auto	1B9D2120EE03925D	none	three	0000	0	2317.0	2317.0	2317.0	193.829	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3968}
+mhc_post	sglang_auto	1DC23803BB6A5D11	none	three	0000	0	2324.5	2317.0	2332.0	177.029	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3712}
+mhc_post	sglang_auto	1E8A5D06057879A5	none	three	0000	0	2332.0	2332.0	2332.0	442.667	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 7936}
+mhc_post	sglang_auto	1F981947F0C2F385	none	three	0000	0	2340.0	2325.0	2340.0	10.510	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 256}
+mhc_post	sglang_auto	2250E6B6F0BD6E55	none	three	0000	0	2324.5	2317.0	2332.0	314.402	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 5888}
+mhc_post	sglang_auto	274298D4C1028F12	none	three	0000	0	2317.0	2317.0	2317.0	394.560	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 7168}
+mhc_post	sglang_auto	2F64146AC5BB7F96	none	three	0000	0	2325.0	2325.0	2340.0	24.205	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 640}
+mhc_post	sglang_auto	344C0DD5EFB5994E	none	three	0000	0	2321.0	2317.0	2325.0	102.208	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2432}
+mhc_post	sglang_auto	363515A2E5A8DF73	none	three	0000	0	2332.0	2332.0	2332.0	265.793	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 5120}
+mhc_post	sglang_auto	38CE5F6A74F6BBB4	none	three	0000	0	2332.0	2332.0	2332.0	185.275	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3840}
+mhc_post	sglang_auto	398CCD38A812DB46	none	three	0000	0	2332.0	2332.0	2332.0	1745.099	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 28672}
+mhc_post	sglang_auto	446227FBD97AC4D4	none	three	0000	0	2317.0	2317.0	2332.0	50.778	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1408}
+mhc_post	sglang_auto	470F274FAA149A8A	none	three	0000	0	2325.0	2325.0	2340.0	14.665	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 384}
+mhc_post	sglang_auto	48500303CFA3A913	none	three	0000	0	2324.5	2317.0	2332.0	137.058	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3072}
+mhc_post	sglang_auto	48C7DE1BDCA87DC1	none	three	0000	0	2332.0	2332.0	2332.0	587.763	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 10240}
+mhc_post	sglang_auto	491E88208C1F6D47	none	three	0000	0	2325.0	2325.0	2340.0	41.874	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1152}
+mhc_post	sglang_auto	50587B9272896A3D	none	three	0000	0	2325.0	2325.0	2325.0	331.002	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 6144}
+mhc_post	sglang_auto	61351D309A9F88C8	none	three	0000	0	2325.0	2325.0	2325.0	8170.384	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 131072}
+mhc_post	sglang_auto	635EBBFE4A234C9E	none	three	0000	0	2317.0	2317.0	2317.0	159.512	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3456}
+mhc_post	sglang_auto	63FBBD777F8676CD	none	three	0000	0	2340.0	2340.0	2340.0	1.872	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 4}
+mhc_post	sglang_auto	66BC21083A3A9BA3	none	three	0000	0	2340.0	2340.0	2347.0	1.804	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1}
+mhc_post	sglang_auto	678E87CC06BE5756	none	three	0000	0	2332.0	2332.0	2332.0	379.374	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 6912}
+mhc_post	sglang_auto	69045D8437CF8457	none	three	0000	0	2325.0	2325.0	2325.0	459.005	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 8192}
+mhc_post	sglang_auto	7660A38AD94CA3D4	none	three	0000	0	2332.0	2332.0	2332.0	346.170	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 6400}
+mhc_post	sglang_auto	7BFD319267244A4F	none	three	0000	0	2321.0	2317.0	2332.0	45.326	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1280}
+mhc_post	sglang_auto	7C43F187CFAA6562	none	three	0000	0	2324.5	2317.0	2332.0	122.624	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2816}
+mhc_post	sglang_auto	81AC9C24613B8737	none	three	0000	0	2325.0	2325.0	2340.0	28.091	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 768}
+mhc_post	sglang_auto	8B012D0AD8A598EB	none	three	0000	0	2317.0	2317.0	2317.0	108.950	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2560}
+mhc_post	sglang_auto	8DA9DE620D5CEBCE	none	three	0000	0	2317.0	2317.0	2317.0	70.789	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1792}
+mhc_post	sglang_auto	9416747957B0C2C0	none	three	0000	0	2321.0	2317.0	2325.0	235.250	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 4608}
+mhc_post	sglang_auto	988CD039B54CCB27	none	three	0000	0	2325.0	2325.0	2325.0	217.124	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 4352}
+mhc_post	sglang_auto	9C71EA8E33B6E172	none	three	0000	0	2317.0	2317.0	2332.0	82.981	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2048}
+mhc_post	sglang_auto	A0677EB235729791	none	three	0000	0	2340.0	2340.0	2347.0	1.811	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2}
+mhc_post	sglang_auto	A1F7D8DBD2DB29BA	none	three	0000	0	2332.0	2332.0	2332.0	651.862	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 11264}
+mhc_post	sglang_auto	A249F223B8183507	none	three	0000	0	2324.5	2317.0	2332.0	95.912	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2304}
+mhc_post	sglang_auto	A5B986E707080567	none	three	0000	0	2317.0	2317.0	2317.0	297.526	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 5632}
+mhc_post	sglang_auto	A5C2CE3F19DB3D88	none	three	0000	0	2332.0	2332.0	2332.0	908.619	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 15360}
+mhc_post	sglang_auto	A8751623889E3BA1	none	three	0000	0	2340.0	2340.0	2347.0	5.978	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 128}
+mhc_post	sglang_auto	AC9513B08EC5C822	none	three	0000	0	2317.0	2317.0	2325.0	57.327	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1536}
+mhc_post	sglang_auto	B6A1071C66329A02	none	three	0000	0	2332.0	2332.0	2332.0	972.990	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 16384}
+mhc_post	sglang_auto	B7433D17194B3C1B	none	three	0000	0	2325.0	2325.0	2325.0	249.942	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 4864}
+mhc_post	sglang_auto	B8A2A0B02392E652	none	three	0000	0	2324.5	2317.0	2332.0	144.893	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 3200}
+mhc_post	sglang_auto	C22F1D6E161335A8	none	three	0000	0	2332.0	2332.0	2332.0	1487.717	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 24576}
+mhc_post	sglang_auto	C31A6C41CFE303EB	none	three	0000	0	2325.0	2325.0	2325.0	32.251	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 896}
+mhc_post	sglang_auto	CA03B807BD4658C0	none	three	0000	0	2332.0	2332.0	2332.0	779.551	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 13312}
+mhc_post	sglang_auto	CC3E3D48EC9DF8AF	none	three	0000	0	2340.0	2340.0	2340.0	2.959	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 32}
+mhc_post	sglang_auto	D126F7B79F24CABA	none	three	0000	0	2317.0	2317.0	2317.0	115.423	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2688}
+mhc_post	sglang_auto	D2872C7F141A9E53	none	three	0000	0	2332.0	2332.0	2332.0	523.438	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 9216}
+mhc_post	sglang_auto	D432ABC30F42C228	none	three	0000	0	2317.0	2317.0	2332.0	64.042	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1664}
+mhc_post	sglang_auto	D5C2A273CF892955	none	three	0000	0	2321.0	2317.0	2325.0	201.368	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 4096}
+mhc_post	sglang_auto	D9ABA7410E7BE99E	none	three	0000	0	2332.0	2332.0	2332.0	1229.842	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 20480}
+mhc_post	sglang_auto	DED4C84041508780	none	three	0000	0	2324.5	2317.0	2332.0	130.415	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2944}
+mhc_post	sglang_auto	E136EAAE23BE8165	none	three	0000	0	2317.0	2317.0	2317.0	426.610	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 7680}
+mhc_post	sglang_auto	E65B55EC873FE749	none	three	0000	0	2324.5	2317.0	2332.0	89.249	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 2176}
+mhc_post	sglang_auto	E9A0DB949FC93C0B	none	three	0000	0	2332.0	2332.0	2332.0	844.566	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 14336}
+mhc_post	sglang_auto	EC826BBBB8D2F1E8	none	three	0000	0	2340.0	2340.0	2347.0	1.975	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 8}
+mhc_post	sglang_auto	ECA1C379B278C080	none	three	0000	0	2332.0	2332.0	2332.0	4057.766	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 65536}
+mhc_post	sglang_auto	EFD52045C4D01234	none	three	0000	0	2325.0	2325.0	2325.0	16394.848	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 262144}
+mhc_post	sglang_auto	F28C124354E8ABA1	none	three	0000	0	2325.0	2325.0	2325.0	36.658	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1024}
+mhc_post	sglang_auto	F4B0EAA91FBDDC5D	none	three	0000	0	2332.5	2325.0	2340.0	19.368	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 512}
+mhc_post	sglang_auto	F687B8931F5CDA34	none	three	0000	0	2340.0	2340.0	2347.0	3.857	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 64}
+mhc_post	sglang_auto	FBDCEA68CD92D226	none	three	0000	0	2317.0	2317.0	2317.0	76.653	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 1920}
+mhc_post	sglang_auto	FF6268643AFBB210	none	three	0000	0	2324.5	2317.0	2332.0	281.941	{"hc_mult": 4, "hidden_dtype": "bf16", "hidden_size": 5120, "num_tokens": 5376}
+moe_topk_softplus_sqrt	sglang_auto	003E4278C8B14115	none	three	0003	0	2325.0	2325.0	2332.0	2.962	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2048, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	01D39B58BE5E336D	none	three	0003	0	2295.0	2295.0	2295.0	24.247	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 65536, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	0306500FB2BA0F0A	none	three	0003	0	2325.0	2325.0	2325.0	15.597	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 11264, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	04662F6AD1C081EE	none	three	0003	0	2317.0	2317.0	2332.0	19.354	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 15360, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	046E5F4C150284A3	none	three	0003	0	2325.0	2325.0	2332.0	6.675	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3072, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	04861CB436D17119	none	three	0003	0	2325.0	2325.0	2325.0	3.851	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3584, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	06C3E3D2013660E9	none	three	0003	0	2325.0	2325.0	2332.0	10.790	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 6912, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	06F26BFA008A1A64	none	three	0003	0	2325.0	2325.0	2325.0	2.607	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1408, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	091499A77A8A2FC6	none	three	0003	0	2325.0	2325.0	2325.0	5.661	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 2304, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	0AB06A64B4FBA2AF	none	three	0003	0	2325.0	2325.0	2325.0	4.187	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 5376, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	0DC66C8BA6DF8499	none	three	0003	0	2325.0	2325.0	2332.0	8.132	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 4352, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	12E1058041CD559D	none	three	0003	0	2302.0	2302.0	2302.0	28.827	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 24576, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	18886AB46F374A60	none	three	0003	0	2325.0	2325.0	2332.0	11.801	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 7936, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	1894D5DE54E9392A	none	three	0003	0	2328.5	2325.0	2347.0	2.250	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 256, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	19293166451EAFD6	none	three	0003	0	2325.0	2325.0	2332.0	7.312	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 15360, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	1DD30D902CB6248D	none	three	0003	0	2306.0	2280.0	2332.0	69.622	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 65536, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	20B0632B27C2162A	none	three	0003	0	2325.0	2325.0	2325.0	13.222	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 32768, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	2A2C3E54AE5367BA	none	three	0003	0	2325.0	2325.0	2332.0	2.827	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1792, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	2C2541A846F8AC06	none	three	0003	0	2325.0	2325.0	2332.0	7.660	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3840, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	303852BD0A58F04B	none	three	0003	0	2325.0	2325.0	2332.0	4.939	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 8192, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	34355D47A2AFF694	none	three	0003	0	2325.0	2325.0	2325.0	2.479	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1152, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	34BC2C3B138FE3C9	none	three	0003	0	2325.0	2325.0	2332.0	17.401	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 13312, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	397DCC6D71711C5C	none	three	0003	0	2340.0	2325.0	2340.0	2.271	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	3D19E239F1634EF8	none	three	0003	0	2325.0	2325.0	2332.0	9.945	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 6144, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	3D230816E31FE76A	none	three	0003	0	2325.0	2325.0	2332.0	6.868	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 14336, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	3DFE8AE440A438B4	none	three	0003	0	2317.0	2317.0	2332.0	18.356	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 14336, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	3F8FF6BAE8BE37A0	none	three	0003	0	2325.0	2325.0	2332.0	3.576	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3072, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	4347540053F900BE	none	three	0003	0	2325.0	2325.0	2325.0	7.667	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 16384, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	4748B7FF2E3E0BA4	none	three	0003	0	2325.0	2325.0	2332.0	2.284	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 640, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	4B52A9A8C5C046DB	none	three	0003	0	2325.0	2325.0	2332.0	5.855	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 2432, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	4B85F4A142844EE0	none	three	0003	0	2325.0	2325.0	2332.0	7.056	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3456, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	4C8FA4769BD1D213	none	three	0003	0	2332.0	2332.0	2332.0	560.781	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 524288, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	4D1212E12F549F0B	none	three	0003	0	2325.0	2325.0	2332.0	3.932	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3712, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	4FE43CD01FAA382F	none	three	0003	0	2325.0	2325.0	2325.0	4.587	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 6912, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	519213FAE3996740	none	three	0003	0	2325.0	2325.0	2332.0	6.792	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3200, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	51F66528AD4DB0C5	none	three	0003	0	2310.0	2310.0	2332.0	20.482	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 16384, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	5220A4D61539A35D	none	three	0003	0	2325.0	2325.0	2325.0	3.500	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2944, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	5C90443F3842BEDB	none	three	0003	0	2325.0	2325.0	2325.0	3.874	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 4608, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	5CFA104D1BFF2D5C	none	three	0003	0	2325.0	2325.0	2325.0	6.532	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 2944, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	5EEB58B8DE2BFEF0	none	three	0003	0	2325.0	2325.0	2325.0	3.647	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3200, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	6094B7ADB790C973	none	three	0003	0	2325.0	2325.0	2332.0	9.075	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 5376, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	65096B3F2D453EC8	none	three	0003	0	2325.0	2325.0	2332.0	2.438	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1024, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	67E5F01A852CE1A4	none	three	0003	0	2325.0	2325.0	2332.0	3.423	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2816, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	6875CE7B1A15E000	none	three	0003	0	2325.0	2325.0	2325.0	9.069	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 20480, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	69345450370208DB	none	three	0003	0	2325.0	2325.0	2325.0	11.487	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 7680, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	6A0A09EF3282638D	none	three	0003	0	2302.0	2302.0	2332.0	24.710	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 20480, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	6A654895FF5ECDF6	none	three	0003	0	2325.0	2325.0	2332.0	9.326	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 5632, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	70D4BB4A0923EF34	none	three	0003	0	2325.0	2325.0	2332.0	4.195	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 5632, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	7204F2DFB0220E47	none	three	0003	0	2325.0	2325.0	2332.0	6.450	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 2816, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	730B776E639D5C0A	none	three	0003	0	2325.0	2325.0	2332.0	10.193	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 6400, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	732FC8FC69981C75	none	three	0003	0	2325.0	2325.0	2332.0	5.521	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 10240, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	73A6A9AC6DB13AB6	none	three	0003	0	2325.0	2325.0	2332.0	12.100	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 8192, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	73D3C29F718F0BA2	none	three	0003	0	2325.0	2325.0	2332.0	3.203	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2432, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	73E9647D74F22943	none	three	0003	0	2325.0	2325.0	2332.0	6.277	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 2688, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	780BEDA01E8A6178	none	three	0003	0	2325.0	2325.0	2332.0	10.949	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 7168, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	7B6F2C84B34C0889	none	three	0003	0	2325.0	2325.0	2332.0	4.452	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 6656, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	7D1F81035596EBCB	none	three	0003	0	2325.0	2325.0	2332.0	10.491	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 24576, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	7DAE72BA6C222897	none	three	0003	0	2325.0	2325.0	2332.0	3.948	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 4864, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	80C2184D4FDA0C41	none	three	0003	0	no sample			1125.829	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 1048576, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	81A91B41E9440DE7	none	three	0003	0	2325.0	2325.0	2325.0	4.502	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 6144, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	857D3BAA01509089	none	three	0003	0	2325.0	2325.0	2332.0	2.535	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1280, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	85CA9C965EBEA268	none	three	0003	0	2325.0	2325.0	2332.0	11.196	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 7424, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	86D878E8FE60D9AC	none	three	0003	0	2325.0	2325.0	2332.0	8.609	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 5120, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	8783304F81D3A4DD	none	three	0003	0	2325.0	2325.0	2332.0	3.127	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2304, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	8994B7F0646C30A6	none	three	0003	0	2325.0	2325.0	2332.0	7.781	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3968, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	8D22103A3DDD6FFC	none	three	0003	0	2325.0	2325.0	2332.0	4.258	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 5888, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	8E2950B69C61EB26	none	three	0003	0	2325.0	2325.0	2332.0	3.782	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3456, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	8E513ADA28625D43	none	three	0003	0	2310.0	2310.0	2310.0	185.709	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 524288, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	90BF08407FC9C4BA	none	three	0003	0	2325.0	2325.0	2340.0	2.316	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 384, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	956E86102D768A80	none	three	0003	0	2325.0	2325.0	2325.0	8.434	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 4864, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	969E0E25AFB2B625	none	three	0003	0	2325.0	2325.0	2325.0	9.634	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 5888, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	96E2B8C8BD712B05	none	three	0003	0	2325.0	2325.0	2325.0	2.754	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1664, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	9A6747B3E30015C8	none	three	0003	0	2325.0	2325.0	2332.0	2.685	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1536, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	9AF0F58140F58B8F	none	three	0003	0	2325.0	2325.0	2332.0	7.151	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3584, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	9B5E017B58EC1E81	none	three	0003	0	2340.0	2340.0	2340.0	279.583	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 262144, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	9B6A5DE00BF59A37	none	three	0003	0	2325.0	2325.0	2325.0	3.994	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3840, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	9BC078736847BF3E	none	three	0003	0	2325.0	2325.0	2325.0	7.936	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 4096, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	9BD02CDFC3463C73	none	three	0003	0	2340.0	2340.0	2347.0	2.262	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	9C74E106A119F971	none	three	0003	0	2325.0	2325.0	2332.0	6.263	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 12288, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	ACC3B2BDEE04070F	none	three	0003	0	2325.0	2325.0	2332.0	4.267	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 4352, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	AD3E76D51A7848BD	none	three	0003	0	2325.0	2325.0	2332.0	4.887	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 7936, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	AE7C8A1DFE0AF5E1	none	three	0003	0	2325.0	2325.0	2325.0	6.987	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3328, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	AF2256A340C7D78E	none	three	0003	0	2325.0	2325.0	2325.0	4.069	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3968, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	B1581FE3622B482B	none	three	0003	0	2325.0	2325.0	2347.0	2.376	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 768, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	B83EB4D8B12C887B	none	three	0003	0	2295.0	2295.0	2295.0	32.994	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 28672, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	BB0E7DE32E3D108F	none	three	0003	0	2325.0	2325.0	2332.0	4.135	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 4096, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	BE30822A4A3AC4C6	none	three	0003	0	2325.0	2325.0	2332.0	4.570	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 7168, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	C208C3695BA667C6	none	three	0003	0	2325.0	2325.0	2332.0	3.969	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 5120, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	C26C465530DC1A88	none	three	0003	0	2325.0	2325.0	2332.0	2.394	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 896, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	C3B9498339009B4B	none	three	0003	0	2325.0	2325.0	2332.0	8.218	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 4608, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	C5408F01A8074A58	none	three	0003	0	2325.0	2325.0	2325.0	10.448	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 6656, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	C98878AB5A80A5C1	none	three	0003	0	2325.0	2325.0	2332.0	11.877	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 28672, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	C99361E9E0322182	none	three	0003	0	2325.0	2325.0	2325.0	6.063	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 2560, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	CC0E3D4D6FC78679	none	three	0003	0	2325.0	2325.0	2332.0	3.349	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2688, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	CD7F4752C569B4E6	none	three	0003	0	2325.0	2325.0	2332.0	13.058	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 9216, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	CE05C9FA46D76DB1	none	three	0003	0	2325.0	2325.0	2325.0	3.271	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2560, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	D1D508F4ABC14B73	none	three	0003	0	2325.0	2325.0	2325.0	5.230	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 9216, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	D51B337D7EFEECCA	none	three	0003	0	2325.0	2325.0	2332.0	4.449	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 6400, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	D740B8480F026652	none	three	0003	0	2325.0	2325.0	2332.0	14.278	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 10240, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	DABB4239B7CBA50D	none	three	0003	0	2325.0	2325.0	2325.0	6.464	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 13312, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	DD84129EC3B43F97	none	three	0003	0	2325.0	2325.0	2332.0	5.880	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 11264, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	E118AD30CC3827DE	none	three	0003	0	2325.0	2325.0	2332.0	3.718	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 3328, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	E24E9F60013CB92D	none	three	0003	0	2325.0	2325.0	2332.0	5.441	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 2176, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	E42E3B037989C994	none	three	0003	0	2325.0	2325.0	2325.0	2.896	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1920, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	E58D4B8AC9CCFED3	none	three	0003	0	2325.0	2325.0	2347.0	2.368	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 512, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	E84B4A524C80125D	none	three	0003	0	2276.0	2265.0	2287.0	89.469	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 262144, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	E99321D8D4B961A8	none	three	0003	0	2325.0	2325.0	2325.0	16.497	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 12288, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	F07F7E01A59D2D3F	none	three	0003	0	2287.0	2287.0	2332.0	36.915	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 32768, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	F618DE2A8842FF4A	none	three	0003	0	2325.0	2325.0	2325.0	4.805	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 7680, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	F618EDEC7F7435E0	none	three	0003	0	2366.0	2332.0	2400.0	138.342	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 131072, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	F6B2A946DB5387AE	none	three	0003	0	2325.0	2325.0	2325.0	3.048	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 2176, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	F7721663F3179B18	none	three	0003	0	2325.0	2325.0	2332.0	4.628	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 7424, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	F79516E35B5B75D0	none	three	0003	0	2325.0	2325.0	2325.0	7.291	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 384, "num_tokens": 3712, "selection_mode": "learned", "top_k": 6}
+moe_topk_softplus_sqrt	sglang_auto	F8D690D9359B5264	none	three	0003	0	2325.0	2325.0	2325.0	376.617	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 1048576, "selection_mode": "learned", "top_k": 3}
+moe_topk_softplus_sqrt	sglang_auto	FD213747D05650AC	none	three	0003	0	2287.0	2287.0	2287.0	46.052	{"hash_vocab_size": 0, "logits_dtype": "fp32", "num_experts": 128, "num_tokens": 131072, "selection_mode": "learned", "top_k": 3}
+rms_norm	sglang_cuda	01DCC3E8CBF2F116	none	three	0004	0	2325.0	2325.0	2332.0	32.385	{"dtype": "bf16", "hidden": 5120, "m": 3840}
+rms_norm	sglang_cuda	04294A6B56CB3700	none	three	0004	0	2313.5	2310.0	2317.0	92.647	{"dtype": "bf16", "hidden": 5120, "m": 10240}
+rms_norm	sglang_cuda	0457B7EC7360B760	none	three	0004	0	2325.0	2325.0	2332.0	29.724	{"dtype": "bf16", "hidden": 5120, "m": 3456}
+rms_norm	sglang_cuda	09BF9F788D20E341	none	three	0004	0	2317.0	2317.0	2317.0	62.769	{"dtype": "bf16", "hidden": 5120, "m": 7424}
+rms_norm	sglang_cuda	0C39C279C4142CCC	none	three	0004	0	2332.0	2332.0	2332.0	227.095	{"dtype": "bf16", "hidden": 5120, "m": 20480}
+rms_norm	sglang_cuda	0D994F22E88DA4AD	none	three	0004	0	2325.0	2325.0	2325.0	14.583	{"dtype": "bf16", "hidden": 1280, "m": 7424}
+rms_norm	sglang_cuda	16EED62A6821D4A5	none	three	0004	0	2325.0	2325.0	2325.0	395.756	{"dtype": "bf16", "hidden": 1280, "m": 131072}
+rms_norm	sglang_cuda	197E27F759FA5051	none	three	0004	0	2325.0	2325.0	2332.0	6.572	{"dtype": "bf16", "hidden": 1280, "m": 2560}
+rms_norm	sglang_cuda	1A1C473E86803996	none	three	0004	0	2325.0	2325.0	2332.0	12.880	{"dtype": "bf16", "hidden": 1280, "m": 6400}
+rms_norm	sglang_cuda	1ADF667E562F0904	none	three	0004	0	2325.0	2325.0	2325.0	9.105	{"dtype": "bf16", "hidden": 1280, "m": 4096}
+rms_norm	sglang_cuda	1C4294C91497C56E	none	three	0004	0	2317.0	2317.0	2317.0	45.889	{"dtype": "bf16", "hidden": 5120, "m": 5888}
+rms_norm	sglang_cuda	1EA1C34AA4FB4F0C	none	three	0004	0	2325.0	2325.0	2325.0	11.198	{"dtype": "bf16", "hidden": 1280, "m": 5376}
+rms_norm	sglang_cuda	2069422EFAC78B5E	none	three	0004	0	2310.0	2310.0	2310.0	169.982	{"dtype": "bf16", "hidden": 5120, "m": 16384}
+rms_norm	sglang_cuda	20DC1B690609F8FF	none	three	0004	0	2317.0	2317.0	2332.0	68.207	{"dtype": "bf16", "hidden": 1280, "m": 32768}
+rms_norm	sglang_cuda	252EAA94056D88D9	none	three	0004	0	2325.0	2325.0	2325.0	1773.504	{"dtype": "bf16", "hidden": 5120, "m": 131072}
+rms_norm	sglang_cuda	264A183D35936C3E	none	three	0004	0	2325.0	2325.0	2325.0	6.686	{"dtype": "bf16", "hidden": 1280, "m": 2688}
+rms_norm	sglang_cuda	2918552B1E7664CE	none	three	0004	0	2321.0	2310.0	2332.0	141.496	{"dtype": "bf16", "hidden": 5120, "m": 14336}
+rms_norm	sglang_cuda	2D1C76279923713B	none	three	0004	0	2325.0	2325.0	2325.0	27.067	{"dtype": "bf16", "hidden": 5120, "m": 2944}
+rms_norm	sglang_cuda	2D98FB5B92A5B7CA	none	three	0004	0	2325.0	2325.0	2332.0	29.399	{"dtype": "bf16", "hidden": 1280, "m": 16384}
+rms_norm	sglang_cuda	2F1B326327B9B478	none	three	0004	0	2325.0	2325.0	2325.0	14588.579	{"dtype": "bf16", "hidden": 5120, "m": 1048576}
+rms_norm	sglang_cuda	2FA0D602FC2327AF	none	three	0004	0	2325.0	2325.0	2325.0	5.777	{"dtype": "bf16", "hidden": 1280, "m": 2176}
+rms_norm	sglang_cuda	30A824F5049446CA	none	three	0004	0	2321.0	2317.0	2325.0	104.514	{"dtype": "bf16", "hidden": 5120, "m": 11264}
+rms_norm	sglang_cuda	38B8C327A9957672	none	three	0004	0	2325.0	2325.0	2347.0	24.260	{"dtype": "bf16", "hidden": 5120, "m": 2560}
+rms_norm	sglang_cuda	391F9427A61AF585	none	three	0004	0	2317.0	2310.0	2332.0	69.907	{"dtype": "bf16", "hidden": 5120, "m": 8192}
+rms_norm	sglang_cuda	39A6EF3545611EBA	none	three	0004	0	2325.0	2325.0	2332.0	8.348	{"dtype": "bf16", "hidden": 1280, "m": 3712}
+rms_norm	sglang_cuda	3C64D81117B9B8F2	none	three	0004	0	2325.0	2325.0	2325.0	9.458	{"dtype": "bf16", "hidden": 1280, "m": 4352}
+rms_norm	sglang_cuda	3DF693CF31D97DDA	none	three	0004	0	2325.0	2325.0	2325.0	13.723	{"dtype": "bf16", "hidden": 1280, "m": 6912}
+rms_norm	sglang_cuda	3E084B6263E8716C	none	three	0004	0	2317.0	2317.0	2332.0	56.776	{"dtype": "bf16", "hidden": 1280, "m": 28672}
+rms_norm	sglang_cuda	41972C0B2F5C9648	none	three	0004	0	2317.5	2310.0	2325.0	156.775	{"dtype": "bf16", "hidden": 5120, "m": 15360}
+rms_norm	sglang_cuda	42E5872868733704	none	three	0004	0	2325.0	2325.0	2332.0	27.969	{"dtype": "bf16", "hidden": 5120, "m": 3072}
+rms_norm	sglang_cuda	49D67327FAAFD26A	none	three	0004	0	2332.0	2332.0	2332.0	284.128	{"dtype": "bf16", "hidden": 5120, "m": 24576}
+rms_norm	sglang_cuda	4C0FEF7708073EF5	none	three	0004	0	2325.0	2325.0	2325.0	12.051	{"dtype": "bf16", "hidden": 1280, "m": 5888}
+rms_norm	sglang_cuda	4CB162AD2FCE808C	none	three	0004	0	2325.0	2325.0	2332.0	27.706	{"dtype": "bf16", "hidden": 1280, "m": 15360}
+rms_norm	sglang_cuda	4FD4B49334006393	none	three	0004	0	2317.0	2317.0	2325.0	64.770	{"dtype": "bf16", "hidden": 5120, "m": 7680}
+rms_norm	sglang_cuda	514569FF391BE86E	none	three	0004	0	2325.0	2325.0	2325.0	857.195	{"dtype": "bf16", "hidden": 5120, "m": 65536}
+rms_norm	sglang_cuda	530244F85B3579BD	none	three	0004	0	2317.0	2310.0	2325.0	55.083	{"dtype": "bf16", "hidden": 5120, "m": 6656}
+rms_norm	sglang_cuda	55DFCF53E70792A3	none	three	0004	0	2317.0	2317.0	2317.0	45.999	{"dtype": "bf16", "hidden": 1280, "m": 24576}
+rms_norm	sglang_cuda	5D30A57409DA0941	none	three	0004	0	2325.0	2325.0	2332.0	33.365	{"dtype": "bf16", "hidden": 5120, "m": 3968}
+rms_norm	sglang_cuda	5E5E0E847E2BEA3B	none	three	0004	0	2325.0	2325.0	2325.0	7266.528	{"dtype": "bf16", "hidden": 5120, "m": 524288}
+rms_norm	sglang_cuda	5F43BAA321FF9BD9	none	three	0004	0	2325.0	2325.0	2332.0	7.719	{"dtype": "bf16", "hidden": 1280, "m": 3200}
+rms_norm	sglang_cuda	600CE966D3CAFBE0	none	three	0004	0	2317.0	2310.0	2325.0	66.723	{"dtype": "bf16", "hidden": 5120, "m": 7936}
+rms_norm	sglang_cuda	65C47917D2824C15	none	three	0004	0	2325.0	2325.0	2325.0	854.945	{"dtype": "bf16", "hidden": 1280, "m": 262144}
+rms_norm	sglang_cuda	67AA0EA4ACD41B57	none	three	0004	0	2325.0	2325.0	2332.0	7.847	{"dtype": "bf16", "hidden": 1280, "m": 3328}
+rms_norm	sglang_cuda	6DB690B19288DD1B	none	three	0004	0	2325.0	2325.0	2332.0	15.416	{"dtype": "bf16", "hidden": 1280, "m": 7936}
+rms_norm	sglang_cuda	723586D37ED729FF	none	three	0004	0	2325.0	2325.0	2325.0	34.229	{"dtype": "bf16", "hidden": 5120, "m": 4096}
+rms_norm	sglang_cuda	74318B8DAABBE804	none	three	0004	0	2325.0	2325.0	2332.0	8.653	{"dtype": "bf16", "hidden": 1280, "m": 3840}
+rms_norm	sglang_cuda	755489CF603AB5A4	none	three	0004	0	2325.0	2325.0	2332.0	25.017	{"dtype": "bf16", "hidden": 5120, "m": 2688}
+rms_norm	sglang_cuda	7669552D85565E37	none	three	0004	0	2325.0	2325.0	2332.0	31.471	{"dtype": "bf16", "hidden": 5120, "m": 3712}
+rms_norm	sglang_cuda	78F34DC9D0F0D2B2	none	three	0004	0	2325.0	2325.0	2332.0	7.027	{"dtype": "bf16", "hidden": 1280, "m": 2944}
+rms_norm	sglang_cuda	79DB887F7E63AA35	none	three	0004	0	2328.5	2325.0	2347.0	20.749	{"dtype": "bf16", "hidden": 5120, "m": 2176}
+rms_norm	sglang_cuda	7BD7A3FA9CAF0048	none	three	0004	0	2325.0	2325.0	2325.0	12.476	{"dtype": "bf16", "hidden": 1280, "m": 6144}
+rms_norm	sglang_cuda	86AF8949A3458D70	none	three	0004	0	2325.0	2325.0	2325.0	28.354	{"dtype": "bf16", "hidden": 5120, "m": 3200}
+rms_norm	sglang_cuda	88F0692326D9DF1C	none	three	0004	0	2325.0	2325.0	2340.0	25.994	{"dtype": "bf16", "hidden": 5120, "m": 2816}
+rms_norm	sglang_cuda	8985F1164D89C7AA	none	three	0004	0	2325.0	2325.0	2325.0	23.254	{"dtype": "bf16", "hidden": 5120, "m": 2432}
+rms_norm	sglang_cuda	89C7DE8763DD8F54	none	three	0004	0	2325.0	2325.0	2332.0	37.427	{"dtype": "bf16", "hidden": 5120, "m": 4608}
+rms_norm	sglang_cuda	8C5110005E0B8797	none	three	0004	0	2325.0	2325.0	2332.0	6.843	{"dtype": "bf16", "hidden": 1280, "m": 2816}
+rms_norm	sglang_cuda	8E93692CBCBE9415	none	three	0004	0	2325.0	2325.0	2325.0	7.569	{"dtype": "bf16", "hidden": 1280, "m": 3072}
+rms_norm	sglang_cuda	968648D081A6D715	none	three	0004	0	2325.0	2325.0	2325.0	11.642	{"dtype": "bf16", "hidden": 1280, "m": 5632}
+rms_norm	sglang_cuda	9B94474EBB3B9EEF	none	three	0004	0	2325.0	2325.0	2332.0	13.297	{"dtype": "bf16", "hidden": 1280, "m": 6656}
+rms_norm	sglang_cuda	9C4E36D31643D2D2	none	three	0004	0	2317.0	2317.0	2332.0	40.982	{"dtype": "bf16", "hidden": 5120, "m": 5120}
+rms_norm	sglang_cuda	9C96E4615BBF32FF	none	three	0004	0	2325.0	2325.0	2332.0	10.292	{"dtype": "bf16", "hidden": 1280, "m": 4864}
+rms_norm	sglang_cuda	A234879AB1F5ABBC	none	three	0004	0	2325.0	2325.0	2347.0	21.885	{"dtype": "bf16", "hidden": 5120, "m": 2304}
+rms_norm	sglang_cuda	A459828B860B7D01	none	three	0004	0	2325.0	2325.0	2332.0	10.712	{"dtype": "bf16", "hidden": 1280, "m": 5120}
+rms_norm	sglang_cuda	A71ED98E81A540AD	none	three	0004	0	2325.0	2325.0	2325.0	24.322	{"dtype": "bf16", "hidden": 1280, "m": 13312}
+rms_norm	sglang_cuda	AA6D970F9773C7C3	none	three	0004	0	2325.0	2325.0	2325.0	3606.320	{"dtype": "bf16", "hidden": 5120, "m": 262144}
+rms_norm	sglang_cuda	AA6FF088F504DC22	none	three	0004	0	2324.5	2317.0	2332.0	80.644	{"dtype": "bf16", "hidden": 5120, "m": 9216}
+rms_norm	sglang_cuda	AAE1A43130389650	none	three	0004	0	2325.0	2325.0	2325.0	8.871	{"dtype": "bf16", "hidden": 1280, "m": 3968}
+rms_norm	sglang_cuda	AD69D4E3DD5A93B4	none	three	0004	0	2317.0	2317.0	2317.0	42.491	{"dtype": "bf16", "hidden": 5120, "m": 5376}
+rms_norm	sglang_cuda	AE088B72891D9209	none	three	0004	0	2325.0	2325.0	2332.0	8.129	{"dtype": "bf16", "hidden": 1280, "m": 3584}
+rms_norm	sglang_cuda	AE78B3B3B2AA2395	none	three	0004	0	2325.0	2325.0	2332.0	39.086	{"dtype": "bf16", "hidden": 5120, "m": 4864}
+rms_norm	sglang_cuda	B078A08FEB5B5F14	none	three	0004	0	2317.0	2317.0	2325.0	52.198	{"dtype": "bf16", "hidden": 5120, "m": 6400}
+rms_norm	sglang_cuda	B2024C51817C2967	none	three	0004	0	2325.0	2325.0	2325.0	35.800	{"dtype": "bf16", "hidden": 5120, "m": 4352}
+rms_norm	sglang_cuda	B3DE255440D24D59	none	three	0004	0	2325.0	2325.0	2332.0	30.581	{"dtype": "bf16", "hidden": 5120, "m": 3584}
+rms_norm	sglang_cuda	B5AD1AB09B80B930	none	three	0004	0	2317.0	2317.0	2332.0	44.082	{"dtype": "bf16", "hidden": 5120, "m": 5632}
+rms_norm	sglang_cuda	B6E1F03C6FA9E524	none	three	0004	0	2325.0	2325.0	2332.0	15.847	{"dtype": "bf16", "hidden": 1280, "m": 8192}
+rms_norm	sglang_cuda	BB8D35B6734FEA43	none	three	0004	0	2325.0	2325.0	2325.0	341.664	{"dtype": "bf16", "hidden": 5120, "m": 28672}
+rms_norm	sglang_cuda	BBD67C8466CAAE04	none	three	0004	0	2325.0	2325.0	2332.0	17.592	{"dtype": "bf16", "hidden": 1280, "m": 9216}
+rms_norm	sglang_cuda	C78166215FE670BE	none	three	0004	0	2325.0	2325.0	2325.0	15.005	{"dtype": "bf16", "hidden": 1280, "m": 7680}
+rms_norm	sglang_cuda	CA61C7C70F529794	none	three	0004	0	2325.0	2325.0	2325.0	14.067	{"dtype": "bf16", "hidden": 1280, "m": 7168}
+rms_norm	sglang_cuda	CC1FCBCB77EC93C0	none	three	0004	0	2325.0	2325.0	2325.0	398.915	{"dtype": "bf16", "hidden": 5120, "m": 32768}
+rms_norm	sglang_cuda	CC25C0558EA42237	none	three	0004	0	2325.0	2325.0	2332.0	29.141	{"dtype": "bf16", "hidden": 5120, "m": 3328}
+rms_norm	sglang_cuda	CCAA0A8D8FCC7C7C	none	three	0004	0	2325.0	2325.0	2332.0	22.668	{"dtype": "bf16", "hidden": 1280, "m": 12288}
+rms_norm	sglang_cuda	D71D5DCCD91F47B2	none	three	0004	0	2325.0	2325.0	2332.0	19.212	{"dtype": "bf16", "hidden": 1280, "m": 10240}
+rms_norm	sglang_cuda	DB9D3749DB44FADE	none	three	0004	0	2325.0	2325.0	2325.0	9.859	{"dtype": "bf16", "hidden": 1280, "m": 4608}
+rms_norm	sglang_cuda	DE55D97D1362DFEC	none	three	0004	0	2325.0	2325.0	2332.0	7.961	{"dtype": "bf16", "hidden": 1280, "m": 3456}
+rms_norm	sglang_cuda	DFF1A5A9C4DE0A48	none	three	0004	0	2325.0	2325.0	2325.0	20.919	{"dtype": "bf16", "hidden": 1280, "m": 11264}
+rms_norm	sglang_cuda	E1FE93C5D96C1F67	none	three	0004	0	2325.0	2325.0	2325.0	36.195	{"dtype": "bf16", "hidden": 1280, "m": 20480}
+rms_norm	sglang_cuda	E88B33BDC196C4C7	none	three	0004	0	2317.0	2317.0	2332.0	59.117	{"dtype": "bf16", "hidden": 5120, "m": 7168}
+rms_norm	sglang_cuda	EC418F6C99F48A36	none	three	0004	0	2325.0	2325.0	2332.0	26.009	{"dtype": "bf16", "hidden": 1280, "m": 14336}
+rms_norm	sglang_cuda	EC87D2BB0CBC5007	none	three	0004	0	2325.0	2325.0	2332.0	6.442	{"dtype": "bf16", "hidden": 1280, "m": 2432}
+rms_norm	sglang_cuda	ECA352313685E672	none	three	0004	0	2317.5	2310.0	2325.0	115.529	{"dtype": "bf16", "hidden": 5120, "m": 12288}
+rms_norm	sglang_cuda	F3BD8203756248BE	none	three	0004	0	2317.0	2317.0	2325.0	57.860	{"dtype": "bf16", "hidden": 5120, "m": 6912}
+rms_norm	sglang_cuda	F4ADA11235AB4ED1	none	three	0004	0	2321.0	2317.0	2325.0	128.380	{"dtype": "bf16", "hidden": 5120, "m": 13312}
+rms_norm	sglang_cuda	F6A75ED6D6C7F63F	none	three	0004	0	2325.0	2325.0	2332.0	6.318	{"dtype": "bf16", "hidden": 1280, "m": 2304}
+rms_norm	sglang_cuda	F83A76373300E585	none	three	0004	0	2332.0	2332.0	2332.0	3606.948	{"dtype": "bf16", "hidden": 1280, "m": 1048576}
+rms_norm	sglang_cuda	F85A0E70D21FAED1	none	three	0004	0	2317.0	2317.0	2317.0	166.687	{"dtype": "bf16", "hidden": 1280, "m": 65536}
+rms_norm	sglang_cuda	FC2A4DB828DC32BE	none	three	0004	0	2317.0	2317.0	2332.0	49.567	{"dtype": "bf16", "hidden": 5120, "m": 6144}
+rms_norm	sglang_cuda	FD04B461B552098E	none	three	0004	0	2325.0	2325.0	2325.0	1772.387	{"dtype": "bf16", "hidden": 1280, "m": 524288}
