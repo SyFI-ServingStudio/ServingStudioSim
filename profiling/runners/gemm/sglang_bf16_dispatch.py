@@ -30,10 +30,11 @@ _LINEAR = "gemm_fp32_output:sglang_linear_bf16_fp32"
 _TINY_OR_LINEAR = "single_gemm:sglang_tiny_or_linear"
 _CHECK_ROWS = 256
 # How far a BF16 output may be from the FP32 product, as shares of the product's RMS: all values
-# together, and any one of them. cuBLASLt adds up a long inner dimension in blocks and rounds the
-# sum to BF16 after each, with a block size that depends on the shape (1280 of k=5120 at m=20480,
-# n=32 on SM120). Values near zero then miss any relative tolerance. Measured there over 13 shapes:
-# at most 0.3 % and 2.7 %; rounding once gives 0.17 %.
+# together, and any one of them. On SM120 the error of F.linear at k=5120 is like that of a sum
+# taken in blocks and rounded to BF16 after each, with a block size that depends on the shape (for
+# m=20480, n=32, blocks of 1280 give 99.9 % of the same values). Values near zero then miss any
+# relative tolerance. Measured there over 13 shapes: at most 0.3 % and 2.7 %; rounding once gives
+# 0.17 %.
 _BF16_RMS_ERROR = 0.005
 _BF16_MAX_ERROR = 0.05
 
@@ -79,7 +80,10 @@ def _check_output(actual: Any, dtype: Any, hidden: Any, weight: Any) -> None:
     if dtype is not torch.bfloat16:
         torch.testing.assert_close(actual[rows].float(), expected, atol=0.002, rtol=0.01)
         return
-    error = (actual[rows].float() - expected) / expected.square().mean().sqrt()
+    size = expected.square().mean().sqrt()
+    if not size > 0:
+        raise AssertionError("the FP32 product is zero or not finite, so nothing can be checked")
+    error = (actual[rows].float() - expected) / size
     rms, largest = float(error.square().mean().sqrt()), float(error.abs().max())
     if not (rms <= _BF16_RMS_ERROR and largest <= _BF16_MAX_ERROR):  # NaN is refused too
         raise AssertionError(
