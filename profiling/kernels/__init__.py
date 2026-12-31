@@ -146,6 +146,7 @@ from profiling.kernels import (
     moe_finalize_fuse_shared,  # noqa: F401
     moe_finalize_routing,  # noqa: F401
     moe_fused_topk,  # noqa: F401
+    moe_grouped_topk,  # noqa: F401
     moe_nvfp4_input_staging,  # noqa: F401
     moe_sink_gate_select,  # noqa: F401
     moe_sum,  # noqa: F401

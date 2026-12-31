@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from profiling.db.args import DType
+from profiling.profilers.copies import Copies
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.attention.dsa_sparse_mla_prefill_nvfp4 import _ROW_BYTES
@@ -23,7 +24,14 @@ _QK_NOPE_DIM = 192
 _Q_LATENT_DIM = 2048
 
 
-def measure(name: str, build: Callable[[Any], Callable[[], Any]], num_bytes: int) -> ComputeMetrics:
+def measure(
+    name: str,
+    build: Callable[[Any], Callable[[], Any]],
+    num_bytes: int,
+    *,
+    flops: int = 0,
+    copies: Copies | None = None,
+) -> ComputeMetrics:
     """Time the launch ``build(torch)`` returns; ``build`` also checks it."""
     try:
         import torch
@@ -32,7 +40,7 @@ def measure(name: str, build: Callable[[Any], Callable[[], Any]], num_bytes: int
         raise ProfilerNotImplemented(f"{name} requires vllm_nightly_env") from exc
     try:
         launch = build(torch)
-        time_ms = Timer.cupti(launch)
+        time_ms = Timer.cupti(launch, copies=copies)
         energy_j = Energy.perf(launch, warmup=5, per_iter_time_ms=time_ms)
     except ProfilerNotImplemented:
         raise
@@ -43,7 +51,7 @@ def measure(name: str, build: Callable[[Any], Callable[[], Any]], num_bytes: int
     return ComputeMetrics(
         time_ms=float(time_ms),
         energy_j=float(energy_j),
-        tflops=0.0,
+        tflops=flops / time_ms / 1e9,
         memory_bandwidth_gbps=num_bytes / time_ms / 1e6,
     )
 
