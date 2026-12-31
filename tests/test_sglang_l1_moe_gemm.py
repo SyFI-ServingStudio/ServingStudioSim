@@ -239,6 +239,33 @@ def test_sglang_tiny_or_linear_follows_sglangs_own_threshold(
     assert bf16_gemms.launched == {kernel}
 
 
+@pytest.mark.parametrize("block", [5120, 1280, 1024])
+def test_a_bf16_output_may_be_summed_in_blocks_but_not_be_wrong(block) -> None:
+    import torch
+
+    from profiling.runners.gemm.sglang_bf16_dispatch import _check_output
+
+    generator = torch.Generator().manual_seed(31)
+    hidden, weight = (
+        torch.randn((rows, 5120), dtype=torch.bfloat16, generator=generator) for rows in (64, 32)
+    )
+    out = torch.zeros((64, 32), dtype=torch.bfloat16)
+    before_last = out
+    for start in range(0, 5120, block):
+        part = slice(start, start + block)
+        before_last = out
+        out = (out.float() + hidden[:, part].float() @ weight[:, part].float().T).bfloat16()
+    _check_output(out, torch.bfloat16, hidden, weight)
+
+    one_off, not_finite = out.clone(), out.clone()
+    one_off[3, 5] += 8
+    not_finite[3, 5] = float("nan")
+    scaled = (out.float() * 1.01).bfloat16()
+    for wrong in (before_last, scaled, one_off, not_finite, out.roll(1, 0)):
+        with pytest.raises(AssertionError, match="from the FP32 product"):
+            _check_output(wrong, torch.bfloat16, hidden, weight)
+
+
 def test_sglang_fp32_output_refuses_a_wrong_product(bf16_gemms, monkeypatch) -> None:
     import torch
 
