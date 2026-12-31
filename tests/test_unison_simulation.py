@@ -62,6 +62,8 @@ PUBLIC = [
     "GLM-5.3-Flash-NVFP4/glm53_flash_vllm_nvfp4_kda_dsa_moe_chunked_prefill",
     "GLM-5.3-Flash-NVFP4/glm53_flash_vllm_nvfp4_pp_kda_dsa_moe_pipeline_chunked_prefill",
     "GLM-5.3-NVFP4/glm53_vllm_nvfp4_dsa_moe_dflash2_speculative",
+    "GLM-5.4-NVFP4/glm54_vllm_nvfp4_dp_attn_ep_moe_chunked_prefill",
+    "GLM-5.4-NVFP4/glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2_speculative",
     "Inkling-NVFP4/inkling_vllm_nvfp4_rel_attn_moe_chunked_prefill",
     "Kimi-K3.1-Pro-NVFP4/kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark_speculative",
     "Llama-3.1-8B/llama3_dense_tp_whole_prompt",
