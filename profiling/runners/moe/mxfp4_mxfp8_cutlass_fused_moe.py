@@ -378,6 +378,9 @@ def profile_mxfp4_mxfp8_cutlass_fused_moe(
             run_once()
         torch.cuda.synchronize()
         _check(torch, args, x, run_once(), w, topk_ids, topk_weights)
+        # The timer's L2 buffer would split a cached block, the quantized input then the
+        # workspace's (61 GiB for 1,048,576 tokens), and a card has no room for a second one.
+        torch.cuda.empty_cache()
         time_ms = Timer.cupti(run_once, warmup=3, interval_union=True)
         energy_j = Energy.perf(run_once, per_iter_time_ms=time_ms)
     except (ProfilerNotImplemented, KernelLaunchFailed):

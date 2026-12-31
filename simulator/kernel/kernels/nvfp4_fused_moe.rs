@@ -271,9 +271,9 @@ fn rows_per_expert(backend: &str) -> Option<u64> {
 /// they stop was not located. Halving with each doubling of the weight width fits the 65,535-row launch grid that
 /// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public.
 ///
-/// The SM120 CUTLASS backend is limited by its workspace, two buffers of max(hidden, intermediate) and
-/// 2 x max(hidden, 2 x intermediate) bytes a routed row (`CutlassMoeFCRunner::getWorkspaceDeviceBufferSizes`): 3 x 5120 bytes
-/// for 6,291,456 rows are 97 GB, more than a 96 GB card has left; half of that should fit (computed, not run). `None` for the rest.
+/// The SM120 CUTLASS backend is limited by its workspace (`CutlassMoeFCRunner::getWorkspaceDeviceBufferSizes`): 60.6 GiB for
+/// 3,145,728 rows of hidden size 5120, 87.3 GiB with the call's other tensors at top-3 (measured, 1,048,576 tokens). A 96 GB card
+/// holds that and not twice as many. `None` for the rest.
 pub(super) fn routed_rows_per_call(backend: &str, weights: DType) -> Option<u64> {
     if backend == "flashinfer_cutlass_sm120_mxfp4" {
         return Some(3_145_728);
