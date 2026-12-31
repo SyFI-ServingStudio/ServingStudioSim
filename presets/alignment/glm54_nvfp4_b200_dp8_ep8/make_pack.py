@@ -23,6 +23,11 @@ L = 131072  # --max-model-len
 CHUNK = 2048  # --max-num-batched-tokens per DP rank
 MAX_NUM_SEQS = 64
 SNAPSHOT = "models--Inferact--GLM-5.4-NVFP4/snapshots/4f25c919c6d9465c592683b95c01ca1befa288b7"
+DRAFT_SNAPSHOT = "models--Inferact--GLM-5.4-DFlash2/snapshots/395bae955efe3bb37d8ad810dc7c2faf61abc1bb"
+DRAFT_TOKENS = 7
+# The draft card's serving options; rendering adds the checkpoint's path.
+SPECULATIVE_CONFIG = ('{"method":"dflash","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto",'
+                      '"draft_sample_method":"probabilistic","rejection_sample_method":"block"}')
 CORPUS = "hf://datasets/UW-SyFI/servingstudio-workload@8029263771d1dbe32dacf0845359f32f379700aa/glm54_nvfp4/vllm/diverse_100/capture/20261231/manifest.json"
 
 
@@ -112,6 +117,35 @@ def variant() -> dict:
     }
 
 
+def dflash2_variant() -> dict:
+    """The same server verifying a DFlash2 proposer's seven drafts per step."""
+    body = variant()
+    body["draft_checkpoint"] = "glm54_dflash2"
+    body["run_name_prefix"] = "glm54_b200_dp8_dflash2"
+    body["server"]["extra_args"] += ["--speculative-config", SPECULATIVE_CONFIG]
+    body["arch"] |= {"type": "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2", "draft_tokens": DRAFT_TOKENS, "draft_sliding_window": 2048}
+    body["worker"] = {
+        "type": "speculative",
+        "max_batch_tokens": CHUNK,
+        "batch_policy": "mix",
+        "dp_placement": "vllm-least-loaded",
+        "draft_tokens": DRAFT_TOKENS,
+        "acceptance_seed": 73,
+        # vLLM admits a request once its prompt and first verify window fit, and preempts the newest one on a shortfall.
+        "kv_admission_policy": "bounded-future",
+        "kv_page_size": 1,
+        "kv_max_future_tokens": DRAFT_TOKENS + 1,
+        "kv_initial_new_token_ratio": 0.0,
+        "kv_minimum_new_token_ratio": 0.0,
+        "kv_new_token_ratio_decay_steps": 1,
+        "kv_retract_decode_steps": 1,
+        "decode_retraction_policy": "fcfs",
+    }
+    body["input_builder"] = {"type": "speculative_engine_text", "draft_tokens": DRAFT_TOKENS, "measured_phase": "forward",
+                             "group_assignment": "per_dp_rank"}
+    return body
+
+
 def phase1_case() -> dict:
     return {
         "index": 1,
@@ -133,23 +167,35 @@ def phase1_case() -> dict:
     }
 
 
+def dflash2_case() -> dict:
+    return phase1_case() | {
+        "index": 2,
+        "name": "dp8_dflash2_diverse_100",
+        "variant": "dp8_c2048_s64_dflash2",
+        "speculative_acceptance": FROM_CAPTURE,
+        "speculative_acceptance_by_output_position": FROM_CAPTURE,
+        "purpose": "alignment Phase 1 of the DFlash2 deployment: the same trace at its recorded arrival times.",
+    }
+
+
 def main() -> None:
     pack = {
         "schema_version": 1,
         "pack": "glm54_nvfp4_b200_dp8_ep8",
-        "description": "GLM-5.4 NVFP4 without speculative decoding on vLLM nightly c314ea5e, 8x B200, DP8 attention / "
+        "description": "GLM-5.4 NVFP4, without speculation and with a DFlash2 proposer (7 drafts), on vLLM nightly c314ea5e, 8x B200, DP8 attention / "
                        "EP8 experts, chunk 2048, max_num_seqs 64. alignment Phase 1 (diverse_100) only.",
         "recorded_on": {
             "host": "b200_cayenne",
             "gpu": "NVIDIA B200",
             "checkpoint_snapshots": {
                 "glm54_nvfp4": SNAPSHOT,
+                "glm54_dflash2": DRAFT_SNAPSHOT,
             },
             "nsys_version": "2025.5.2",
             "device_roles": {"primary": "0,1,2,3,4,5,6,7"},
         },
-        "variants": {"dp8_c2048_s64": variant()},
-        "cases": [phase1_case()],
+        "variants": {"dp8_c2048_s64": variant(), "dp8_c2048_s64_dflash2": dflash2_variant()},
+        "cases": [phase1_case(), dflash2_case()],
     }
     write_campaign(HERE / "campaign.yaml", pack)
 
