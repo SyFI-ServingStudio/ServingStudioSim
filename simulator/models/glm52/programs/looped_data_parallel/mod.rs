@@ -498,6 +498,10 @@ impl IterwiseUnifiedModel for UnisonLoopedDpModel {
     fn kv_cache_layout(&self) -> KvCacheLayout {
         self.kv_cache_layout.clone()
     }
+    /// The top-k cap and the later cycles' window make the necessary work vary with each request's context.
+    fn logs_decode_kv_lens(&self) -> bool {
+        true
+    }
     fn gpus_per_replica(&self) -> u16 {
         self.parallel.ep_size
     }
