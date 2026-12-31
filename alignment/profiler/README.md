@@ -299,11 +299,11 @@ information and historical dual-marker traces double-counted kernels.
 The default OpenAI-server capture mode is worker-owned `cuda_profiler_api`, not
 an NVTX capture trigger. The outer command uses
 `--trace-fork-before-exec=true --capture-range=cudaProfilerApi
---capture-range-end=stop`; the server is launched with
+--capture-range-end=repeat:<N+1>` for the N windows of one server; the server is launched with
 `--profiler-config.profiler=cuda`; and the alignment runner calls
-`/start_profile` immediately before replay and `/stop_profile` after the server
-returns idle. This is the vLLM-documented boundary that arms CUPTI inside the
-spawned CUDA EngineCore. On Nsight Systems 2024.6, an outer NVTX-triggered
+`/start_profile` immediately before replay and `/stop_profile` when the window's
+`capture_duration_seconds` are over, or after the replay without one. This is
+the vLLM-documented boundary that arms CUPTI inside the spawned CUDA EngineCore. On Nsight Systems 2024.6, an outer NVTX-triggered
 capture can retain all child NVTX ranges and graph-creation metadata while
 silently recording zero replay kernels. Keep `capture_mode: nvtx` only as an
 explicit diagnostic fallback.
@@ -396,11 +396,28 @@ oversized records that flush work accumulated before the replay.
 EPLB step.
 
 For long multi-GPU workloads, set `nsys.capture_duration_seconds` with
-`capture_mode: cuda_profiler_api`. The launcher stops CUPTI at that deadline but
-does not stop the replay: the bounded window supplies representative kernel
-segments while all requests still finish and emit EngineCore TTFT/TPOT. This
-also avoids letting graph-node tracing perturb multi-rank collectives for the
-entire benchmark.
+`capture_mode: cuda_profiler_api`. The launcher stops CUPTI at that deadline and
+then ends the replay: the bounded window supplies representative kernel segments,
+and the `workload_metrics` pass, which has no profiler pauses, supplies every
+request's TTFT/TPOT. This also avoids letting graph-node tracing perturb
+multi-rank collectives for the entire benchmark.
+
+A server started under nsys is not measurably slower while no window is open, so
+workload passes share servers with nsys passes. Qwen3.8-27B-NVFP4 on one B200, one
+trace at 96 concurrent requests, output tokens/s averaged per server start: 4795
+and 4791 bare, 4758 and 4820 under nsys before its first window; TTFT p90 880 and
+858 ms against 896 and 862 ms. Replays after a window read like those before it.
+GLM-5.3-Flash on four B200s, two bare servers and two under nsys, two cases:
+decode steps on one nsys server take as long as on the bare ones (within 0.6%), on
+the other up to 1.1% longer; that one started on a heavily loaded host, so the
+runs do not tell nsys from the load. Where 1% matters, give the workload passes a
+server of their own by capturing each phase with its own command.
+
+After a window closes, nsys spends seconds to minutes converting its raw
+`.qdstrm` into the report, and the server waits. The prefix therefore announces
+one window more than the server gets, the runner takes each raw file away as soon
+as nsys has closed it, and the finish step converts it with the `QdstrmImporter`
+beside the same `nsys`. The rows are identical to a report nsys wrote itself.
 
 NSYS exports the CUPTI runtime and kernel tables without lookup indexes. Before
 attribution, the parser adds persistent `vibesim_` indexes on

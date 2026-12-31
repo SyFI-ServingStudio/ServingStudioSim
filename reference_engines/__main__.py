@@ -434,13 +434,13 @@ def warm_caches(engine: str, config: Path, startup_timeout: float | None = None)
     captures will use: the caches are keyed by its architecture.
     `startup_timeout` overrides the config's for this pass only.
     """
-    from alignment.image_runtime import run_profile_in_image
+    from alignment.image_runtime import capture_in_image
     from launcher.alignment_config import load_profile_config
 
     cfg = load_profile_config(config)
     if cfg.image_engine != engine:
         raise RefError(f"{config} runs {cfg.image_engine}, not {engine}")
-    return run_profile_in_image(config, warm_caches=True, startup_timeout=startup_timeout)
+    return capture_in_image([config], warm_caches=True, startup_timeout=startup_timeout)
 
 
 def main(argv: list[str] | None = None) -> int:

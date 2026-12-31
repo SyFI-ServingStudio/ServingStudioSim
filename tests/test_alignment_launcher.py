@@ -392,19 +392,10 @@ def test_alignment_sim_rejects_removed_calibration_flag(tmp_path):
 def test_profile_config_is_profile_only_and_config_relative(tmp_path, monkeypatch):
     paths = _phase_configs(tmp_path)
     profiled = []
-    resumed = []
-    monkeypatch.setattr(
-        alignment_launcher,
-        "run_profile",
-        lambda config, *, resume=False: (
-            profiled.append(config)
-            or resumed.append(resume)
-            or {"parsed_nsys": str(tmp_path / "profile_run" / "parsed.json")}
-        ),
-    )
+    monkeypatch.setattr(alignment_launcher, "capture_profiles", profiled.extend)
 
-    assert alignment_launcher.main(["profile", str(paths["profile"]), "--runtime", "host"]) == 0
-    assert resumed == [False]
+    argv = ["profile", str(paths["profile"]), "--runtime", "host", "--capture-only"]
+    assert alignment_launcher.main(argv) == 0
     config = profiled[0]
     assert not hasattr(config, "analysis")
     assert not hasattr(config, "output_dirs")
@@ -634,7 +625,7 @@ def test_direct_sglang_profile_fails_before_replay_without_python_runtime(tmp_pa
     )
 
     with pytest.raises(ValueError, match="explicit python_runtime"):
-        alignment_runner.run_profile(config)
+        alignment_runner.capture_profiles([config])
 
 
 def test_python_runtime_cannot_override_launcher_owned_environment(tmp_path):
@@ -992,41 +983,6 @@ def test_runtime_artifacts_refuse_duplicate_installed_distributions(tmp_path, mo
         runtime_artifacts.prepare_python_runtime(
             str(fork_python), PythonRuntimeConfig(packages=[package])
         )
-
-
-def test_nsys_preflight_is_scoped_to_new_captures():
-    calls = []
-
-    class Driver:
-        @staticmethod
-        def validate_nsys_capture_environment(fork_python, *, env, cwd):
-            calls.append((fork_python, env, cwd))
-
-    for profile_kind, resume in (
-        ("workload_metrics", False),
-        ("expert_popularity", False),
-        ("token_corpus", False),
-        ("nsys", True),
-    ):
-        alignment_runner._preflight_capture_environment(
-            Driver,
-            None if resume else "fork-python",
-            {},
-            profile_kind=profile_kind,
-            resume=resume,
-        )
-    assert calls == []
-
-    alignment_runner._preflight_capture_environment(
-        Driver,
-        "fork-python",
-        {"sentinel": "server-env"},
-        profile_kind="nsys",
-        resume=False,
-    )
-    assert calls == [
-        ("fork-python", {"sentinel": "server-env"}, alignment_runner.REPO_ROOT)
-    ]
 
 
 def test_profile_server_argv_enables_prompt_token_details_once():
@@ -2420,14 +2376,12 @@ def test_profile_resume_flag_reaches_the_runner(tmp_path, monkeypatch):
     resumed = []
     monkeypatch.setattr(
         alignment_launcher,
-        "run_profile",
-        lambda config, *, resume=False: (
-            resumed.append(resume) or {"parsed_nsys": str(tmp_path / "profile_run" / "parsed.json")}
-        ),
+        "finalize_profile",
+        lambda config: resumed.append(config.name) or {"parsed_nsys": "parsed.json"},
     )
 
     assert alignment_launcher.main(["profile", str(paths["profile"]), "--resume"]) == 0
-    assert resumed == [True]
+    assert len(resumed) == 1
 
 
 @pytest.mark.parametrize(
@@ -2528,12 +2482,12 @@ def test_warm_caches_from_the_host_is_the_images_warm_pass(tmp_path, monkeypatch
     calls = []
     monkeypatch.setattr(
         image_runtime,
-        "run_profile_in_image",
-        lambda config, **kwargs: calls.append(kwargs) or 0,
+        "capture_in_image",
+        lambda configs, **kwargs: calls.append(kwargs) or 0,
     )
     monkeypatch.setattr(
         alignment_launcher,
-        "run_profile",
+        "capture_profiles",
         lambda *args, **kwargs: pytest.fail("the host must not profile on --warm-caches"),
     )
 
@@ -2554,11 +2508,11 @@ def test_an_explicit_host_warm_up_logs_beside_the_capture(tmp_path, monkeypatch)
     warmed = []
     monkeypatch.setattr(
         alignment_launcher,
-        "run_profile",
-        lambda config, *, warm_only=False, **_: warmed.append((config.log_dir, warm_only)) or {},
+        "warm_engine",
+        lambda config: warmed.append(config.log_dir) or {},
     )
 
     argv = ["profile", str(paths["profile"]), "--runtime", "host", "--warm-caches"]
     assert alignment_launcher.main(argv) == 0
-    (log_dir, warm_only), = warmed
-    assert warm_only and log_dir.endswith(".warm-caches")
+    (log_dir,) = warmed
+    assert log_dir.endswith(".warm-caches")

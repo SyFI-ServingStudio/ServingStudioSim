@@ -397,6 +397,33 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
         raise RuntimeError(f"vLLM /{action} failed: {exc}") from exc
 
 
+# `BlockPool.reset_prefix_cache`: each engine core says whether it did. It refuses
+# while any block is still held, and the HTTP route answers 200 either way.
+_PREFIX_RESET_RE = re.compile(
+    r"^(\([^)]*\))?.*?(Successfully reset|Failed to reset) prefix cache.*$", re.MULTILINE
+)
+
+
+def reset_prefix_cache(base_url: str) -> None:
+    """Empty the prefix cache of a drained server (needs `VLLM_SERVER_DEV_MODE=1`)."""
+    request = urllib.request.Request(f"{base_url}/reset_prefix_cache", data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=120.0) as response:
+            if response.status != 200:
+                raise RuntimeError(f"vLLM /reset_prefix_cache returned HTTP {response.status}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"vLLM /reset_prefix_cache failed: {exc}") from exc
+
+
+def prefix_reset_failure(log_text: str) -> str | None:
+    """The refusal of an engine core whose last reset in `log_text` was refused."""
+    last: dict[str | None, re.Match] = {}
+    for match in _PREFIX_RESET_RE.finditer(log_text):
+        last[match.group(1)] = match
+    refused = [match for match in last.values() if match.group(2).startswith("Failed")]
+    return refused[0].group(0).strip() if refused else None
+
+
 def wait_for_ready(base_url: str, process: subprocess.Popen, timeout: float) -> None:
     """Block until a health endpoint returns 200, or the server process exits."""
     deadline = time.time() + timeout

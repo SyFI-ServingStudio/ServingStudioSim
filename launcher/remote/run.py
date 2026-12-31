@@ -1121,12 +1121,13 @@ def _engine(config: Path) -> str:
 
 
 def _alignment_campaign(session: Session, argv: list[str]) -> int:
-    """One profile pass of a campaign, captured in a container on the remote.
+    """Profile passes of a campaign, captured in a container on the remote.
 
     Only the capture runs there: the cases are rendered here (against a host
-    profile naming the remote's paths), the ready ones are sent, one job runs
-    them in turn, and each case's phase directory comes back whole, `.nsys-rep`
-    included. Labeling and every later phase run here on what came back.
+    profile naming the remote's paths), the ready ones are sent, one job captures
+    and finishes them, sharing servers as a local run does, and each case's phase
+    directory comes back whole, `.nsys-rep` included. Labeling and every later
+    phase run here on what came back.
     """
 
     from profiling.container.images import IMAGES_ENV
@@ -1146,12 +1147,17 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
     pack = _resolve_pack(args.pack)
     assert pack is not None
     cases = _selected_cases(pack, args.case)
-    if any(pack.variant_of(case).pass_named(args.phase) is None for case in cases):
-        raise RemoteRunError(
-            f"{args.phase} is not a profile pass of {pack.name}: only captures run remotely"
-        )
+    if args.capture_only:
+        # The finish needs the paths of the machine that captured.
+        raise RemoteRunError("--capture-only is local; a remote job also finishes its captures")
+    for phase in args.phase:
+        if any(pack.variant_of(case).pass_named(phase) is None for case in cases):
+            raise RemoteRunError(
+                f"{phase} is not a profile pass of {pack.name}: only captures run remotely"
+            )
+    phases = "+".join(args.phase)
     out_root = _under_logs(Path(args.out_root), "--out-root")
-    plans = execute.plan_phase(
+    plans = execute.plan_phases(
         pack, out_root, args.phase, cases=cases, refresh=args.refresh, resume=args.resume
     )
     ready = [plan for plan in plans if plan.selected]
@@ -1159,9 +1165,9 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
         if not plan.selected:
             _say(plan.describe().strip())
     if not ready:
-        _say(f"{args.phase}: no case is ready")
+        _say(f"{phases}: no case is ready")
         return 0 if all(plan.state == "complete" for plan in plans) else 1
-    configs = [plan.directory / f"{args.phase}.yaml" for plan in ready]
+    configs = [plan.directory / f"{plan.phase}.yaml" for plan in ready]
     engines = {_engine(config) for config in configs}
     if len(engines) != 1:
         raise RemoteRunError(f"one remote job runs one engine; these cases use {sorted(engines)}")
@@ -1192,14 +1198,14 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
         and len(session.remote.gpus) < gpus
     ):
         raise RemoteRunError(
-            f"{args.phase} needs {gpus} GPU(s); {session.remote.name} lists "
+            f"{phases} needs {gpus} GPU(s); {session.remote.name} lists "
             f"{len(session.remote.gpus)} under gpus"
         )
 
     session.ship()
     image_id = session.prepare_image_job(env_name, image, capture=True, gpu_count=gpus)
-    for plan in ready:
-        session.push_tree(plan.directory)
+    for directory in dict.fromkeys(plan.directory for plan in ready):
+        session.push_tree(directory)
     pack_arg = (
         args.pack
         if not Path(args.pack).is_dir()
@@ -1212,18 +1218,21 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
         pack_arg,
         "--out-root",
         str(out_root.relative_to(REPO_ROOT)),
-        "--phase",
-        args.phase,
-        *[token for plan in ready for token in ("--case", plan.case_slug)],
+        *[token for phase in args.phase for token in ("--phase", phase)],
+        *[
+            token
+            for slug in dict.fromkeys(plan.case_slug for plan in ready)
+            for token in ("--case", slug)
+        ],
         *(["--refresh"] if args.refresh else []),
         *(["--resume"] if args.resume else []),
         # The job already runs in the engine image: the capture runs here, with
-        # no container of its own, and owns its warm-up (`run_profile_unhosted`).
+        # no container of its own, and owns its warm-up (`capture_unhosted`).
         "--runtime",
         "host",
         *(["--allow-autotune"] if args.allow_autotune else []),
     ]
-    _say(f"{args.phase}: {len(ready)} case(s) on {session.remote.name} in {image}")
+    _say(f"{phases}: {len(ready)} pass(es) on {session.remote.name} in {image}")
     outcome = session.run_job(
         command,
         env={
@@ -1234,7 +1243,7 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
     )
     failed = []
     for plan in ready:
-        phase_dir = plan.directory / args.phase
+        phase_dir = plan.directory / plan.phase
         copy_error = session.copy_back(phase_dir)
         if copy_error:
             # A partial copy must not look complete here and skip the re-run.
@@ -1250,16 +1259,16 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
         )
         variant = pack.variant_of(pack.case_named(plan.case_slug))
         complete = copy_error is None and execute.phase_complete(
-            plan.directory, variant, args.phase
+            plan.directory, variant, plan.phase
         )
-        _say(f"[{args.phase}] {plan.case_slug}: {'ok' if complete else 'not complete'}")
+        _say(f"[{plan.phase}] {plan.case_slug}: {'ok' if complete else 'not complete'}")
         if not complete:
-            failed.append(plan.case_slug)
+            failed.append(f"{plan.case_slug}/{plan.phase}")
     ok = outcome.exit_code == 0 and not failed
     verdict = (
         "done" if ok else _failure(outcome, f"incomplete: {', '.join(failed)}" if failed else None)
     )
-    _say(f"{verdict}: {out_root.relative_to(REPO_ROOT)} ({args.phase})")
+    _say(f"{verdict}: {out_root.relative_to(REPO_ROOT)} ({phases})")
     return outcome.exit_code or (0 if ok else 1)
 
 

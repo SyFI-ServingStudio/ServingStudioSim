@@ -80,8 +80,7 @@ for another env (e.g. `default_env`) needs that env's image built here too
 ```bash
 P=presets/alignment/<pack>; R=logs/<date>_<topic>; H=presets/alignment/hosts/<host>-remote.local.yaml
 python -m launcher alignment-campaign render --pack $P --host $H --out-root $R --case C
-python -m launcher alignment-campaign run --pack $P --out-root $R --phase profile_nsys --case C --remote HOST
-python -m launcher alignment-campaign run --pack $P --out-root $R --phase profile_workload --case C --remote HOST
+python -m launcher alignment-campaign run --pack $P --out-root $R --phase profile_workload --phase profile_nsys --case C --remote HOST
 python -m launcher $R/<case>/simulation.yaml --export-missing $R/work.json
 python -m launcher kernel-profile fill --work $R/work.json --output-dir $R/fill --remote HOST
 python -m launcher $R/<case>/simulation.yaml --export-missing $R/work.json   # must report 0 spec(s)

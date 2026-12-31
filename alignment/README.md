@@ -307,6 +307,32 @@ topology, backend, and workload settings:
   this pass for full-run batch composition and observed iteration-time analysis;
   keep the bounded NSYS pass as kernel/segment evidence.
 
+### Passes that share a server
+
+A server start costs minutes, so one server captures every pass that needs the
+same one: `alignment profile <config> <config> ...` takes several, and refuses a
+set that needs different servers. `alignment/profiler/server_session.py` decides:
+equal engine, GPUs, server settings, backend arguments, prewarm and nsys launch
+options. Traces and capture windows may differ, and a workload pass may run on a
+server that is under nsys (`alignment/profiler/README.md` has the measurement).
+Routing passes, which turn the timing instrumentation off, share only with each
+other. A `full` or `nvtx` nsys capture and a multi-node server run alone.
+
+The passes run in turn, the ones that time the engine first and the nsys passes
+last. Before each one the server must be idle and its prefix cache reset, and an
+engine that refuses the reset fails the pass. Each pass keeps its own server log (the
+start-up lines and its own span) and its own result files, so everything after
+the capture reads it as if it had had the server to itself. A pass that fails
+costs only itself while the server lives; the command then exits 1 and
+`session/server.log` in the first pass's directory holds the whole log.
+
+A capture has two steps. The first needs the GPUs and ends when the server is
+gone; a pass whose raw evidence is complete has a `capture.json`. The second
+(`--resume`) extracts the records, converts nsys's raw `.qdstrm` into the
+`.nsys-rep`, exports and parses it, and writes
+`profile_result.json`, on a CPU. `alignment profile` runs both; with
+`--capture-only` it stops after the first, so that a GPU job can end there.
+
 `server.dp_size` is explicit. The visible device population is
 `server.tp_size * server.dp_size`; with expert parallel enabled, the EP group is
 formed by vLLM from those parallel ranks. Do not hide DP in `extra_args` because
@@ -315,13 +341,17 @@ the device/rank population is part of artifact provenance.
 The NSYS pass writes the replay log, server log, NSYS report/SQLite,
 `parsed.json` with its kernel rows in the sibling `parsed.kernels.parquet`
 (schema 6; `alignment/nsys/parsed_io.py` owns the layout and `read_parsed`
-reads any schema), the folded label-ready `kernel_sequences.json`, the full-run
-structured scheduler timeline in `vllm/<name>_metrics.jsonl`, engine-core
-per-request TTFT/TPOT in `vllm/<name>_request_timings.jsonl`, and
-`profile_result.json` beneath `profile/`. `profile_result.replay_result`
-identifies the req-frontend per-request JSONL used later for client-observed E2E
-comparison, while `profile_result.request_timings_jsonl` identifies the vLLM
-engine-core timing records. The routing passes write their replay/server logs
+reads any schema), the folded label-ready `kernel_sequences.json`, the
+structured scheduler timeline in `vllm/<name>_metrics.jsonl`, and
+`profile_result.json` beneath `profile/`. With `nsys.capture_duration_seconds`
+the replay ends when the window closes (`drive_summary.replay_outcome:
+stopped`), so that timeline covers the window, not the whole trace.
+
+Request timings come from the `workload_metrics` pass alone.
+`profile_result.replay_result` identifies its req-frontend per-request JSONL used
+later for client-observed E2E comparison, and
+`profile_result.request_timings_jsonl` the engine-core TTFT/TPOT records
+(`vllm/<name>_request_timings.jsonl`). The routing passes write their replay/server logs
 and their own `profile_result.json`; `token_corpus` adds `routed_experts/` (one
 `.npy` per replayed request) and the packed `token_corpus/`, and both add the
 raw expert-load JSONL and aggregated `expert_popularity.json` whenever the pass
@@ -601,8 +631,8 @@ with `--network none` a wheel the image lacks is refused, not installed.
 | Container path | Mount | Holds |
 | --- | --- | --- |
 | `/models/` | ro | the Hugging Face hub directory of each checkpoint the config names (`server.model_path`, `workload.tokenizer`, paths inside `server.extra_args`), whole: a repo's `blobs/` may link on into a shared store beside it (`<hub>/blobs/xx/<sha>`). Every file must resolve inside it through relative links, or the pass is refused before launch |
-| `/work/profile.yaml`, `/work/trace.csv`, `/work/text_corpus` | ro, one file each | the pass in container paths, its trace, its text corpus |
-| `/out` | rw | the pass's `log_dir` |
+| `/work/<k>/profile.yaml`, `/work/<k>/trace.csv`, `/work/text_corpus` | ro, one file each | pass k of the server in container paths, its trace, the text corpus; a file two passes read is mounted once |
+| `/out/<k>` | rw | pass k's `log_dir` |
 | `/cache` | rw | `HOME=/cache/home`: FlashInfer, Triton, Inductor, vLLM, DeepGEMM caches and the warm-caches manifests, one directory per engine, official base and GPU architecture (`VIBESIM_PROFILE_CACHE_DIR`, default `~/.cache/vibesim-profiler`; `reference_engines/README.md#persistent-caches`) |
 
 The host keeps what belongs to the machine: the Slurm allocation, which GPUs
@@ -626,11 +656,11 @@ instead. An engine that still starts a tactic search stops with
 `VIBESIM_AUTOTUNE_FORBIDDEN`, and the pass fails naming it
 (`reference_engines/README.md#autotuning`).
 
-When the container exits 0, the host rewrites `profile_result.json` from
-container paths to its own (the container's copy stays as
-`profile_result.container.json`), so `timing-predict`, `analyze` and the
-campaign read an image capture exactly like a host one. `container_run.json`
-records the image tag and id, the docker argv, the GPUs and the path map;
+The container only captures. The host then finishes each pass from its files,
+reading container paths through the map in `container_run.json`, and exports the
+NSYS report with the configured `nsys.executable`; `timing-predict`, `analyze`
+and the campaign read an image capture exactly like a host one.
+`container_run.json` records the image tag and id, the docker argv, the GPUs and the path map;
 `profile.container.yaml` is the config the container ran. `--resume` always runs
 on the host, from the capture's own files. A config with `driver_compat_lib_dir`
 is refused, since the image brings its own CUDA user space. A `python_runtime`
@@ -832,7 +862,8 @@ uv run python -m launcher alignment-campaign compare [--pack <>] --measured <>
 `run` takes `--phase P` and there is no `--all`. This is the same invariant as
 "no phase implicitly launches the next one", read at matrix scale: fanning a
 single phase out over fifteen cases automates keystrokes, while chaining phases
-would remove the inspection point between them. Each case×phase carries its own
+would remove the inspection point between them. Profile passes do not feed each
+other, so `--phase` may be repeated to name several, which then share servers. Each case×phase carries its own
 `.complete` marker, so a failure in labeling or analysis never costs a repeat of
 the expensive capture that preceded it; re-running a completed phase requires an
 explicit `--refresh`.

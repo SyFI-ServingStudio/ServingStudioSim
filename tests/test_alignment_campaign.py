@@ -919,7 +919,7 @@ def test_simulation_command_only_uses_preset(pack, tmp_path):
     case = pack.cases[0]
     variant = pack.variant_of(case)
     command = execute.phase_command(
-        tmp_path / case.slug, variant, SIMULATION_PHASE, resume=False, refresh=False
+        tmp_path / case.slug, variant, SIMULATION_PHASE, refresh=False
     )
     assert command[-2:] == ("sim", str(tmp_path / case.slug / "simulation.yaml"))
 
@@ -1556,22 +1556,107 @@ def test_variant_arch_tag_and_params_exist_in_the_exported_schema(pack):
         assert not unknown, f"variants.{name}.arch has unknown params {sorted(unknown)}"
 
 
-def test_image_runtime_reaches_only_new_profile_captures(pack, tmp_path):
-    """`run --runtime image` moves the capture into the alignment image; every
-    later phase, and a resume of a capture, reads artifacts on the host."""
+def test_only_captures_take_the_image_runtime_and_a_finish_runs_on_the_host(pack, tmp_path):
     case = pack.cases[0]
     variant = pack.variant_of(case)
     host = check_module.host_for(pack, None)
     render_case(pack, case, host, tmp_path, REPO_ROOT)
     for phase in phase_names(variant):
-        (plan,) = execute.plan_phase(pack, tmp_path, phase, cases=[case], runtime="image")
-        if not plan.command:
+        (plan,) = execute.plan_phase(pack, tmp_path, phase, cases=[case])
+        assert "--runtime" not in plan.command
+        if variant.pass_named(phase) is None:
             continue
-        is_profile = variant.pass_named(phase) is not None
-        assert (plan.command[-2:] == ("--runtime", "image")) is is_profile
-        if is_profile:
-            (resumed,) = execute.plan_phase(
-                pack, tmp_path, phase, cases=[case], runtime="image", resume=True
-            )
-            assert "--runtime" not in resumed.command
-            assert resumed.command[-1] == "--resume"
+        # The capture's command belongs to its server, not to the pass.
+        assert (plan.state, plan.command) == ("ready", ())
+        (resumed,) = execute.plan_phase(pack, tmp_path, phase, cases=[case], resume=True)
+        assert resumed.state == "captured"
+        assert resumed.command[-1] == "--resume"
+        record = tmp_path / case.slug / phase / "capture.json"
+        record.parent.mkdir()
+        record.write_text("{}")
+        (captured,) = execute.plan_phase(pack, tmp_path, phase, cases=[case])
+        assert captured == resumed
+        (again,) = execute.plan_phase(pack, tmp_path, phase, cases=[case], refresh=True)
+        assert again.state == "ready"
+
+
+def _two_case_campaign(tmp_path):
+    """A pack with two cases of one deployment, rendered, and its profile passes."""
+    pack = load_pack(PACK_ROOT / "qwen38_27b_nvfp4_b200_tp1")
+    by_variant = {}
+    for case in pack.cases:
+        by_variant.setdefault(case.variant, []).append(case)
+    cases = next(group for group in by_variant.values() if len(group) > 1)[:2]
+    host = check_module.host_for(pack, None)
+    for case in cases:
+        render_case(pack, case, host, tmp_path, REPO_ROOT)
+    phases = [item.name for item in pack.variant_of(cases[0]).profile_passes
+              if item.kind in ("nsys", "workload_metrics")]
+    return pack, cases, phases
+
+
+def test_one_server_captures_every_case_and_pass_of_a_deployment(tmp_path, monkeypatch):
+    pack, cases, phases = _two_case_campaign(tmp_path)
+    monkeypatch.setattr(execute, "load_profile_config", _load_without_engine)
+    plans = execute.plan_phases(pack, tmp_path, phases, cases=cases)
+    (session,) = execute.capture_sessions(pack, plans)
+    kinds = [pack.variant_of(cases[0]).pass_named(plan.phase).kind for plan in session.plans]
+    assert kinds == ["workload_metrics"] * 2 + ["nsys"] * 2
+    assert session.command[-3:] == ("--capture-only", "--runtime", "image")
+    assert "4 capture(s) on 1 server(s)" in execute.describe_plan(plans, (session,))
+
+
+def _load_without_engine(path):
+    from launcher.alignment_config import load_profile_config
+
+    return load_profile_config(path, require_python_runtime=False)
+
+
+@pytest.mark.parametrize("capture_only", [True, False])
+def test_captures_finish_after_the_last_one_and_a_lost_pass_fails_alone(
+    tmp_path, monkeypatch, capture_only
+):
+    pack, cases, phases = _two_case_campaign(tmp_path)
+    monkeypatch.setattr(execute, "load_profile_config", _load_without_engine)
+    ran = []
+
+    async def run_process(spec):
+        ran.append(tuple(spec.argv))
+        code = 0
+        if "--capture-only" in spec.argv:
+            for path in (Path(item) for item in spec.argv if item.endswith(".yaml")):
+                if path.parent.name == cases[1].slug and "nsys" in path.name:
+                    code = 1  # this pass is lost, the others are captured
+                    continue
+                log_dir = path.parent / path.stem
+                log_dir.mkdir(exist_ok=True)
+                (log_dir / "capture.json").write_text("{}")
+        return ProcessResult(
+            argv=tuple(spec.argv), pid=1, process_group_id=1, exit_code=code, elapsed_seconds=1.0
+        )
+
+    monkeypatch.setattr(execute._PROCESS_SUPERVISOR, "run", run_process)
+    report = execute.run_phases(
+        pack, tmp_path, phases, cases=cases, capture_only=capture_only
+    )
+    assert "--capture-only" in ran[0]
+    finishes = ran[1:]
+    assert len(finishes) == (0 if capture_only else 3)
+    assert all(argv[-1] == "--resume" for argv in finishes)
+    (failed,) = report.failures
+    assert failed.plan.case_slug == cases[1].slug and "nsys" in failed.plan.phase
+    markers = [has_marker(tmp_path / c.slug / p) for c in cases for p in phases]
+    assert sum(markers) == (0 if capture_only else 3)
+
+    # The next run captures only what was lost, and finishes what was not.
+    plans = execute.plan_phases(pack, tmp_path, phases, cases=cases)
+    (retry,) = execute.capture_sessions(pack, plans)
+    assert [plan.case_slug for plan in retry.plans] == [cases[1].slug]
+
+
+def test_only_profile_passes_share_an_invocation(tmp_path):
+    pack, cases, phases = _two_case_campaign(tmp_path)
+    with pytest.raises(PackError, match="must all be profile passes"):
+        execute.plan_phases(pack, tmp_path, [phases[0], SIMULATION_PHASE], cases=cases)
+    with pytest.raises(PackError, match="--capture-only is for profile passes"):
+        execute.plan_phases(pack, tmp_path, [SIMULATION_PHASE], cases=cases, capture_only=True)
