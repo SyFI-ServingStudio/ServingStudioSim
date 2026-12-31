@@ -24,13 +24,21 @@ def test_the_new_optional_arg_keeps_the_key_of_every_stored_row(kind: str, optio
     # Defect caught: an argument added to a shared kind that orphans the rows of other models.
     spec = next(iter(iter_kernel_profiler_specs(kind)))
     table = Table(spec, _DB)
-    before = [column for column in table.args_columns if column != optional]
+    columns = table.args_columns
     with sqlite3.connect(f"file:{table.db_file}?mode=ro", uri=True) as conn:
-        rows = conn.execute(f"SELECT args_hash, {', '.join(before)} FROM {kind}").fetchall()
-    assert rows
+        rows = conn.execute(f"SELECT args_hash, {', '.join(columns)} FROM {kind}").fetchall()
+
+    def key(args: dict[str, object]) -> bytes:
+        return table.args_hash(table.db_key(spec.args_schema(**args)))
+
+    unset = 0
     for stored, *values in rows:
-        args = spec.args_schema(**dict(zip(before, values, strict=True)))
-        assert table.args_hash(table.db_key(args)) == stored
+        args = dict(zip(columns, values, strict=True))
+        assert key(args) == stored
+        if args.pop(optional) is None:
+            assert key(args) == stored
+            unset += 1
+    assert unset  # rows of before the argument
 
 
 @pytest.mark.parametrize(
