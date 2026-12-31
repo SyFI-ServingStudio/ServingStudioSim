@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from alignment import artifact_paths
-from alignment.runner import run_profile
+from alignment.profiler.nsys_capture import resolve_nsys_executable
+from alignment.profiler.server_session import group_by_server, is_captured
+from alignment.runner import CaptureError, capture_profiles, finalize_profile, warm_engine
 from alignment.timing_predict_input import BuildRequest, build_inputs
 from alignment.timing_predict_input.builder import INPUT_MANIFEST_NAME
 
@@ -73,17 +75,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     profile = commands.add_parser(
-        "profile", help="Run vLLM under NSYS and write normalized measured artifacts."
+        "profile", help="Capture profile passes on one server and write their measured artifacts."
     )
-    profile.add_argument("config", type=Path, help="Profile phase YAML/JSON")
+    profile.add_argument(
+        "configs",
+        type=Path,
+        nargs="+",
+        metavar="config",
+        help="Profile phase YAML/JSON; several run on one server and need equal server settings",
+    )
     profile.add_argument("--dry-run", action="store_true", help="Validate only.")
     profile.add_argument(
         "--resume",
         action="store_true",
         help=(
-            "Reuse the existing capture and redo only record extraction, NSYS "
-            "normalization, and the result manifest. Use after a post-capture "
-            "failure so the GPU capture is never repeated."
+            "Reuse the existing capture: only record extraction, NSYS export and "
+            "normalization, and the result manifest. CPU only: use it after "
+            "--capture-only, or after a post-capture failure."
+        ),
+    )
+    profile.add_argument(
+        "--capture-only",
+        action="store_true",
+        help=(
+            "Stop once every pass has its raw evidence, before the CPU work, so a GPU "
+            "job can end; finish with --resume outside it."
         ),
     )
     profile.add_argument(
@@ -514,18 +530,20 @@ def _run_sim(args: argparse.Namespace) -> int:
 
 
 def _run_profile(args: argparse.Namespace) -> int:
-    config = load_profile_config(
-        args.config,
-        require_python_runtime=not args.resume,
-    )
     from alignment.image_runtime import (
+        Mounts,
+        capture_in_image,
+        capture_unhosted,
         container_config,
         in_image,
-        run_profile_in_image,
-        run_profile_unhosted,
     )
     from reference_engines.autotune_guard import POLICY_ENV
 
+    configs = [
+        load_profile_config(path, require_python_runtime=not args.resume) for path in args.configs
+    ]
+    if args.resume and args.capture_only:
+        raise ValueError("--resume finishes a capture and --capture-only makes one; pick one")
     if args.runtime is None:
         # A resume re-derives artifacts from an existing capture; inside an image
         # the container is already the runtime.
@@ -544,7 +562,7 @@ def _run_profile(args: argparse.Namespace) -> int:
             "capture on the host with --resume, and run nothing nested"
         )
     # In an image that no host-side runner started (a remote job, a pod), the
-    # capture owns the autotune policy itself (`run_profile_unhosted`).
+    # capture owns the autotune policy itself (`capture_unhosted`).
     unhosted = (
         in_image() and not args.resume and not args.warm_caches and POLICY_ENV not in os.environ
     )
@@ -552,48 +570,95 @@ def _run_profile(args: argparse.Namespace) -> int:
         raise ValueError(
             "--allow-autotune governs the engine image's autotune guard; it needs --runtime image"
         )
-    if args.dry_run:
-        if args.runtime == "image":
-            # Every path the container would need, mapped and checked.
-            container_config(args.config, Path(config.log_dir))
-        print(f"[alignment] profile validated: {args.config} (log_dir={config.log_dir})")
+    if args.resume:
+        for path, config in zip(args.configs, configs, strict=True):
+            print(f"[alignment] resuming: {path}")
+            _finalize(config)
         return 0
-    if args.runtime == "image" and args.warm_caches:
+    if args.warm_caches:
+        if len(configs) != 1:
+            raise ValueError("--warm-caches takes one config")
+        return _warm_caches(args, configs[0])
+    servers = group_by_server(configs)
+    if len(servers) != 1:
+        raise ValueError(
+            "these configs need different servers; run one command per server: "
+            + " | ".join(", ".join(item.name for item in server) for server in servers)
+        )
+    if args.dry_run:
+        mounts = Mounts()
+        for index, (path, config) in enumerate(zip(args.configs, configs, strict=True)):
+            if args.runtime == "image":
+                # Every path the container would need, mapped and checked.
+                container_config(path, Path(config.log_dir), mounts=mounts, index=index)
+            print(f"[alignment] profile validated: {path} (log_dir={config.log_dir})")
+        return 0
+    if not args.capture_only:
+        for config in configs:
+            if config.profile_kind == "nsys":
+                # Export needs it once the GPUs did their part; fail before they do.
+                resolve_nsys_executable(config.nsys.executable)
+    if not in_image() or unhosted:
+        # In a container the host started, the host did both against its own paths.
+        for path, config in zip(args.configs, configs, strict=True):
+            write_artifact_kind(Path(config.log_dir).parent, ArtifactKind.ALIGNMENT_BUNDLE)
+            _snapshot_config(path, Path(config.log_dir), "profile")
+    print(
+        f"[alignment] capturing {len(configs)} pass(es) on one server"
+        f"{' in image' if args.runtime == 'image' else ''}: "
+        + ", ".join(str(path) for path in args.configs),
+        flush=True,
+    )
+    returncode = 0
+    if args.runtime == "image":
+        returncode = capture_in_image(args.configs, allow_autotune=args.allow_autotune)
+    else:
+        try:
+            if unhosted:
+                capture_unhosted(args.configs, allow_autotune=args.allow_autotune)
+            else:
+                capture_profiles(configs)
+        except CaptureError as error:
+            print(f"[alignment] {error}", file=sys.stderr)
+            returncode = 1
+    if args.capture_only:
+        return returncode
+    # Passes captured before a failure are finished all the same.
+    for config in configs:
+        if is_captured(Path(config.log_dir)):
+            _finalize(config)
+    return returncode
+
+
+def _warm_caches(args: argparse.Namespace, config) -> int:
+    from alignment.image_runtime import capture_in_image, in_image
+
+    (path,) = args.configs
+    if args.dry_run:
+        print(f"[alignment] profile validated: {path} (log_dir={config.log_dir})")
+        return 0
+    print(f"[alignment] warming caches: {path}")
+    if args.runtime == "image":
         # From the host this is `python -m reference_engines warm-caches` (the
         # entry point, which also takes --startup-timeout): the image's
         # warm-only pass, logged under `<log_dir>.warm-caches`, then its
         # manifest. It writes nothing into the capture's own log_dir.
-        print(f"[alignment] warming caches in image: {args.config}")
-        return run_profile_in_image(args.config, warm_caches=True)
-    if not in_image() and not args.warm_caches:
-        # In an image the host already did both, against the host paths.
-        write_artifact_kind(Path(config.log_dir).parent, ArtifactKind.ALIGNMENT_BUNDLE)
-        _snapshot_config(args.config, Path(config.log_dir), "profile")
-    if args.runtime == "image":
-        print(f"[alignment] profiling in image: {args.config}")
-        returncode = run_profile_in_image(args.config, allow_autotune=args.allow_autotune)
-        if returncode == 0:
-            print(f"[alignment] profiling complete: {config.log_dir}/profile_result.json")
-        return returncode
-    if unhosted:
-        print(f"[alignment] profiling in this image: {args.config}")
-        run_profile_unhosted(args.config, allow_autotune=args.allow_autotune)
-        print(f"[alignment] profiling complete: {config.log_dir}/profile_result.json")
-        return 0
-    print(f"[alignment] {'resuming' if args.resume else 'profiling'}: {args.config}")
-    if args.warm_caches:
-        # In the image, for `python -m reference_engines warm-caches` (whose
-        # host side already pointed log_dir at `<log_dir>.warm-caches`). An
-        # explicit host warm-up logs there too, not into the capture's log_dir.
-        if not in_image():
-            warm_dir = Path(config.log_dir)
-            config = dataclasses.replace(
-                config, log_dir=str(warm_dir.with_name(warm_dir.name + ".warm-caches"))
-            )
-        run_profile(config, warm_only=True)
-        print(f"[alignment] engine reached ready and was stopped: {config.log_dir}")
-        return 0
-    result = run_profile(config, resume=args.resume)
+        return capture_in_image(args.configs, warm_caches=True)
+    if not in_image():
+        # In the image the host side already pointed log_dir at
+        # `<log_dir>.warm-caches`. An explicit host warm-up logs there too, not
+        # into the capture's log_dir.
+        warm_dir = Path(config.log_dir)
+        config = dataclasses.replace(
+            config, log_dir=str(warm_dir.with_name(warm_dir.name + ".warm-caches"))
+        )
+    warm_engine(config)
+    print(f"[alignment] engine reached ready and was stopped: {config.log_dir}")
+    return 0
+
+
+def _finalize(config) -> None:
+    result = finalize_profile(config)
     if result.get("profile_kind", "nsys") == "nsys":
         print(
             f"[alignment] profiling complete: {result['parsed_nsys']}\n"
@@ -604,7 +669,6 @@ def _run_profile(args: argparse.Namespace) -> int:
             f"[alignment] profiling complete: {result['metrics_jsonl']} "
             f"(kind={result['profile_kind']})"
         )
-    return 0
 
 
 def _run_timing_predict(args: argparse.Namespace) -> int:

@@ -93,12 +93,21 @@ One `run` invocation is **one pipeline step across every ready case**, scheduled
 the repository's resource manager, with each case's exit status journaled
 separately. Completed case×step pairs are skipped, so a labeling or analysis
 failure never costs a repeated capture; `--refresh` re-runs one deliberately.
-Preview the plan and each excluded case's reason with `--dry-run`.
+Preview the plan, the servers and each excluded case's reason with `--dry-run`.
 
 There is no `--all` and you must not build one. The batch axis is one step over
 many cases; chaining steps would delete the explicit checkpoint between them.
 Advance the pipeline by issuing the next `--phase` yourself after inspecting the
-previous one, exactly as for a single case.
+previous one, exactly as for a single case. The profile passes are the exception:
+they do not depend on each other, and naming them together (`--phase A --phase B`)
+lets them share servers, which is most of a capture's cost.
+
+**Hold the GPUs only for the captures.** In the GPU job run the profile passes
+with `--capture-only`; it ends when the last server is gone. Run the same command
+without the flag afterwards, outside the job, for the CPU half (NSYS export and
+parsing, minutes per nsys pass; `--parallelism N` runs N at a time). Size the
+job from `run --dry-run`: one start per server it lists, plus each pass's warm-up
+and replay (an nsys pass: its window and the report write).
 
 **Alignment Phase 1 and alignment Phase 2** (defined in
 `top-align-with-framework`) are two selections of one pack's cases:
@@ -143,8 +152,8 @@ variants declare it; `run --dry-run --phase <step>` lists each case's steps.
 PACK=<pack> HOST=<host> ROOT=logs/<experiment> AP=2   # AP=1 for alignment Phase 1
 uv run python -m launcher alignment-campaign check   --pack $PACK
 uv run python -m launcher alignment-campaign render  --pack $PACK --host $HOST --out-root $ROOT --alignment-phase $AP
-uv run python -m launcher alignment-campaign run     --pack $PACK --out-root $ROOT --alignment-phase $AP --phase profile_nsys
-uv run python -m launcher alignment-campaign run     --pack $PACK --out-root $ROOT --alignment-phase $AP --phase profile_workload
+uv run python -m launcher alignment-campaign run     --pack $PACK --out-root $ROOT --alignment-phase $AP --phase profile_workload --phase profile_nsys --capture-only  # GPU job
+uv run python -m launcher alignment-campaign run     --pack $PACK --out-root $ROOT --alignment-phase $AP --phase profile_workload --phase profile_nsys --parallelism 4  # CPU
 uv run python -m launcher alignment-campaign run     --pack $PACK --out-root $ROOT --alignment-phase $AP --phase profile_corpus  # MoE packs that declare it
 uv run python -m launcher alignment-campaign run     --pack $PACK --out-root $ROOT --alignment-phase $AP --phase timing_predict
 uv run python -m launcher alignment-campaign label   --pack $PACK --out-root $ROOT --alignment-phase $AP
@@ -257,10 +266,8 @@ single-config path below when there is one workload and no matrix.
 
    Use `cuda_profiler_api` + CUDA graph node tracing for the `nsys` pass.
 
-   Judging E2E (Check 3) from the `nsys` pass alone is a common mistake: that
-   window covers a slice of the run and carries profiler pauses, so a TTFT/TPOT
-   distribution read off it is neither the whole population nor an undisturbed
-   one. Run `workload_metrics` for that, with identical model, topology,
+   Its replay ends with its capture window, so it has no request timings, and
+   E2E (Check 3) can only be judged from another pass. Run `workload_metrics` for that, with identical model, topology,
    backend, and workload settings so the two passes are comparable.
 
    Run `token_corpus` for **any** MoE model, not only an EP deployment. Expert

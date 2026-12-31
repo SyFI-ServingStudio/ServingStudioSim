@@ -8,7 +8,7 @@ would also read as `alignment campaign run --phase simulation` invoking
 
     check    validate a pack; pure CPU, this is what the pytest gate calls
     render   write each case's run directory from (pack, host)
-    run      one phase across every ready case
+    run      one phase, or several profile passes, across every ready case
     label    apply the pack's rule set to a fixpoint
     extract  completed reports -> one metrics document
     compare  judge that document against tolerances and the golden
@@ -201,38 +201,43 @@ def _run(args) -> int:
     cases = _selected_cases(pack, args.case, args.alignment_phase)
     out_root = Path(args.out_root)
     if args.dry_run:
-        plans = execute.plan_phase(
+        plans = execute.plan_phases(
             pack,
             out_root,
             args.phase,
             cases=cases,
             refresh=args.refresh,
             resume=args.resume,
-            runtime=args.runtime,
-            allow_autotune=args.allow_autotune,
+            capture_only=args.capture_only,
         )
-        print(execute.describe_plan(args.phase, plans))
+        sessions = execute.capture_sessions(
+            pack, plans, runtime=args.runtime, allow_autotune=args.allow_autotune
+        )
+        print(execute.describe_plan(plans, sessions))
         _print_calibration_prerequisites(pack, cases)
         return 0
-    report = execute.run_phase(
+    report = execute.run_phases(
         pack,
         out_root,
         args.phase,
         cases=cases,
         refresh=args.refresh,
         resume=args.resume,
+        capture_only=args.capture_only,
         parallelism=args.parallelism,
         runtime=args.runtime,
         allow_autotune=args.allow_autotune,
     )
     for result in report.results:
         status = "ok" if result.returncode == 0 else f"exit {result.returncode}"
-        print(f"[{args.phase}] {result.plan.case_slug}: {status}")
+        print(f"[{result.plan.phase}] {result.plan.case_slug}: {status}")
     for plan in report.blocked:
-        print(f"[{args.phase}] {plan.case_slug}: not run — {'; '.join(plan.reasons)}")
+        print(f"[{plan.phase}] {plan.case_slug}: not run — {'; '.join(plan.reasons)}")
+    if args.capture_only:
+        print("[capture] finish on a CPU: the same command without --capture-only")
     if report.failures:
         print(
-            f"[{args.phase}] {len(report.failures)} case(s) failed; the others kept their "
+            f"[run] {len(report.failures)} result(s) failed; the others kept their "
             "artifacts and markers"
         )
         return 1
@@ -427,13 +432,17 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_alignment_phase(render)
     render.set_defaults(handler=_render)
 
-    run = commands.add_parser("run", help="run ONE phase across every ready case")
+    run = commands.add_parser(
+        "run", help="run ONE phase (or several profile passes) across every ready case"
+    )
     run.add_argument("--pack", required=True)
     run.add_argument("--out-root", required=True)
     run.add_argument(
         "--phase",
         required=True,
-        help="artifact directory name, e.g. profile_nsys / timing_predict / analysis_kernel",
+        action="append",
+        help="artifact directory name, e.g. profile_nsys / timing_predict / analysis_kernel; "
+        "repeat it only to name several profile passes, which then share servers",
     )
     run.add_argument("--case", action="append")
     _add_alignment_phase(run)
@@ -442,7 +451,13 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--resume",
         action="store_true",
-        help="forwarded to `alignment profile`: reuse the capture, redo extraction only",
+        help="profile passes: redo the finish (extraction, NSYS parsing) of an existing capture",
+    )
+    run.add_argument(
+        "--capture-only",
+        action="store_true",
+        help="profile passes: stop when the GPUs are done, so a GPU job can end; the same "
+        "command without this flag then finishes them on a CPU",
     )
     run.add_argument(
         "--parallelism",

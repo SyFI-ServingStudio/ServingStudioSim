@@ -310,6 +310,22 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
         raise RuntimeError(f"SGLang /{action} failed: {exc}") from exc
 
 
+def reset_prefix_cache(base_url: str) -> None:
+    """Empty the radix cache of a drained server; SGLang answers 400 when it is not."""
+    request = urllib.request.Request(f"{base_url}/flush_cache", data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=120.0) as response:
+            if response.status != 200:
+                raise RuntimeError(f"SGLang /flush_cache returned HTTP {response.status}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"SGLang /flush_cache failed: {exc}") from exc
+
+
+def prefix_reset_failure(_log_text: str) -> str | None:
+    """Always None: `/flush_cache` reports a refusal itself."""
+    return None
+
+
 def wait_for_ready(base_url: str, process: subprocess.Popen, timeout: float) -> None:
     """Block until a health endpoint returns 200, or the server process exits."""
     deadline = time.time() + timeout

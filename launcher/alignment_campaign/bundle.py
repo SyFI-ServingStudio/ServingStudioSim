@@ -86,8 +86,6 @@ EXCLUDED_SUFFIXES = frozenset({".sqlite", ".sqlite-journal"})
 MIN_BARE_TOKEN = 5
 #: Written last when placing a pass, so an interrupted copy never looks complete.
 COMPLETE_MARKER = ".complete"
-#: The container path the load generator reads the trace from (image runtime).
-TRACE_MOUNT = "/work/trace.csv"
 _CHUNK = 64 << 20
 _REVISION = re.compile(r"[0-9a-f]{40}|refs/pr/\d+")
 
@@ -688,7 +686,12 @@ def _place_pass(origin: Path, case_dir: Path, pass_name: str, out_root: Path) ->
         "${repo}": str(REPO_ROOT),
     }
     if trace is not None:
-        mapping["${mount:%s}" % TRACE_MOUNT] = str(trace.resolve())
+        # The container path the load generator read the trace from, as the
+        # scrubbed manifest names it.
+        summary = _read_json(origin / "profile_result.json").get("drive_summary") or {}
+        source = str(summary.get("source_trace", ""))
+        if re.fullmatch(r"\$\{mount:[^}]+\}", source):
+            mapping[source] = str(trace.resolve())
     try:
         marker = None
         for path in _iter_files(origin):

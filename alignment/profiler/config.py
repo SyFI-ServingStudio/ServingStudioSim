@@ -155,13 +155,13 @@ class NsysConfig:
     # "gpu_model_runner: forward"; indexed fork ranges can be supplied directly.
     nvtx_trigger: str = "gpu_model_runner: forward"
     # Analysis window [start, end] over the (sequential, per-worker) forward
-    # index. Open bounds analyze the entire capture; set them only when an
+    # index, counted from the first measured iteration. Open bounds analyze the entire capture; set them only when an
     # intentional numbered excerpt is wanted.
     analyze_iteration_start: int | None = None
     analyze_iteration_end: int | None = None
-    # Stop CUPTI after a bounded serving window while the replay continues.
-    # Long graph-node captures can perturb or deadlock multi-rank collectives;
-    # request TTFT/TPOT logging remains active after capture stops.
+    # Stop CUPTI after a bounded serving window and end the replay there: an nsys
+    # pass is read for its kernels, and the workload pass times the requests.
+    # Long graph-node captures can perturb or deadlock multi-rank collectives.
     capture_duration_seconds: float | None = None
     sample: str = "none"
     cpuctxsw: str = "none"

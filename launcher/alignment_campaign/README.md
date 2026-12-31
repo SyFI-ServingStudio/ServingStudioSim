@@ -83,7 +83,7 @@ cases:
 python -m launcher alignment-campaign check   --pack <pack_dir>
 python -m launcher alignment-campaign render  --pack <> --host <> --out-root <> [--case 01] [--alignment-phase 1|2]
 python -m launcher alignment-campaign run     --pack <> --out-root <> --phase <P> [--alignment-phase 1|2] \
-                                              [--case ...] [--dry-run] [--refresh] [--resume]
+                                              [--case ...] [--dry-run] [--refresh] [--resume] [--capture-only]
 python -m launcher alignment-campaign label   --pack <> --out-root <> [--alignment-phase 1|2]
 python -m launcher alignment-campaign extract [--pack <>] --runs <dir[:dir]> --out metrics.json [--alignment-phase 1|2]
 python -m launcher alignment-campaign compare [--pack <>] --measured metrics.json \
@@ -113,6 +113,27 @@ human inspection point between phases, while fanning one phase out across cases
 only removes keystrokes. `skills/operate-run-alignment` asks for exactly this
 shape: shared prerequisites once, then the cases in parallel with their exit
 codes collected separately.
+
+Profile passes read only their rendered config, never each other, so they are the
+one kind of phase that may be named together:
+
+```bash
+# in the GPU job: every capture, on as few servers as the cases allow
+python -m launcher alignment-campaign run --pack <> --out-root <> \
+    --phase profile_workload --phase profile_nsys --capture-only
+# after it, on a CPU: extraction, NSYS export and parsing (N at a time)
+python -m launcher alignment-campaign run --pack <> --out-root <> \
+    --phase profile_workload --phase profile_nsys --parallelism <N>
+```
+
+Passes whose servers are launched the same way run on one server, whatever their
+case (`alignment/README.md`, "Passes that share a server"); `--dry-run` lists the
+servers and which passes each captures. A pass that differs in `max_model_len`,
+chunk size or any other server setting gets its own. Order in the pack does not
+matter. Without `--capture-only` one command does both steps, the CPU work after
+the last capture, so that it never disturbs an engine being timed; the job then
+holds its GPUs through the parsing. A captured but unfinished pass
+(`capture.json`, no marker) is only finished, never captured again.
 
 Execution reuses the launcher's existing machinery rather than reinventing it:
 `ResourceScheduler` for in-process budgets, `LauncherLeases` for cross-process
@@ -375,7 +396,7 @@ Two case fields carry more weight than their size suggests:
   lacks `speculative_acceptance_by_output_position`; with it, `check` warns and
   prints the reason. Only the two GLM-5.2 spec5 packs declare it.
 - **`analyze_iterations`** overrides the profiler's whole-capture default with a
-  stable numbered excerpt. Use it when the accepted evidence population is a
+  stable numbered excerpt, counted from the first measured iteration (0). Use it when the accepted evidence population is a
   particular iteration interval that must remain fixed even if capture duration
   later changes.
 

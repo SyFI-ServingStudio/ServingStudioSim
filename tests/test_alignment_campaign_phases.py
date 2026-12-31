@@ -422,7 +422,7 @@ def test_run_reads_the_capture_and_writes_calibration_json(tmp_path, monkeypatch
         return []
 
     monkeypatch.setattr(execute, "_run_all", no_launch)
-    report = execute.run_phase(pack, out_root, SIMULATION_PHASE, cases=[case])
+    report = execute.run_phases(pack, out_root, [SIMULATION_PHASE], cases=[case])
     assert [plan.state for plan in report.plans] == ["ready"]
 
     document = json.loads((case_dir / "calibration.json").read_text())

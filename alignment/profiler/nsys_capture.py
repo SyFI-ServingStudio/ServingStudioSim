@@ -87,8 +87,18 @@ def build_nsys_prefix(
     executable: ResolvedNsysExecutable,
     config: NsysConfig,
     report_stem: Path,
+    *,
+    windows: int | None = None,
 ) -> list[str]:
-    """The `nsys profile ...` argv that prefixes the server command."""
+    """The `nsys profile ...` argv that prefixes the server command.
+
+    `windows` is how many capture windows the server will open and close. nsys
+    keeps one raw `.qdstrm` of each and converts them only after the last window
+    it was promised, which blocks the server for minutes. It is therefore
+    promised one more than it gets: the caller takes the raw files away and
+    `import_report` converts them later, without the GPUs. None is one window
+    that nsys converts itself into the report at `report_stem`.
+    """
     if config.cuda_event_trace and not executable.supports_cuda_event_trace:
         raise ValueError(
             f"NSYS executable {executable.path} ({executable.version}) does not support "
@@ -122,11 +132,39 @@ def build_nsys_prefix(
     elif config.capture_mode == "cuda_profiler_api":
         prefix += [
             "--capture-range=cudaProfilerApi",
-            # One launcher run owns one capture. The target server remains alive
-            # after stop so the runner can flush logs and shut it down cleanly.
-            "--capture-range-end=stop",
+            # The target server remains alive after the last stop, so the runner
+            # can flush logs and shut it down cleanly.
+            "--capture-range-end=" + ("stop" if windows is None else f"repeat:{windows + 1}"),
         ]
     return prefix
+
+
+RAW_REPORT_SUFFIX = ".qdstrm"
+
+
+def importer_of(executable: ResolvedNsysExecutable) -> Path:
+    """The `QdstrmImporter` shipped beside this `nsys`, which `nsys` itself runs."""
+    found = sorted(executable.path.parent.parent.glob("host-linux-*/QdstrmImporter"))
+    if not found:
+        raise FileNotFoundError(f"no host-linux-*/QdstrmImporter beside {executable.path}")
+    return found[0]
+
+
+def import_report(executable: ResolvedNsysExecutable, raw_path: Path) -> Path:
+    """Convert a raw `.qdstrm` into its sibling `.nsys-rep`, as `nsys` would have.
+
+    The raw file goes once the report is whole: the report holds all of it.
+    """
+    report_path = raw_path.with_suffix(".nsys-rep")
+    partial_path = raw_path.with_suffix(".partial.nsys-rep")
+    subprocess.run(
+        [str(importer_of(executable)), "-i", str(raw_path), "-o", str(partial_path), "-f"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    os.replace(partial_path, report_path)
+    raw_path.unlink()
+    return report_path
 
 
 def export_sqlite(executable: ResolvedNsysExecutable, report_path: Path) -> Path:
@@ -140,6 +178,8 @@ def export_sqlite(executable: ResolvedNsysExecutable, report_path: Path) -> Path
         else:
             raise FileNotFoundError(f"nsys report not found: {report_path}")
     sqlite_path = report_path.with_suffix(".sqlite")
+    # Under another name until it is whole: an existing export is reused.
+    partial_path = report_path.with_suffix(".partial.sqlite")
     subprocess.run(
         [
             str(executable.path),
@@ -149,11 +189,12 @@ def export_sqlite(executable: ResolvedNsysExecutable, report_path: Path) -> Path
             "--force-overwrite",
             "true",
             "-o",
-            str(sqlite_path),
+            str(partial_path),
             str(report_path),
         ],
         check=True,
     )
+    os.replace(partial_path, sqlite_path)
     return sqlite_path
 
 

@@ -1,4 +1,4 @@
-"""Run one `alignment profile` pass inside the engine's alignment image.
+"""Capture `alignment profile` passes inside the engine's alignment image.
 
 The host keeps what belongs to the machine: Slurm, which GPUs, where the
 outputs go. The image owns everything that decides what the capture measures:
@@ -16,9 +16,9 @@ config wherever it runs:
 - `/models/` (ro): the Hugging Face hub directory holding the checkpoints the
   config names (`/models/models--org--name/snapshots/<sha>`), whole, so its
   relative blob links resolve.
-- `/work/` (ro, file by file): `profile.yaml` (this pass in container paths),
-  the trace, the text corpus.
-- `/out/` (rw): the pass's `log_dir`.
+- `/work/` (ro, file by file): `<k>/profile.yaml` (pass k of the session in
+  container paths), the traces, the text corpus.
+- `/out/<k>/` (rw): pass k's `log_dir`.
 - `/cache/` (rw): JIT, compile and tactic caches, one directory per engine,
   official base and GPU architecture (`profiling/exec/local.py:image_cache_key`,
   `HOME=/cache/home`), with the warm-caches manifests (`alignment/warm_caches.py`).
@@ -26,18 +26,22 @@ config wherever it runs:
 The container runs with `--network none` (every artifact is in the image or a
 mount), `--ipc host` (the engines' shared-memory queues and CUDA IPC), unlimited
 memlock, the job's GPUs by UUID and IMEX channel 0 (fabric-handle all-reduce
-workspaces). When it exits, `profile_result.json` names container paths;
-`rebind_result` rewrites them to this host's, keeping the originals beside, so
-every later phase reads the pass exactly like a host capture.
+workspaces).
+
+One container captures all passes of one server (`alignment/profiler/server_session.py`)
+and exits; it needs the GPUs, what follows does not. `finalize_profile` runs on the
+host from the captured files, reading the container paths they hold through the
+mounts recorded in `container_run.json` (`on_host`), so every later phase reads the
+pass exactly like a host capture.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -178,9 +182,10 @@ def _model_mount(path: Path, mounts: Mounts) -> str:
 
 
 def _work_file(path: Path, name: str, mounts: Mounts) -> str:
+    """`path` under /work, at the place it already has when another pass put it there."""
     if not path.is_file():
         raise ImageRunError(f"input file not found: {path}")
-    return mounts.add(path, WORK / name)
+    return mounts.entries.get(str(path)) or mounts.add(path, WORK / name)
 
 
 def _map_server_arg(value: str, mounts: Mounts) -> str:
@@ -206,8 +211,11 @@ def _map_server_arg(value: str, mounts: Mounts) -> str:
     return value
 
 
-def container_config(config_path: Path, log_dir: Path) -> tuple[dict[str, Any], Mounts, dict]:
-    """The pass in container paths, the mounts that make them real, and the path map.
+def container_config(
+    config_path: Path, log_dir: Path, *, mounts: Mounts | None = None, index: int = 0
+) -> tuple[dict[str, Any], Mounts, list[str]]:
+    """Pass `index` of a session in container paths, the mounts that make them
+    real (added to `mounts`), and the host's GPU indices.
 
     Refuses what the image cannot honour rather than dropping it: another
     engine, a driver compatibility library, or a GPU list that is not the job's.
@@ -225,8 +233,8 @@ def container_config(config_path: Path, log_dir: Path) -> tuple[dict[str, Any], 
             "user space, so the host driver must support it directly"
         )
     document = yaml.safe_load(config_path.read_text())
-    mounts = Mounts()
-    mounts.add(log_dir, OUT, writable=True)
+    mounts = Mounts() if mounts is None else mounts
+    mounts.add(log_dir, OUT / str(index), writable=True)
 
     server = document["server"]
     server["model_path"] = _model_mount(Path(cfg.server.model_path), mounts)
@@ -234,7 +242,7 @@ def container_config(config_path: Path, log_dir: Path) -> tuple[dict[str, Any], 
 
     workload = document["workload"]
     trace = Path(cfg.workload.frontend.path)
-    workload["frontend"]["path"] = _work_file(trace, f"trace{trace.suffix}", mounts)
+    workload["frontend"]["path"] = _work_file(trace, f"{index}/trace{trace.suffix}", mounts)
     corpus = Path(cfg.workload.text_file)
     workload["text_file"] = _work_file(corpus, f"text_corpus{corpus.suffix}", mounts)
     tokenizer = Path(cfg.workload.tokenizer)
@@ -247,14 +255,13 @@ def container_config(config_path: Path, log_dir: Path) -> tuple[dict[str, Any], 
 
     devices = [token.strip() for token in cfg.cuda_visible_devices.split(",") if token.strip()]
     document["cuda_visible_devices"] = ",".join(str(index) for index in range(len(devices)))
-    document["log_dir"] = str(OUT)
+    document["log_dir"] = str(OUT / str(index))
     document["fork_python"] = str(engine.fork_python)
     document.pop("driver_compat_lib_dir", None)
     if cfg.profile_kind == "nsys":
         document.setdefault("nsys", {})["executable"] = str(NSYS)
 
-    path_map = {container: host for host, container in mounts.entries.items()}
-    return document, mounts, {"host_devices": devices, "paths": path_map}
+    return document, mounts, devices
 
 
 def overlay_mounts(root: Path = REPO_ROOT) -> Mounts:
@@ -317,6 +324,7 @@ def docker_argv(
     rootless: bool | None = None,
     autotune_env: dict[str, str] | None = None,
     warm_caches: bool = False,
+    passes: int = 1,
 ) -> list[str]:
     # Container root under a rootless runtime (it is the caller there), else the
     # caller's uid, so the outputs in /out belong to the caller either way.
@@ -365,8 +373,8 @@ def docker_argv(
         "launcher",
         "alignment",
         "profile",
-        str(WORK / "profile.yaml"),
-        *(["--warm-caches"] if warm_caches else []),
+        *[str(WORK / str(index) / "profile.yaml") for index in range(passes)],
+        "--warm-caches" if warm_caches else "--capture-only",
     ]
 
 
@@ -383,34 +391,41 @@ def _rebind(value: Any, path_map: dict[str, str]) -> Any:
     return value
 
 
-def rebind_result(log_dir: Path, path_map: dict[str, str], host_devices: list[str]) -> dict:
-    """Rewrite `profile_result.json` from container paths to this host's.
+def _container_record(log_dir: Path) -> dict[str, Any] | None:
+    path = log_dir / CONTAINER_RUN_NAME
+    return json.loads(path.read_text()) if path.is_file() else None
 
-    The container's own copy is kept as `profile_result.container.json`, so the
-    rewrite is auditable and reversible.
+
+def on_host(value: Any, log_dir: Path) -> Any:
+    """`value`, as an image capture in `log_dir` wrote it, in this host's paths.
+
+    Unchanged for a host capture, which has no `container_run.json`.
     """
-    result_path = log_dir / "profile_result.json"
-    original = json.loads(result_path.read_text())
-    shutil.copy2(result_path, log_dir / "profile_result.container.json")
-    rebound = _rebind(original, path_map)
-    rebound["cuda_visible_devices"] = ",".join(host_devices)
-    rebound["capture_runtime"] = {"kind": IN_IMAGE, "record": CONTAINER_RUN_NAME}
-    result_path.write_text(json.dumps(rebound, indent=2))
-    return rebound
+    record = _container_record(log_dir)
+    return value if record is None else _rebind(value, record["paths"])
 
 
-def run_profile_in_image(
-    config_path: Path,
+def capture_runtime(log_dir: Path) -> dict[str, Any]:
+    """What `profile_result.json` says about an image capture; nothing for a host one."""
+    if _container_record(log_dir) is None:
+        return {}
+    return {"capture_runtime": {"kind": IN_IMAGE, "record": CONTAINER_RUN_NAME}}
+
+
+def capture_in_image(
+    config_paths: Sequence[Path],
     *,
     image: str | None = None,
     allow_autotune: bool = False,
     warm_caches: bool = False,
     startup_timeout: float | None = None,
 ) -> int:
-    """Run `alignment profile <config>` in the image; return its exit code.
+    """Run `alignment profile <configs> --capture-only` in the image; its exit code.
 
-    `warm_caches` instead starts the engine with autotuning allowed, lets it
-    reach ready and stops it (no requests, no capture; its logs go to
+    All configs are passes of one server (`server_session.group_by_server`).
+
+    `warm_caches` (one config) instead starts the engine with autotuning allowed,
+    lets it reach ready and stops it (no requests, no capture; its logs go to
     `<log_dir>.warm-caches`), then records the manifest a capture's preflight
     looks for. A capture without `allow_autotune` needs that manifest, and
     fails here, before the container starts, when there is none.
@@ -431,21 +446,30 @@ def run_profile_in_image(
     )
 
     from . import warm_caches as warm
+    from .profiler.server_session import discard_results
+    from .runner import session_dir
 
-    cfg = load_profile_config(config_path)
-    log_dir = Path(cfg.log_dir)
+    cfgs = [load_profile_config(path) for path in config_paths]
+    if warm_caches and len(cfgs) != 1:
+        raise ImageRunError("a warm-up takes one config")
+    lead = cfgs[0]
+    log_dirs = [Path(cfg.log_dir) for cfg in cfgs]
     if warm_caches:
-        log_dir = log_dir.with_name(log_dir.name + ".warm-caches")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    document, mounts, path_info = container_config(config_path, log_dir)
-    if startup_timeout is not None:
-        document["server"]["startup_timeout"] = float(startup_timeout)
-    tag = image or image_tag(cfg.engine)
+        log_dirs = [path.with_name(path.name + ".warm-caches") for path in log_dirs]
+    mounts = Mounts()
+    documents = []
+    for index, (path, log_dir) in enumerate(zip(config_paths, log_dirs, strict=True)):
+        log_dir.mkdir(parents=True, exist_ok=True)
+        document, _, host_devices = container_config(path, log_dir, mounts=mounts, index=index)
+        if startup_timeout is not None:
+            document["server"]["startup_timeout"] = float(startup_timeout)
+        documents.append(document)
+    paths = {container: host for host, container in mounts.entries.items()}
+    tag = image or image_tag(lead.engine)
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
         raise ImageRunError(
-            f"image {tag} is not on this host; build it with `just ref build-image {cfg.engine}`"
+            f"image {tag} is not on this host; build it with `just ref build-image {lead.engine}`"
         )
-    host_devices = path_info["host_devices"]
     uuids = gpu_uuids_for_indices([int(token) for token in host_devices])
     cache_dir = image_cache_dir(tag, uuids)
     cache_key = cache_dir.name  # image_cache_key(tag, uuids)
@@ -453,29 +477,32 @@ def run_profile_in_image(
     autotune_env = {POLICY_ENV: policy}
     if policy == "forbid":
         # Instant, and before anything starts: the guard in the engine is only
-        # the backstop for a manifest whose key turns out incomplete.
-        manifest = warm.preflight(cfg, config_path, cache_dir, cache_key)
+        # the backstop for a manifest whose key turns out incomplete. The passes
+        # share a server, so one key covers them.
+        manifest = warm.preflight(lead, config_paths[0], cache_dir, cache_key)
         autotune_env[PREFLIGHT_ENV] = (
             f"warm-caches manifest {container_cache_path(manifest, cache_dir)}"
         )
         print(f"[profile] warm caches: {manifest}", flush=True)
 
-    container_config_path = log_dir / CONTAINER_CONFIG_NAME
-    container_config_path.write_text(yaml.safe_dump(document, sort_keys=False))
-    mounts.add(container_config_path, WORK / "profile.yaml")
+    for index, (document, log_dir) in enumerate(zip(documents, log_dirs, strict=True)):
+        discard_results(log_dir)
+        container_config_path = log_dir / CONTAINER_CONFIG_NAME
+        container_config_path.write_text(yaml.safe_dump(document, sort_keys=False))
+        mounts.add(container_config_path, WORK / str(index) / "profile.yaml")
     for host, container in overlay_mounts().entries.items():
         mounts.add(Path(host), PurePosixPath(container))
 
-    name = f"vibesim-capture-{os.getpid()}"
     argv = docker_argv(
         tag,
         mounts,
-        capture_python=ENGINE_IMAGES[cfg.engine].capture_python,
+        capture_python=ENGINE_IMAGES[lead.engine].capture_python,
         gpu_uuids=uuids,
         cache_dir=cache_dir,
-        name=name,
+        name=f"vibesim-capture-{os.getpid()}",
         autotune_env=autotune_env,
         warm_caches=warm_caches,
+        passes=len(cfgs),
     )
     image_id = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
@@ -483,19 +510,25 @@ def run_profile_in_image(
         text=True,
         check=True,
     ).stdout.strip()
-    record = {
-        "schema_version": 1,
-        "image": tag,
-        "image_id": image_id,
-        "argv": argv,
-        "host_config": str(config_path.resolve()),
-        "host_devices": host_devices,
-        "gpu_uuids": uuids,
-        "cache_dir": str(cache_dir),
-        "autotune": autotune_env,
-        "paths": path_info["paths"],
-    }
-    (log_dir / CONTAINER_RUN_NAME).write_text(json.dumps(record, indent=2))
+
+    def write_records(exit_code: int | None) -> None:
+        for path, log_dir in zip(config_paths, log_dirs, strict=True):
+            record = {
+                "schema_version": 1,
+                "image": tag,
+                "image_id": image_id,
+                "argv": argv,
+                "host_config": str(Path(path).resolve()),
+                "host_devices": host_devices,
+                "gpu_uuids": uuids,
+                "cache_dir": str(cache_dir),
+                "autotune": autotune_env,
+                "paths": paths,
+                **({} if exit_code is None else {"exit_code": exit_code}),
+            }
+            (log_dir / CONTAINER_RUN_NAME).write_text(json.dumps(record, indent=2))
+
+    write_records(None)
     print(
         f"[profile] in image {tag} ({image_id[:19]}) on GPUs {','.join(uuids)}, "
         f"cache {cache_dir.name}, autotune {policy}",
@@ -504,10 +537,13 @@ def run_profile_in_image(
     before = warm.snapshot(cache_dir) if warm_caches else {}
     started = time.monotonic()
     returncode = subprocess.run(argv).returncode
-    record["exit_code"] = returncode
-    (log_dir / CONTAINER_RUN_NAME).write_text(json.dumps(record, indent=2))
+    write_records(returncode)
     if returncode != 0:
-        server_log = log_dir / cfg.engine / f"{cfg.name}_server.log"
+        server_log = (
+            log_dirs[0] / lead.engine / f"{lead.name}_server.log"
+            if warm_caches
+            else session_dir(cfgs) / "server.log"
+        )
         line = (
             forbidden_line(server_log.read_text(errors="replace")) if server_log.is_file() else None
         )
@@ -519,8 +555,8 @@ def run_profile_in_image(
         return returncode
     if warm_caches:
         manifest = warm.write_manifest(
-            cfg,
-            config_path,
+            lead,
+            config_paths[0],
             cache_dir,
             cache_key,
             image=tag,
@@ -529,8 +565,6 @@ def run_profile_in_image(
             seconds=time.monotonic() - started,
         )
         print(f"[warm-caches] manifest: {manifest}", flush=True)
-    else:
-        rebind_result(log_dir, path_info["paths"], host_devices)
     return returncode
 
 
@@ -562,11 +596,11 @@ def own_cache_key(manifest: dict[str, Any]) -> str:
     return f"{manifest['image']}-{digest[:12]}-sm{caps[0].replace('.', '')}"
 
 
-def run_profile_unhosted(config_path: Path, *, allow_autotune: bool = False) -> dict:
-    """`alignment profile` in an engine image that no host-side runner started.
+def capture_unhosted(config_paths: Sequence[Path], *, allow_autotune: bool = False) -> None:
+    """A capture in an engine image that no host-side runner started.
 
     A remote job or a pod runs the capture here directly, so this does what
-    `run_profile_in_image` does from a host: it owns the autotune policy. (The
+    `capture_in_image` does from a host: it owns the autotune policy. (The
     image's own engine and nsys replace whatever the config names when it is
     loaded in an image, `load_profile_config`.) Without
     `allow_autotune` the capture needs a warm-caches manifest in `/cache`; when
@@ -586,9 +620,10 @@ def run_profile_unhosted(config_path: Path, *, allow_autotune: bool = False) -> 
     )
 
     from . import warm_caches as warm
-    from .runner import run_profile
+    from .runner import capture_profiles, warm_engine
 
-    cfg = load_profile_config(config_path)
+    cfgs = [load_profile_config(path) for path in config_paths]
+    cfg, config_path = cfgs[0], config_paths[0]  # one server, so one deployment key
     engine = ENGINE_IMAGES.get(cfg.engine)
     if engine is None:
         raise ImageRunError(f"no alignment image runs engine {cfg.engine!r}")
@@ -600,7 +635,8 @@ def run_profile_unhosted(config_path: Path, *, allow_autotune: bool = False) -> 
         )
     if allow_autotune:
         os.environ[POLICY_ENV] = ALLOW
-        return run_profile(cfg)
+        capture_profiles(cfgs)
+        return
     cache_key = own_cache_key(manifest)
     try:
         found = warm.preflight(cfg, config_path, Path(CACHE), cache_key)
@@ -613,7 +649,7 @@ def run_profile_unhosted(config_path: Path, *, allow_autotune: bool = False) -> 
         os.environ[POLICY_ENV] = ALLOW
         before = warm.snapshot(Path(CACHE))
         started = time.monotonic()
-        run_profile(warm_cfg, warm_only=True)
+        warm_engine(warm_cfg)
         found = warm.write_manifest(
             cfg,
             config_path,
@@ -628,4 +664,4 @@ def run_profile_unhosted(config_path: Path, *, allow_autotune: bool = False) -> 
     os.environ[POLICY_ENV] = FORBID
     os.environ[PREFLIGHT_ENV] = f"warm-caches manifest {found}"
     print(f"[profile] warm caches: {found}", flush=True)
-    return run_profile(cfg)
+    capture_profiles(cfgs)
