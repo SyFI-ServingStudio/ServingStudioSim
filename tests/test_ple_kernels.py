@@ -46,8 +46,16 @@ def test_bf16_tables_run_only_on_the_torch_backend():
         gather.validate_args("vllm_triton", **dict(token_table, weight_dtype="bf16"))
     with pytest.raises(ProfilerNotImplemented, match="GiB"):
         gather.validate_args("torch", **dict(_ROW_ARGS, residency="device", weight_dtype="bf16"))
-    assert gather.logical_bytes(4, 1, 2560, "bf16") == 4 * (8 + 2 * 2560 * 2)
-    assert gather.logical_bytes(4, 1, 2560, "fp8_e4m3") == 4 * (8 + 2 * 2560)
+    assert gather.logical_bytes(4, 1, 2560, 1000, "bf16") == 4 * (8 + 2 * 2560 * 2)
+    assert gather.logical_bytes(4, 1, 2560, 1000, "fp8_e4m3") == 4 * (8 + 2 * 2560)
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 12288])
+def test_an_id_outside_the_table_reads_no_row(tokens):
+    # Defect caught: a full row read for every token on a rank that holds 1/4 of the
+    # vocabulary, 3.7 TB/s on a GPU with 1.6.
+    got = gather.logical_bytes(tokens, 1, 5120, 32320, "bf16", id_rows=129280)
+    assert got == tokens * (8 + 5120 * 2 + 5120 * 2 // 4)
 
 
 def test_row_check_compares_bf16_rows_bytewise():
@@ -107,7 +115,12 @@ def test_conv_state_reference_keeps_the_newest_history():
     assert prefill.flatten().tolist() == [3.0, 4.0, 5.0, 10.0, 11.0, 12.0]
     spec_state = torch.arange(8.0).view(1, 1, 8)  # state_len 6 + 2 spec slots
     spec = ple_short_conv.reference_state(
-        torch, x, spec_state, query_len=3, state_len=6, mode="spec",
+        torch,
+        x,
+        spec_state,
+        query_len=3,
+        state_len=6,
+        mode="spec",
         num_accepted=torch.tensor([2]),
     )
     # Accepted 2 -> history starts at slot 1: [1..6] + x, drop the oldest.

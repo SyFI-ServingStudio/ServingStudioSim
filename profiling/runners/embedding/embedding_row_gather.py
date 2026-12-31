@@ -112,10 +112,21 @@ def validate_args(
 
 
 def logical_bytes(
-    num_tokens: int, num_heads: int, head_dim: int, weight_dtype: object = "fp8_e4m3"
+    num_tokens: int,
+    num_heads: int,
+    head_dim: int,
+    table_rows: int,
+    weight_dtype: object = "fp8_e4m3",
+    id_rows: int | None = None,
 ) -> int:
-    """Int64 ids read + table rows read + rows written (table dtype)."""
-    return num_tokens * num_heads * (8 + 2 * head_dim * _DTYPES[str(weight_dtype)][0])
+    """Int64 ids read + table rows read + rows written (table dtype).
+
+    Every id writes a row, but only an id inside the table reads one. The ids are uniform
+    over ``id_rows``, so ``table_rows / id_rows`` of them do."""
+    ids = num_tokens * num_heads
+    row_bytes = head_dim * _DTYPES[str(weight_dtype)][0]
+    read = round(ids * row_bytes * table_rows / (id_rows or table_rows))
+    return 8 * ids + read + ids * row_bytes
 
 
 def head_ranges(table_rows: int, num_heads: int) -> list[tuple[int, int]]:
@@ -292,7 +303,11 @@ def _profile(backend: str, **args: Any) -> ComputeMetrics:
         time_ms=float(time_ms),
         tflops=0.0,
         memory_bandwidth_gbps=float(
-            logical_bytes(num_tokens, num_heads, head_dim, weight_dtype) / (time_ms / 1000.0) / 1e9
+            logical_bytes(
+                num_tokens, num_heads, head_dim, table_rows, weight_dtype, args.get("id_rows")
+            )
+            / (time_ms / 1000.0)
+            / 1e9
         ),
         energy_j=float(energy_j),
     )
