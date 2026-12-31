@@ -119,6 +119,8 @@ changes of timing. For DFlash2, multipliers from 1.0 to 1.0045 move the TPOT p50
   captures are smaller.
 - The decode attention rows read the last slots of the cache for every query. In the engine the top-k is scattered, and the window
   slides along the rows of a verify step. The effect on time was not measured for the decode kernels.
+- The 278 two-bank decode rows with every slot valid were measured with both banks in one cache; the other 309 have a cache for each.
+  Where the two sets meet, at 2,176 tokens, 20 pairs differ by 0.45% in the median and 1.24% at most.
 - MegaMoE rows at 1,024 and 1,536 tokens moved by 2-6% between profiling runs.
 - About ten positions per capture have no label where a repeated layer is cut (`q_b` against `indexer.q_proj`, and one router).
 
