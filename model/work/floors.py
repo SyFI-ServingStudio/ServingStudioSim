@@ -144,6 +144,7 @@ _MEGA_MOE_SHARED_ARCHS = frozenset(
         "minimax_m4_owner_attn_ep_moe_dspark",
         "minimax_m4_cp_prefill_ep_moe",
         "minimax_m4_pp",
+        "glm54_vllm_nvfp4_dp_attn_ep_moe",
     }
 )
 
@@ -226,7 +227,7 @@ _FP4_ARCHS = frozenset(
 _ERGO_TP_ARCHS = frozenset(
     {"ergo_vllm_mxfp4_tp_attn_ep_moe", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"}
 )
-_MXFP4_FP8_COMPUTE_ARCHS = _ERGO_TP_ARCHS
+_FP8_COMPUTE_ARCHS = _ERGO_TP_ARCHS | {"glm54_vllm_nvfp4_dp_attn_ep_moe"}
 
 #: Speculative arch types: their cost log carries per-stage request geometry.
 _SPECULATIVE_ARCHS = frozenset(
@@ -448,7 +449,7 @@ def _pool_specs(log_dir: Path) -> dict[str, dict]:
         arch = group["arch"]
         arch_type = arch.get("type", "")
         arch_quant_dtype = "fp4" if arch_type in _FP4_ARCHS else None
-        if arch_type in _MXFP4_FP8_COMPUTE_ARCHS:
+        if arch_type in _FP8_COMPUTE_ARCHS:
             arch_quant_dtype = "fp8"
         if arch.get("fp8"):
             arch_quant_dtype = "fp8"
