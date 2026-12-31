@@ -52,12 +52,12 @@ pub struct Selection {
 }
 
 /// The keys attention reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum KeyBanks {
     /// The layer's cache at the selected tokens.
     Selected,
-    /// Also the visit's own cache, over a window of the last tokens.
-    SelectedAndWindow,
+    /// Also the visit's own cache, at the last tokens: their positions [Tokens, window].
+    SelectedAndWindow(Tensor),
 }
 
 pub struct NvfpCacheMlaBlock {
@@ -161,7 +161,7 @@ impl NvfpCacheMlaBlock {
                         || self.decode_cache_slots("attention.index_remap", selection.indices), || selection.decode_slots);
                     self.attend_bank("", query, selection.indices, slots, &self.selected)
                 }
-                KeyBanks::SelectedAndWindow => self.attend_both_banks(query, &selection),
+                KeyBanks::SelectedAndWindow(window) => self.attend_both_banks(query, &selection, window),
             }
         });
         let output = self.project_values(attended);
@@ -247,16 +247,20 @@ impl NvfpCacheMlaBlock {
         let prefill = if bank.selected_k == self.selected.selected_k { op::sparse_mla_prefill } else { op::sparse_mla_window_prefill };
         let attended = prefill(&format!("attention.sparse_prefill{suffix}"), query, indices, self.heads.clone(), bank);
         op::sparse_mla_spec_verify_with(&format!("attention.sparse_decode{suffix}"), query, decode_slots, attended, self.heads.clone(), bank, 1, SparseDecodeContext::MeanPlusDeviation);
-        attended
+        // The engine runs the two kinds of requests into buffers of their own and joins them.
+        dsl::if_else(&BatchPredicate::has_prefill(), &format!("attention.joined{suffix}"), || {
+            dsl::if_else(&has_rows(RowCountSource::DecodeRows), &format!("attention.joined_rows{suffix}"), || {
+                let width = self.heads.clone() * self.kv_lora.clone();
+                op::elementwise(&format!("attention.join_requests{suffix}"), &[attended], vec![width], DType::Bf16)
+            }, || attended)
+        }, || attended)
     }
 
     /// With prefill requests, attention over each bank and a merge of the two; a batch of decode requests reads both banks in one launch.
-    fn attend_both_banks(&self, query: Tensor, selection: &Selection) -> Tensor {
+    fn attend_both_banks(&self, query: Tensor, selection: &Selection, window_indices: Tensor) -> Tensor {
         dsl::if_else(&BatchPredicate::has_prefill(), "attention.attended", || {
             let selected_slots = self.decode_cache_slots("attention.index_remap", selection.indices);
             let selected = self.attend_bank("", query, selection.indices, selected_slots, &self.selected);
-            let window_width = Extent::Fixed(Dim::param("window", self.window.selected_k));
-            let window_indices = dsl::uninitialized_activation("attention.window_indices", vec![Extent::BatchRows(RowCountSource::Tokens), window_width], DType::Fp32, false);
             let window_slots = self.decode_cache_slots("attention.index_remap_window", window_indices);
             let window = self.attend_bank("_window", query, window_indices, window_slots, &self.window);
             op::merge_key_banks("attention.merge_banks", selected, window, self.heads.clone())

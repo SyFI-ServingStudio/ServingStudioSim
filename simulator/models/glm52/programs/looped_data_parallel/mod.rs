@@ -128,6 +128,7 @@ struct LoopedProgram {
     final_norm: Tensor,
     lm_head: Tensor,
     hidden: Dim,
+    window: Dim,
     rank_count: u32,
 }
 
@@ -144,6 +145,9 @@ impl LoopedProgram {
     #[program("forward")]
     fn forward(&self) {
         let mut inputs = self.each_rank_with_rows(|_| self.embed());
+        // Positions of each row's last tokens; the later cycles attend to them in their own cache.
+        let window_shape = || vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(self.window.clone())];
+        let windows = self.each_rank(|_| dsl::on_batch(ATTENTION, || dsl::input_port("window_indices", window_shape(), DType::Fp32, false)));
         // By checkpoint layer: a later cycle reads what the same layer used in the first.
         let mut selections: Vec<Vec<Option<Selection>>> = vec![vec![None; self.layers.len()]; self.rank_count as usize];
         let mut entries: Vec<Option<CycleEntry>> = vec![None; self.rank_count as usize];
@@ -153,7 +157,7 @@ impl LoopedProgram {
                 inputs = self.enter_region(visit.region, &inputs, &mut entries);
                 region = visit.region;
             }
-            inputs = dsl::in_layer(index, || self.visit(visit, &inputs, &mut selections));
+            inputs = dsl::in_layer(index, || self.visit(visit, &inputs, &windows, &mut selections));
         }
         let logits = self.each_rank(|rank| {
             let normed = dsl::when(&has_rows(GRAPH_ROWS), || self.normalize("final_norm", inputs[rank as usize], self.final_norm).0);
@@ -202,10 +206,9 @@ impl LoopedProgram {
         })
     }
 
-    fn visit(&self, visit: &LayerVisit, inputs: &[LayerInput], selections: &mut [Vec<Option<Selection>>]) -> Vec<LayerInput> {
+    fn visit(&self, visit: &LayerVisit, inputs: &[LayerInput], windows: &[Tensor], selections: &mut [Vec<Option<Selection>>]) -> Vec<LayerInput> {
         let index = visit.layer as usize;
         let layer = &self.layers[index];
-        let banks = if visit.repeats_layer() { KeyBanks::SelectedAndWindow } else { KeyBanks::Selected };
         let attended = self.each_rank(|rank| {
             let rank = rank as usize;
             let norm_name = if matches!(inputs[rank], LayerInput::Open { .. }) { "attention.input_add_rms_norm" } else { "attention.input_norm" };
@@ -217,6 +220,7 @@ impl LoopedProgram {
             } else {
                 selections[rank][index - 1]
             };
+            let banks = if visit.repeats_layer() { KeyBanks::SelectedAndWindow(windows[rank]) } else { KeyBanks::Selected };
             let (output, selection) = dsl::on_batch(ATTENTION, || layer.attention.forward(normed, shared, banks));
             selections[rank][index] = Some(selection);
             let output = dsl::view_with_rows(output, GRAPH_ROWS, "attention.sublayer_rows");
@@ -338,6 +342,7 @@ pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParalle
             final_norm: dsl::parameter("final_norm.weight", vec![hidden.clone()], DType::Bf16),
             lm_head: dsl::parameter("lm_head.weight", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16),
             hidden,
+            window: Dim::param("loop_swa_window", looped.schedule.window),
             rank_count,
         }.forward();
     });
