@@ -80,6 +80,8 @@ pub struct SparseLatentAttention {
     pub selected_k: u32,
     pub softmax_scale_denominator: u32,
     pub max_model_len: u32,
+    /// Where a whole-context prefill row's selected tokens lie: [`RECENT_CONTIGUOUS`] or [`UNIQUE_SCATTERED`].
+    pub prefill_index_distribution: &'static str,
 }
 
 /// What a slot that launches once per prefill request writes to cost_log (does not affect the price).
@@ -101,7 +103,10 @@ pub enum SparseDecodeContext {
 }
 
 const INDEX_DTYPE: &str = "int32";
-const RECENT_CONTIGUOUS: &str = "recent_contiguous";
+/// The latest tokens, next to each other, so that neighboring rows read the same ones.
+pub const RECENT_CONTIGUOUS: &str = "recent_contiguous";
+/// Tokens from all over the context, others in each row.
+pub const UNIQUE_SCATTERED: &str = "unique_scattered_pages";
 const PAGED_LATENT_ROPE_LAYOUT: &str = "hnd_paged_mqa_fp8_latent_rope";
 
 fn latent_cache_layout(cache_dtype: DType) -> &'static str {
@@ -692,6 +697,10 @@ impl PrefillReach {
 
 fn record_sparse_mla_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention, reach: PrefillReach) -> Tensor {
     let query_info = check_query(name, query, &heads, attention);
+    let index_distribution = match reach {
+        PrefillReach::WholeContext => attention.prefill_index_distribution,
+        PrefillReach::Window(_) => RECENT_CONTIGUOUS,
+    };
     let op_description = SparseMlaPrefillOpDescription {
         config: DsaSparseMlaPrefillKernelConfig {
             backends: Vec::new(),
@@ -708,7 +717,7 @@ fn record_sparse_mla_prefill(name: &str, query: Tensor, indices: Tensor, heads: 
             cache_dtype: attention.cache_dtype,
             index_dtype: INDEX_DTYPE.into(),
             output_dtype: DType::Bf16,
-            index_distribution: RECENT_CONTIGUOUS.into(),
+            index_distribution: index_distribution.into(),
             cache_layout: latent_cache_layout(attention.cache_dtype).into(),
         },
         reach,

@@ -168,6 +168,7 @@ impl SparseMlaBlock {
                 selected_k: model.index_top_k,
                 softmax_scale_denominator: f64::from(nope.get() + rope.get()).sqrt().round() as u32,
                 max_model_len: path.max_model_len,
+                prefill_index_distribution: op::RECENT_CONTIGUOUS,
             },
             heads,
             q_lora,

@@ -183,6 +183,7 @@ pub use short_conv_sublayer::{rs_sconv_ag_residual_rms_norm, sconv_qkvr_prep, Pr
 pub use varlen_attention::{fa3_varlen_attention, kv_cache_append, rel_bias_attention, varlen_attention, VarlenAttentionHeads, VarlenKvCache};
 pub use rms_norm::{per_head_rms_norm, rms_norm, rms_norm_backward, rms_norm_backward_new_gradient, rms_norm_with_rstd, sigmoid_gated_rms_norm};
 pub use sparse_mla_spec::{
+    RECENT_CONTIGUOUS, UNIQUE_SCATTERED,
     causal_tail_mqa_logits, causal_tail_mqa_logits_with, causal_tail_topk, causal_tail_topk_with, dsa_index_cache_append, gather_prefill_index_keys, mla_cache_append,
     sparse_index_remap, sparse_mla_prefill, sparse_mla_shard_exchange, sparse_mla_spec_verify, sparse_mla_causal_tail_prefill, sparse_mla_spec_verify_with, sparse_mla_window_prefill, fused_index_topk_prefill,
     paged_index_logits_decode, paged_index_topk_decode, DecodeIndexing, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer,

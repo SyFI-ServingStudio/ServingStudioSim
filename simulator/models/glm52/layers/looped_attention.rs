@@ -100,6 +100,9 @@ impl NvfpCacheMlaBlock {
             selected_k,
             softmax_scale_denominator: f64::from(nope.get() + rope.get()).sqrt().round() as u32,
             max_model_len,
+            // In the capture (vLLM c314ea5e, 8x B200) this launch takes 7% longer at a 70k prefix than below 8k. Scattered
+            // indices reproduce that; with the latest tokens the time does not depend on the prefix.
+            prefill_index_distribution: op::UNIQUE_SCATTERED,
         };
         NvfpCacheMlaBlock {
             input_norm: weight("input_norm", vec![hidden.clone()], DType::Bf16),
