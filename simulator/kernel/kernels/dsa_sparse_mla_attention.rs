@@ -200,9 +200,10 @@ pub struct DsaSparseMlaAttentionKernelConfig {
 }
 
 /// Most query rows one launch of `backend` takes; FlashMLA has no such bound
-/// (measured to 65,536 rows).
+/// (measured to 65,536 rows). The others put one row in each block of a grid
+/// dimension, and CUDA rejects their launch at 65,536 rows on B200.
 fn backend_query_limit(backend: &str) -> Option<u32> {
-    (backend == "flashinfer_trtllm_fp8").then_some(MAX_LAUNCH_QUERY_ROWS)
+    (backend == "flashinfer_trtllm_fp8" || plans_by_rows(backend)).then_some(MAX_LAUNCH_QUERY_ROWS)
 }
 
 impl DsaSparseMlaAttentionKernelConfig {
