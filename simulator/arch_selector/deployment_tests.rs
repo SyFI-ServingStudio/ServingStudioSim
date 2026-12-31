@@ -289,26 +289,33 @@ fn compare_type(tag: &str) {
 }
 
 /// Archs no preset uses, with their GPU, model config and graph sizes that some batches fit and some do not. The Ergo one also runs the fused collectives, which no preset turns on.
-fn unlisted() -> [(&'static str, &'static str, Value); 4] {
+fn unlisted() -> [Deployment; 4] {
     const B200: &str = "NVIDIA B200";
+    let default_backends = |gpu: &str, model_config: &str, mut arch: Value| {
+        arch["model_config"] = json!(model_config);
+        let Value::Object(arch) = arch else { unreachable!() };
+        Deployment { gpu: gpu.into(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new() }
+    };
+    // An APPROXIMATION, chosen for this test only: one GPU alone reads a table in its own process's anonymous memory. The arch's default is the
+    // engine's own table in shared memory, `sglang_triton`, whose rows are not measured.
+    let anonymous_engram_table = ["unified.verify.engram.lookup", "unified.prefill.engram.lookup"]
+        .map(|role| (role.to_string(), vec!["sglang_triton_anonymous_table".to_string()]));
     [
-        ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "model/config/deepseek_v41_flash.json", json!({
-            "type": "deepseek_v41_sglang_dspark", "fp8": true, "max_running_requests": 16, "chunked_prefill_size": 2048, "draft_tokens": 6, "engram_placement": "host_shared", "fabric": "pcie_p2p",
+        Deployment { backends: Some(HashMap::from(anonymous_engram_table)), ..default_backends("NVIDIA RTX PRO 6000 Blackwell Server Edition", "model/config/deepseek_v41_flash.json", json!({
+            "type": "deepseek_v41_sglang_dspark", "fp8": true, "max_running_requests": 16, "chunked_prefill_size": 2048, "draft_tokens": 6, "engram_placement": "host_shared", "fabric": "pcie",
             "routing": "corpus", "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json",
-            "draft_routing": "popularity", "draft_expert_popularity_file": "model/expert_popularity/dsv41_dspark_draft_borrowed_target_layers_37_39.popularity.json" })),
-        (B200, "model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64, "cudagraph_capture_sizes": [8, 64, 256] })),
-        (B200, "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64] })),
-        (B200, "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64], "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
+            "draft_routing": "popularity", "draft_expert_popularity_file": "model/expert_popularity/dsv41_dspark_draft_borrowed_target_layers_37_39.popularity.json" })) },
+        default_backends(B200, "model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64, "cudagraph_capture_sizes": [8, 64, 256] })),
+        default_backends(B200, "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64] })),
+        default_backends(B200, "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64], "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
     ]
 }
 
 #[test]
 #[ignore = "needs profile.db, the Python perf_api and the presets' captures: just test-arch-golden deployment_tests"]
 fn without_a_preset() {
-    for (gpu, model_config, params) in unlisted() {
-        let mut arch: Map<String, Value> = params.as_object().unwrap().iter().map(|(name, value)| (name.clone(), local_file(value))).collect();
-        arch.insert("model_config".into(), local_file(&json!(model_config)));
-        let deployment = Deployment { gpu: gpu.into(), arch, backends: None, worker_limits: WorkerLimits::default(), presets: Vec::new() };
+    for mut deployment in unlisted() {
+        deployment.arch = opened(&deployment.arch, &BTreeMap::new());
         let tag = deployment.tag();
         let mut golden = open_golden(tag, &format!("deployments/{tag}"));
         compare(&mut golden, tag, &deployment);
@@ -372,7 +379,7 @@ macro_rules! arch_types {
         fn every_arch_type_has_a_test() {
             let unlisted = unlisted();
             let mut tested = std::collections::BTreeSet::from([$(stringify!($tag)),*]);
-            tested.extend(unlisted.iter().map(|(_, _, params)| params["type"].as_str().unwrap()));
+            tested.extend(unlisted.iter().map(Deployment::tag));
             let tags = IterArchSel::SCHEMA.iter().chain(AttnArchSel::SCHEMA).chain(FfnArchSel::SCHEMA).map(|(tag, _)| *tag);
             assert_eq!(tags.collect::<std::collections::BTreeSet<_>>(), tested);
         }
