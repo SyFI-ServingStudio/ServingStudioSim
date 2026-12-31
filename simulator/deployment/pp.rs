@@ -173,6 +173,7 @@ pub(super) fn build_pipeline(
     bridge: &PerfApiBridge,
     worker_config: &WorkerConfig,
 ) -> anyhow::Result<BuiltPipeline> {
+    super::unified::ensure_prompts_run_beside_decodes(model_name, arch)?;
     let pipeline = programs::pipeline(arch, gpu_name, model_name, bridge)?;
     let stages: Vec<Arc<StageModel>> = pipeline.stages.into_iter().map(Arc::new).collect();
     let stage_layouts: Vec<KvCacheLayout> =

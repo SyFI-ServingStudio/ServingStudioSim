@@ -128,11 +128,7 @@ fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<(
         !arch.is_pipeline(),
         "unified: a pipeline arch runs its stages under deployment `pp`, got {arch:?}"
     );
-    ensure!(
-        !arch.runs_prompts_alone(),
-        "unified: every worker runs prompts beside the decodes, and this arch's engine runs one \
-         prompt alone: only timing-predict prices it, got {arch:?}"
-    );
+    ensure_prompts_run_beside_decodes("unified", arch)?;
     match worker {
         IterWorkerSel::WholePrompt { .. } | IterWorkerSel::ChunkedPrefill { .. } => Ok(()),
         IterWorkerSel::Speculative { .. } => {
@@ -142,6 +138,16 @@ fn ensure_worker(arch: &IterArchSel, worker: &IterWorkerSel) -> anyhow::Result<(
             bail!("unified: worker `pipeline_chunked_prefill` belongs to deployment `pp`")
         }
     }
+}
+
+/// Refuses, in every deployment, an arch whose engine runs one prompt alone: no worker schedules that yet.
+pub(super) fn ensure_prompts_run_beside_decodes(owner: &str, arch: &IterArchSel) -> anyhow::Result<()> {
+    ensure!(
+        !arch.runs_prompts_alone(),
+        "{owner}: every worker runs prompts beside the decodes, and this arch's engine runs one \
+         prompt alone: only timing-predict prices it, got {arch:?}"
+    );
+    Ok(())
 }
 
 /// Refuses a worker that mixes prefills and decodes for an arch whose engine never does.
