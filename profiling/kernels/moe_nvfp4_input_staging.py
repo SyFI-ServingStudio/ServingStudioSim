@@ -39,6 +39,7 @@ DOC = KernelDoc(
         "written. "
     ),
     category="MoE",
+    subcategory="Routing and combine",
     formula=(
         "x = NVFP4(h / row scale); shared x = MXFP8(h)",
         "logical bytes = T·(2·D + D/2 + D/16 + 4 + 16·top_k) + 8·experts, plus T·(D + "

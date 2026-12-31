@@ -35,6 +35,7 @@ DOC = KernelDoc(
         "share of the softmax, which gives the output over both sets."
     ),
     category="Attention",
+    subcategory="MLA",
     formula=(
         "O = (O₁·exp(L₁) + O₂·exp(L₂)) / (exp(L₁) + exp(L₂))",
         "logical bytes = num_tokens · num_heads · (3 · 2 · head_dim + 2 · 4)",

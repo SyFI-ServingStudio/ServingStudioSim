@@ -38,7 +38,8 @@ DOC = KernelDoc(
         "quantizes it to FP8 with group scales. With latent_dim it normalizes the key- "
         "value latent, rotates the key RoPE part and writes both to a paged cache. "
     ),
-    category="KV cache",
+    category="Attention",
+    subcategory="MLA",
     formula=(
         "query half: FP8(RMSNorm(q)); logical bytes = T·(3·q_dim + q_dim/128)",
         "key-value half: cache row = quantize([RMSNorm(kv); RoPE(k)])",
