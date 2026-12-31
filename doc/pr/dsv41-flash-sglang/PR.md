@@ -116,13 +116,44 @@ P2P.
 
 ## How the rows were measured
 
-| Commit | Rows | What |
-| --- | ---: | --- |
-| `11563c245` | 2,762 | Everything not listed below |
-| `31a579379` | 228 | `dense_indexer_select_decode` and `_prefill` |
-| `c42a03398` | 92 | `engram_gate`, `mhc_mix_stats_sinkhorn`, `mhc_post_combine_rms_norm`, half of `mhc_combine_rms_norm` |
-| `a15681852` | 54 | BF16 `single_gemm` |
-| `14b3f0256` | 38 | `engram_lookup`, and `nvfp4_fused_moe` at 524,288 and 1,048,576 tokens |
+Each row records the version it was measured with:
+
+| Commit | In this PR's history | Rows | What |
+| --- | --- | ---: | --- |
+| `11563c245` | No | 2,762 | Everything not listed below |
+| `31a579379` | Yes | 228 | `dense_indexer_select_decode` and `_prefill` |
+| `c42a03398` | Yes | 92 | `engram_gate`, `mhc_mix_stats_sinkhorn`, `mhc_post_combine_rms_norm`, half of `mhc_combine_rms_norm` |
+| `a15681852` | No | 54 | BF16 `single_gemm` |
+| `14b3f0256` | No | 38 | `engram_lookup`, and `nvfp4_fused_moe` at 524,288 and 1,048,576 tokens |
+
+The three commits marked "No" belong to a separate local measuring branch and cannot be checked out from `main`. The
+other two have the same `profiling/profilers/` as this PR. What the measuring branch (`11563c245`) has and this PR has
+not:
+
+- **A probe of the loaded state**, switched on by an environment variable. Before a compute kernel is timed, the card
+  works until a BF16 matmul of 4,096 x 4,096 reads within 3% of the expected time, for at most 40 s. The probe reads
+  again afterwards, and a try outside the range is repeated. Collectives and copy-engine transfers only get the work
+  before, with no check after.
+- **One limit on tries for all reasons.** There a window with too much idle time and a card outside its state use up the
+  same number of tries. Here the same number applies to idle windows alone.
+- **No power reading.** Both fail when no try has one. There, a row whose earlier tries had readings is kept with a
+  warning.
+- **Two more fields per trace line**: the GPUs and the wall clock.
+
+It also lacks changes that this PR has in four files under `profiling/runners/`:
+
+| File | This PR adds | Effect on the time |
+| --- | --- | --- |
+| `embedding/embedding_row_gather.py` | Bandwidth counts only the ids that read a row | None: only the bandwidth is computed differently |
+| `embedding/engram_sglang.py` | A diagnostic line while the table is set up | None: it is printed before the timing |
+| `gemm/sglang_bf16_dispatch.py` | A BF16 output is checked by its RMS and largest error | None: a check before the timing |
+| `moe/mxfp4_mxfp8_cutlass_fused_moe.py` | `torch.cuda.empty_cache()` before the timing, for memory | None expected, because three untimed calls follow. Not measured. The two rows of `14b3f0256` have it |
+
+**A new measurement with this PR's code cannot be compared directly with these rows.** On an RTX PRO 6000 nothing brings
+the card to its loaded clock first, so compute-bound kernels may read slower; the two levels in the captures are about 7%
+apart. One rule for all GPUs is separate work, and this PR does not add the probe.
+
+State of the card and quality of the rows:
 
 - **Clock.** Compute-bound kernels run on two levels. In PR #128's captures the FP8 GEMMs of a card are about 7% slower
   for the first 5 to 24 s, and most cards then stay fast. 2,432 rows were taken with a probe that shows the card at its
@@ -152,12 +183,47 @@ P2P.
 
 ## Test Result
 
-- `just test-cpu 8`: pytest 7,664 passed, 48 skipped; Rust 2,317 passed, 108 ignored.
-- `just test-presets 8`: 307 passed, 1 skipped.
-- `just test-arch-golden "" 8`: 708 passed, 4 failed: three of Kimi K3.1 and the past-grid test, which stops at
-  `fused_fp8_qkv_kv_cache`.
-- **Arch golden** `deepseek_v41_sglang_dspark`: `fabric: pcie` and the approximate Engram table, every price from a row.
-  No other golden changes. Six small lookups of the one-request decode lie below the grid.
+At `25110917e`, which has all the code and rows of this PR; only this text changed after it.
+
+- `just test-arch-golden "" 8`: 708 passed, 4 failed. **The same four fail on `main` at `51f4f995a`** (692 passed, 4
+  failed), and each prints the same lines there (thread ids aside):
+
+  | Test | Message |
+  | --- | --- |
+  | `kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark` | Prices turned to `no_coverage`: rows are missing |
+  | `kimi_k31::tests::no_profile_rows_are_missing` | `moe_ep_quantized_all_gather` 84/84, `moe_ep_reduce_scatter` 84/84 |
+  | `kimi_k31::tests::the_schedule_agrees_with_the_evaluation` | `MissingEntry` for `moe_ep_quantized_all_gather` |
+  | `past_grid_tests::kernels_say_truly_what_their_price_past_the_grid_rests_on` | `fused_fp8_qkv_kv_cache` says `Rough`, its tables show `Untested` |
+
+  The past-grid test collects every kernel with a wrong rating before it fails, and names only this one, so the ratings
+  of this PR's kernels agree with their tables. It stops before it compares the recorded errors in `past_grid.json`:
+  recorded again in a clean clone, the file differs in three lines only, `fa3_varlen_attention`,
+  `fused_fp8_qkv_kv_cache` and `sparse_shared_kv_mqa_attention`, which are out of date on `main` in the same way.
+- `just test-cpu 8`, Rust part: 2,317 passed, 108 ignored.
+- `just test-cpu 8`, pytest part: all 7,712 collected tests ran, in two runs: 7,652 passed and 48 skipped in the
+  first, which was stopped at a time limit with 12 not finished; those 12 passed in a second one. The host was short of
+  memory, and NumPy's request for huge pages hung in the kernel; the second run set `NUMPY_MADVISE_HUGEPAGE=0`. Before
+  the merge of the past-grid records, which changes no Python that these tests import, one run gave 7,664 passed and 48
+  skipped.
+- The presets tier (`pytest -m presets`, 12 workers): 307 passed, 1 skipped.
+- **Deployment golden** `deepseek_v41_sglang_dspark`, the whole program in its three kinds of step: `fabric: pcie` and
+  the approximate Engram table, every price from a row. The arch goldens of the other deployments do not change; in
+  `tests/golden/` only the past-grid files do. Six small lookups of the one-request decode lie below the grid.
+- **Past-grid record**, one kernel at a time: each table predicts its own outermost points, and the kernel says what its
+  prices past the grid rest on. 84 configs of this deployment are added, for 37 pairs of kernel and backend; the 964
+  older configs are all still there. The nine new kernels are rated: `HeldOut` where nine of ten predictions stay within
+  a factor of 1.5 (`dense_indexer_select_decode`, `mhc_combine_rms_norm`, `mhc_mix_stats_sinkhorn`), `Rough` for the
+  other six.
+- **Three shared kernels go from `HeldOut` to `Rough`** because of their new backends on this GPU:
+
+  | Kernel, backend | Within a factor of | Why |
+  | --- | --- | --- |
+  | `batched_gemm`, `sglang_grouped_o_proj_verify` | 3.17 above the grid, 2.73 below | SGLang changes the launch from 8 to 9 rows, and `torch.bmm` gets faster from 32 to 64 |
+  | `embedding_row_gather`, `sglang_triton` | 2.09 above | The time per token grows 1.45 times from 8,192 to 12,288 tokens and doubles by 32,768 |
+  | `single_gemm`, `sglang_triton_block32_fp8` | 3.04 below | One row takes longer than four |
+
+  The rating is one word per kernel, so their other backends now read `Rough` too. The recorded errors of those backends
+  did not change, and no price changes: the word is used by this test and in the text of a lookup warning.
 - `cargo clippy` reports `never_loop` in `simulator/arch_selector/config.rs:47`. It is on `main` and not changed here.
 
 ### Simulation
@@ -271,7 +337,6 @@ History, not acceptance: the captures are of v0.5.23 with patches. Priced on 202
 
 ## Not finished
 
-- The arch golden has no past-grid case for this deployment.
 - One of the two real Engram deployments, `pcie_p2p`, the draft routing's sensitivity and the context length of the
   captures: rows are missing, see [What can be used](#what-can-be-used).
 - An alignment with a real server of 9d547e19.
