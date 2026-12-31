@@ -7,13 +7,16 @@
 //! that alone exceeds it runs in row slices. SGLang has its own rule (a share
 //! of free memory, `mqa_logits_utils.py`) and does not use this module.
 //!
-//! This is the dense path, `VLLM_USE_FUSED_MQA_TOPK=0`. vLLM c5db9bd turns the
-//! fused MQA + top-k kernel on by default; it is not modeled.
+//! vLLM c5db9bd turns on a kernel that scores and selects in one launch
+//! ([`FusedTopk`]). A deployment without it (`VLLM_USE_FUSED_MQA_TOPK=0`, or an
+//! older engine) plans the dense path alone.
 
 use std::sync::Arc;
 
+use kernel::kernels::dsa_mqa_topk_prefill::{BLOCK_ROWS, MAX_KEYS};
 use kernel::kernels::dsa_topk_prefill::takes_row_starts;
 use kernel::kernels::{
+    DsaMqaTopkPrefillKernelInput,
     DsaMqaLogitsPrefillKernelInput, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig,
     DsaTopkPrefillKernelInput,
 };
@@ -40,6 +43,30 @@ pub struct VllmPrefillBudget {
     pub max_logits_elems: u64,
     /// Keys one request pack may gather.
     pub max_keys: u64,
+    /// The kernel for chunks it runs faster than the dense path; None: every chunk is dense.
+    pub fused_topk: Option<FusedTopk>,
+}
+
+/// vLLM's fused MQA + top-k (`kernels/attention/dsa/fused_mqa_topk.py`). It needs no
+/// logits matrix, so with it the plan bounds a chunk by rows, not by the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusedTopk {
+    pub top_k: u32,
+    pub sm_count: u32,
+}
+
+impl FusedTopk {
+    /// `FUSED_MQA_TOPK_MAX_ROWS`.
+    const MAX_ROWS: u64 = 16_384;
+
+    /// `fused_mqa_topk_chunk`: the longest request is long enough, and the last wave of
+    /// blocks fills half the SMs or the dense path would need more than one call.
+    fn takes(self, longest_keys: u64, pack_keys: u64, rows: u64, dense_rows: u64) -> bool {
+        let sms = u64::from(self.sm_count);
+        let last_wave = (rows.div_ceil(u64::from(BLOCK_ROWS)) - 1) % sms + 1;
+        let min_keys = if self.top_k > 1024 { 1 << 16 } else { 1 << 15 };
+        longest_keys >= min_keys && pack_keys <= u64::from(MAX_KEYS) && (rows > dense_rows || 2 * last_wave >= sms)
+    }
 }
 
 impl VllmPrefillBudget {
@@ -48,11 +75,25 @@ impl VllmPrefillBudget {
             index_kpool,
             max_logits_elems: max_logits_bytes / LOGITS_BYTES,
             max_keys: PREFILL_KEY_WORKSPACE_PER_MODEL_LEN * u64::from(max_model_len),
+            fused_topk: None,
         }
+    }
+
+    pub fn with_fused_topk(self, fused_topk: FusedTopk) -> Self {
+        Self { fused_topk: Some(fused_topk), ..self }
+    }
+
+    /// Whether a pack of this size is one the plan may still grow into.
+    fn holds(&self, rows: u64, keys: u64) -> bool {
+        let fits = match self.fused_topk {
+            Some(_) => keys <= u64::from(MAX_KEYS) && rows <= FusedTopk::MAX_ROWS,
+            None => rows * keys <= self.max_logits_elems,
+        };
+        keys <= self.max_keys && fits
     }
 }
 
-/// One MQA-logits call and the top-k over its rows.
+/// One MQA-logits call and the top-k over its rows, or the one launch that does both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefillChunk {
     pub rows: u32,
@@ -72,6 +113,8 @@ pub struct PrefillChunk {
     /// Every row starts at key 0: one request, or a query slice of one. A
     /// pack of several requests offsets each later request's rows.
     pub single_request: bool,
+    /// Runs as [`FusedTopk`]'s one launch.
+    pub fused: bool,
 }
 
 /// vLLM's `_split_indexer_prefill_chunks` (`v1/attention/backends/mla/
@@ -80,6 +123,9 @@ pub struct PrefillChunk {
 /// the workspace; a request that alone exceeds the budget is split along its
 /// queries into `max_logits_elems / keys`-row slices. Keys are
 /// `context / index_kpool` per request; a pack with none is skipped.
+///
+/// With [`FusedTopk`] a pack is bounded by its rows and keys instead. A chunk that kernel
+/// does not take is split by the budget again, now over its longest request's keys.
 pub fn plan_prefill_chunks(
     pairs: &[(u32, u32)],
     budget: &VllmPrefillBudget,
@@ -94,7 +140,7 @@ pub fn plan_prefill_chunks(
         while end < pairs.len() {
             let new_rows = rows + u64::from(pairs[end].1);
             let new_keys = keys + context_keys(&pairs[end]);
-            if new_keys > budget.max_keys || new_rows * new_keys > budget.max_logits_elems {
+            if !budget.holds(new_rows, new_keys) {
                 break;
             }
             (rows, keys) = (new_rows, new_keys);
@@ -108,16 +154,31 @@ pub fn plan_prefill_chunks(
             continue;
         }
         let pack = &pairs[start..end];
-        let slice_rows = (budget.max_logits_elems / keys).max(1);
         let mut offset = 0;
-        while offset < rows {
-            let slice = slice_rows.min(rows - offset);
+        for (launch_rows, matrix_keys, fused) in split_pack(pack, rows, keys, budget) {
             let gathered = if offset == 0 { keys } else { 0 };
-            chunks.push(chunk(pack, offset, slice, keys, gathered, kpool)?);
-            offset += slice;
+            chunks.push(PrefillChunk { fused, ..chunk(pack, offset, launch_rows, matrix_keys, gathered, kpool)? });
+            offset += launch_rows;
         }
     }
     Ok(chunks)
+}
+
+/// The launches of one pack, in row order: (rows, logits columns, fused).
+fn split_pack(pack: &[(u32, u32)], rows: u64, keys: u64, budget: &VllmPrefillBudget) -> Vec<(u64, u64, bool)> {
+    let slices = |rows: u64, most: u64| (0..rows.div_ceil(most)).map(move |index| most.min(rows - index * most));
+    let dense_rows = |keys: u64| (budget.max_logits_elems / keys).max(1);
+    let Some(fused_topk) = budget.fused_topk.filter(|_| keys <= u64::from(MAX_KEYS)) else {
+        return slices(rows, dense_rows(keys)).map(|rows| (rows, keys, false)).collect();
+    };
+    let longest = pack.iter().map(|&(prefix, append)| u64::from((prefix + append) / budget.index_kpool)).max().expect("a pack has requests");
+    let dense_rows = dense_rows(longest);
+    slices(rows, FusedTopk::MAX_ROWS)
+        .flat_map(|rows| match fused_topk.takes(longest, keys, rows, dense_rows) {
+            true => vec![(rows, longest, true)],
+            false => slices(rows, dense_rows).map(|rows| (rows, longest, false)).collect(),
+        })
+        .collect()
 }
 
 /// The chunk over rows `[offset, offset + slice)` of a pack's concatenated
@@ -157,6 +218,7 @@ fn chunk(
         matrix_keys: narrow(matrix_keys, "matrix keys")?,
         gathered_keys: narrow(gathered, "gathered keys")?,
         single_request: pack.len() == 1,
+        fused: false,
     })
 }
 
@@ -213,6 +275,13 @@ pub(crate) fn prefill_launch_log(chunks: &[PrefillChunk]) -> DsaIndexerPrefillLo
 
 pub(crate) fn logits_input(chunk: &PrefillChunk) -> DsaMqaLogitsPrefillKernelInput {
     DsaMqaLogitsPrefillKernelInput {
+        num_queries: chunk.rows,
+        num_keys: chunk.keys,
+    }
+}
+
+pub(crate) fn fused_topk_input(chunk: &PrefillChunk) -> DsaMqaTopkPrefillKernelInput {
+    DsaMqaTopkPrefillKernelInput {
         num_queries: chunk.rows,
         num_keys: chunk.keys,
     }
@@ -331,6 +400,25 @@ mod tests {
             shape(&apart),
             vec![(1_024, 32_768, true), (1_024, 32_769, true)]
         );
+    }
+
+    /// Catches a dispatch other than vLLM's `fused_mqa_topk_chunk` (c314ea5e): the key and
+    /// half-wave thresholds, and the rows a dense chunk is split into again.
+    #[test]
+    fn long_chunks_run_fused_where_vllm_says() {
+        let bytes = u64::from(VLLM_INDEXER_MAX_LOGITS_MB) << 20;
+        let budget = VllmPrefillBudget::new(1, bytes, 1 << 20).with_fused_topk(FusedTopk { top_k: 2_048, sm_count: 148 });
+        let plan = |pairs: &[(u32, u32)]| -> Vec<(u32, bool)> { plan_prefill_chunks(pairs, &budget).unwrap().iter().map(|c| (c.rows, c.fused)).collect() };
+        let request = |keys: u32, rows: u32| (keys - rows, rows);
+        assert_eq!(plan(&[request(65_535, 2_048)]), [(2_048, false)]);
+        assert_eq!(plan(&[request(65_536, 2_048)]), [(2_048, true)]);
+        // Two waves; the second holds 9 or 74 of 148 blocks.
+        assert_eq!(plan(&[request(65_536, 1_184 + 72)]), [(1_256, false)]);
+        assert_eq!(plan(&[request(65_536, 1_184 + 592)]), [(1_776, true)]);
+        // More rows than one dense call holds: fused, whatever the last wave.
+        assert_eq!(plan(&[request(120_000, 1_200)]), [(1_200, true)]);
+        // Short requests pack past the budget, then split by the longest one's 30,000 keys.
+        assert_eq!(plan(&[request(30_000, 2_048); 3]), [(4_473, false), (1_671, false)]);
     }
 
     /// Catches the full-context GLM-5.3 chunk going back to one launch that no

@@ -9,6 +9,7 @@ mod glm52_vllm_nvfp4_dsa_moe_speculative;
 mod glm52_vllm_nvfp4_pp_dsa_moe;
 mod glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2;
 mod glm53_vllm_nvfp4_dsa_moe_dflash2;
+mod glm54_vllm_nvfp4_dp_attn_ep_moe;
 
 use std::path::Path;
 
@@ -23,6 +24,7 @@ pub use glm52_vllm_nvfp4_dsa_moe_speculative::Glm52VllmNvfp4DsaMoeSpeculative;
 pub use glm52_vllm_nvfp4_pp_dsa_moe::Glm52VllmNvfp4PpDsaMoe;
 pub use glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2::Glm53VllmNvfp4DpAttnEpMoeDflash2;
 pub use glm53_vllm_nvfp4_dsa_moe_dflash2::Glm53VllmNvfp4DsaMoeDflash2;
+pub use glm54_vllm_nvfp4_dp_attn_ep_moe::Glm54VllmNvfp4DpAttnEpMoe;
 
 use crate::config::Glm52ModelCfg;
 

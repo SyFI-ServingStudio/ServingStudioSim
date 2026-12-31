@@ -19,11 +19,13 @@
 use std::cell::LazyCell;
 use std::sync::Arc;
 
-use crate::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, logits_input, plan_prefill_chunks, prefill_launch_log, topk_input, topk_launches};
+use crate::compound::vllm_prefill_chunks::{PrefillChunk, VllmPrefillBudget, build_packed_topk, eval_chunk_topk, logits_input, plan_prefill_chunks, prefill_launch_log, fused_topk_input, topk_input, topk_launches};
 use kernel::bridge::DType;
 use kernel::kernels::dsa_sparse_mla_attention::ValidCountsPattern;
+use kernel::kernels::dsa_sparse_mla_prefill::NVFP4_LATENT_CACHE_LAYOUT;
 use kernel::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseMlaPrefillLog};
 use kernel::kernels::{
+    DsaMqaTopkPrefillKernel, DsaMqaTopkPrefillKernelConfig, DsaMqaTopkPrefillSpec,
     DsaSparseIndexRemapKernel, DsaSparseIndexRemapKernelConfig, DsaSparseIndexRemapKernelInput, DsaSparseIndexRemapSpec, ElementwiseKernel, ElementwiseKernelConfig,
     ElementwiseKernelInput, ElementwiseSpec, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaIndexCacheAppendSpec, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, MlaCacheAppendSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, DsaTopkPrefillSpec, DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeRequests, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput, DsaSparseMlaPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput, SparseMlaShardQSpec,
 };
@@ -68,9 +70,11 @@ pub struct DecodeIndexing {
     pub page_mapping: &'static str,
 }
 
-/// Sparse MLA's geometry: per token, the KV is one fp8 latent (latent_dim) plus a rope key (rope_dim); each row reads selected_k tokens.
+/// Sparse MLA's geometry: per token, the KV is one latent (latent_dim) plus a rope key (rope_dim); each row reads selected_k tokens.
 #[derive(Clone, Debug)]
 pub struct SparseLatentAttention {
+    /// How the cache stores the latent, which also decides its layout.
+    pub cache_dtype: DType,
     pub latent_dim: Dim,
     pub rope_dim: Dim,
     pub selected_k: u32,
@@ -100,10 +104,10 @@ const INDEX_DTYPE: &str = "int32";
 const RECENT_CONTIGUOUS: &str = "recent_contiguous";
 const PAGED_LATENT_ROPE_LAYOUT: &str = "hnd_paged_mqa_fp8_latent_rope";
 
-/// The sparse attention kernel multiplies query with the cache directly, so both have the same precision, which decides the cache layout.
-fn latent_cache_layout(query_dtype: DType) -> &'static str {
-    match query_dtype {
+fn latent_cache_layout(cache_dtype: DType) -> &'static str {
+    match cache_dtype {
         DType::Fp8E4m3 => PAGED_LATENT_ROPE_LAYOUT,
+        DType::Nvfp4E2m1 => NVFP4_LATENT_CACHE_LAYOUT,
         DType::Bf16 => "token_major_mqa_bf16_latent_rope",
         other => panic!("sparse MLA has no {other:?} latent cache"),
     }
@@ -214,10 +218,17 @@ fn prefill_launches(batch: &IterationBatch, budget: Option<&VllmPrefillBudget>) 
         None => batch.prefill_chunk_pairs.iter()
             .map(|&(prefix_tokens, appended_tokens)| {
                 let keys = prefix_tokens + appended_tokens;
-                PrefillChunk { rows: appended_tokens, keys, matrix_keys: keys, gathered_keys: keys, single_request: true }
+                PrefillChunk { rows: appended_tokens, keys, matrix_keys: keys, gathered_keys: keys, single_request: true, fused: false }
             })
             .collect(),
     }
+}
+
+/// [`prefill_launches`] that score into a logits matrix and select from it.
+fn dense_prefill_launches(batch: &IterationBatch, budget: Option<&VllmPrefillBudget>) -> Vec<PrefillChunk> {
+    let mut launches = prefill_launches(batch, budget);
+    launches.retain(|launch| !launch.fused);
+    launches
 }
 
 /// Before prefill scoring, gathers each request's keys from scattered cache pages into contiguous storage: one launch per request
@@ -346,7 +357,7 @@ impl BuiltOp for BuiltCausalTailLogitsPrefillOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let launches = prefill_launches(batch, self.prefill_budget.as_ref());
+        let launches = dense_prefill_launches(batch, self.prefill_budget.as_ref());
         let metrics = if active { sum_launches(&self.kernel, launches.iter().map(logits_input)) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || match self.log {
             LaunchLog::First => launches.first().map_or(DsaMqaLogitsPrefillKernelInput { num_queries: 0, num_keys: 0 }, logits_input).into(),
@@ -354,10 +365,10 @@ impl BuiltOp for BuiltCausalTailLogitsPrefillOp {
         });
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
-        !batch.prefill_chunk_pairs.is_empty()
+        !dense_prefill_launches(batch, self.prefill_budget.as_ref()).is_empty()
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        Some(OpLaunches::of(prefill_launches(batch, self.prefill_budget.as_ref()).iter().map(logits_input)))
+        Some(OpLaunches::of(dense_prefill_launches(batch, self.prefill_budget.as_ref()).iter().map(logits_input)))
     }
 }
 
@@ -424,7 +435,7 @@ impl BuiltOp for BuiltCausalTailTopkPrefillOp {
         builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let launches = prefill_launches(batch, self.prefill_budget.as_ref());
+        let launches = dense_prefill_launches(batch, self.prefill_budget.as_ref());
         let mut metrics = LeafMetrics::ZERO;
         if active {
             launches.iter().for_each(|launch| metrics.add_fanin(eval_chunk_topk(&self.kernel, self.packed_kernel.as_deref(), launch)));
@@ -435,10 +446,76 @@ impl BuiltOp for BuiltCausalTailTopkPrefillOp {
         });
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
-        !batch.prefill_chunk_pairs.is_empty()
+        !dense_prefill_launches(batch, self.prefill_budget.as_ref()).is_empty()
     }
     fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        Some(topk_launches(self.packed_kernel.as_deref(), &prefill_launches(batch, self.prefill_budget.as_ref())))
+        Some(topk_launches(self.packed_kernel.as_deref(), &dense_prefill_launches(batch, self.prefill_budget.as_ref())))
+    }
+}
+
+/// The prefill launches that score and select at once ([`FusedTopk`](crate::compound::vllm_prefill_chunks::FusedTopk)); the others are
+/// [`causal_tail_mqa_logits`] and [`causal_tail_topk`]. Writes the selected token indices to `indices`, as they do.
+pub fn fused_index_topk_prefill(name: &str, query: Tensor, weights: Tensor, indices: Tensor, indexer: &TokenIndexer) {
+    assert_eq!((indices.last_dim().get(), indices.dtype()), (indexer.top_k, DType::Fp32), "{name}: the index buffer must be [rows, top_k] with 4 bytes per element");
+    let op_description = FusedIndexTopkPrefillOpDescription {
+        config: DsaMqaTopkPrefillKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_heads: indexer.heads.clone(),
+            head_dim: indexer.head_dim.clone(),
+            top_k: indexer.top_k,
+            dtype: indexer.cache.cache_dtype,
+        },
+        prefill_budget: indexer.prefill_budget.expect("the engine's budget decides which launches are fused"),
+    };
+    dsl::record_op(name, Box::new(op_description), vec![query, weights], vec![], vec![indices]);
+}
+
+struct FusedIndexTopkPrefillOpDescription {
+    config: DsaMqaTopkPrefillKernelConfig,
+    prefill_budget: VllmPrefillBudget,
+}
+
+impl OpDescription for FusedIndexTopkPrefillOpDescription {
+    fn fold_key(&self) -> String {
+        format!("dsa_mqa_topk_prefill {:?} {:?}", self.config, self.prefill_budget)
+    }
+    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
+        let mut config = self.config.clone();
+        config.backends = backend_defaults.backends_for::<DsaMqaTopkPrefillSpec>(call_name, config.compute_dtype())?;
+        let kernel = DsaMqaTopkPrefillKernel::build(name.clone(), config, bridge)?;
+        Ok(Box::new(BuiltFusedIndexTopkPrefillOp { name, kernel, prefill_budget: self.prefill_budget }))
+    }
+}
+
+struct BuiltFusedIndexTopkPrefillOp {
+    name: String,
+    kernel: DsaMqaTopkPrefillKernel,
+    prefill_budget: VllmPrefillBudget,
+}
+
+impl BuiltFusedIndexTopkPrefillOp {
+    fn launches(&self, batch: &IterationBatch) -> Vec<PrefillChunk> {
+        let mut launches = prefill_launches(batch, Some(&self.prefill_budget));
+        launches.retain(|launch| launch.fused);
+        launches
+    }
+}
+
+impl BuiltOp for BuiltFusedIndexTopkPrefillOp {
+    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
+        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    }
+    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
+        let launches = self.launches(batch);
+        let metrics = if active { sum_launches(&self.kernel, launches.iter().map(fused_topk_input)) } else { LeafMetrics::ZERO };
+        evaluator.push(metrics, || prefill_launch_log(&launches).into());
+    }
+    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+        !self.launches(batch).is_empty()
+    }
+    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
+        Some(OpLaunches::of(self.launches(batch).iter().map(fused_topk_input)))
     }
 }
 
@@ -585,6 +662,35 @@ fn check_query(name: &str, query: Tensor, heads: &Dim, attention: &SparseLatentA
 /// The prefill requests' sparse MLA, one launch with every (append, context). Returns [rows, heads·latent] bf16; [`sparse_mla_spec_verify`]
 /// writes the decode rows of the same output.
 pub fn sparse_mla_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention) -> Tensor {
+    record_sparse_mla_prefill(name, query, indices, heads, attention, PrefillReach::WholeContext)
+}
+
+/// [`sparse_mla_prefill`] where each row reads the selected_k tokens up to its own, so a request reads its last
+/// `append + selected_k - 1` tokens at most.
+pub fn sparse_mla_window_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention) -> Tensor {
+    record_sparse_mla_prefill(name, query, indices, heads, attention, PrefillReach::Window(attention.selected_k))
+}
+
+/// The tokens of a request that its prefill rows read from.
+#[derive(Clone, Copy, Debug)]
+enum PrefillReach {
+    WholeContext,
+    /// Each row's own token and those before it, this many together.
+    Window(u32),
+}
+
+impl PrefillReach {
+    /// (rows, tokens they read from) of a request.
+    fn query_context(self, (prefix_tokens, appended_tokens): (u32, u32)) -> (u32, u32) {
+        let context = prefix_tokens + appended_tokens;
+        (appended_tokens, match self {
+            PrefillReach::WholeContext => context,
+            PrefillReach::Window(window) => context.min(appended_tokens + window - 1),
+        })
+    }
+}
+
+fn record_sparse_mla_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention, reach: PrefillReach) -> Tensor {
     let query_info = check_query(name, query, &heads, attention);
     let op_description = SparseMlaPrefillOpDescription {
         config: DsaSparseMlaPrefillKernelConfig {
@@ -599,12 +705,13 @@ pub fn sparse_mla_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim
             value_dim: attention.latent_dim.clone(),
             softmax_scale_denominator: attention.softmax_scale_denominator,
             q_dtype: query_info.dtype,
-            cache_dtype: DType::Fp8E4m3,
+            cache_dtype: attention.cache_dtype,
             index_dtype: INDEX_DTYPE.into(),
             output_dtype: DType::Bf16,
             index_distribution: RECENT_CONTIGUOUS.into(),
-            cache_layout: PAGED_LATENT_ROPE_LAYOUT.into(),
+            cache_layout: latent_cache_layout(attention.cache_dtype).into(),
         },
+        reach,
     };
     let output = NewOutput { name: format!("{name}.output"), shape: vec![query_info.shape[0].clone(), Extent::Fixed(heads * attention.latent_dim.clone())], dtype: DType::Bf16 };
     dsl::record_op(name, Box::new(op_description), vec![query, indices], vec![output], vec![])[0]
@@ -612,23 +719,25 @@ pub fn sparse_mla_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim
 
 struct SparseMlaPrefillOpDescription {
     config: DsaSparseMlaPrefillKernelConfig,
+    reach: PrefillReach,
 }
 
 impl OpDescription for SparseMlaPrefillOpDescription {
     fn fold_key(&self) -> String {
-        format!("dsa_sparse_mla_prefill {:?}", self.config)
+        format!("dsa_sparse_mla_prefill {:?} {:?}", self.config, self.reach)
     }
     fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
         let mut config = self.config.clone();
         config.backends = backend_defaults.backends_for::<DsaSparseMlaPrefillSpec>(call_name, config.compute_dtype())?;
         let kernel = DsaSparseMlaPrefillKernel::build(name.clone(), config, bridge)?;
-        Ok(Box::new(BuiltSparseMlaPrefillOp { name, kernel }))
+        Ok(Box::new(BuiltSparseMlaPrefillOp { name, kernel, reach: self.reach }))
     }
 }
 
 struct BuiltSparseMlaPrefillOp {
     name: String,
     kernel: DsaSparseMlaPrefillKernel,
+    reach: PrefillReach,
 }
 
 impl BuiltOp for BuiltSparseMlaPrefillOp {
@@ -638,7 +747,7 @@ impl BuiltOp for BuiltSparseMlaPrefillOp {
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let runs = active && self.launches_slot(batch, 0);
         let input = || DsaSparseMlaPrefillKernelInput {
-            query_context_pairs: batch.prefill_chunk_pairs.iter().map(|&(prefix_tokens, appended_tokens)| (appended_tokens, prefix_tokens + appended_tokens)).collect(),
+            query_context_pairs: batch.prefill_chunk_pairs.iter().map(|&chunk| self.reach.query_context(chunk)).collect(),
         };
         let metrics = if runs { self.kernel.eval(&input()) } else { LeafMetrics::ZERO };
         evaluator.push(metrics, || input().into());
@@ -661,12 +770,12 @@ fn sparse_attention_config(query_info: &dsl::TensorInfo, heads: Dim, attention: 
         value_dim: attention.latent_dim.clone(),
         softmax_scale_denominator: attention.softmax_scale_denominator,
         q_dtype: query_info.dtype,
-        cache_dtype: query_info.dtype,
+        cache_dtype: attention.cache_dtype,
         index_dtype: INDEX_DTYPE.into(),
         output_dtype,
         valid_counts_pattern,
         index_distribution: RECENT_CONTIGUOUS.into(),
-        cache_layout: latent_cache_layout(query_info.dtype).into(),
+        cache_layout: latent_cache_layout(attention.cache_dtype).into(),
     }
 }
 

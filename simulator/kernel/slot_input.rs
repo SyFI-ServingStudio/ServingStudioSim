@@ -48,6 +48,7 @@ use crate::kernels::{
 };
 
 use crate::kernels::BatchedGemmStaticFp8QuantKernelInput;
+use crate::kernels::{DsaMqaTopkPrefillKernelInput, MoeGroupedTopkKernelInput};
 use crate::kernels::CompressedSparseMlaRopeCastKernelInput;
 use crate::kernels::DsaFp32SplitStateUpdateKernelInput;
 use crate::kernels::DsaPooledIndexCacheUpdateKernelInput;
@@ -282,6 +283,8 @@ log_inputs! {
     MoeSum => MoeSumKernelInput,
     ClampedSwiglu => ClampedSwigluKernelInput,
     InvRopeFp8Quant => InvRopeFp8QuantKernelInput,
+    DsaMqaTopkPrefill => DsaMqaTopkPrefillKernelInput,
+    MoeGroupedTopk => MoeGroupedTopkKernelInput,
     HadamardFp8Quant => HadamardFp8QuantKernelInput,
     HadamardFp8QuantWeightScale => HadamardFp8QuantWeightScaleKernelInput,
     BatchedGemmStaticFp8Quant => BatchedGemmStaticFp8QuantKernelInput,

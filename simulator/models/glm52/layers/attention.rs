@@ -162,6 +162,7 @@ impl SparseMlaBlock {
             scoring: TokenIndexer { heads: scoring_heads, ..indexer.clone() },
             indexer,
             sparse: SparseLatentAttention {
+                cache_dtype: path.kernels.latent_dtype(),
                 latent_dim: kv_lora.clone(),
                 rope_dim: rope.clone(),
                 selected_k: model.index_top_k,

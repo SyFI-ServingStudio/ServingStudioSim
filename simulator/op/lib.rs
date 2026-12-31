@@ -52,6 +52,7 @@ mod marlin_moe;
 mod mega_moe;
 mod mhc;
 mod mhc_carried_mixes;
+mod mla_fused_launches;
 mod mla_rope;
 mod moe;
 mod moe_alltoall;
@@ -140,10 +141,14 @@ pub use mhc::{
     residual_stream_shape, MhcBoundary, MhcHeadWeights, MhcMix, StreamUpdate,
 };
 pub use mhc_carried_mixes::{mhc_combine_rms_norm, mhc_mix_stats_sinkhorn, mhc_post_combine_rms_norm, MhcCarriedMixes, MhcMixWeights};
+pub use mla_fused_launches::{
+    batched_gemm_group_fp8_quant, merge_key_banks, mla_latent_norm_rope_cache_write, mla_query_norm_fp8_quant, mla_query_rope_fp8_quant, moe_nvfp4_input_staging,
+    IndexKey, IndexQuery,
+};
 pub use mla_rope::{dsa_index_query_rope_quant, mla_query_rope, mla_rope_quantize, QuantizedMla};
 pub use moe_finalize_shared::moe_finalize_fuse_shared;
 pub use moe::{bf16_fused_moe, fused_moe, ExpertRouting, ExpertWeights, MoeOutputs};
-pub use moe_ep::{gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe_ep_quantized_all_gather, moe_ep_reduce_scatter, ExpertParallelGroup};
+pub use moe_ep::{sigmoid_topk_select, gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe_ep_quantized_all_gather, moe_ep_reduce_scatter, ExpertParallelGroup};
 pub use moe_p2p::{moe_p2p_combine, moe_p2p_dispatch, PointToPointExchange};
 pub use moe_select::{moe_align_block_size, moe_sink_gate_select, ExpertBlockRows};
 pub use paged_sparse_mla::{paged_sparse_mla, CompressedKeys, PagedLatentAttention};
@@ -179,7 +184,7 @@ pub use varlen_attention::{fa3_varlen_attention, kv_cache_append, rel_bias_atten
 pub use rms_norm::{per_head_rms_norm, rms_norm, rms_norm_backward, rms_norm_backward_new_gradient, rms_norm_with_rstd, sigmoid_gated_rms_norm};
 pub use sparse_mla_spec::{
     causal_tail_mqa_logits, causal_tail_mqa_logits_with, causal_tail_topk, causal_tail_topk_with, dsa_index_cache_append, gather_prefill_index_keys, mla_cache_append,
-    sparse_index_remap, sparse_mla_prefill, sparse_mla_shard_exchange, sparse_mla_spec_verify, sparse_mla_causal_tail_prefill, sparse_mla_spec_verify_with,
+    sparse_index_remap, sparse_mla_prefill, sparse_mla_shard_exchange, sparse_mla_spec_verify, sparse_mla_causal_tail_prefill, sparse_mla_spec_verify_with, sparse_mla_window_prefill, fused_index_topk_prefill,
     paged_index_logits_decode, paged_index_topk_decode, DecodeIndexing, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer,
 };
 pub use speculative_draft::{dspark_markov_steps, sliding_window_block_attention, BlockQueryKv};

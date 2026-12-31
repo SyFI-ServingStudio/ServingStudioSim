@@ -1,10 +1,10 @@
 //! GLM-5.4's checkpoint: the layers of GLM-5.2 with a middle span that runs more than once.
 //!
 //! ```text
-//! prelude (26) → loop span (28) × 2 cycles, each followed by a gate → coda (24)
+//! prelude (26) → loop span (28) × 2 cycles → coda (24)
 //! ```
-//! A later cycle reuses the weights and the top-k of the first one. It attends to two caches: the first cycle's, at that top-k, and its
-//! own, over a short window.
+//! A gate reads the stream that enters a cycle; the cycle's change is scaled by it. A later cycle reuses the weights and the top-k of
+//! the first one. It attends to two caches: the first cycle's, at that top-k, and its own, over a short window.
 
 use std::path::Path;
 
@@ -32,28 +32,38 @@ pub struct LoopSchedule {
     pub window: u32,
 }
 
+/// The part of a forward that a layer runs in. Between two of them the residual stream is summed up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Prelude,
+    /// The loop span, for this time (from 0).
+    Cycle(u32),
+    Coda,
+}
+
 /// One execution of a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerVisit {
     /// The checkpoint layer whose weights run.
     pub layer: u32,
-    /// 0 outside the loop and in its first cycle.
-    pub cycle: u32,
-    /// The cycle's gate runs after this layer.
-    pub ends_cycle: bool,
+    pub region: Region,
+}
+
+impl LayerVisit {
+    /// Reuses the selection of the layer's first visit, and keeps only a window of KV.
+    pub fn repeats_layer(&self) -> bool {
+        matches!(self.region, Region::Cycle(cycle) if cycle > 0)
+    }
 }
 
 impl LoopSchedule {
     /// Every layer execution of one forward, in order.
     pub fn visits(&self) -> Vec<LayerVisit> {
-        let outside = |layer| LayerVisit { layer, cycle: 0, ends_cycle: false };
         let (start, end) = (self.prelude_layers, self.prelude_layers + self.loop_layers);
-        let mut visits: Vec<LayerVisit> = (0..start).map(outside).collect();
-        for cycle in 0..self.cycles {
-            visits.extend((start..end).map(|layer| LayerVisit { layer, cycle, ends_cycle: layer + 1 == end }));
-        }
-        visits.extend((end..end + self.coda_layers).map(outside));
-        visits
+        let mut regions = vec![(0..start, Region::Prelude)];
+        regions.extend((0..self.cycles).map(|cycle| (start..end, Region::Cycle(cycle))));
+        regions.push((end..end + self.coda_layers, Region::Coda));
+        regions.into_iter().flat_map(|(layers, region)| layers.map(move |layer| LayerVisit { layer, region })).collect()
     }
 
     /// Layer executions that keep only a window of KV.
@@ -105,6 +115,11 @@ struct JsonText {
 }
 
 impl LoopedModelCfg {
+    /// Executions of a MoE layer in one forward; a routing capture has one entry for each.
+    pub fn moe_visits(&self) -> u32 {
+        self.schedule.visits().iter().filter(|visit| self.layers.mlp_layer_types[visit.layer as usize] == "sparse").count() as u32
+    }
+
     pub fn from_json(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         parse(&text).with_context(|| format!("validating {}", path.display()))
@@ -173,12 +188,12 @@ mod tests {
         let model = LoopedModelCfg::from_json(&model_testing::test_support::config_file("glm54_nvfp4.json")).unwrap();
         let visits = model.schedule.visits();
         assert_eq!((visits.len(), model.layers.num_layers), (106, 78));
-        assert_eq!(visits.iter().filter(|visit| model.layers.mlp_layer_types[visit.layer as usize] == "sparse").count(), 103);
-        assert_eq!(visits.iter().filter(|visit| visit.cycle == 1).count() as u32, model.schedule.windowed_visits());
-        assert_eq!(visits[53], LayerVisit { layer: 53, cycle: 0, ends_cycle: true });
-        assert_eq!(visits[54], LayerVisit { layer: 26, cycle: 1, ends_cycle: false });
-        assert_eq!(visits[81], LayerVisit { layer: 53, cycle: 1, ends_cycle: true });
-        assert_eq!(visits[82], LayerVisit { layer: 54, cycle: 0, ends_cycle: false });
+        assert_eq!(model.moe_visits(), 103);
+        assert_eq!(visits.iter().filter(|visit| visit.repeats_layer()).count() as u32, model.schedule.windowed_visits());
+        assert_eq!(visits[53], LayerVisit { layer: 53, region: Region::Cycle(0) });
+        assert_eq!(visits[54], LayerVisit { layer: 26, region: Region::Cycle(1) });
+        assert_eq!(visits[81], LayerVisit { layer: 53, region: Region::Cycle(1) });
+        assert_eq!(visits[82], LayerVisit { layer: 54, region: Region::Coda });
         assert_eq!(model.layers.full_index_layers.len(), 21);
         // The loop span starts on a layer with an indexer, so a cycle never needs the prelude's top-k.
         assert!(model.layers.full_index_layers.contains(&model.schedule.prelude_layers));

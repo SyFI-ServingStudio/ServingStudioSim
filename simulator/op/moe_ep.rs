@@ -11,6 +11,7 @@
 
 use common::Fabric;
 use kernel::bridge::DType;
+use kernel::kernels::{MoeGroupedTopkKernelConfig, MoeGroupedTopkKernelInput, MoeGroupedTopkSpec};
 use kernel::kernels::{
     ElementwiseKernelConfig, ElementwiseKernelInput, MoeEpAllGatherKernelConfig,
     MoeEpCollectiveKernelInput, MoeEpQuantizedAllGatherKernelConfig,
@@ -390,6 +391,48 @@ impl SingleKernelOp for GroupedTopkSelect {
     }
     fn approximation(&self) -> Option<dsl::Approximation> {
         Some(dsl::ONLY_BYTES_KNOWN)
+    }
+}
+
+/// Router selection by sigmoid score plus bias, in one launch → L1 `moe_grouped_topk`: router_logits [rows, experts] fp32, score_bias
+/// [experts]. Returns (weights, ids), both [rows, top_k]; the ids are held as Fp32 for their 4 bytes.
+pub fn sigmoid_topk_select(name: &str, router_logits: Tensor, score_bias: Tensor, routing: &ExpertRouting) -> (Tensor, Tensor) {
+    let top_k = Dim::param("top_k", routing.top_k);
+    let logits_info = dsl::tensor_info(router_logits);
+    assert_eq!(dsl::tensor_info(score_bias).shape.as_slice(), &[Extent::Fixed(logits_info.last_fixed_dimension().clone())], "{name}: bias must be [experts]");
+    let op_description = SigmoidTopkSelect {
+        config: MoeGroupedTopkKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_experts: logits_info.last_fixed_dimension().clone(),
+            top_k: top_k.clone(),
+            dtype: logits_info.dtype,
+        },
+        row_count_source: logits_info.row_count_source(),
+    };
+    let output = |part: &str| NewOutput { name: format!("{name}.{part}"), shape: vec![logits_info.shape[0].clone(), Extent::Fixed(top_k.clone())], dtype: DType::Fp32 };
+    let selected = dsl::record_op_with_math(name, Box::new(op_description), OpMath::SelectExperts(routing.router_math()), vec![router_logits, score_bias],
+        vec![output("topk_weights"), output("topk_ids")], vec![]);
+    (selected[0], selected[1])
+}
+
+#[derive(Clone, Debug)]
+struct SigmoidTopkSelect {
+    config: MoeGroupedTopkKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for SigmoidTopkSelect {
+    type Spec = MoeGroupedTopkSpec;
+
+    fn config(&self) -> &MoeGroupedTopkKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MoeGroupedTopkKernelInput {
+        MoeGroupedTopkKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
+    fn operand_names(&self) -> OperandNames {
+        OperandNames { reads: &["router_logits", "score_bias"], writes: &["topk_weights", "topk_ids"] }
     }
 }
 
