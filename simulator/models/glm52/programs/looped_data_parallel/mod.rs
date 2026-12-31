@@ -368,7 +368,11 @@ pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParalle
         let draft = dflash2.map(|dflash2| {
             let single = CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink };
             let draft = Dflash2Draft::new(&GLM54_DFLASH2, single, dflash2.draft_tokens, dflash2.sliding_window, DRAFT_CACHE_DTYPE, &dflash2.chain);
-            layout = layout.clone().with_part(KvCachePart::per_token("dflash2_draft", draft.kv_bytes_per_token(), KvPrecision::of(draft.kv_dtype())).held_by(ModelRole::Draft));
+            layout = layout.clone().with_part(
+                KvCachePart::sliding_window("dflash2_draft", dflash2.sliding_window, draft.kv_bytes_per_token(), KvPrecision::of(draft.kv_dtype()))
+                    .padded_to(unwindowed_token_bytes(looped))
+                    .held_by(ModelRole::Draft),
+            );
             draft
         });
         LoopedProgram {
@@ -396,16 +400,28 @@ pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParalle
     Ok(UnisonLoopedDpModel { name, forward, parallel: parallel.clone(), draft_tokens, kv_cache_layout: layout })
 }
 
+/// One MLA layer's NVFP4 latent and FP8 rope key.
+const LATENT_BYTES: u64 = (KV_LORA_RANK / 2 + KV_LORA_RANK / 16 + ROPE_DIM) as u64;
+
+/// What the parts that keep every token store of each.
+fn unwindowed_token_bytes(looped: &LoopedModelCfg) -> u64 {
+    u64::from(looped.layers.num_layers) * LATENT_BYTES + looped.layers.full_index_layers.len() as u64 * indexer_bytes_per_layer_token()
+}
+
 /// One rank's KV. A layer that a later cycle runs again keeps a second, windowed latent; that visit has no index keys.
+/// vLLM gives each window its own blocks out of the one pool, and a block has the size the unwindowed parts need, so a
+/// window pads to it (`kv_cache_planning.py`, `_get_packed_kv_cache_groups`).
 fn kv_cache_layout(looped: &LoopedModelCfg) -> KvCacheLayout {
-    let latent_bytes = u64::from(KV_LORA_RANK / 2 + KV_LORA_RANK / 16 + ROPE_DIM);
     let precision = || KvPrecision::mixed(&[
         ("latent", KvElements::block_scaled(ElementType::Fp4E2m1, ElementType::Fp8E4m3, 16)),
         ("rope key", KvElements::plain(ElementType::Fp8E4m3)),
     ]);
     KvCacheLayout::new()
-        .with_part(KvCachePart::per_token(MLA_LATENT_PART, u64::from(looped.layers.num_layers) * latent_bytes, precision()))
-        .with_part(KvCachePart::sliding_window("mla_later_cycle", looped.schedule.window, u64::from(looped.schedule.windowed_visits()) * latent_bytes, precision()))
+        .with_part(KvCachePart::per_token(MLA_LATENT_PART, u64::from(looped.layers.num_layers) * LATENT_BYTES, precision()))
+        .with_part(
+            KvCachePart::sliding_window("mla_later_cycle", looped.schedule.window, u64::from(looped.schedule.windowed_visits()) * LATENT_BYTES, precision())
+                .padded_to(unwindowed_token_bytes(looped)),
+        )
         .with_part(KvCachePart::per_token("indexer", looped.layers.full_index_layers.len() as u64 * indexer_bytes_per_layer_token(), DSA_INDEX_KEY_PRECISION))
 }
 
