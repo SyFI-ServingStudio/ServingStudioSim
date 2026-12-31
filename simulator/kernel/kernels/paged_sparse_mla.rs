@@ -150,7 +150,11 @@ impl KernelSpec for PagedSparseMlaSpec {
     type Input = PagedSparseMlaKernelInput;
 
     const KIND: KernelKind = "paged_sparse_mla";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    /// The trend past the last row count starts at the first one, in the decode kernel. For the deployments' grids, which all end in
+    /// the prefill kernel, that is no jump. A grid that ends at 64 rows or fewer cannot tell what the prefill kernel would cost:
+    /// predicted from 6 to 24 rows, 96 rows came out 3.5 times too slow. No step has more context than `max_model_len`, where the
+    /// trend is 4.5 times too slow because the time no longer grows.
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         // The runner's `CallShape` checks the rest of the shape.

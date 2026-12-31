@@ -69,7 +69,7 @@ impl KernelSpec for DenseIndexerSelectDecodeSpec {
     type Input = DenseIndexerSelectDecodeKernelInput;
 
     const KIND: KernelKind = "dense_indexer_select_decode";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         validate(config.head_dim.get(), config.compress_ratio, config.max_context_len)?;

@@ -69,7 +69,7 @@ impl KernelSpec for DenseIndexerSelectPrefillSpec {
     type Input = DenseIndexerSelectPrefillKernelInput;
 
     const KIND: KernelKind = "dense_indexer_select_prefill";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         validate(config.head_dim.get(), config.compress_ratio, config.max_context_len)?;

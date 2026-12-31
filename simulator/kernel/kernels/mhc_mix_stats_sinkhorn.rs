@@ -32,7 +32,7 @@ impl KernelSpec for MhcMixStatsSinkhornSpec {
     type Input = MhcRmsNormKernelInput;
 
     const KIND: KernelKind = "mhc_mix_stats_sinkhorn";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![token_points(config.max_tokens_per_rank)])

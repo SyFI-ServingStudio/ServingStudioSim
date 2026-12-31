@@ -104,7 +104,7 @@ impl KernelSpec for SingleGemmSpec {
     type Input = SingleGemmKernelInput;
 
     const KIND: KernelKind = "single_gemm";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     /// Dense decode routinely evaluates GEMMs below the shared token axis'
     /// m=32 floor, so 1..16 are measured too.
