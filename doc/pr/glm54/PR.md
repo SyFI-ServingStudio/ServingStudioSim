@@ -6,7 +6,8 @@ Model GLM-5.4 (`Inferact/GLM-5.4-NVFP4`) as a vLLM nightly serves it on 8x B200 
 MoE, and check it against captures of two deployments: plain decode, and DFlash2 with 7 draft tokens.
 
 - **Arch.** `glm54_vllm_nvfp4_dp_attn_ep_moe` and `glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2`. The program runs the checkpoint's 78 layers as
-  106 visits, with the second cycle's extra 128-token KV window.
+  106 visits, with the second cycle's extra 128-token KV window. It is a crate of its own, `simulator/models/glm54/`, and shares no code
+  with `glm52` but what is in `model_shared`.
 - **Kernels.** Seven new kinds, and vLLM's NVFP4-cache backends of the two sparse MLA kinds. `mega_moe` takes NVFP4 experts with an
   MXFP8 shared expert.
 - **Engine.** `reference_engines/vllm-nightly/`: a pinned nightly image and six capture patches. The kernels are profiled in it.
@@ -31,7 +32,7 @@ MoE, and check it against captures of two deployments: plain decode, and DFlash2
 | `just test-cpu`, Python | 8,001 passed, 49 skipped |
 | `just test-cpu`, Rust | 0 failed |
 | `just test-presets` | 315 passed, 1 skipped |
-| `just test-arch-golden` | 732 tests, 4 failed, all four also without this change |
+| `just test-arch-golden` | 738 tests, 4 failed, all four also without this change |
 | `just test-gpu` (B200) | 17 passed, 3 skipped |
 
 The four golden failures: three `kimi_k31` tests lack `profile.db` rows, and
