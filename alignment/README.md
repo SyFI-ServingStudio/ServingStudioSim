@@ -341,16 +341,17 @@ the device/rank population is part of artifact provenance.
 The NSYS pass writes the replay log, server log, NSYS report/SQLite,
 `parsed.json` with its kernel rows in the sibling `parsed.kernels.parquet`
 (schema 6; `alignment/nsys/parsed_io.py` owns the layout and `read_parsed`
-reads any schema), the folded label-ready `kernel_sequences.json`, the full-run
-structured scheduler timeline in `vllm/<name>_metrics.jsonl`, engine-core
-per-request TTFT/TPOT in `vllm/<name>_request_timings.jsonl`, and
+reads any schema), the folded label-ready `kernel_sequences.json`, the
+structured scheduler timeline in `vllm/<name>_metrics.jsonl`, and
 `profile_result.json` beneath `profile/`. With `nsys.capture_duration_seconds`
 the replay ends when the window closes (`drive_summary.replay_outcome:
-stopped`), so the scheduler timeline covers the window and the pass has no
-request timings: those come from the `workload_metrics` pass.
-`profile_result.replay_result` identifies the req-frontend per-request JSONL used later for client-observed E2E
-comparison, while `profile_result.request_timings_jsonl` identifies the vLLM
-engine-core timing records. The routing passes write their replay/server logs
+stopped`), so that timeline covers the window, not the whole trace.
+
+Request timings come from the `workload_metrics` pass alone.
+`profile_result.replay_result` identifies its req-frontend per-request JSONL used
+later for client-observed E2E comparison, and
+`profile_result.request_timings_jsonl` the engine-core TTFT/TPOT records
+(`vllm/<name>_request_timings.jsonl`). The routing passes write their replay/server logs
 and their own `profile_result.json`; `token_corpus` adds `routed_experts/` (one
 `.npy` per replayed request) and the packed `token_corpus/`, and both add the
 raw expert-load JSONL and aggregated `expert_popularity.json` whenever the pass

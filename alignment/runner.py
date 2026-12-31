@@ -497,14 +497,6 @@ def _spawn_server(argv: list[str], env: dict[str, str], log_fh) -> subprocess.Po
     )
 
 
-_MODE_BY_KIND = {
-    "nsys": "external nsys",
-    "workload_metrics": "bare workload metrics",
-    "expert_popularity": "bare expert popularity",
-    "token_corpus": "bare token corpus",
-}
-
-
 def capture_profiles(cfgs: Sequence[ProfileConfig]) -> None:
     """Capture every pass on one server, leaving each its raw evidence.
 
@@ -609,9 +601,9 @@ class _Session:
                 self.nsys.provenance() if self.nsys is not None else None,
                 runtime_provenance,
             )
-        modes = list(dict.fromkeys(_MODE_BY_KIND[cfg.profile_kind] for cfg in cfgs))
+        kinds = ", ".join(dict.fromkeys(cfg.profile_kind for cfg in cfgs))
         print(
-            f"[profile] launching one server for {len(cfgs)} pass(es) ({', '.join(modes)}): "
+            f"[profile] launching one server for {len(cfgs)} pass(es) ({kinds}): "
             f"{' '.join(full_argv[:6])} ... (log: {self.log})",
             flush=True,
         )
@@ -1250,10 +1242,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
         print(f"[profile] {cfg.profile_kind}: {' '.join(produced)}")
         return result
 
-    # A replay ended with its kernel window has no complete request population.
-    n_request_timings = 0
-    request_artifacts: dict[str, Any] = {}
-    if replay_complete:
+    if is_workload_metrics:
         request_timings_jsonl = engine_dir / f"{cfg.name}_request_timings.jsonl"
         n_request_timings = record_extraction.extract_request_timings_jsonl(
             measurement_log,
@@ -1261,20 +1250,15 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
             expected_request_ids=_successful_replay_request_ids(prepared_replay.log_path),
             records=records,
         )
-        request_artifacts = {
-            "request_timings_jsonl": str(request_timings_jsonl),
-            "request_timing_count": n_request_timings,
-            "replay_result": str(prepared_replay.log_path.resolve()),
-        }
-
-    if is_workload_metrics:
         result = {
             **spec_artifacts,
             "profile_kind": cfg.profile_kind,
             "engine": cfg.engine,
             "log_dir": str(log_dir),
             "metrics_jsonl": str(metrics_jsonl),
-            **request_artifacts,
+            "request_timings_jsonl": str(request_timings_jsonl),
+            "request_timing_count": n_request_timings,
+            "replay_result": str(prepared_replay.log_path.resolve()),
             "server_log": str(server_log),
             "gpu": cfg.gpu,
             "server_tp_size": cfg.server.tp_size,
@@ -1308,7 +1292,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
     validation = nsys_capture.validate_export(sqlite_path)
     print(
         f"[profile] export ok: sqlite={sqlite_path.name} "
-        f"metrics_iters={n_metrics} request_timings={n_request_timings} "
+        f"metrics_iters={n_metrics} "
         f"validation={validation}"
     )
     if not validation["ok"]:
@@ -1376,7 +1360,6 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
         "log_dir": str(log_dir),
         "sqlite": str(sqlite_path),
         "metrics_jsonl": str(metrics_jsonl),
-        **request_artifacts,
         "parsed_nsys": str(parsed_path),
         # The schema-6 sibling `parsed.json` cannot be read without; recorded so a
         # completion check can require it (`launcher.alignment_campaign.execute`).
