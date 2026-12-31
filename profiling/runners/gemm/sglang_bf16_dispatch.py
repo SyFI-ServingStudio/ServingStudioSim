@@ -81,8 +81,10 @@ def _check_output(actual: Any, dtype: Any, hidden: Any, weight: Any) -> None:
         torch.testing.assert_close(actual[rows].float(), expected, atol=0.002, rtol=0.01)
         return
     size = expected.square().mean().sqrt()
-    if not size > 0:
-        raise AssertionError("the FP32 product is zero or not finite, so nothing can be checked")
+    if not (size.isfinite() and size > 0):
+        raise AssertionError(
+            f"the RMS of the FP32 product is {float(size)}, so nothing can be checked"
+        )
     error = (actual[rows].float() - expected) / size
     rms, largest = float(error.square().mean().sqrt()), float(error.abs().max())
     if not (rms <= _BF16_RMS_ERROR and largest <= _BF16_MAX_ERROR):  # NaN is refused too

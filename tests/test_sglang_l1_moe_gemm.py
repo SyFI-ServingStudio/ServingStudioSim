@@ -266,6 +266,18 @@ def test_a_bf16_output_may_be_summed_in_blocks_but_not_be_wrong(block) -> None:
             _check_output(wrong, torch.bfloat16, hidden, weight)
 
 
+@pytest.mark.parametrize("value", [0.0, 1e12, float("inf")])
+def test_a_bf16_output_is_not_checked_against_a_product_without_a_size(value) -> None:
+    import torch
+
+    from profiling.runners.gemm.sglang_bf16_dispatch import _check_output
+
+    hidden = torch.full((4, 16), value, dtype=torch.bfloat16)
+    out = (hidden.float() @ hidden.float().T).bfloat16()
+    with pytest.raises(AssertionError, match="nothing can be checked"):
+        _check_output(out, torch.bfloat16, hidden, hidden)
+
+
 def test_sglang_fp32_output_refuses_a_wrong_product(bf16_gemms, monkeypatch) -> None:
     import torch
 
