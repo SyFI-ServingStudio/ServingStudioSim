@@ -91,6 +91,7 @@ DOC = KernelDoc(
         "out[t, h, :] = table[id[t, h], :]",
         "GB/s = num_tokens · num_heads · (8 + (1 + table_rows / id_rows) · head_dim · "
         "bytes(weight_dtype)) / time",
+        "id_rows = table_rows when it is left out, so every id reads a row",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
@@ -106,8 +107,8 @@ DOC = KernelDoc(
         "n-gram hashes repeat frequent n-grams and may hit fewer distinct pages.",
         "The table is pinned in the profiling process's host memory; NUMA "
         "placement relative to the GPU follows the worker's CPU binding.",
-        "GB/s counts a table read only for the ids that fall inside the table; the others only "
-        "write zeros.",
+        "The rows read are an expected value, not a count: ids are uniform over id_rows, and "
+        "table_rows / id_rows of them fall inside the table. The others only write zeros.",
         "TFLOPS is not computed.",
     ),
     reference=None,

@@ -115,12 +115,7 @@ def test_conv_state_reference_keeps_the_newest_history():
     assert prefill.flatten().tolist() == [3.0, 4.0, 5.0, 10.0, 11.0, 12.0]
     spec_state = torch.arange(8.0).view(1, 1, 8)  # state_len 6 + 2 spec slots
     spec = ple_short_conv.reference_state(
-        torch,
-        x,
-        spec_state,
-        query_len=3,
-        state_len=6,
-        mode="spec",
+        torch, x, spec_state, query_len=3, state_len=6, mode="spec",
         num_accepted=torch.tensor([2]),
     )
     # Accepted 2 -> history starts at slot 1: [1..6] + x, drop the oldest.
