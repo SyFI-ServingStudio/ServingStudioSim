@@ -100,7 +100,7 @@ impl NvfpCacheMlaBlock {
             selected_k,
             softmax_scale_denominator: f64::from(nope.get() + rope.get()).sqrt().round() as u32,
             max_model_len,
-            // In the capture (vLLM c314ea5e, 8x B200) this launch takes 7% longer at a 70k prefix than below 8k. Scattered
+            // In the capture (vLLM c314ea5e, 8x B200) this launch gets up to 7% longer as the prefix grows. Scattered
             // indices reproduce that; with the latest tokens the time does not depend on the prefix.
             prefill_index_distribution: op::UNIQUE_SCATTERED,
         };
@@ -165,7 +165,7 @@ impl NvfpCacheMlaBlock {
                 KeyBanks::Selected => {
                     let slots = dsl::if_else(&BatchPredicate::has_prefill(), "attention.decode_slots",
                         || self.decode_cache_slots("attention.index_remap", selection.indices), || selection.decode_slots);
-                    self.attend_bank("", query, selection.indices, slots, &self.selected)
+                    self.attend_bank("", query, selection.indices, slots, false)
                 }
                 KeyBanks::SelectedAndWindow(window) => self.attend_both_banks(query, &selection, window),
             }
@@ -249,8 +249,9 @@ impl NvfpCacheMlaBlock {
     }
 
     /// Attention over one bank: a launch for the prefill requests and one for the decode requests. Returns [Tokens, heads·kv_lora].
-    fn attend_bank(&self, suffix: &str, query: Tensor, indices: Tensor, decode_slots: Tensor, bank: &SparseLatentAttention) -> Tensor {
-        let prefill = if bank.selected_k == self.selected.selected_k { op::sparse_mla_prefill } else { op::sparse_mla_window_prefill };
+    fn attend_bank(&self, suffix: &str, query: Tensor, indices: Tensor, decode_slots: Tensor, is_window: bool) -> Tensor {
+        let bank = if is_window { &self.window } else { &self.selected };
+        let prefill = if is_window { op::sparse_mla_window_prefill } else { op::sparse_mla_prefill };
         let attended = prefill(&format!("attention.sparse_prefill{suffix}"), query, indices, self.heads.clone(), bank);
         op::sparse_mla_spec_verify_with(&format!("attention.sparse_decode{suffix}"), query, decode_slots, attended, self.heads.clone(), bank, self.verify_width, SparseDecodeContext::MeanPlusDeviation);
         // The engine runs the two kinds of requests into buffers of their own and joins them.
@@ -266,9 +267,9 @@ impl NvfpCacheMlaBlock {
     fn attend_both_banks(&self, query: Tensor, selection: &Selection, window_indices: Tensor) -> Tensor {
         dsl::if_else(&BatchPredicate::has_prefill(), "attention.attended", || {
             let selected_slots = self.decode_cache_slots("attention.index_remap", selection.indices);
-            let selected = self.attend_bank("", query, selection.indices, selected_slots, &self.selected);
+            let selected = self.attend_bank("", query, selection.indices, selected_slots, false);
             let window_slots = self.decode_cache_slots("attention.index_remap_window", window_indices);
-            let window = self.attend_bank("_window", query, window_indices, window_slots, &self.window);
+            let window = self.attend_bank("_window", query, window_indices, window_slots, true);
             op::merge_key_banks("attention.merge_banks", selected, window, self.heads.clone())
         }, || {
             let width = self.heads.clone() * self.kv_lora.clone();

@@ -178,7 +178,7 @@ impl Dflash2Draft {
     }
 
     /// One rank's whole draft (called inside `dsl::per_rank_with_local_batch` under DP). target_hidden is the target's activation: the
-    /// draft reads a few middle layers' hidden states, and this only records the dependency (saving them launches no kernel). A rank
+    /// draft reads a few middle layers' hidden states, and this only records the dependency (a target whose engine copies them records those launches itself). A rank
     /// without requests writes zero. Returns the transition scores between candidates.
     pub fn forward(&self, target_hidden: Tensor) -> Tensor {
         let has_rows = BatchPredicate::row_count_at_most(RowCountSource::Tokens, 0).negated();

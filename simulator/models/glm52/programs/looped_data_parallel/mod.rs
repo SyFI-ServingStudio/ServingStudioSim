@@ -43,6 +43,7 @@ use crate::layers::decoder::DecoderLayer;
 use crate::layers::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp};
 use crate::layers::looped_attention::{KeyBanks, NvfpCacheMlaBlock, Selection, DECODE_REQUESTS, LINEAR_QUANT_GROUP, LINEAR_SCALE_FORMAT, VALUE_QUANTIZED_WITH_UP};
 use crate::loop_config::{LayerVisit, LoopedModelCfg, Region};
+use crate::programs::data_parallel::check_deployment;
 use crate::programs::data_parallel::rules::{normalize_input, MAX_RANK_BATCH_TOKENS};
 
 /// Rows a rank launches outside attention: the busiest rank's CUDA graph, or the rank's own rows in an eager step.
@@ -341,9 +342,7 @@ pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParalle
     if demand.num_experts() != model.num_experts.get() as usize {
         return Err(invalid(format!("the expert demand covers {} experts, but the model has {}", demand.num_experts(), model.num_experts.get())));
     }
-    if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() {
-        return Err(invalid(format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len)));
-    }
+    check_deployment(model, parallel.ep_size, parallel.max_model_len, &parallel.cudagraph_capture_sizes).map_err(invalid)?;
     if let Some(dflash2) = dflash2 {
         check_dflash2(&name, dflash2)?;
     }

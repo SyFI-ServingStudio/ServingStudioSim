@@ -173,8 +173,6 @@ register(
     )
 )
 
-__all__ = ["DsaSparseMlaPrefillArgs", "KIND"]
-
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,
@@ -205,3 +203,5 @@ register(
         ),
     )
 )
+
+__all__ = ["DsaSparseMlaPrefillArgs", "KIND"]

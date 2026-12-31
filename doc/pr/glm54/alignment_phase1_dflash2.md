@@ -6,12 +6,11 @@ Every number is read from a completed Analyzer report by the formula table in
 
 | Case | kernel_abs_pct | kernel_signed_pct | map_coverage_pct | e2e_mean_pct | output_tps_pct | server_tpot_mean_pct | server_ttft_mean_pct |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100 | +5.00% | -4.98% | 99.70% | -3.95% | +5.07% | -1.56% | -8.81% |
+| dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100 | +4.92% | -4.89% | 99.70% | -3.50% | +4.96% | -1.29% | -8.76% |
 
 ## Out of tolerance
 
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **kernel_abs_pct** +5.00% exceeds 5
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **decode_batch_mean_pct** +5.76% exceeds 1
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **iterations_pct** -6.26% exceeds 1
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **prefill_tokens_mean_pct** +6.67% exceeds 1
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **scheduled_kv_mean_pct** +8.60% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **decode_batch_mean_pct** +6.05% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **iterations_pct** -6.51% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **prefill_tokens_mean_pct** +6.97% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **scheduled_kv_mean_pct** +8.90% exceeds 1

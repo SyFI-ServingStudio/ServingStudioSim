@@ -6,7 +6,7 @@ Every number is read from a completed Analyzer report by the formula table in
 
 | Case | kernel_abs_pct | kernel_signed_pct | map_coverage_pct | e2e_mean_pct | output_tps_pct | server_tpot_mean_pct | server_ttft_mean_pct |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dp8_c2048_s64/01_dp8_diverse_100 | +4.24% | -4.00% | 99.68% | -1.90% | -2.19% | -9.11% | +0.78% |
+| dp8_c2048_s64/01_dp8_diverse_100 | +4.24% | -4.00% | 99.68% | -2.00% | -2.15% | -9.15% | +0.62% |
 
 ## Out of tolerance
 

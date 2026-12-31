@@ -1,4 +1,4 @@
-# Acceptance policy for the GLM-5.4 NVFP4 B200 DP8/EP8 matrix without speculative decoding.
+# Acceptance policy for the GLM-5.4 NVFP4 B200 DP8/EP8 matrix, plain and with DFlash2.
 # The default thresholds are the GLM-5.x and DSpark matrices'. There are no per-case exceptions.
 #
 # Tolerances only. The formulas that produce the numbers live in

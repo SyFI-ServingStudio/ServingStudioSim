@@ -34,12 +34,12 @@ DOC = KernelDoc(
     description=(
         "The latent half, already projected to the key latent, and the rotated RoPE "
         "half are quantized under one static scale. With index heads the launch also "
-        "rotates and quantizes a sparse indexer query and scales its head weights. "
+        "rotates and quantizes a sparse indexer query and scales its FP32 head weights."
     ),
     category="Quantization",
     formula=(
         "Q = FP8([latent; RoPE(q_rope)] / scale)",
-        "logical bytes = T·(3·H·(latent_dim + rope_dim) + 3·Hi·Di + 6·Hi)",
+        "logical bytes = T·(3·H·(latent_dim + rope_dim) + 3·Hi·Di + 8·Hi)",
         "GB/s = logical bytes / time",
     ),
     default_metric="memory_bandwidth_gbps",

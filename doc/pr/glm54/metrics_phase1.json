@@ -11,18 +11,18 @@
       "issues": [],
       "metrics": {
         "decode_batch_mean_pct": -1.4803775459513169,
-        "e2e_mean_pct": -1.9032874172627445,
+        "e2e_mean_pct": -1.9987566449229277,
         "gpu_time_multiplier": 1.0039212785968195,
-        "iteration_cycle_mean_pct": 0.5840551138790895,
+        "iteration_cycle_mean_pct": 0.5444432507991426,
         "iterations_pct": 1.5026220250100808,
-        "kernel_abs_pct": 4.235924576348415,
-        "kernel_signed_pct": -4.002805818520875,
+        "kernel_abs_pct": 4.2382214091881085,
+        "kernel_signed_pct": -3.995477169717824,
         "map_coverage_pct": 99.68173166545844,
-        "output_tps_pct": -2.190960002193232,
+        "output_tps_pct": -2.1524328617332444,
         "prefill_tokens_mean_pct": -1.4803775459513169,
-        "scheduled_kv_mean_pct": -1.4796559503231,
-        "server_tpot_mean_pct": -9.105260828329198,
-        "server_ttft_mean_pct": 0.7782761069946798
+        "scheduled_kv_mean_pct": -1.4796568317703929,
+        "server_tpot_mean_pct": -9.151421465966191,
+        "server_ttft_mean_pct": 0.6197625910459026
       },
       "provenance": {
         "analysis_log_dir": "logs/20261231_0_glm54_dp8_capture/01_dp8_diverse_100/analysis_kernel",

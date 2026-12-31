@@ -179,8 +179,8 @@ for _backend, _summary in (
     (
         "flashinfer_prims_ts_nvfp4",
         "FlashInfer's prims_ts sparse MLA decode over vLLM's NVFP4 cache, planned as vLLM's"
-        " nightly (c314ea5e) plans it: the smallest power-of-two row capacity holding the"
-        " queries. Its reduction launch, where the plan has one, counts.",
+        " nightly (c314ea5e) plans it: the smallest default CUDA graph size holding the"
+        " queries. Its reduction launch, where the plan has one, counts. No LSE output.",
     ),
     (
         "vllm_sparse_decode_nvfp4",

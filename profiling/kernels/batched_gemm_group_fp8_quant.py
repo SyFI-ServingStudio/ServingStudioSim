@@ -36,7 +36,7 @@ DOC = KernelDoc(
     description=(
         "Each head has its own weight matrix. The products of all heads form one row "
         "per token, quantized to E4M3 with one power-of-two scale per 128 elements, the "
-        "operand of an FP8 output projection. "
+        "operand of an FP8 output projection."
     ),
     category="Quantization",
     formula=(

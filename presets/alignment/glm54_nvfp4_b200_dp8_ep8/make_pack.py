@@ -1,4 +1,4 @@
-"""Write campaign.yaml for GLM-5.4 NVFP4 without speculative decoding, vLLM DP8/EP8 on 8x B200.
+"""Write campaign.yaml for GLM-5.4 NVFP4, plain and with DFlash2, vLLM DP8/EP8 on 8x B200.
 
 Data-parallel attention (eight engine cores, TP1 each) and the routed experts over the same eight ranks. The
 engine is vLLM's nightly c314ea5e (`engine_build: vllm-nightly`): no release serves GLM-5.4. With DP + EP it runs
@@ -7,8 +7,7 @@ the stock decode and puts the routed experts on DeepGEMM MegaMoE; the specialize
 Serving flags are the vLLM recipe's for Blackwell (recipes/models/zai-org/GLM-5.4.yaml): FLASHINFER_MLA_SPARSE,
 NVFP4 KV (`nvfp4_ds_mla`), the `flashinfer_gvr2` indexer top-k. Text only (`--language-model-only`).
 
-The CUDA graph list is vLLM's up to the chunk. The routing corpus and the KV pool come from this pack's own passes;
-until the token_corpus pass has run, CORPUS is None and only capture passes run.
+The CUDA graph list is vLLM's up to the chunk. The routing corpus and the KV pool come from this pack's own passes.
 
 Run from the repo root: uv run python presets/alignment/glm54_nvfp4_b200_dp8_ep8/make_pack.py
 """
@@ -82,11 +81,8 @@ def variant() -> dict:
         "ep_size": 8,
         "cudagraph_capture_sizes": sizes,
     }
-    if CORPUS is None:
-        arch["routing"] = "uniform"
-    else:
-        arch["routing"] = "corpus"
-        arch["token_corpus_file"] = CORPUS
+    arch["routing"] = "corpus"
+    arch["token_corpus_file"] = CORPUS
     worker = {
         "type": "chunked_prefill",
         "max_batch_tokens": CHUNK,

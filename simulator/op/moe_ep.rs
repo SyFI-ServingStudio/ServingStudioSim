@@ -342,7 +342,7 @@ impl BuiltOp for BuiltGatheredFusedMoe {
 
 // ───────────────────────── Top-k before NVFP4 dispatch ─────────────────────────
 
-/// vLLM's grouped top-k (`moe_runner.py`): per token it reads fp32 router logits and the fp32 e_score_correction bias (the triton
+/// vLLM's grouped top-k (`moe_runner.py`), priced by its bytes; [`sigmoid_topk_select`] prices the same step from measured rows. Per token it reads fp32 router logits and the fp32 e_score_correction bias (the triton
 /// kernel reads the bias once per token, so it is counted per token) and writes top_k fp32 weights and int32 IDs. Returns (top-k
 /// weights, top-k IDs), both [rows, top_k]; IDs are held as Fp32 for their 4 bytes (the Sim's DType has no int32).
 pub fn grouped_topk_select(name: &str, router_logits: Tensor, score_bias: Tensor, routing: &ExpertRouting) -> (Tensor, Tensor) {
@@ -394,7 +394,7 @@ impl SingleKernelOp for GroupedTopkSelect {
     }
 }
 
-/// Router selection by sigmoid score plus bias, in one launch → L1 `moe_grouped_topk`: router_logits [rows, experts] fp32, score_bias
+/// The step of [`grouped_topk_select`], router selection by sigmoid score plus bias, in one launch → L1 `moe_grouped_topk`: router_logits [rows, experts] fp32, score_bias
 /// [experts]. Returns (weights, ids), both [rows, top_k]; the ids are held as Fp32 for their 4 bytes.
 pub fn sigmoid_topk_select(name: &str, router_logits: Tensor, score_bias: Tensor, routing: &ExpertRouting) -> (Tensor, Tensor) {
     let top_k = Dim::param("top_k", routing.top_k);

@@ -3,13 +3,14 @@
 vLLM's nightly (c314ea5e) has two kernels for it, one backend each:
 
 - ``flashinfer_prims_ts_nvfp4``: one key bank, FlashInfer's prims_ts plan for the
-  smallest power-of-two row capacity that holds the queries
-  (``FlashInferMLASparseImpl._forward_prims_ts``). It launches the attention and,
-  where the plan splits a query over CTAs, a reduction.
+  smallest planned row capacity that holds the queries (:func:`plan_capacity`). It
+  launches the attention and, where the plan splits a query over CTAs, a reduction.
+  Without the LSE, which the engine also asks for when it merges two banks.
 - ``vllm_sparse_decode_nvfp4``: two key banks under one softmax
   (``models/glm_loop/nvidia/ops/sparse_decode.py``), the later-cycle visits of a
   looped model. ``selected_k`` is both banks' width; the second bank is the
-  ``WINDOW`` last slots.
+  ``WINDOW`` last slots. The engine keeps the banks in separate caches; here they are
+  slices of one index list over one cache.
 
 The cache row format is `dsa_sparse_mla_prefill_nvfp4`'s.
 """
@@ -66,6 +67,15 @@ def moved_bytes(
     )
 
 
+def plan_capacity(queries: int) -> int:
+    """The row capacity vLLM plans ``queries`` for (``_prims_ts_row_buckets``): its default
+    CUDA graph sizes (1, 2, 4, multiples of 8 to 256, then of 16) and the powers of two."""
+    if queries <= 8:
+        return 1 << (queries - 1).bit_length()
+    step = 8 if queries <= 256 else 16
+    return -(-queries // step) * step
+
+
 def _prims_ts(torch: Any, q: Any, cache: Any, indices: Any, counts: Any, scale: float) -> Callable:
     from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
         _PRIMS_TS_FORMATS,
@@ -73,7 +83,7 @@ def _prims_ts(torch: Any, q: Any, cache: Any, indices: Any, counts: Any, scale: 
     )
 
     queries, heads, _ = q.shape
-    capacity = 1 << (queries - 1).bit_length()
+    capacity = plan_capacity(queries)
     plan, offsets = _PrimsTSPlans().get(
         q.device,
         (capacity,),

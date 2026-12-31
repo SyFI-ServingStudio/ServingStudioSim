@@ -36,7 +36,7 @@ DOC = KernelDoc(
         "Before a fused MoE launch, each row is scaled by its own maximum and quantized "
         "to E2M1 with one E4M3 scale per 16 values, its top-k ids and weights are "
         "copied to the launch buffers, and the MXFP8 copy the shared expert reads is "
-        "written. "
+        "written."
     ),
     category="MoE",
     subcategory="Routing and combine",

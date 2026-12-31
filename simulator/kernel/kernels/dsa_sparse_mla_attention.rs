@@ -30,10 +30,10 @@
 //! chunks on B200 between grid rows read 6-14% fast against fresh measurements
 //! (`(4096, 5254)` 0.774 vs 0.866 ms, `(4585, 5683)` 0.837 vs 0.973 ms).
 //!
-//! Uniform decode over an NVFP4 cache has two backends with a grid of their own
+//! Decode and speculative verify over an NVFP4 cache have two backends with a grid of their own
 //! ([`planned_decode_grid`]), since each plans a launch from its row count and steps
 //! where the plan changes (B200, 64 heads): `flashinfer_prims_ts_nvfp4` plans for the
-//! next power of two (14.5 us at 4 rows, 15.9 at 8), `vllm_sparse_decode_nvfp4` picks
+//! next CUDA graph size (14.5 us at 4 rows, 15.9 at 8), `vllm_sparse_decode_nvfp4` picks
 //! CTAs per cluster by the waves they take (15.4, 18.8, 19.0, 25.9 us at 1 to 4 rows).
 //! The latter attends two key banks under one softmax: `selected_k` is both banks'
 //! width, its last [`WINDOW_SLOTS`] the second one's.
@@ -103,7 +103,7 @@ fn plans_by_rows(backend: &str) -> bool {
 }
 
 /// Rows of a decode launch: every count to 8, then vLLM's CUDA graph sizes (multiples
-/// of 8), and the first row past a power of two, planned for the next one.
+/// of 8), and the first row past a power of two.
 const PLANNED_QUERY_AXIS: [u32; 33] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 32, 33, 40, 48, 56, 64, 65, 80, 96, 112, 128, 129, 160, 192, 224, 256, 257, 384, 512,
     768, 1024,
@@ -111,10 +111,22 @@ const PLANNED_QUERY_AXIS: [u32; 33] = [
 
 /// [`PLANNED_QUERY_AXIS`] over the cache tokens: up to `selected_k` they set how many
 /// slots are valid, past it only how far apart the selected rows lie.
-fn planned_decode_grid(selected_k: u32) -> SweepGrid {
+fn planned_decode_grid(query_axis: Vec<u32>, selected_k: u32) -> SweepGrid {
     let filling = [1, 128, 512, 1024, 2048].into_iter().filter(|&tokens| tokens < selected_k);
     let spread = [32_768, PLANNED_CACHE_END].into_iter().filter(|&tokens| tokens > selected_k);
-    SweepGrid::new(vec![Axis::values(PLANNED_QUERY_AXIS), Axis::values(filling.chain([selected_k]).chain(spread))])
+    SweepGrid::new(vec![Axis::values(query_axis), Axis::values(filling.chain([selected_k]).chain(spread))])
+}
+
+/// [`PLANNED_QUERY_AXIS`] for verify groups of `group_size` rows: every request count to 8, the counts on both sides of a
+/// power of two rows, and the points between them that whole groups reach.
+fn planned_group_query_axis(group_size: u32) -> Vec<u32> {
+    let last = PLANNED_QUERY_AXIS[PLANNED_QUERY_AXIS.len() - 1].max(8 * group_size);
+    let around_powers = (0..=last.ilog2()).map(|power| (1 << power) / group_size).flat_map(|groups| [groups, groups + 1]);
+    let between = PLANNED_QUERY_AXIS.into_iter().filter(|rows| rows % group_size == 0).map(|rows| rows / group_size);
+    let mut axis: Vec<u32> = (1..=8).chain(around_powers).chain(between).filter(|&groups| groups > 0).map(|groups| groups * group_size).filter(|&rows| rows <= last).collect();
+    axis.sort_unstable();
+    axis.dedup();
+    axis
 }
 
 /// The last point of [`planned_decode_grid`]'s cache tokens. Every row has read its
@@ -312,11 +324,15 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
     }
 
     fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
-        (plans_by_rows(backend) && config.valid_counts_pattern == ValidCountsPattern::UniformFull).then(|| {
-            let grid = planned_decode_grid(config.selected_k);
-            let rows = Self::enumerate(config, &grid, backend);
-            BackendGrid::new(grid, Self::Input::coord_field_names(), CacheKind::Cache2DLinear(Extrapolation::Sum), Vec::new(), rows)
-        })
+        let query_axis = match config.valid_counts_pattern {
+            _ if !plans_by_rows(backend) => return None,
+            ValidCountsPattern::UniformFull => PLANNED_QUERY_AXIS.to_vec(),
+            ValidCountsPattern::SpeculativeGroups { group_size } => planned_group_query_axis(group_size),
+            ValidCountsPattern::CausalTail | ValidCountsPattern::PooledUniformFull { .. } => return None,
+        };
+        let grid = planned_decode_grid(query_axis, config.selected_k);
+        let rows = Self::enumerate(config, &grid, backend);
+        Some(BackendGrid::new(grid, Self::Input::coord_field_names(), CacheKind::Cache2DLinear(Extrapolation::Sum), Vec::new(), rows))
     }
 
     fn backend_coords(_config: &Self::Config, kind_coords: &Coords) -> Coords {
@@ -602,7 +618,7 @@ register_kernel!(DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionSpec);
 mod tests {
     use super::ValidCountsPattern;
     use super::{
-        canonical_valid_counts, causal_prefix_axis, speculative_cache_axis, speculative_query_axis,
+        canonical_valid_counts, causal_prefix_axis, planned_group_query_axis, speculative_cache_axis, speculative_query_axis,
         DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput,
         DsaSparseMlaAttentionSpec, CAUSAL_QUERY_AXIS, SPECULATIVE_CACHE_AXIS,
         PRIMS_TS_NVFP4_BACKEND, SPARSE_DECODE_NVFP4_BACKEND, SPECULATIVE_QUERY_AXIS, UNIFORM_CACHE_AXIS, UNIFORM_QUERY_AXIS,
@@ -1558,6 +1574,24 @@ mod tests {
             );
         }
         assert!(DsaSparseMlaAttentionSpec::backend_grid(&config(ValidCountsPattern::UniformFull), FLASHMLA_BACKEND).is_none());
+    }
+
+    /// Catches 24 verify rows priced on a line from 16 to 32: they are planned as 32 (74 us, not 58, with two banks).
+    #[test]
+    fn planned_verify_measures_both_sides_of_each_plan_step() {
+        let config = DsaSparseMlaAttentionKernelConfig {
+            valid_counts_pattern: ValidCountsPattern::SpeculativeGroups { group_size: 8 },
+            ..nvfp4_config(SPARSE_DECODE_NVFP4_BACKEND, 2176)
+        };
+        let own = DsaSparseMlaAttentionSpec::backend_grid(&config, SPARSE_DECODE_NVFP4_BACKEND).unwrap();
+        let queries = &own.grid.axes()[0];
+        assert_eq!(queries[..11], [8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0, 72.0, 80.0, 96.0]);
+        for power in [128.0, 256.0, 512.0, 1024.0] {
+            assert!(queries.contains(&power) && (power == 1024.0 || queries.contains(&(power + 8.0))));
+        }
+        assert!(own.specs.iter().all(Option::is_some));
+        let odd = planned_group_query_axis(3);
+        assert!(odd.iter().all(|rows| rows % 3 == 0) && [15, 18, 30, 33].iter().all(|rows| odd.contains(rows)));
     }
 
     /// Catches a batch whose summed contexts pass the grid priced as more work: its rows read the same slots.

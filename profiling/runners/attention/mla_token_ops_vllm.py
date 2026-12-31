@@ -139,7 +139,7 @@ def profile_mla_query_rope_fp8_quant(
         index = weights = index_table = None
         if has_index:
             index = bf16_rows(torch, 2, num_tokens, num_index_heads, index_head_dim)
-            weights = bf16_rows(torch, 3, num_tokens, num_index_heads)
+            weights = bf16_rows(torch, 3, num_tokens, num_index_heads).float()
             index_table = table
         scale = torch.ones(1, device="cuda")
 
@@ -174,7 +174,7 @@ def profile_mla_query_rope_fp8_quant(
         )
         return launch
 
-    index_bytes = 3 * num_index_heads * index_head_dim + 6 * num_index_heads
+    index_bytes = 3 * num_index_heads * index_head_dim + 8 * num_index_heads
     num_bytes = num_tokens * (3 * num_heads * (latent_dim + rope_dim) + index_bytes)
     return measure(name, build, num_bytes)
 

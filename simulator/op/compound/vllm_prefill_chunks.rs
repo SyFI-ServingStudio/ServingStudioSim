@@ -61,11 +61,11 @@ impl FusedTopk {
 
     /// `fused_mqa_topk_chunk`: the longest request is long enough, and the last wave of
     /// blocks fills half the SMs or the dense path would need more than one call.
-    fn takes(self, longest_keys: u64, pack_keys: u64, rows: u64, dense_rows: u64) -> bool {
+    fn takes(self, longest_keys: u64, rows: u64, dense_rows: u64) -> bool {
         let sms = u64::from(self.sm_count);
         let last_wave = (rows.div_ceil(u64::from(BLOCK_ROWS)) - 1) % sms + 1;
         let min_keys = if self.top_k > 1024 { 1 << 16 } else { 1 << 15 };
-        longest_keys >= min_keys && pack_keys <= u64::from(MAX_KEYS) && (rows > dense_rows || 2 * last_wave >= sms)
+        longest_keys >= min_keys && (rows > dense_rows || 2 * last_wave >= sms)
     }
 }
 
@@ -104,8 +104,8 @@ pub struct PrefillChunk {
     /// kernel's span contract; a pack of several fresh requests can hit that
     /// floor.
     pub keys: u32,
-    /// Columns of the logits matrix: the keys of every request in the pack. No row
-    /// of a pack of several sees them all.
+    /// Columns of the logits matrix: the keys of every request in the pack, of which no
+    /// row of a pack of several sees all. With [`FusedTopk`], those of the longest request.
     pub matrix_keys: u32,
     /// Keys gathered ahead of this launch: the whole pack's before its first
     /// slice, 0 before the later ones (vLLM `skip_kv_gather`).
@@ -174,7 +174,7 @@ fn split_pack(pack: &[(u32, u32)], rows: u64, keys: u64, budget: &VllmPrefillBud
     let longest = pack.iter().map(|&(prefix, append)| u64::from((prefix + append) / budget.index_kpool)).max().expect("a pack has requests");
     let dense_rows = dense_rows(longest);
     slices(rows, FusedTopk::MAX_ROWS)
-        .flat_map(|rows| match fused_topk.takes(longest, keys, rows, dense_rows) {
+        .flat_map(|rows| match fused_topk.takes(longest, rows, dense_rows) {
             true => vec![(rows, longest, true)],
             false => slices(rows, dense_rows).map(|rows| (rows, longest, false)).collect(),
         })
@@ -280,6 +280,8 @@ pub(crate) fn logits_input(chunk: &PrefillChunk) -> DsaMqaLogitsPrefillKernelInp
     }
 }
 
+/// The kernel's SMs scan the keys of 8 rows each, so a wave lasts as long as its longest request. The mean key count is
+/// exact for one request, and too short for a pack that mixes long and short ones.
 pub(crate) fn fused_topk_input(chunk: &PrefillChunk) -> DsaMqaTopkPrefillKernelInput {
     DsaMqaTopkPrefillKernelInput {
         num_queries: chunk.rows,

@@ -49,8 +49,8 @@ _NAME = f"dsa_sparse_mla_prefill:{BACKEND}"
 _ROW_BYTES = 352
 _BLOCK_SIZE = 64
 _SCALE_GROUP = 16
-# vLLM `_nvfp4_fa4_chunk_max_kv`: one workspace holds at most this many rows, or one
-# request's when that is longer.
+# vLLM `_nvfp4_fa4_chunk_max_kv` at a max_model_len of 131,072 or more: one workspace
+# holds at most this many rows, or one request's when that is longer.
 _WORKSPACE_ROWS = 524_288
 _TEMPLATE_ROWS = 257
 _FILL_ROWS = 1 << 22

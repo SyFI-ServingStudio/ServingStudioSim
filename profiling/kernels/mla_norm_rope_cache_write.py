@@ -36,7 +36,7 @@ DOC = KernelDoc(
     description=(
         "One launch does one half. With q_dim it RMS-normalizes the query latent and "
         "quantizes it to FP8 with group scales. With latent_dim it normalizes the key- "
-        "value latent, rotates the key RoPE part and writes both to a paged cache. "
+        "value latent, rotates the key RoPE part and writes both to a paged cache."
     ),
     category="Attention",
     subcategory="MLA",

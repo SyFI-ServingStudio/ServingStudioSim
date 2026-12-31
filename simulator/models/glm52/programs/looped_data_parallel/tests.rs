@@ -1,7 +1,7 @@
 //! Which kernels run in each kind of step, without `profile.db`.
 
 use kernel::expert_demand::ExpertDemand;
-use kernel::PerfApiBridge;
+use kernel::{BuildError, PerfApiBridge};
 use contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use contract::ArchGroupInput;
 use model_testing::test_support::{assert_refuses_bad_steps, call_inputs, call_ran, config_file, group, iteration, tree_from, Evaluated};
@@ -19,15 +19,21 @@ fn model() -> UnisonLoopedDpModel {
 }
 
 fn model_with(dflash2: Option<&Dflash2Deployment>) -> UnisonLoopedDpModel {
-    let looped = LoopedModelCfg::from_json(&config_file("glm54_nvfp4.json")).unwrap();
-    let parallel = LoopedDataParallel {
+    deployed(&parallel(), dflash2).unwrap()
+}
+
+fn parallel() -> LoopedDataParallel {
+    LoopedDataParallel {
         ep_size: RANKS,
         max_model_len: 131_072,
         gpu_name: "NVIDIA B200".to_string(),
         cudagraph_capture_sizes: [1, 2, 4].into_iter().chain((8..256).step_by(8)).chain((256..=2048).step_by(16)).collect(),
-    };
-    let demand = ExpertDemand::uniform(256);
-    build("glm54".to_string(), &looped, &parallel, &demand, dflash2, &PerfApiBridge::structure_only().answering_misses()).unwrap()
+    }
+}
+
+fn deployed(parallel: &LoopedDataParallel, dflash2: Option<&Dflash2Deployment>) -> Result<UnisonLoopedDpModel, BuildError> {
+    let looped = LoopedModelCfg::from_json(&config_file("glm54_nvfp4.json")).unwrap();
+    build("glm54".to_string(), &looped, parallel, &ExpertDemand::uniform(256), dflash2, &PerfApiBridge::structure_only().answering_misses())
 }
 
 fn evaluate(model: &UnisonLoopedDpModel, groups: &[ArchGroupInput]) -> Evaluated {
@@ -89,6 +95,17 @@ fn a_repeated_layer_keeps_a_window_of_latent_and_no_index_keys() {
     let bytes: Vec<u64> = [1_000, 2_000].iter().map(|&context| layout.pool_parts().map(|part| part.one_copy_bytes_at(context)).sum()).collect();
     assert_eq!(bytes[1] - bytes[0], 1_000 * (78 * 352 + 21 * 132));
     assert_eq!(bytes[0], 1_000 * (78 * 352 + 21 * 132) + 128 * 28 * 352);
+}
+
+/// Catches graph sizes out of order, which would pad a step to the wrong size, and groups the expert exchange cannot run.
+#[test]
+fn bad_deployments_are_refused() {
+    for ep_size in [0, 3] {
+        assert!(deployed(&LoopedDataParallel { ep_size, ..parallel() }, None).is_err());
+    }
+    for cudagraph_capture_sizes in [vec![8, 4], vec![0, 8], vec![8, 8]] {
+        assert!(deployed(&LoopedDataParallel { cudagraph_capture_sizes, ..parallel() }, None).is_err());
+    }
 }
 
 #[test]

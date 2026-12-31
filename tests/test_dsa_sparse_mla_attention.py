@@ -1183,3 +1183,11 @@ def test_nvfp4_backends_count_the_stored_row_once():
     }
     # Both queries select the same 2,048 rows of 352 bytes.
     assert moved_bytes(**args) == 2 * 64 * (576 + 1024) + 4 * 2 * 2048 + 2048 * 352
+
+
+def test_prims_ts_plans_for_the_next_cuda_graph_size():
+    """Catches 24 rows measured on the plan for 32: vLLM plans every CUDA graph size."""
+    from profiling.runners.attention.dsa_sparse_mla_attention_nvfp4 import plan_capacity
+
+    rows = [1, 2, 3, 5, 8, 9, 16, 17, 24, 25, 33, 72, 256, 257, 1056]
+    assert [plan_capacity(n) for n in rows] == [1, 2, 4, 8, 8, 16, 16, 24, 24, 32, 40, 72, 256, 272, 1056]

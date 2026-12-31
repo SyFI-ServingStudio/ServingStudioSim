@@ -34,9 +34,8 @@ def main(envs: list[str]) -> int:
             for problem in missing:
                 print(f"{spec.kernel_kind}/{spec.backend}: {problem}", file=sys.stderr)
     if not loaded:
-        # An engine that so far only serves captures.
-        print(f"no backend runs in {' '.join(envs)} yet")
-        return 0
+        print(f"no backend runs in {' '.join(envs)}", file=sys.stderr)
+        return 1
     if broken:
         print(f"{broken} of {loaded} runners use names this image does not have", file=sys.stderr)
         return 1

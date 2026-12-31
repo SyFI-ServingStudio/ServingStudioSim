@@ -268,7 +268,7 @@ That and the caps make the work non-linear in context, so the program must log
 `decode_kv_lens`. The per-cycle gates are `Model.between_layer_matmuls` rows
 (`loop_gate.<cycle>`): a program must run them outside its layers. Parameters and
 weight bytes reconcile exactly with the checkpoint's headers (743,377,032,194; the
-routed experts' FP32 global scales are left out). It has no location map yet.
+routed experts' FP32 global scales are left out).
 
 MiMo-V2.6-Flash (`MiMoV2ForCausalLM`, text decoder only) composes generic pieces.
 `GQA` takes a `v_head_dim` (QK 192, V 128: a pair costs `2*H*(d_qk + d_v)` FLOPs and
