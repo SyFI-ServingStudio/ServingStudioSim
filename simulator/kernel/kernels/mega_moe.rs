@@ -7,6 +7,11 @@
 //! shared expert. DeepInfer calls the fp8xfp4 kernel once per MoE layer
 //! (`v4_modules/mlp.py` `mega_moe_forward`); vLLM's `MEGA_MOE_NVFP4` experts
 //! call the NVFP4 one (NVFP4 routed weights and dispatch, bf16 shared expert).
+//! `deepgemm_nvfp4_mxfp8_shared_sm100` is that kernel in a later DeepGEMM: the shared
+//! expert is MXFP8, and every rank takes `BLOCK_M` from the group's mean entered rows
+//! instead of its own, so a light rank does not slow it (B200, EP8, one rank at 2,048
+//! rows: 342 and 339 us with the others at 0, 328 to 358 over four layers' routes with
+//! them at 1) and its cells below the spread split repeat that split's time.
 //!
 //! The ranks need not carry equal counts: a data-parallel step with one
 //! prefilling rank and seven decoding ones is the common case, and a
@@ -506,6 +511,16 @@ impl MegaMoeKernelConfig {
     }
 }
 
+/// The fused shared expert's format a DeepGEMM backend takes; `None` for a backend
+/// that fuses none.
+fn fused_shared_dtype(backend: &str) -> Option<DType> {
+    match backend {
+        "deepgemm_sm100" | "deepgemm_nvfp4_mxfp8_shared_sm100" | "deepgemm_sm100_upstream_nvfp4_gs" => Some(DType::Mxfp8E4m3),
+        "deepgemm_nvfp4_sm100" => Some(DType::Bf16),
+        _ => None,
+    }
+}
+
 pub struct MegaMoeSpec;
 
 /// Small-batch head of the token axis, below `Axis::token_axis`'s 32.
@@ -602,6 +617,13 @@ impl KernelSpec for MegaMoeSpec {
             "mega_moe fuses an mxfp8_e4m3 or bf16 shared expert, not {}",
             config.shared_dtype.as_str()
         );
+        for backend in &config.backends {
+            anyhow::ensure!(
+                fused_shared_dtype(backend).is_none_or(|dtype| dtype == config.shared_dtype),
+                "{backend} does not fuse a {} shared expert",
+                config.shared_dtype.as_str()
+            );
+        }
         anyhow::ensure!(
             config.max_tokens_per_rank >= 1,
             "max_tokens_per_rank must be positive"
@@ -1244,5 +1266,25 @@ mod tests {
             "got {} ms, want ~{expected} ms (the 8192 row is 1.606 ms)",
             leaf.m.time_ms
         );
+    }
+
+    /// Catches the two NVFP4 kernels being taken for each other: they differ only in the shared expert's format.
+    #[test]
+    fn a_backend_takes_its_own_shared_expert_format() {
+        let config = |backend, shared_dtype| MegaMoeKernelConfig {
+            backends: vec![backend],
+            activation_dtype: DType::Nvfp4E2m1,
+            weight_dtype: DType::Nvfp4E2m1,
+            shared_dtype,
+            ..ep4_config(2048)
+        };
+        let valid = |backend, shared| MegaMoeSpec::validate_config(&config(backend, shared)).is_ok();
+        assert!(valid("deepgemm_nvfp4_mxfp8_shared_sm100", DType::Mxfp8E4m3) && valid("deepgemm_nvfp4_sm100", DType::Bf16));
+        assert!(!valid("deepgemm_nvfp4_mxfp8_shared_sm100", DType::Bf16) && !valid("deepgemm_nvfp4_sm100", DType::Mxfp8E4m3));
+        let cell = SweepGrid::new(vec![Axis::values([4]), vec![1.0], vec![1.0]]);
+        let rows = MegaMoeSpec::enumerate(&config("deepgemm_nvfp4_mxfp8_shared_sm100", DType::Mxfp8E4m3), &cell, "deepgemm_nvfp4_mxfp8_shared_sm100");
+        for (field, dtype) in [("activation_dtype", "nvfp4_e2m1"), ("weight_dtype", "nvfp4_e2m1"), ("shared_dtype", "mxfp8_e4m3")] {
+            assert_eq!(rows[0].fields()[field], Value::from(dtype));
+        }
     }
 }

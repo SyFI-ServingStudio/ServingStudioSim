@@ -29,11 +29,19 @@
 //! slides along `s = q + k - 1` and the `q > s` half is empty: prefill
 //! chunks on B200 between grid rows read 6-14% fast against fresh measurements
 //! (`(4096, 5254)` 0.774 vs 0.866 ms, `(4585, 5683)` 0.837 vs 0.973 ms).
+//!
+//! Uniform decode over an NVFP4 cache has two backends with a grid of their own
+//! ([`planned_decode_grid`]), since each plans a launch from its row count and steps
+//! where the plan changes (B200, 64 heads): `flashinfer_prims_ts_nvfp4` plans for the
+//! next power of two (14.5 us at 4 rows, 15.9 at 8), `vllm_sparse_decode_nvfp4` picks
+//! CTAs per cluster by the waves they take (15.4, 18.8, 19.0, 25.9 us at 1 to 4 rows).
+//! The latter attends two key banks under one softmax: `selected_k` is both banks'
+//! width, its last [`WINDOW_SLOTS`] the second one's.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
-use crate::kernels::dsa_sparse_mla_prefill::MAX_LAUNCH_QUERY_ROWS;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::dsa_sparse_mla_prefill::{ensure_nvfp4_cache, MAX_LAUNCH_QUERY_ROWS};
+use crate::kernels::engine::{BackendGrid, Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
@@ -82,6 +90,36 @@ const POOLED_CACHE_AXIS: [u32; 21] = [
     1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1536, 4096, 8192, 16384, 32768, 65536,
     131072, 262144, 1048576,
 ];
+
+/// FlashInfer's prims_ts decode of one key bank over an NVFP4 cache, as vLLM plans it.
+pub const PRIMS_TS_NVFP4_BACKEND: &str = "flashinfer_prims_ts_nvfp4";
+/// vLLM's decode kernel for two key banks over an NVFP4 cache.
+pub const SPARSE_DECODE_NVFP4_BACKEND: &str = "vllm_sparse_decode_nvfp4";
+/// The slots of [`SPARSE_DECODE_NVFP4_BACKEND`]'s second bank.
+pub const WINDOW_SLOTS: u32 = 128;
+
+fn plans_by_rows(backend: &str) -> bool {
+    [PRIMS_TS_NVFP4_BACKEND, SPARSE_DECODE_NVFP4_BACKEND].contains(&backend)
+}
+
+/// Rows of a decode launch: every count to 8, then vLLM's CUDA graph sizes (multiples
+/// of 8), and the first row past a power of two, planned for the next one.
+const PLANNED_QUERY_AXIS: [u32; 33] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 32, 33, 40, 48, 56, 64, 65, 80, 96, 112, 128, 129, 160, 192, 224, 256, 257, 384, 512,
+    768, 1024,
+];
+
+/// [`PLANNED_QUERY_AXIS`] over the cache tokens: up to `selected_k` they set how many
+/// slots are valid, past it only how far apart the selected rows lie.
+fn planned_decode_grid(selected_k: u32) -> SweepGrid {
+    let filling = [1, 128, 512, 1024, 2048].into_iter().filter(|&tokens| tokens < selected_k);
+    let spread = [32_768, PLANNED_CACHE_END].into_iter().filter(|&tokens| tokens > selected_k);
+    SweepGrid::new(vec![Axis::values(PLANNED_QUERY_AXIS), Axis::values(filling.chain([selected_k]).chain(spread))])
+}
+
+/// The last point of [`planned_decode_grid`]'s cache tokens. Every row has read its
+/// `selected_k` long before, so more tokens are the same launch.
+const PLANNED_CACHE_END: u32 = 1_048_576;
 
 /// Which valid-slot-count shape a config sweeps.
 ///
@@ -192,6 +230,19 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(config.softmax_scale_denominator > 0, "softmax_scale_denominator must be positive");
+        for backend in config.backends.iter().copied().filter(|backend| plans_by_rows(backend)) {
+            ensure_nvfp4_cache(backend, config.cache_dtype, &config.cache_layout)?;
+            anyhow::ensure!((1..=PLANNED_CACHE_END).contains(&config.selected_k), "{backend} is measured at selected_k 1 to {PLANNED_CACHE_END}, got {}", config.selected_k);
+        }
+        if config.backends.contains(&SPARSE_DECODE_NVFP4_BACKEND) {
+            // vLLM `glm_loop/nvidia/ops/sparse_decode.py`: clusters of 16 heads, and a first bank beside the window.
+            anyhow::ensure!(
+                config.num_heads.get() % 16 == 0 && config.selected_k > WINDOW_SLOTS,
+                "{SPARSE_DECODE_NVFP4_BACKEND} needs heads in multiples of 16 and selected_k over {WINDOW_SLOTS}, got {} and {}",
+                config.num_heads.get(),
+                config.selected_k
+            );
+        }
         match config.valid_counts_pattern {
             ValidCountsPattern::UniformFull | ValidCountsPattern::CausalTail => {}
             ValidCountsPattern::SpeculativeGroups { group_size } => {
@@ -257,6 +308,18 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
             ]),
             _ => input.coords(),
         }
+    }
+
+    fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
+        (plans_by_rows(backend) && config.valid_counts_pattern == ValidCountsPattern::UniformFull).then(|| {
+            let grid = planned_decode_grid(config.selected_k);
+            let rows = Self::enumerate(config, &grid, backend);
+            BackendGrid::new(grid, Self::Input::coord_field_names(), CacheKind::Cache2DLinear(Extrapolation::Sum), Vec::new(), rows)
+        })
+    }
+
+    fn backend_coords(_config: &Self::Config, kind_coords: &Coords) -> Coords {
+        Coords::new([kind_coords[0], kind_coords[1].min(f64::from(PLANNED_CACHE_END))])
     }
 
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
@@ -541,7 +604,7 @@ mod tests {
         canonical_valid_counts, causal_prefix_axis, speculative_cache_axis, speculative_query_axis,
         DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput,
         DsaSparseMlaAttentionSpec, CAUSAL_QUERY_AXIS, SPECULATIVE_CACHE_AXIS,
-        SPECULATIVE_QUERY_AXIS, UNIFORM_CACHE_AXIS, UNIFORM_QUERY_AXIS,
+        PRIMS_TS_NVFP4_BACKEND, SPARSE_DECODE_NVFP4_BACKEND, SPECULATIVE_QUERY_AXIS, UNIFORM_CACHE_AXIS, UNIFORM_QUERY_AXIS,
     };
     use crate::bridge::{ArgsPayload, DType};
     use crate::cache::{CacheKind, Extrapolation};
@@ -1454,5 +1517,64 @@ mod tests {
             Some(&Value::from("token_major_mqa_bf16_latent_rope"))
         );
         assert_eq!(payload.backend(), Some(FLASHMLA_BACKEND));
+    }
+
+    fn nvfp4_config(backend: &'static str, selected_k: u32) -> DsaSparseMlaAttentionKernelConfig {
+        DsaSparseMlaAttentionKernelConfig {
+            backends: vec![backend],
+            gpu_name: "NVIDIA B200".to_string(),
+            selected_k,
+            q_dtype: DType::Fp8E4m3,
+            cache_dtype: DType::Nvfp4E2m1,
+            cache_layout: "paged_mqa_nvfp4_latent_fp8_rope".to_string(),
+            ..config(ValidCountsPattern::UniformFull)
+        }
+    }
+
+    /// Catches a line drawn across a plan step (19 us at 3 rows, 26 at 4), a grid past the
+    /// 500-coordinate ceiling, and a payload that differs from the Python args.
+    #[test]
+    fn planned_decode_measures_each_small_row_count() {
+        for (backend, selected_k, cells) in [(PRIMS_TS_NVFP4_BACKEND, 2048, 33 * 7), (PRIMS_TS_NVFP4_BACKEND, 128, 33 * 4), (SPARSE_DECODE_NVFP4_BACKEND, 2176, 33 * 8)] {
+            let config = nvfp4_config(backend, selected_k);
+            DsaSparseMlaAttentionSpec::validate_config(&config).unwrap();
+            let own = DsaSparseMlaAttentionSpec::backend_grid(&config, backend).unwrap();
+            let [queries, tokens] = own.grid.axes() else { panic!("two axes") };
+            assert_eq!(queries[..8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+            assert!([queries, tokens].iter().all(|axis| axis.windows(2).all(|pair| pair[0] < pair[1])));
+            assert!(tokens.contains(&f64::from(selected_k)));
+            assert_eq!(own.specs.len(), cells);
+            let at = 3 * tokens.len() + tokens.iter().position(|&count| count == 32_768.0).unwrap();
+            assert_eq!(
+                serde_json::to_value(own.specs[at].as_ref().unwrap().fields()).unwrap(),
+                serde_json::json!({
+                    "backend": backend, "num_queries": 4, "num_cache_tokens": 32_768, "num_heads": 64, "num_kv_heads": 1,
+                    "selected_k": selected_k, "latent_dim": 512, "rope_dim": 64, "value_dim": 512, "softmax_scale": 0.0625,
+                    "q_dtype": "fp8_e4m3", "cache_dtype": "nvfp4_e2m1", "index_dtype": "int32", "output_dtype": "bf16",
+                    "valid_counts": format!("u:{selected_k}x4"), "index_distribution": "recent_contiguous",
+                    "cache_layout": "paged_mqa_nvfp4_latent_fp8_rope",
+                })
+            );
+        }
+        assert!(DsaSparseMlaAttentionSpec::backend_grid(&config(ValidCountsPattern::UniformFull), FLASHMLA_BACKEND).is_none());
+    }
+
+    /// Catches a batch whose summed contexts pass the grid priced as more work: its rows read the same slots.
+    #[test]
+    fn planned_decode_holds_the_time_past_the_last_cache_point() {
+        let config = nvfp4_config(PRIMS_TS_NVFP4_BACKEND, 2048);
+        let input = DsaSparseMlaAttentionKernelInput { num_queries: 64, num_cache_tokens: 8_000_000 };
+        let kind = DsaSparseMlaAttentionSpec::cache_coords(&config, &input);
+        assert_eq!(&*DsaSparseMlaAttentionSpec::backend_coords(&config, &kind), &[64.0, 1_048_576.0]);
+    }
+
+    #[test]
+    fn planned_decode_refuses_what_its_runners_refuse() {
+        let valid = |config: &DsaSparseMlaAttentionKernelConfig| DsaSparseMlaAttentionSpec::validate_config(config).is_ok();
+        assert!(!valid(&nvfp4_config(SPARSE_DECODE_NVFP4_BACKEND, 128)));
+        assert!(!valid(&DsaSparseMlaAttentionKernelConfig { num_heads: 8.into(), ..nvfp4_config(SPARSE_DECODE_NVFP4_BACKEND, 2176) }));
+        assert!(valid(&DsaSparseMlaAttentionKernelConfig { num_heads: 8.into(), ..nvfp4_config(PRIMS_TS_NVFP4_BACKEND, 2048) }));
+        assert!(!valid(&DsaSparseMlaAttentionKernelConfig { cache_dtype: DType::Fp8E4m3, ..nvfp4_config(PRIMS_TS_NVFP4_BACKEND, 2048) }));
+        assert!(!valid(&DsaSparseMlaAttentionKernelConfig { cache_layout: "hnd_paged_mqa_fp8_latent_rope".into(), ..nvfp4_config(PRIMS_TS_NVFP4_BACKEND, 2048) }));
     }
 }
