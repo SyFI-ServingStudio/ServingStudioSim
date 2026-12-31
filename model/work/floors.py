@@ -145,6 +145,7 @@ _MEGA_MOE_SHARED_ARCHS = frozenset(
         "minimax_m4_cp_prefill_ep_moe",
         "minimax_m4_pp",
         "glm54_vllm_nvfp4_dp_attn_ep_moe",
+        "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2",
     }
 )
 
@@ -229,7 +230,10 @@ _ERGO_TP_ARCHS = frozenset(
 )
 #: Archs that compute in FP8 without the arch's `fp8` flag: Ergo's, and GLM-5.4's
 #: MXFP8 linears beside its NVFP4 experts.
-_FP8_COMPUTE_ARCHS = _ERGO_TP_ARCHS | {"glm54_vllm_nvfp4_dp_attn_ep_moe"}
+_FP8_COMPUTE_ARCHS = _ERGO_TP_ARCHS | {
+    "glm54_vllm_nvfp4_dp_attn_ep_moe",
+    "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2",
+}
 
 #: Speculative arch types: their cost log carries per-stage request geometry.
 _SPECULATIVE_ARCHS = frozenset(
@@ -240,6 +244,7 @@ _SPECULATIVE_ARCHS = frozenset(
         "glm52_vllm_nvfp4_dsa_moe_speculative",
         "glm53_vllm_nvfp4_dsa_moe_dflash2",
         "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
+        "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
         "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark",
@@ -261,6 +266,7 @@ _DEFAULT_DRAFT_TOKENS = {
     "glm52_vllm_nvfp4_dsa_moe_speculative": 5,
     "glm53_vllm_nvfp4_dsa_moe_dflash2": 7,
     "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
+    "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
     "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2": 7,
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": 7,
     "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark": 7,
@@ -277,9 +283,13 @@ _DEFAULT_DRAFT_TOKENS = {
 _DRAFT_CONFIGS = {
     "glm53_vllm_nvfp4_dsa_moe_dflash2": "model/config/glm53_dflash2.json",
     "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2": "model/config/glm53_dflash2.json",
+    "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2": "model/config/glm54_dflash2.json",
     "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2": "model/config/glm53_flash_dflash2.json",
     "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2": "model/config/glm53_flash_dflash2.json",
 }
+#: Bytes per element of the draft's KV cache where the speculative config sets its
+#: dtype (``kv_cache_dtype``); without an entry the draft uses the target's.
+_DRAFT_KV_DTYPE_BYTES = {"glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2": 2.0}
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -338,21 +348,26 @@ def _with_fp8_index_cache(model):
 
 
 @cache
-def _dflash2_model(config_path: str, draft_config_path: str, sliding_window: int | None):
+def _dflash2_model(
+    config_path: str,
+    draft_config_path: str,
+    sliding_window: int | None,
+    kv_dtype_bytes: float | None = None,
+    fused_shared: bool = False,
+):
     from .models import dflash2
 
-    draft = json.loads(Path(draft_config_path).read_text())
+    draft = dflash2.read_config(json.loads(Path(draft_config_path).read_text()))
     if sliding_window is not None and sliding_window != dflash2.draft_sliding_window(draft):
         raise ValueError(
             f"arch draft_sliding_window {sliding_window} disagrees with the draft "
             f"checkpoint's {dflash2.draft_sliding_window(draft)}"
         )
-    target = _model(config_path)
-    # vLLM's KV-cache dtype is engine-wide, so the draft's layers use the
-    # target checkpoint's declared cache dtype.
-    stacks = [stack.attn for stack in target.layers if hasattr(stack.attn, "mla_cache_dtype_bytes")]
-    kv_bytes = stacks[0].mla_cache_dtype_bytes if stacks else target.weight_dtype_bytes
-    return dflash2.attach(target, draft, kv_dtype_bytes=kv_bytes)
+    target = _fused_shared_model(config_path) if fused_shared else _model(config_path)
+    if kv_dtype_bytes is None:
+        stacks = [stack.attn for stack in target.layers if hasattr(stack.attn, "mla_cache_dtype_bytes")]
+        kv_dtype_bytes = stacks[0].mla_cache_dtype_bytes if stacks else target.weight_dtype_bytes
+    return dflash2.attach(target, draft, kv_dtype_bytes=kv_dtype_bytes)
 
 
 @cache
@@ -367,6 +382,8 @@ def _model_for_spec(spec: dict):
             spec["config"],
             str(_REPO_ROOT / _DRAFT_CONFIGS[arch_type]),
             spec.get("draft_sliding_window"),
+            _DRAFT_KV_DTYPE_BYTES.get(arch_type),
+            arch_type in _MEGA_MOE_SHARED_ARCHS,
         )
     model = _model(spec["config"])
     if arch_type in _MEGA_MOE_SHARED_ARCHS and (spec.get("moe_path") or "mega_moe") == "mega_moe":

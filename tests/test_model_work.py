@@ -5285,3 +5285,11 @@ def test_glm54_refuses_what_it_cannot_label(glm54):
     config["quantization_config"]["weight_block_size"] = [128, 128]
     with pytest.raises(ValueError, match="mxfp8 needs"):
         build_model(config)
+
+
+def test_glm54_dflash2_draft_params_match_the_checkpoint(glm54):
+    draft = work_floors._dflash2_model(str(GLM54), str(GLM54.with_name("glm54_dflash2.json")), 2048, 2.0)
+    wl = _dflash2_workload([[0, 16]], [[100, 8]])
+    body = glm54.label(replace(wl, stages={})).params["total"]
+    # The parameter count in the model card of Inferact/GLM-5.4-DFlash2.
+    assert draft.label(wl).params["total"] - body == 1_921_442_432

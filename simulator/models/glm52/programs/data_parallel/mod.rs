@@ -335,7 +335,7 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
         let hidden = model.hidden_dim.clone();
         let draft = options.dflash2.as_ref().map(|dflash2| {
             let single = CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink };
-            let draft = Dflash2Draft::new(&GLM53_DFLASH2, single, dflash2.draft_tokens, dflash2.sliding_window, &dflash2.chain);
+            let draft = Dflash2Draft::new(&GLM53_DFLASH2, single, dflash2.draft_tokens, dflash2.sliding_window, DType::Fp8E4m3, &dflash2.chain);
             layout = layout.clone().with_part(draft_kv_part(&draft, dflash2.sliding_window, host_offload.is_some()));
             draft
         });

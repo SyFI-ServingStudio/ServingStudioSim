@@ -220,12 +220,32 @@ class CandidateSelector:
         ]
 
 
+def read_config(draft_config: dict) -> dict:
+    """The draft's ``config.json`` in the layout of GLM-5.3's.
+
+    A checkpoint saved by Speculators keeps the transformer's own keys under
+    ``transformer_layer_config`` and the proposer's at the top level.
+    """
+    if "transformer_layer_config" not in draft_config:
+        return draft_config
+    proposer = ("block_size", "conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k")
+    return {
+        **draft_config["transformer_layer_config"],
+        "architectures": draft_config["architectures"],
+        "dtype": draft_config["dtype"],
+        "target_hidden_size": draft_config["target_hidden_size"],
+        "is_causal": not draft_config["sliding_window_non_causal"],
+        "dflash_config": {key: draft_config[key] for key in proposer}
+        | {"target_layer_ids": draft_config["aux_hidden_state_layer_ids"]},
+    }
+
+
 def attach(target: Model, draft_config: dict, *, kv_dtype_bytes: float) -> Model:
     """``target`` with its own staged stacks (an MTP layer) replaced by a DFlash2
     proposer built from the draft checkpoint's ``config.json``.
 
-    ``kv_dtype_bytes`` is the served KV-cache element size: vLLM's cache dtype
-    is engine-wide, so the draft's layers share the target's.
+    ``draft_config`` is :func:`read_config`'s. ``kv_dtype_bytes`` is the element
+    size of the draft's own KV cache.
     """
     if draft_config.get("architectures") != ["DFlash2DraftModel"]:
         raise ValueError(f"not a DFlash2 draft config: {draft_config.get('architectures')!r}")

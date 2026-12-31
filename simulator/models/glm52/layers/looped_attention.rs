@@ -73,6 +73,8 @@ pub struct NvfpCacheMlaBlock {
     indexer: TokenIndexer,
     selected: SparseLatentAttention,
     window: SparseLatentAttention,
+    /// Rows of a decode request: its drafts and the token they extend.
+    verify_width: u32,
     heads: Dim,
     q_lora: Dim,
     kv_lora: Dim,
@@ -82,7 +84,7 @@ pub struct NvfpCacheMlaBlock {
 
 impl NvfpCacheMlaBlock {
     /// sm_count is the GPU's: the engine's choice of top-k kernel depends on it.
-    pub fn new(layer: usize, looped: &LoopedModelCfg, max_model_len: u32, sm_count: u32) -> Self {
+    pub fn new(layer: usize, looped: &LoopedModelCfg, max_model_len: u32, sm_count: u32, verify_width: u32) -> Self {
         let model = &looped.layers;
         let (hidden, heads) = (model.hidden_dim.clone(), model.num_attention_heads.clone());
         let (q_lora, kv_lora) = (model.q_lora_rank.clone(), model.kv_lora_rank.clone());
@@ -131,6 +133,7 @@ impl NvfpCacheMlaBlock {
             },
             selected: attention_over(model.index_top_k),
             window: attention_over(looped.schedule.window),
+            verify_width,
             heads,
             q_lora,
             kv_lora,
@@ -219,7 +222,7 @@ impl NvfpCacheMlaBlock {
             op::fused_index_topk_prefill("indexer.prefill_logits_topk", prefill_query, prefill_weights, prefill_indices, indexer);
         });
         let decode = DecodeIndexing {
-            rows_per_request: 1,
+            rows_per_request: self.verify_width,
             tokens_per_key: 1,
             logits_context_mode: "uniform",
             topk_context_mode: "uniform_random",
@@ -238,7 +241,7 @@ impl NvfpCacheMlaBlock {
         let decode_rows = dsl::view_leading_rows(indices, RowCountSource::DecodeRows, &format!("{name}.decode_rows"));
         dsl::on_batch(DECODE_REQUESTS, || {
             let rows = dsl::view_with_rows(decode_rows, RowCountSource::Tokens, &format!("{name}.rows"));
-            op::sparse_index_remap(name, rows, self.indexer.max_model_len, CACHE_BLOCK_SIZE, 1)
+            op::sparse_index_remap(name, rows, self.indexer.max_model_len, CACHE_BLOCK_SIZE, self.verify_width)
         })
     }
 
@@ -246,7 +249,7 @@ impl NvfpCacheMlaBlock {
     fn attend_bank(&self, suffix: &str, query: Tensor, indices: Tensor, decode_slots: Tensor, bank: &SparseLatentAttention) -> Tensor {
         let prefill = if bank.selected_k == self.selected.selected_k { op::sparse_mla_prefill } else { op::sparse_mla_window_prefill };
         let attended = prefill(&format!("attention.sparse_prefill{suffix}"), query, indices, self.heads.clone(), bank);
-        op::sparse_mla_spec_verify_with(&format!("attention.sparse_decode{suffix}"), query, decode_slots, attended, self.heads.clone(), bank, 1, SparseDecodeContext::MeanPlusDeviation);
+        op::sparse_mla_spec_verify_with(&format!("attention.sparse_decode{suffix}"), query, decode_slots, attended, self.heads.clone(), bank, self.verify_width, SparseDecodeContext::MeanPlusDeviation);
         // The engine runs the two kinds of requests into buffers of their own and joins them.
         dsl::if_else(&BatchPredicate::has_prefill(), &format!("attention.joined{suffix}"), || {
             dsl::if_else(&has_rows(RowCountSource::DecodeRows), &format!("attention.joined_rows{suffix}"), || {
@@ -268,7 +271,7 @@ impl NvfpCacheMlaBlock {
             let width = self.heads.clone() * self.kv_lora.clone();
             let attended = dsl::uninitialized_activation("attention.decode_attended", vec![Extent::BatchRows(RowCountSource::Tokens), Extent::Fixed(width)], DType::Bf16, false);
             let both = SparseLatentAttention { selected_k: self.selected.selected_k + self.window.selected_k, ..self.selected.clone() };
-            op::sparse_mla_spec_verify_with("attention.sparse_decode_two_banks", query, selection.decode_slots, attended, self.heads.clone(), &both, 1, SparseDecodeContext::MeanPlusDeviation);
+            op::sparse_mla_spec_verify_with("attention.sparse_decode_two_banks", query, selection.decode_slots, attended, self.heads.clone(), &both, self.verify_width, SparseDecodeContext::MeanPlusDeviation);
             attended
         })
     }

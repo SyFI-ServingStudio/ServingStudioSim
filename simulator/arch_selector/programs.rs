@@ -79,6 +79,7 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53VllmNvfp4DsaMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53VllmNvfp4DpAttnEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::Glm54VllmNvfp4DpAttnEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Qwen4ExpVllmNvfp4GdnQsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),

@@ -80,7 +80,7 @@ impl Glm54VllmNvfp4DpAttnEpMoe {
             gpu_name: gpu.to_string(),
             cudagraph_capture_sizes: sorted_capture_sizes(&self.cudagraph_capture_sizes),
         };
-        looped_data_parallel::build(name, &looped, &parallel, &demand, bridge).context(BUILD_CONTEXT)
+        looped_data_parallel::build(name, &looped, &parallel, &demand, None, bridge).context(BUILD_CONTEXT)
     }
 }
 

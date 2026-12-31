@@ -86,7 +86,9 @@ pub struct Dflash2Draft {
 
 impl Dflash2Draft {
     /// tensor_parallel is the group of ranks that splits this draft; rank_count 1 does not split it.
-    pub fn new(checkpoint: &Dflash2Checkpoint, tensor_parallel: CommunicationGroup, draft_tokens: u32, sliding_window: u32, chain: &Dflash2DraftChain) -> Self {
+    /// cache_dtype is that of the draft's own KV cache.
+    pub fn new(checkpoint: &Dflash2Checkpoint, tensor_parallel: CommunicationGroup, draft_tokens: u32, sliding_window: u32, cache_dtype: DType,
+        chain: &Dflash2DraftChain) -> Self {
         let hidden = Dim::param("dflash2_hidden", checkpoint.hidden_dim);
         let per_rank = |name: &'static str, value: u32| Dim::param(name, value) / Dim::param("draft_tp", tensor_parallel.rank_count);
         let heads = AttentionHeads {
@@ -127,7 +129,7 @@ impl Dflash2Draft {
             tensor_parallel,
             num_aux_layers: checkpoint.num_aux_layers,
             hidden,
-            cache: PagedKvCache { dtype: DType::Fp8E4m3, block_size: 64, layout: "NHD".into(), scale_granularity: "tensor".into() },
+            cache: PagedKvCache { dtype: cache_dtype, block_size: 64, layout: "NHD".into(), scale_granularity: "tensor".into() },
             heads,
             conv: BlockGroupedConv { group_size: checkpoint.conv_group_size, taps: checkpoint.conv_taps, block_len: draft_tokens + 1 },
             selector_rank: checkpoint.selector_rank,

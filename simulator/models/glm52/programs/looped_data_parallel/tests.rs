@@ -2,17 +2,23 @@
 
 use kernel::expert_demand::ExpertDemand;
 use kernel::PerfApiBridge;
-use contract::IterwiseUnifiedModel;
+use contract::{IterwiseUnifiedModel, SpeculativeUnifiedModel};
 use contract::ArchGroupInput;
 use model_testing::test_support::{assert_refuses_bad_steps, call_inputs, call_ran, config_file, group, iteration, tree_from, Evaluated};
 use serde_json::json;
 
 use super::{build, LoopedDataParallel, UnisonLoopedDpModel};
+use crate::dflash2::Dflash2Deployment;
 use crate::loop_config::LoopedModelCfg;
+use crate::tests::{speculative_group, speculative_iteration};
 
 const RANKS: u16 = 8;
 
 fn model() -> UnisonLoopedDpModel {
+    model_with(None)
+}
+
+fn model_with(dflash2: Option<&Dflash2Deployment>) -> UnisonLoopedDpModel {
     let looped = LoopedModelCfg::from_json(&config_file("glm54_nvfp4.json")).unwrap();
     let parallel = LoopedDataParallel {
         ep_size: RANKS,
@@ -21,11 +27,11 @@ fn model() -> UnisonLoopedDpModel {
         cudagraph_capture_sizes: [1, 2, 4].into_iter().chain((8..256).step_by(8)).chain((256..=2048).step_by(16)).collect(),
     };
     let demand = ExpertDemand::uniform(256);
-    build("glm54".to_string(), &looped, &parallel, &demand, &PerfApiBridge::structure_only().answering_misses()).unwrap()
+    build("glm54".to_string(), &looped, &parallel, &demand, dflash2, &PerfApiBridge::structure_only().answering_misses()).unwrap()
 }
 
 fn evaluate(model: &UnisonLoopedDpModel, groups: &[ArchGroupInput]) -> Evaluated {
-    Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), &iteration(RANKS, groups))
+    Evaluated::iterwise(model, tree_from(IterwiseUnifiedModel::cost_log_manifest(model)), &iteration(RANKS, groups))
 }
 
 /// Catches a decode step that attends to the two banks of keys in two launches, or a mixed step that does it in one.
@@ -79,7 +85,7 @@ fn the_window_bank_reads_only_the_last_tokens() {
 /// Catches the later cycle's cache counted with the context, or with index keys of its own.
 #[test]
 fn a_repeated_layer_keeps_a_window_of_latent_and_no_index_keys() {
-    let layout = model().kv_cache_layout();
+    let layout = IterwiseUnifiedModel::kv_cache_layout(&model());
     let bytes: Vec<u64> = [1_000, 2_000].iter().map(|&context| layout.pool_parts().map(|part| part.one_copy_bytes_at(context)).sum()).collect();
     assert_eq!(bytes[1] - bytes[0], 1_000 * (78 * 352 + 21 * 132));
     assert_eq!(bytes[0], 1_000 * (78 * 352 + 21 * 132) + 128 * 28 * 352);
@@ -88,4 +94,18 @@ fn a_repeated_layer_keeps_a_window_of_latent_and_no_index_keys() {
 #[test]
 fn bad_steps_are_refused() {
     assert_refuses_bad_steps(&model(), 131_072);
+}
+
+/// Catches a verify step priced at one row per request, in the target or in the draft.
+#[test]
+fn a_verify_step_runs_eight_rows_per_request_and_then_drafts() {
+    let model = model_with(Some(&Dflash2Deployment { draft_tokens: 7, sliding_window: 2_048, chain: Default::default() }));
+    let batch = speculative_iteration(7, vec![speculative_group(&[], &[(9_000, 8), (9_100, 8)]); usize::from(RANKS)]);
+    let tree = tree_from(SpeculativeUnifiedModel::cost_log_manifest(&model));
+    let step = Evaluated::new(tree, |slots, scratch, inputs| model.eval_speculative_iter_with_inputs(&batch, slots, scratch, inputs));
+    let decode = |field: &str| call_inputs(&step, "attention.sparse_decode_two_banks", field)[0].clone();
+    assert_eq!((decode("context_lens"), decode("decode_next_n")), (json!([9_000, 9_100]), json!(8)));
+    assert_eq!(call_inputs(&step, "attention.v_up_quant", "m")[0], json!(16));
+    assert!(call_ran(&step, "draft_tap.sum") && call_ran(&step, "dflash2.attention"));
+    assert!(SpeculativeUnifiedModel::check_input(&model, &speculative_iteration(5, vec![speculative_group(&[], &[]); usize::from(RANKS)])).is_err());
 }

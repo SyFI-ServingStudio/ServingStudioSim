@@ -96,3 +96,22 @@ pub const GLM53_FLASH_DFLASH2: Dflash2Checkpoint = Dflash2Checkpoint {
     block_size: 8,
     sliding_window: 2048,
 };
+
+/// `Inferact/GLM-5.4-DFlash2` (`aux_hidden_state_layer_ids` `[82, 88, 94, 100, 106]`, counted in the target's 106 layer visits).
+pub const GLM54_DFLASH2: Dflash2Checkpoint = Dflash2Checkpoint {
+    name: "GLM-5.4 DFlash2",
+    hidden_dim: 6144,
+    intermediate_dim: 12288,
+    num_qo_heads: 96,
+    num_kv_heads: 12,
+    head_dim: 64,
+    num_draft_layers: 5,
+    num_aux_layers: 5,
+    vocab_size: 154880,
+    conv_taps: 2,
+    conv_group_size: 16,
+    selector_rank: 256,
+    selector_top_k: 16,
+    block_size: 8,
+    sliding_window: 2048,
+};
