@@ -76,25 +76,25 @@
     {"calls": ["lm_head"], "semantics": ["lm_head"]}
   ],
   "no_work": [
-    "attention.input_quant",
-    "indexer.key_input_quant",
-    "attention.query_rope_quant",
-    "indexer.prefill_key_gather",
-    "indexer.prefill_topk",
-    "indexer.decode_topk",
-    "indexer.index_remap",
     "attention.index_remap",
     "attention.index_remap_window",
+    "attention.input_quant",
     "attention.join_requests",
     "attention.join_requests_window",
     "attention.merge_banks",
     "attention.o_proj_input_quant",
-    "dense_ffn.gate_up_input_quant",
+    "attention.query_rope_quant",
     "dense_ffn.act_and_mul",
     "dense_ffn.down_input_quant",
-    "moe.input_staging",
-    "loop.residual_sum",
+    "dense_ffn.gate_up_input_quant",
+    "indexer.decode_topk",
+    "indexer.index_remap",
+    "indexer.key_input_quant",
+    "indexer.prefill_key_gather",
+    "indexer.prefill_topk",
+    "loop.blend",
     "loop.gate_norm",
-    "loop.blend"
+    "loop.residual_sum",
+    "moe.input_staging"
   ]
 }

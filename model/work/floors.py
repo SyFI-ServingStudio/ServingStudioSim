@@ -227,6 +227,8 @@ _FP4_ARCHS = frozenset(
 _ERGO_TP_ARCHS = frozenset(
     {"ergo_vllm_mxfp4_tp_attn_ep_moe", "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark"}
 )
+#: Archs that compute in FP8 without the arch's `fp8` flag: Ergo's, and GLM-5.4's
+#: MXFP8 linears beside its NVFP4 experts.
 _FP8_COMPUTE_ARCHS = _ERGO_TP_ARCHS | {"glm54_vllm_nvfp4_dp_attn_ep_moe"}
 
 #: Speculative arch types: their cost log carries per-stage request geometry.

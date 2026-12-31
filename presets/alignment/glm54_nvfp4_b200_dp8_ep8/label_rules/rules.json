@@ -1,5 +1,828 @@
 {
- "schema_version": 2,
- "note": "No labels yet: written after the first timing-predict of the GLM-5.4 arch.",
- "rules": []
+ "schema_version": 1,
+ "note": "Written by gen_rules.py.",
+ "rules": [
+  {
+   "operation": "embedding",
+   "name": "_fused_embed_norm_kernel",
+   "type": "model",
+   "role": "embedding and the first input norm",
+   "slot_suffixes": [
+    "embedding"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "input_norm",
+   "name": "vllm::fused_add_rms_norm_kernel",
+   "type": "model",
+   "role": "residual add + input RMSNorm",
+   "slot_suffixes": [
+    "attention.input_add_rms_norm"
+   ],
+   "phase": "forward",
+   "after_name": "deep_gemm::sm100_nvfp4_mega_moe_impl",
+   "before_name": "per_token_group_quant_8bit_packed_register_kernel",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "input_norm",
+   "name": "vllm::fused_add_rms_norm_kernel",
+   "type": "model",
+   "role": "residual add + input RMSNorm",
+   "slot_suffixes": [
+    "attention.input_add_rms_norm"
+   ],
+   "phase": "forward",
+   "after": "dense_ffn.down",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "region_input_norm",
+   "name": "vllm::rms_norm_kernel",
+   "type": "model",
+   "role": "input RMSNorm after the residual stream is summed",
+   "slot_suffixes": [
+    "attention.input_norm"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "post_attention_norm",
+   "name": "vllm::fused_add_rms_norm_kernel",
+   "type": "ffn",
+   "role": "residual add + post-attention RMSNorm",
+   "slot_suffixes": [
+    "post_attention_norm"
+   ],
+   "phase": "forward",
+   "after": "attention.o_proj",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "post_attention_norm",
+   "name": "vllm::fused_add_rms_norm_kernel",
+   "type": "ffn",
+   "role": "residual add + post-attention RMSNorm",
+   "slot_suffixes": [
+    "post_attention_norm"
+   ],
+   "phase": "forward",
+   "before_name": "LLBf16Dotprod",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "post_attention_norm",
+   "name": "vllm::fused_add_rms_norm_kernel",
+   "type": "ffn",
+   "role": "residual add + post-attention RMSNorm",
+   "slot_suffixes": [
+    "post_attention_norm"
+   ],
+   "phase": "forward",
+   "before_name": "nvjet_sm100_ts",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "final_norm",
+   "name": "vllm::fused_add_rms_norm_kernel",
+   "type": "model",
+   "role": "final residual add + RMSNorm",
+   "slot_suffixes": [
+    "final_norm"
+   ],
+   "phase": "forward",
+   "after_name": "deep_gemm::sm100_nvfp4_mega_moe_impl",
+   "before_name": "<none>",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.input_quant",
+   "name": "per_token_group_quant_8bit_packed_register_kernel",
+   "type": "attention",
+   "role": "FP8 quant of the attention input",
+   "slot_suffixes": [
+    "attention.input_quant"
+   ],
+   "phase": "forward",
+   "after": "input_norm",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.input_quant",
+   "name": "per_token_group_quant_8bit_packed_register_kernel",
+   "type": "attention",
+   "role": "FP8 quant of the attention input",
+   "slot_suffixes": [
+    "attention.input_quant"
+   ],
+   "phase": "forward",
+   "after": "region_input_norm",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.input_quant",
+   "name": "per_token_group_quant_8bit_packed_register_kernel",
+   "type": "attention",
+   "role": "FP8 quant of the attention input",
+   "slot_suffixes": [
+    "attention.input_quant"
+   ],
+   "phase": "forward",
+   "after_name": "elementwise_kernel_with_index",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.fused_qkv_a",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "attention",
+   "role": "fused q_a and kv_a projection",
+   "slot_suffixes": [
+    "attention.fused_qkv_a"
+   ],
+   "phase": "forward",
+   "after": "attention.input_quant",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.kv_norm_rope_write",
+   "name": "_norm_rope_kernel",
+   "type": "attention",
+   "role": "KV norm, RoPE and cache write",
+   "slot_suffixes": [
+    "attention.kv_norm_rope_write"
+   ],
+   "phase": "forward",
+   "after_name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.kv_norm_rope_write",
+   "name": "_norm_rope_kernel",
+   "type": "attention",
+   "role": "KV norm, RoPE and cache write",
+   "slot_suffixes": [
+    "attention.kv_norm_rope_write"
+   ],
+   "phase": "forward",
+   "after_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.q_norm_quant",
+   "name": "_norm_rope_kernel",
+   "type": "attention",
+   "role": "q_a norm and FP8 quant",
+   "slot_suffixes": [
+    "attention.q_norm_quant"
+   ],
+   "phase": "forward",
+   "before_name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.q_b",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "attention",
+   "role": "q_b projection",
+   "slot_suffixes": [
+    "attention.q_b"
+   ],
+   "phase": "forward",
+   "after_name": "_norm_rope_kernel",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.q_absorb",
+   "name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "W_UK multiply per head",
+   "slot_suffixes": [
+    "attention.q_absorb"
+   ],
+   "phase": "forward",
+   "before_name": "fused_q_cutedslFusedQKernel",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.query_rope_quant",
+   "name": "fused_q_cutedslFusedQKernel",
+   "type": "attention",
+   "role": "query RoPE and FP8 quant",
+   "slot_suffixes": [
+    "attention.query_rope_quant"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.key_input_quant",
+   "name": "per_token_group_quant_8bit_packed_register_kernel",
+   "type": "attention",
+   "role": "FP8 quant of the index key's input",
+   "slot_suffixes": [
+    "indexer.key_input_quant"
+   ],
+   "phase": "forward",
+   "after": "attention.fused_qkv_a",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.key",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "attention",
+   "role": "index key projection",
+   "slot_suffixes": [
+    "indexer.key"
+   ],
+   "phase": "forward",
+   "after": "indexer.key_input_quant",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.head_weights",
+   "name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "index head weights",
+   "slot_suffixes": [
+    "indexer.head_weights"
+   ],
+   "phase": "forward",
+   "after": "indexer.key",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.head_weights",
+   "name": "cublasLt::splitKreduce_kernel",
+   "type": "attention",
+   "role": "index head weights",
+   "slot_suffixes": [
+    "indexer.head_weights"
+   ],
+   "phase": "forward",
+   "after": "indexer.head_weights",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.q_proj",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "attention",
+   "role": "index query projection",
+   "slot_suffixes": [
+    "indexer.q_proj"
+   ],
+   "phase": "forward",
+   "after": "attention.q_b",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.prefill_key_gather",
+   "name": "cp_gather_indexer_k_quant_cache_kernel",
+   "type": "attention",
+   "role": "gather of a prefill's index keys",
+   "slot_suffixes": [
+    "indexer.prefill_key_gather"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.prefill_logits",
+   "name": "deep_gemm::sm100_mqa_logits",
+   "type": "attention",
+   "role": "prefill index scores",
+   "slot_suffixes": [
+    "indexer.prefill_logits"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.prefill_topk",
+   "name": "topk_decodeGvrMainKernel",
+   "type": "attention",
+   "role": "prefill index top-k",
+   "slot_suffixes": [
+    "indexer.prefill_topk"
+   ],
+   "phase": "forward",
+   "after": "indexer.prefill_logits",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.decode_topk",
+   "name": "topk_decodeGvrMainKernel",
+   "type": "attention",
+   "role": "decode index top-k",
+   "slot_suffixes": [
+    "indexer.decode_topk"
+   ],
+   "phase": "forward",
+   "after": "indexer.decode_logits",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.prefill_topk",
+   "name": "topk_decodeGvrRegClusKernel",
+   "type": "attention",
+   "role": "prefill index top-k",
+   "slot_suffixes": [
+    "indexer.prefill_topk"
+   ],
+   "phase": "forward",
+   "after": "indexer.prefill_logits",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.decode_topk",
+   "name": "topk_decodeGvrRegClusKernel",
+   "type": "attention",
+   "role": "decode index top-k",
+   "slot_suffixes": [
+    "indexer.decode_topk"
+   ],
+   "phase": "forward",
+   "after": "indexer.decode_logits",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.prefill_logits_topk",
+   "name": "fused_mqa_topk",
+   "type": "attention",
+   "role": "fused prefill index scores and top-k",
+   "slot_suffixes": [
+    "indexer.prefill_logits_topk"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "indexer.decode_logits",
+   "name": "deep_gemm::sm100_paged_mqa_logits",
+   "type": "attention",
+   "role": "decode index scores",
+   "slot_suffixes": [
+    "indexer.decode_logits"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.index_remap",
+   "name": "sparse_mla_index_remap_kernel",
+   "type": "attention",
+   "role": "decode token indices to cache slots",
+   "slot_suffixes": [
+    "indexer.index_remap",
+    "attention.index_remap",
+    "attention.index_remap_window"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_decode",
+   "name": "prims_tsvariantsmla_decode",
+   "type": "attention",
+   "role": "sparse MLA of the decode rows",
+   "slot_suffixes": [
+    "attention.sparse_decode",
+    "attention.sparse_decode_window"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_decode_two_banks",
+   "name": "opssparse_decode_Kernel",
+   "type": "attention",
+   "role": "sparse MLA of the decode rows over both banks",
+   "slot_suffixes": [
+    "attention.sparse_decode_two_banks"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_prefill",
+   "name": "_gather_nvfp4_to_e4m3_kernel",
+   "type": "attention",
+   "role": "sparse MLA of the prefill rows",
+   "slot_suffixes": [
+    "attention.sparse_prefill",
+    "attention.sparse_prefill_window"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_prefill",
+   "name": "_remap_nvfp4_flat_topk_kernel",
+   "type": "attention",
+   "role": "sparse MLA of the prefill rows",
+   "slot_suffixes": [
+    "attention.sparse_prefill",
+    "attention.sparse_prefill_window"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_prefill",
+   "name": "fwd_mla_1cta",
+   "type": "attention",
+   "role": "sparse MLA of the prefill rows",
+   "slot_suffixes": [
+    "attention.sparse_prefill",
+    "attention.sparse_prefill_window"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_prefill",
+   "name": "_zero_empty_rows_kernel",
+   "type": "attention",
+   "role": "sparse MLA of the prefill rows",
+   "slot_suffixes": [
+    "attention.sparse_prefill",
+    "attention.sparse_prefill_window"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_prefill",
+   "name": "_finish_dcp_partials_kernel",
+   "type": "attention",
+   "role": "sparse MLA of the prefill rows",
+   "slot_suffixes": [
+    "attention.sparse_prefill",
+    "attention.sparse_prefill_window"
+   ],
+   "phase": "forward",
+   "after_name": "fwd_mla_1cta",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.sparse_decode",
+   "name": "_finish_dcp_partials_kernel",
+   "type": "attention",
+   "role": "sparse MLA of the decode rows",
+   "slot_suffixes": [
+    "attention.sparse_decode",
+    "attention.sparse_decode_window"
+   ],
+   "phase": "forward",
+   "after_name": "prims_tsvariantsmla_decode",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.join_requests",
+   "name": "CatArrayBatchedCopy_vectorized",
+   "type": "attention",
+   "role": "join of the prefill and decode outputs",
+   "slot_suffixes": [
+    "attention.join_requests",
+    "attention.join_requests_window"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.merge_banks",
+   "name": "_merge_banks_kernel",
+   "type": "attention",
+   "role": "merge of the two banks' attention",
+   "slot_suffixes": [
+    "attention.merge_banks"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.v_up_quant",
+   "name": "uv_quant_UVQuantGemm",
+   "type": "attention",
+   "role": "W_UV multiply and FP8 quant",
+   "slot_suffixes": [
+    "attention.v_up_quant"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.v_up",
+   "name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "W_UV multiply per head",
+   "slot_suffixes": [
+    "attention.v_up"
+   ],
+   "phase": "forward",
+   "before_name": "per_token_group_quant_8bit_packed_register_kernel",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.v_up",
+   "name": "HeadKernel",
+   "type": "attention",
+   "role": "W_UV multiply per head",
+   "slot_suffixes": [
+    "attention.v_up"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.o_proj_input_quant",
+   "name": "per_token_group_quant_8bit_packed_register_kernel",
+   "type": "attention",
+   "role": "FP8 quant of the attention output",
+   "slot_suffixes": [
+    "attention.o_proj_input_quant"
+   ],
+   "phase": "forward",
+   "after": "attention.v_up",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.o_proj",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "attention",
+   "role": "output projection",
+   "slot_suffixes": [
+    "attention.o_proj"
+   ],
+   "phase": "forward",
+   "after": "attention.v_up_quant",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "attention.o_proj",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "attention",
+   "role": "output projection",
+   "slot_suffixes": [
+    "attention.o_proj"
+   ],
+   "phase": "forward",
+   "after": "attention.o_proj_input_quant",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "dense_ffn.gate_up_input_quant",
+   "name": "per_token_group_quant_8bit_packed_register_kernel",
+   "type": "ffn",
+   "role": "FP8 quant of the dense MLP's input",
+   "slot_suffixes": [
+    "dense_ffn.gate_up_input_quant"
+   ],
+   "phase": "forward",
+   "after": "post_attention_norm",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "dense_ffn.gate_up",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "ffn",
+   "role": "dense MLP gate and up",
+   "slot_suffixes": [
+    "dense_ffn.gate_up"
+   ],
+   "phase": "forward",
+   "after": "dense_ffn.gate_up_input_quant",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "dense_ffn.act_and_mul",
+   "name": "vllm::act_and_mul_kernel",
+   "type": "ffn",
+   "role": "dense MLP activation",
+   "slot_suffixes": [
+    "dense_ffn.act_and_mul"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "dense_ffn.down_input_quant",
+   "name": "per_token_group_quant_8bit_packed_register_kernel",
+   "type": "ffn",
+   "role": "FP8 quant before the dense MLP's down",
+   "slot_suffixes": [
+    "dense_ffn.down_input_quant"
+   ],
+   "phase": "forward",
+   "after": "dense_ffn.act_and_mul",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "dense_ffn.down",
+   "name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
+   "type": "ffn",
+   "role": "dense MLP down",
+   "slot_suffixes": [
+    "dense_ffn.down"
+   ],
+   "phase": "forward",
+   "after": "dense_ffn.down_input_quant",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "moe.router",
+   "name": "LLBf16Dotprod",
+   "type": "ffn",
+   "role": "router projection",
+   "slot_suffixes": [
+    "moe.router"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "moe.router",
+   "name": "nvjet_sm100_ts",
+   "type": "ffn",
+   "role": "router projection",
+   "slot_suffixes": [
+    "moe.router"
+   ],
+   "phase": "forward",
+   "before_name": "single_group_topk",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "moe.router",
+   "name": "nvjet_sm100_ts",
+   "type": "ffn",
+   "role": "router projection",
+   "slot_suffixes": [
+    "moe.router"
+   ],
+   "phase": "forward",
+   "after": "post_attention_norm",
+   "before_name": "cublasLt::splitKreduce_kernel",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "moe.router",
+   "name": "cublasLt::splitKreduce_kernel",
+   "type": "ffn",
+   "role": "router projection",
+   "slot_suffixes": [
+    "moe.router"
+   ],
+   "phase": "forward",
+   "before_name": "single_group_topk",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "moe.router_select",
+   "name": "single_group_topk",
+   "type": "ffn",
+   "role": "router score and top-k",
+   "slot_suffixes": [
+    "moe.router_select"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "moe.input_staging",
+   "name": "_prepare_megamoe_nvfp4_inputs_kernel",
+   "type": "ffn",
+   "role": "NVFP4 quant and routes of the MegaMoE inputs",
+   "slot_suffixes": [
+    "moe.input_staging"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "moe.mega_moe",
+   "name": "deep_gemm::sm100_nvfp4_mega_moe_impl",
+   "type": "ffn",
+   "role": "exchange, routed experts and shared expert",
+   "slot_suffixes": [
+    "moe.mega_moe"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "loop.boundary",
+   "name": "CUDAFunctor_add<c10::BFloat16>",
+   "type": "model",
+   "role": "residual sum, blend and gate of a loop boundary",
+   "slot_suffixes": [
+    "loop.residual_sum",
+    "loop.blend",
+    "loop.gate_norm",
+    "loop.gate_proj",
+    "loop.gate_sigmoid"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "loop.boundary",
+   "name": "vectorized_layer_norm_kernel",
+   "type": "model",
+   "role": "residual sum, blend and gate of a loop boundary",
+   "slot_suffixes": [
+    "loop.residual_sum",
+    "loop.blend",
+    "loop.gate_norm",
+    "loop.gate_proj",
+    "loop.gate_sigmoid"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "loop.boundary",
+   "name": "sigmoid_kernel_cuda",
+   "type": "model",
+   "role": "residual sum, blend and gate of a loop boundary",
+   "slot_suffixes": [
+    "loop.residual_sum",
+    "loop.blend",
+    "loop.gate_norm",
+    "loop.gate_proj",
+    "loop.gate_sigmoid"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "loop.boundary",
+   "name": "BinaryFunctor<c10::BFloat16",
+   "type": "model",
+   "role": "residual sum, blend and gate of a loop boundary",
+   "slot_suffixes": [
+    "loop.residual_sum",
+    "loop.blend",
+    "loop.gate_norm",
+    "loop.gate_proj",
+    "loop.gate_sigmoid"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "loop.boundary",
+   "name": "dot_kernel<float",
+   "type": "model",
+   "role": "residual sum, blend and gate of a loop boundary",
+   "slot_suffixes": [
+    "loop.residual_sum",
+    "loop.blend",
+    "loop.gate_norm",
+    "loop.gate_proj",
+    "loop.gate_sigmoid"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "loop.boundary",
+   "name": "reduce_1Block_kernel<float",
+   "type": "model",
+   "role": "residual sum, blend and gate of a loop boundary",
+   "slot_suffixes": [
+    "loop.residual_sum",
+    "loop.blend",
+    "loop.gate_norm",
+    "loop.gate_proj",
+    "loop.gate_sigmoid"
+   ],
+   "phase": "forward",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "lm_head",
+   "name": "nvjet_sm100_ts",
+   "type": "model",
+   "role": "LM head",
+   "slot_suffixes": [
+    "lm_head"
+   ],
+   "phase": "sample",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  },
+  {
+   "operation": "lm_head",
+   "name": "cublasLt::splitKreduce_kernel",
+   "type": "model",
+   "role": "LM head",
+   "slot_suffixes": [
+    "lm_head"
+   ],
+   "phase": "sample",
+   "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
+  }
+ ]
 }
