@@ -21,9 +21,9 @@ use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
 use kernel::expert_placement::SlotPlacement;
 use kernel::kernels::{
-    AttentionStateMergeSpec, BatchedGemmGroupFp8QuantSpec, DsaMqaTopkPrefillSpec, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillSpec, DsaTopkPrefillSpec,
-    Fp8PerTokenGroupQuantSpec, GemmFp32OutputSpec, MegaMoeSpec, MlaNormRopeCacheWriteSpec, MlaQueryRopeFp8QuantSpec, MoeGroupedTopkSpec, MoeNvfp4InputStagingSpec,
-    RmsNormSpec, SingleGemmSpec,
+    AttentionStateMergeSpec, BatchedGemmGroupFp8QuantSpec, DsaMqaLogitsPrefillSpec, DsaMqaTopkPrefillSpec, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeSpec,
+    DsaSparseIndexRemapSpec, DsaSparseMlaAttentionSpec, DsaSparseMlaPrefillSpec, DsaTopkPrefillSpec, ElementwiseSpec, Fp8PerTokenGroupQuantSpec, MegaMoeSpec,
+    MlaNormRopeCacheWriteSpec, MlaQueryRopeFp8QuantSpec, MoeGroupedTopkSpec, MoeNvfp4InputStagingSpec, ResidualRmsNormSpec, RmsNormSpec, SiluAndMulSpec, SingleGemmSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
 use language::batch::{BatchStep, DecodeRequest, IterationBatch, RowCountSource};
@@ -38,7 +38,6 @@ use crate::layers::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp};
 use crate::layers::looped_attention::{KeyBanks, NvfpCacheMlaBlock, Selection, DECODE_REQUESTS, LINEAR_QUANT_GROUP, LINEAR_SCALE_FORMAT, VALUE_QUANTIZED_WITH_UP};
 use crate::loop_config::{LayerVisit, LoopedModelCfg, Region};
 use crate::programs::data_parallel::rules::{normalize_input, MAX_RANK_BATCH_TOKENS};
-use crate::vllm_backends::common_backends_by_kind;
 
 /// Rows a rank launches outside attention: the busiest rank's CUDA graph, or the rank's own rows in an eager step.
 const GRAPH_ROWS: RowCountSource = RowCountSource::Named("graph_rows");
@@ -196,7 +195,7 @@ impl LoopedProgram {
                 let gate = &self.gates[cycle as usize];
                 let normed = op::elementwise("loop.gate_norm", &[stream], vec![self.hidden.clone()], DType::Bf16);
                 let score = op::gemm("loop.gate_proj", normed, gate.weight.transposed(), GemmOutput::New);
-                let gate = op::elementwise("loop.gate_sigmoid", &[score, gate.bias], vec![Dim::lit(1)], DType::Bf16);
+                let gate = op::elementwise_with_bytes("loop.gate_sigmoid", &[score, gate.bias], GRAPH_ROWS, Dim::lit(2), Dim::lit(2), Dim::lit(1), DType::Bf16);
                 entries[rank] = Some(CycleEntry { stream, gate });
             }
             LayerInput::Summed(stream)
@@ -266,24 +265,36 @@ impl LoopedProgram {
     }
 }
 
+/// The kernels of vLLM's nightly for this model; the attention calls are in [`crate::layers::looped_attention`].
 fn backend_defaults() -> BackendDefaults {
-    common_backends_by_kind(&["flashinfer_prims_ts_nvfp4"])
-        .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear_vllm"])
+    BackendDefaults::new()
+        .kind::<ElementwiseSpec>(&["triton"])
+        .kind::<ResidualRmsNormSpec>(&["vllm_cuda"])
+        .kind::<RmsNormSpec>(&["vllm_cuda"])
+        .kind::<SiluAndMulSpec>(&["vllm_cuda"])
+        .kind_with_dtype::<SingleGemmSpec>(DType::Bf16, &["torch_linear"])
         .kind_with_dtype::<SingleGemmSpec>(DType::Fp8E4m3, &["deepgemm"])
         .kind::<Fp8PerTokenGroupQuantSpec>(&["vllm_cuda"])
-        .kind::<RmsNormSpec>(&["vllm_cuda"])
+        // MLA.
         .kind::<MlaNormRopeCacheWriteSpec>(&["vllm_triton"])
         .kind::<MlaQueryRopeFp8QuantSpec>(&["vllm_cutedsl"])
-        .kind::<BatchedGemmGroupFp8QuantSpec>(&["vllm_cutedsl"])
+        .call("attention.q_absorb", &["torch_mla_q_absorb"])
         .call("attention.v_up", &["torch_bmm_head_weights", "vllm_cutedsl_head_gemv"])
-        .kind::<GemmFp32OutputSpec>(&["deepgemm_cublaslt"])
-        .call("moe.router", &["vllm_gate_linear"])
-        .kind::<DsaTopkPrefillSpec>(&["flashinfer_gvr2"])
-        .kind::<DsaMqaTopkPrefillSpec>(&["vllm_cuda"])
-        .kind::<DsaPersistentTopkDecodeSpec>(&["flashinfer_gvr2"])
+        .kind::<BatchedGemmGroupFp8QuantSpec>(&["vllm_cutedsl"])
         .kind::<DsaSparseMlaPrefillSpec>(&["vllm_nvfp4_gather_flash_attention"])
+        .kind::<DsaSparseMlaAttentionSpec>(&["flashinfer_prims_ts_nvfp4"])
         .call("attention.sparse_decode_two_banks", &["vllm_sparse_decode_nvfp4"])
         .kind::<AttentionStateMergeSpec>(&["vllm_triton"])
+        // Indexer.
+        .call("indexer.head_weights", &["deepgemm_cublaslt"])
+        .kind::<DsaMqaLogitsPrefillSpec>(&["deepgemm_fp8"])
+        .kind::<DsaTopkPrefillSpec>(&["flashinfer_gvr2"])
+        .kind::<DsaMqaTopkPrefillSpec>(&["vllm_cuda"])
+        .kind::<DsaPagedMqaLogitsDecodeSpec>(&["deepgemm_fp8"])
+        .kind::<DsaPersistentTopkDecodeSpec>(&["flashinfer_gvr2"])
+        .kind::<DsaSparseIndexRemapSpec>(&["vllm_triton"])
+        // MoE.
+        .call("moe.router", &["vllm_gate_linear"])
         .kind::<MoeGroupedTopkSpec>(&["vllm_cuda"])
         .kind::<MoeNvfp4InputStagingSpec>(&["vllm_triton"])
         .kind::<MegaMoeSpec>(&["deepgemm_nvfp4_mxfp8_shared_sm100"])
