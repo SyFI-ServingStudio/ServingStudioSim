@@ -46,6 +46,7 @@ from profiling.kernels import (
     dsa_indexer_q_rope_quant,  # noqa: F401
     dsa_indexer_q_rope_quant_weight_fold,  # noqa: F401
     dsa_mqa_logits_prefill,  # noqa: F401
+    dsa_mqa_topk_prefill,  # noqa: F401
     dsa_paged_mqa_logits_decode,  # noqa: F401
     dsa_persistent_topk_decode,  # noqa: F401
     dsa_pooled_index_cache_update,  # noqa: F401
