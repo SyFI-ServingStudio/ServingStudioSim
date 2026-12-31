@@ -1,9 +1,24 @@
 # Draft presets: DeepSeek-V4.1-Flash with DSpark on SGLang, four RTX PRO 6000
 
-These files are not public. The public site and `just test-presets` read `presets/public/` and
-`presets/public_sim/`; the files stay here until the `profile.db` rows of this deployment are merged. Until
-then, only `--dry-run`, `--kv-report` and `--export-missing` make sense: a run would start to measure the
-missing rows on the local GPU.
+`rtxpro6000_sglang_tp4_ep4_dspark.yaml` runs, with an **approximate** Engram lookup that it names itself. From a
+checkout of this repository, without a GPU:
+
+```bash
+P=doc/pr/dsv41-flash-sglang/draft_presets/rtxpro6000_sglang_tp4_ep4_dspark.yaml
+python -m launcher --no-gpu $P --export-missing missing.json   # 0 specs
+python -m launcher --no-gpu $P --dry-run
+python -m launcher --no-gpu $P                                  # logs/dsv41_flash_sglang_rtxpro6000/pcie
+```
+
+`--no-gpu` makes a missing row an error. Without it the launcher would measure that row on the local GPU.
+
+The two files in `DeepSeek-V4.1-Flash-1017/` are drafts in the formats of `presets/public/` and
+`presets/public_sim/`. They are not published and do not run: they price the engine's real shared table, whose 36
+rows are missing.
+
+Not measured, and not in any number here: the engine's shared Engram table (36 rows), `pcie_p2p` (61 rows), how much
+the borrowed draft routing moves the result (214 rows for the other choices), and SGLang v0.5.23's two cases at their
+context length of 16,384 (72 rows).
 
 | File | Becomes |
 | --- | --- |
@@ -19,11 +34,10 @@ Edition" cards without NVLink: TP4 attention, EP4 experts, DSpark with 6 draft t
 (`--speculative-dspark-block-size 6`), 16 running requests, prefill chunks of 2048 tokens, greedy sampling.
 
 **The Engram lookup is priced only by an explicit approximation**, `sglang_triton_anonymous_table`, which
-`rtxpro6000_sglang_tp4_ep4_dspark.backends.yaml` selects. The engine's own placement, one table in shared
-memory (190 GB) for the four ranks, is supported only once a four-card host with huge pages in shared memory has
-measured `sglang_triton`. That needs `/sys/kernel/mm/transparent_hugepage/shmem_enabled` at `advise`,
-`within_size` or `always`. The two files in `DeepSeek-V4.1-Flash-1017/` cannot select the approximation, so they
-stay unpublished until then. No public format gets a field for it.
+`rtxpro6000_sglang_tp4_ep4_dspark.yaml` names for its two Engram roles. The engine's own placement, one table in
+shared memory (190 GB) for the four ranks, needs `/sys/kernel/mm/transparent_hugepage/shmem_enabled` at `advise`,
+`within_size` or `always`, and `sglang_triton` has not been measured on such a host. It stays the arch's default: a
+preset that names no backend fails for its 36 rows.
 
 `fabric` has two values. The prices of each rest on their own collective rows. What PR #128's two hosts can check:
 

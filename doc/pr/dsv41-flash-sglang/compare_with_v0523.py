@@ -328,7 +328,6 @@ def context_length(case: Path, run: str) -> int:
 def our_deployment(fabric: str, max_model_len: int) -> dict:
     """The draft preset on one fabric and context length, its paths absolute."""
     preset = yaml.safe_load(PRESET.read_text())
-    del preset["sweep"]
     preset["backends_file"] = str(PRESET.parent / preset["backends_file"])
     preset["pools"]["main"]["groups"][0]["arch"].update(fabric=fabric, max_model_len=max_model_len)
     return preset
@@ -341,7 +340,7 @@ def predict(steps: list[Step], preset: dict, out: Path) -> None:
         "max_running_requests": worker["max_num_seqs"],
         "chunked_prefill_size": worker["max_batch_tokens"],
     }
-    backends = yaml.safe_load(Path(preset["backends_file"]).read_text())["backends"]
+    backends = yaml.safe_load(Path(preset["backends_file"]).read_text())["backends"] | preset["backends"]
     config = {
         "arch": {"speculative_iter": arch},
         "gpu": group["gpu"],

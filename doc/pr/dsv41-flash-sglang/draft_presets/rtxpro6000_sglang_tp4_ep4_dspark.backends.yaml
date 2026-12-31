@@ -1,8 +1,6 @@
-# Every kernel's backend for rtxpro6000_sglang_tp4_ep4_dspark.yaml: the arch's defaults, but for the
-# two `engram.lookup` lines. `sglang_triton_anonymous_table` reads each rank's own table in
-# anonymous huge pages, an APPROXIMATION of the engine's one table in shared memory
-# (`sglang_triton`), which a rented host without huge pages in shared memory cannot measure.
-# `launcher PRESET --emit-backends` lists each kernel's other choices.
+# The arch's default backend of every role of rtxpro6000_sglang_tp4_ep4_dspark.yaml, but for the two
+# `engram.lookup` roles, which that preset names itself. `launcher PRESET --emit-backends` lists each
+# role's other choices.
 backends:
   main/unified.draft.embedding: [sglang_triton]
   main/unified.draft.embedding_all_reduce: [sglang_nccl]
@@ -101,7 +99,6 @@ backends:
   main/unified.verify.ffn.add_shared: [torch_sglang]
   main/unified.verify.ffn.all_reduce: [sglang_nccl]
   main/unified.verify.ffn.post: [sglang_auto]
-  main/unified.verify.engram.lookup: [sglang_triton_anonymous_table]
   main/unified.verify.engram.wkv: [sglang_triton_block32_fp8]
   main/unified.verify.engram.gate: [sglang_triton]
   main/unified.verify.attn.combine_norm: [sglang_triton]
@@ -158,7 +155,6 @@ backends:
   main/unified.prefill.ffn.all_reduce: [sglang_nccl]
   main/unified.prefill.ffn.mixes: [sglang_triton]
   main/unified.prefill.ffn.post: [sglang_auto]
-  main/unified.prefill.engram.lookup: [sglang_triton_anonymous_table]
   main/unified.prefill.engram.wkv: [sglang_triton_block32_fp8]
   main/unified.prefill.engram.gate: [sglang_triton]
   main/unified.prefill.attn.combine_norm: [sglang_triton]

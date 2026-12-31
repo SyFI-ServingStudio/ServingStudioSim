@@ -1,4 +1,5 @@
-# DRAFT, not public: the profile.db rows are not measured yet. See ../README.md.
+# DRAFT, NOT PUBLISHED, and it does not run: it prices the engine's own shared Engram table (`sglang_triton`),
+# whose 36 rows are not measured, and this format cannot name another backend. See ../README.md.
 # SGLang DeepSeek-V4.1-Flash-1017 + DSpark (6 draft tokens) on four RTX PRO 6000, chunked prefill
 # at 2048 tokens. The kv_* fields are SGLang's defaults at --schedule-conservativeness 1.0.
 # attn_gpu_memory_gb gives the 2,908,672 tokens (to one page of 256) that a v0.5.23 server
@@ -10,7 +11,6 @@ pools:
       - replicas: ${replicas}
         arch:
           preset: deepseek_v41_sglang_dspark
-          fabric: ${fabric}
         worker:
           type: speculative
           max_batch_tokens: 2048
@@ -29,4 +29,3 @@ pools:
           decode_retraction_policy: length
 sweep:
   replicas: [1, 2]
-  fabric: [pcie_p2p, pcie]

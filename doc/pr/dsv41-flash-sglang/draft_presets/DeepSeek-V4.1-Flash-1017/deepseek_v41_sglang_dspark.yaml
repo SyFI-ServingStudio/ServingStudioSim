@@ -1,4 +1,5 @@
-# DRAFT, not public: the profile.db rows are not measured yet. See ../README.md.
+# DRAFT, NOT PUBLISHED, and it does not run: it prices the engine's own shared Engram table (`sglang_triton`),
+# whose 36 rows are not measured, and this format cannot name another backend. See ../README.md.
 # SGLang 9d547e19 DeepSeek-V4.1-Flash-1017 with its DSpark proposer drafting 6 tokens, on
 # four RTX PRO 6000 (PCIe, no NVLink): TP4 attention and EP4 experts over the same ranks.
 checkpoint: deepseek-ai/DeepSeek-V4.1-Flash-1017
@@ -13,14 +14,12 @@ arch:
   # One Engram table per host in shared memory. It needs huge pages:
   # /sys/kernel/mm/transparent_hugepage/shmem_enabled at advise, within_size or always.
   engram_placement: host_shared
-  fabric: ${fabric}
+  fabric: pcie  # collectives through host memory; the 61 rows of pcie_p2p are not measured
   routing: ${routing}
   token_corpus_file: ${token_corpus_file}
   # The draft's three MoE layers have no capture. They borrow the target's layers 37-39.
   draft_routing: popularity
   draft_expert_popularity_file: model/expert_popularity/dsv41_dspark_draft_borrowed_target_layers_37_39.popularity.json
-sweep:
-  fabric: [pcie_p2p, pcie]  # GPUs that can, and cannot, read each other's memory over PCIe
 compound:
   workload:
     diverse_100:

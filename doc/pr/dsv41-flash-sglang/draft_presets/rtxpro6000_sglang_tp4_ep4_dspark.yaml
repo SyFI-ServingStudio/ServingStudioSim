@@ -1,6 +1,12 @@
-# DRAFT, the runnable form of the two files beside it; it alone can select the Engram
-# approximation (backends_file). It needs profile.db rows that are not measured yet: run it with
-# --export-missing or --dry-run only. See README.md.
+# DeepSeek-V4.1-Flash with DSpark on SGLang 9d547e19, four RTX PRO 6000. Every row it needs is in profile.db.
+#
+# THE ENGRAM LOOKUP IS AN APPROXIMATION. The engine keeps one table in shared memory for the four ranks. Its
+# 36 rows (`sglang_triton`, the arch's default) are not measured, so `backends` below names
+# `sglang_triton_anonymous_table`: one GPU alone on a table in its own process's anonymous memory. Without
+# those two lines the run fails for the missing rows; nothing selects the approximation by itself.
+#
+# Scope: `fabric: pcie` only (61 rows of `pcie_p2p` are not measured). The draft's expert routing and the
+# acceptance are borrowed, and how much they move the result is not measured. See README.md.
 deployment: unified
 workload:
   # diverse_100, and for every request the average acceptance of another workload: an assumption (README.md).
@@ -11,7 +17,7 @@ workload:
   max_concurrency: 16
   run_to_end: true
 io:
-  log_dir: logs/dsv41_flash_sglang_rtxpro6000/{fabric}
+  log_dir: logs/dsv41_flash_sglang_rtxpro6000/pcie
 pools:
   main:
     groups:
@@ -23,7 +29,7 @@ pools:
           fp8: true
           draft_tokens: 6
           engram_placement: host_shared
-          fabric: ${fabric}
+          fabric: pcie  # collectives through host memory; pcie_p2p has no rows
           routing: corpus
           token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json
           draft_routing: popularity
@@ -44,6 +50,8 @@ pools:
           kv_new_token_ratio_decay_steps: 600
           kv_retract_decode_steps: 20
           decode_retraction_policy: length
+# The other 208 roles, all at the arch's defaults: a map must name every role.
 backends_file: rtxpro6000_sglang_tp4_ep4_dspark.backends.yaml
-sweep:
-  fabric: [pcie_p2p, pcie]
+backends:
+  main/unified.verify.engram.lookup: [sglang_triton_anonymous_table]  # APPROXIMATION, see above
+  main/unified.prefill.engram.lookup: [sglang_triton_anonymous_table]  # APPROXIMATION, see above
