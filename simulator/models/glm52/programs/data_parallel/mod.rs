@@ -361,22 +361,15 @@ pub fn build(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAtt
 }
 
 fn check_parallel(model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4DpAttnParallel) -> Result<(), String> {
-    if parallel.nvl_num_gpu != parallel.ep_size {
-        return Err(format!("the whole group of {} GPUs must be in one NVLink node ({} GPUs)", parallel.ep_size, parallel.nvl_num_gpu));
+    let sizes = &parallel.cudagraph_capture_sizes;
+    if !matches!(parallel.ep_size, 2 | 4 | 8) || parallel.nvl_num_gpu != parallel.ep_size {
+        return Err(format!("ep_size {} must be 2, 4 or 8, with the whole group in one NVLink node ({} GPUs)", parallel.ep_size, parallel.nvl_num_gpu));
     }
-    check_deployment(model, parallel.ep_size, parallel.max_model_len, &parallel.cudagraph_capture_sizes)
-}
-
-/// What every data-parallel deployment needs of its group, context length and CUDA graph sizes.
-pub(crate) fn check_deployment(model: &Glm52ModelCfg, ep_size: u16, max_model_len: u32, capture_sizes: &[u32]) -> Result<(), String> {
-    if !matches!(ep_size, 2 | 4 | 8) {
-        return Err(format!("ep_size {ep_size} must be 2, 4 or 8"));
+    if parallel.max_model_len == 0 || parallel.max_model_len > model.max_context.get() {
+        return Err(format!("max_model_len {} is outside the checkpoint's range", parallel.max_model_len));
     }
-    if max_model_len == 0 || max_model_len > model.max_context.get() {
-        return Err(format!("max_model_len {max_model_len} is outside the checkpoint's range"));
-    }
-    if capture_sizes.first() == Some(&0) || capture_sizes.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(format!("CUDA graph capture sizes {capture_sizes:?} must be positive, ascending and unique"));
+    if sizes.first() == Some(&0) || sizes.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(format!("CUDA graph capture sizes {sizes:?} must be positive, ascending and unique"));
     }
     Ok(())
 }

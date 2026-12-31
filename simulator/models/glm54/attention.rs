@@ -8,7 +8,7 @@
 //!                                                      sparse attention → v_up → quantize → o_proj
 //! ```
 //! Attention, the indexer's scoring and v_up run on the rank's own rows; everything else runs on the step's graph rows
-//! (`PaddedTokens`). In a whole-graph replay the two are equal ([`crate::batch::with_graph_rows`]).
+//! (`PaddedTokens`). In a whole-graph replay the two are equal (`batch.rs`).
 
 use kernel::bridge::DType;
 use kernel::Dim;
@@ -17,18 +17,12 @@ use language::dsl::{self, AsyncStream, Extent, Stash, Tensor};
 use op::compound::vllm_prefill_chunks::{FusedTopk, VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB};
 use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, IndexKey, IndexQuery, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
 
-use crate::batch::{has_rows, INDEXER_PREFILL};
-use crate::loop_config::LoopedModelCfg;
+use crate::batch::{has_rows, DECODE_REQUESTS, PREFILL_REQUESTS, VALUE_QUANTIZED_WITH_UP};
+use crate::config::Glm54ModelCfg;
+use crate::quantize_linear_input;
 
 /// How the engine stores the latent (`nvfp4_ds_mla`).
-pub const LATENT_CACHE_DTYPE: DType = DType::Nvfp4E2m1;
-/// Values that share a scale in the input of a linear layer, and the scales' layout.
-pub const LINEAR_QUANT_GROUP: u32 = 128;
-pub const LINEAR_SCALE_FORMAT: &str = "ue8m0_packed_int32";
-/// In the attention batch: its decode requests alone.
-pub const DECODE_REQUESTS: &str = "decode_requests";
-/// In the attention batch: v_up quantizes its output in the same launch.
-pub const VALUE_QUANTIZED_WITH_UP: &str = "value_quantized_with_up";
+const LATENT_CACHE_DTYPE: DType = DType::Nvfp4E2m1;
 
 const CACHE_BLOCK_SIZE: u32 = 64;
 /// The write of the KV cache, beside the query's norm.
@@ -84,12 +78,11 @@ pub struct NvfpCacheMlaBlock {
 
 impl NvfpCacheMlaBlock {
     /// sm_count is the GPU's: the engine's choice of top-k kernel depends on it.
-    pub fn new(layer: usize, looped: &LoopedModelCfg, max_model_len: u32, sm_count: u32, verify_width: u32) -> Self {
-        let model = &looped.layers;
+    pub fn new(layer: usize, model: &Glm54ModelCfg, max_model_len: u32, sm_count: u32, verify_width: u32) -> Self {
         let (hidden, heads) = (model.hidden_dim.clone(), model.num_attention_heads.clone());
         let (q_lora, kv_lora) = (model.q_lora_rank.clone(), model.kv_lora_rank.clone());
         let (nope, rope, v_head) = (model.qk_nope_head_dim.clone(), model.rope_dim.clone(), model.v_head_dim.clone());
-        let (index_heads, index_head_dim) = (model.model_num_index_heads.clone(), model.index_head_dim.clone());
+        let (index_heads, index_head_dim) = (model.num_index_heads.clone(), model.index_head_dim.clone());
         let weight = |name: &str, shape: Vec<Dim>, dtype: DType| dsl::parameter(&format!("layers.{layer}.attention.{name}.weight"), shape, dtype);
         let budget = VllmPrefillBudget::new(1, u64::from(VLLM_INDEXER_MAX_LOGITS_MB) << 20, max_model_len)
             .with_fused_topk(FusedTopk { top_k: model.index_top_k, sm_count });
@@ -135,7 +128,7 @@ impl NvfpCacheMlaBlock {
                 prefill_budget: Some(budget),
             },
             selected: attention_over(model.index_top_k),
-            window: attention_over(looped.schedule.window),
+            window: attention_over(model.schedule.window),
             verify_width,
             heads,
             q_lora,
@@ -174,18 +167,14 @@ impl NvfpCacheMlaBlock {
         (output, selection)
     }
 
-    fn quantize(&self, name: &str, input: Tensor) -> Tensor {
-        op::fp8_per_token_group_quant(name, input, LINEAR_QUANT_GROUP, LINEAR_SCALE_FORMAT)
-    }
-
     /// Everything before attention. Returns the query, the indexer's query and the KV write to wait for.
     fn project(&self, input: Tensor, indexer: Option<&IndexerWeights>) -> (Tensor, Option<IndexQuery>, dsl::AsyncHandle) {
-        let quantized = self.quantize("attention.input_quant", input);
+        let quantized = quantize_linear_input("attention.input_quant", input);
         let compressed = op::gemm("attention.fused_qkv_a", quantized, self.fused_qkv_a.transposed(), GemmOutput::New);
         dsl::define_parts(compressed, &[("q", self.q_lora.clone()), ("latent", self.kv_lora.clone()), ("rope_key", self.rope.clone())]);
         let index_projections = indexer.map(|weights| {
             // The engine quantizes the same input again for this layer.
-            let key_input = self.quantize("indexer.key_input_quant", input);
+            let key_input = quantize_linear_input("indexer.key_input_quant", input);
             let key = op::gemm("indexer.key", key_input, weights.key.transposed(), GemmOutput::New);
             (weights, IndexKey { key, norm: weights.key_norm }, op::gemm_fp32_output("indexer.head_weights", input, weights.head_weights))
         });
@@ -214,11 +203,11 @@ impl NvfpCacheMlaBlock {
         // Decode requests come first in the engine's batch.
         let prefill_rows = |value: Tensor, name: &str| {
             let after_decode = dsl::view_rows_after(value, RowCountSource::DecodeRows, RowCountSource::PrefillTokens, &format!("{name}.after_decode"));
-            dsl::on_batch(INDEXER_PREFILL, || dsl::view_leading_rows(after_decode, RowCountSource::Tokens, name))
+            dsl::on_batch(PREFILL_REQUESTS, || dsl::view_leading_rows(after_decode, RowCountSource::Tokens, name))
         };
         let (prefill_query, prefill_weights, prefill_indices) =
             (prefill_rows(query, "indexer.prefill_query"), prefill_rows(head_weights, "indexer.prefill_weights"), prefill_rows(indices, "indexer.prefill_indices"));
-        dsl::on_batch(INDEXER_PREFILL, || {
+        dsl::on_batch(PREFILL_REQUESTS, || {
             op::gather_prefill_index_keys("indexer.prefill_key_gather", indexer);
             let logits = op::causal_tail_mqa_logits_with("indexer.prefill_logits", prefill_query, prefill_weights, indexer, LaunchLog::All);
             op::causal_tail_topk_with("indexer.prefill_topk", logits, prefill_indices, indexer, LaunchLog::All);
@@ -288,7 +277,7 @@ impl NvfpCacheMlaBlock {
             || graph_rows(dsl::when(&has_own_rows, || op::batched_gemm_group_fp8_quant("attention.v_up_quant", attended, self.v_up)), "attention.fused_output_rows"),
             || {
                 let value = graph_rows(dsl::when(&has_own_rows, || batched_gemm("attention.v_up", attended, self.v_up)), "attention.output_rows");
-                dsl::when(&has_graph_rows, || self.quantize("attention.o_proj_input_quant", value))
+                dsl::when(&has_graph_rows, || quantize_linear_input("attention.o_proj_input_quant", value))
             });
         dsl::when(&has_graph_rows, || op::gemm("attention.o_proj", value, self.o_proj.transposed(), GemmOutput::New))
     }

@@ -1,4 +1,4 @@
-//! GLM-5.4's checkpoint: the layers of GLM-5.2 with a middle span that runs more than once.
+//! GLM-5.4's checkpoint: 78 layers with a middle span that runs more than once.
 //!
 //! ```text
 //! prelude (26) → loop span (28) × 2 cycles → coda (24)
@@ -9,17 +9,35 @@
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use kernel::bridge::DType;
 use kernel::kernels::dsa_sparse_mla_attention::WINDOW_SLOTS;
 use kernel::Dim;
 use serde::Deserialize;
 
-use crate::config::Glm52ModelCfg;
-
+/// Layers are the checkpoint's own, each counted once; `schedule` says how often they run.
 #[derive(Clone, Debug)]
-pub struct LoopedModelCfg {
-    /// The checkpoint's own layers, each counted once.
-    pub layers: Glm52ModelCfg,
+pub struct Glm54ModelCfg {
+    pub hidden_dim: Dim,
+    pub dense_intermediate_dim: Dim,
+    pub num_attention_heads: Dim,
+    pub q_lora_rank: Dim,
+    pub kv_lora_rank: Dim,
+    pub qk_nope_head_dim: Dim,
+    pub rope_dim: Dim,
+    pub v_head_dim: Dim,
+    pub num_index_heads: Dim,
+    pub index_head_dim: Dim,
+    pub index_top_k: u32,
+    pub max_context: Dim,
+    pub num_experts: Dim,
+    pub router_top_k: u32,
+    pub moe_intermediate_dim: Dim,
+    pub num_shared_experts: u32,
+    pub vocab_size: Dim,
+    pub num_layers: u32,
+    /// Layers that compute their own top-k; the others share an earlier layer's.
+    pub full_index_layers: Vec<u32>,
+    /// `dense` or `sparse` (MoE), by layer.
+    pub mlp_layer_types: Vec<String>,
     pub schedule: LoopSchedule,
 }
 
@@ -97,7 +115,6 @@ struct JsonText {
     index_n_heads: u32,
     index_head_dim: u32,
     index_topk: u32,
-    index_share_for_mtp_iteration: bool,
     max_position_embeddings: u32,
     n_routed_experts: u32,
     num_experts_per_tok: u32,
@@ -115,10 +132,10 @@ struct JsonText {
     loop_swa_window: u32,
 }
 
-impl LoopedModelCfg {
+impl Glm54ModelCfg {
     /// Executions of a MoE layer in one forward; a routing capture has one entry for each.
     pub fn moe_visits(&self) -> u32 {
-        self.schedule.visits().iter().filter(|visit| self.layers.mlp_layer_types[visit.layer as usize] == "sparse").count() as u32
+        self.schedule.visits().iter().filter(|visit| self.mlp_layer_types[visit.layer as usize] == "sparse").count() as u32
     }
 
     pub fn from_json(path: &Path) -> Result<Self> {
@@ -127,13 +144,13 @@ impl LoopedModelCfg {
     }
 }
 
-fn parse(text: &str) -> Result<LoopedModelCfg> {
+fn parse(text: &str) -> Result<Glm54ModelCfg> {
     let checkpoint: JsonCheckpoint = serde_json::from_str(text).context("parsing JSON")?;
     ensure!(checkpoint.architectures == ["GlmLoopForConditionalGeneration"], "architectures must be [GlmLoopForConditionalGeneration]");
     let raw = checkpoint.text_config;
     ensure!(raw.model_type == "glm_loop_text", "model_type must be glm_loop_text");
     ensure!(raw.dtype == "bfloat16", "dtype must be bfloat16");
-    // What the shared routing rule prices (layers/ffn.rs).
+    // What the routing rule prices (ffn.rs).
     ensure!(raw.scoring_func == "sigmoid" && raw.n_group == 1 && raw.topk_group == 1 && raw.routed_scaling_factor == 2.5,
         "the router must score with a sigmoid, use one group and scale the output by 2.5");
     let schedule = LoopSchedule {
@@ -154,7 +171,7 @@ fn parse(text: &str) -> Result<LoopedModelCfg> {
     }
     ensure!(raw.indexer_types[0] == "full", "the first layer must compute its own top-k");
     let full_index_layers = (0..layer_count).filter(|&layer| raw.indexer_types[layer as usize] == "full").collect();
-    let layers = Glm52ModelCfg {
+    Ok(Glm54ModelCfg {
         hidden_dim: Dim::param("hidden_size", raw.hidden_size),
         dense_intermediate_dim: Dim::param("intermediate_size", raw.intermediate_size),
         num_attention_heads: Dim::param("num_attention_heads", raw.num_attention_heads),
@@ -163,7 +180,7 @@ fn parse(text: &str) -> Result<LoopedModelCfg> {
         qk_nope_head_dim: Dim::param("qk_nope_head_dim", raw.qk_nope_head_dim),
         rope_dim: Dim::param("qk_rope_head_dim", raw.qk_rope_head_dim),
         v_head_dim: Dim::param("v_head_dim", raw.v_head_dim),
-        model_num_index_heads: Dim::param("index_n_heads", raw.index_n_heads),
+        num_index_heads: Dim::param("index_n_heads", raw.index_n_heads),
         index_head_dim: Dim::param("index_head_dim", raw.index_head_dim),
         index_top_k: raw.index_topk,
         max_context: Dim::param("max_position_embeddings", raw.max_position_embeddings),
@@ -173,13 +190,10 @@ fn parse(text: &str) -> Result<LoopedModelCfg> {
         num_shared_experts: raw.n_shared_experts,
         vocab_size: Dim::param("vocab_size", raw.vocab_size),
         num_layers: layer_count,
-        dtype: DType::Bf16,
         full_index_layers,
-        indexer_types: raw.indexer_types,
         mlp_layer_types: raw.mlp_layer_types,
-        index_share_for_mtp_iteration: raw.index_share_for_mtp_iteration,
-    };
-    Ok(LoopedModelCfg { layers, schedule })
+        schedule,
+    })
 }
 
 #[cfg(test)]
@@ -188,18 +202,18 @@ mod tests {
 
     #[test]
     fn the_checkpoint_runs_106_layers_from_78() {
-        let model = LoopedModelCfg::from_json(&model_testing::test_support::config_file("glm54_nvfp4.json")).unwrap();
+        let model = Glm54ModelCfg::from_json(&model_testing::test_support::config_file("glm54_nvfp4.json")).unwrap();
         let visits = model.schedule.visits();
-        assert_eq!((visits.len(), model.layers.num_layers), (106, 78));
+        assert_eq!((visits.len(), model.num_layers), (106, 78));
         assert_eq!(model.moe_visits(), 103);
         assert_eq!(visits.iter().filter(|visit| visit.repeats_layer()).count() as u32, model.schedule.windowed_visits());
         assert_eq!(visits[53], LayerVisit { layer: 53, region: Region::Cycle(0) });
         assert_eq!(visits[54], LayerVisit { layer: 26, region: Region::Cycle(1) });
         assert_eq!(visits[81], LayerVisit { layer: 53, region: Region::Cycle(1) });
         assert_eq!(visits[82], LayerVisit { layer: 54, region: Region::Coda });
-        assert_eq!(model.layers.full_index_layers.len(), 21);
+        assert_eq!(model.full_index_layers.len(), 21);
         // The loop span starts on a layer with an indexer, so a cycle never needs the prelude's top-k.
-        assert!(model.layers.full_index_layers.contains(&model.schedule.prelude_layers));
+        assert!(model.full_index_layers.contains(&model.schedule.prelude_layers));
     }
 
     /// Catches a layout the program would panic on or leave a gate out of, and a window with no measured rows.

@@ -30,7 +30,7 @@ pub use model_shared::spec::{ModelSpec, RoutingKind};
 use model_shared::spec::ArchParams;
 
 use crate::models::{
-    deepseek_v4, deepseek_v41, ergo, glm52, glm53_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen35, qwen36_local, qwen3_moe,
+    deepseek_v4, deepseek_v41, ergo, glm52, glm53_flash, glm54, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen35, qwen36_local, qwen3_moe,
     qwen4_exp,
 };
 
@@ -98,8 +98,8 @@ pub enum IterArchSel {
     Glm52VllmNvfp4PpDsaMoe(glm52::archs::Glm52VllmNvfp4PpDsaMoe),
     Glm52VllmNvfp4DsaMoeSpeculative(glm52::archs::Glm52VllmNvfp4DsaMoeSpeculative),
     Glm53VllmNvfp4DsaMoeDflash2(glm52::archs::Glm53VllmNvfp4DsaMoeDflash2),
-    Glm54VllmNvfp4DpAttnEpMoe(glm52::archs::Glm54VllmNvfp4DpAttnEpMoe),
-    Glm54VllmNvfp4DpAttnEpMoeDflash2(glm52::archs::Glm54VllmNvfp4DpAttnEpMoeDflash2),
+    Glm54VllmNvfp4DpAttnEpMoe(glm54::archs::Glm54VllmNvfp4DpAttnEpMoe),
+    Glm54VllmNvfp4DpAttnEpMoeDflash2(glm54::archs::Glm54VllmNvfp4DpAttnEpMoeDflash2),
     Glm53FlashVllmFp8KdaDsaMoe(glm53_flash::archs::Glm53FlashVllmFp8KdaDsaMoe),
     Glm53FlashVllmFp8PpKdaDsaMoe(glm53_flash::archs::Glm53FlashVllmFp8PpKdaDsaMoe),
     Glm53FlashVllmFp8DpAttnEpMoe(glm53_flash::archs::Glm53FlashVllmFp8DpAttnEpMoe),

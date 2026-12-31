@@ -3,5 +3,4 @@
 pub mod attention;
 pub mod decoder;
 pub mod ffn;
-pub mod looped_attention;
 pub mod mtp;

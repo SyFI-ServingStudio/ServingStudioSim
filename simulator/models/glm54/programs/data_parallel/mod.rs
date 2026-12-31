@@ -11,14 +11,13 @@
 //! ```
 //! With DFlash2, each rank then drafts for its own requests ([`model_shared::dflash2_draft`]) from the residual stream at a few visits.
 //!
-//! The ranks replay CUDA graphs together, padded to the busiest rank's size ([`crate::programs::data_parallel::rules`]).
-//! Follows vLLM c314ea5e and its B200 capture of 2026-12-31.
+//! The ranks replay CUDA graphs together, padded to the busiest rank's size (`batch.rs`).
 
 #[cfg(test)]
 mod tests;
 
 use common::Fabric;
-use contract::kv_layout::{ElementType, KvCacheLayout, KvCachePart, KvElements, KvPrecision, ModelRole};
+use contract::kv_layout::KvCacheLayout;
 use contract::{IterwiseUnifiedModel, SpeculativeArchInput, SpeculativeUnifiedModel, UnifiedArchInput};
 use kernel::bridge::DType;
 use kernel::expert_demand::ExpertDemand;
@@ -29,29 +28,21 @@ use kernel::kernels::{
     MlaNormRopeCacheWriteSpec, MlaQueryRopeFp8QuantSpec, MoeGroupedTopkSpec, MoeNvfp4InputStagingSpec, ResidualRmsNormSpec, RmsNormSpec, SiluAndMulSpec, SingleGemmSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfApiBridge, SlotInput};
-use language::batch::{BatchStep, DecodeRequest, IterationBatch, RowCountSource};
+use language::batch::{IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Approximation, Extent, Tensor};
 use model_shared::dflash2_draft::checkpoint::GLM54_DFLASH2;
-use model_shared::dflash2_draft::{draft_batches, Dflash2Draft};
+use model_shared::dflash2_draft::{Dflash2Draft, Dflash2DraftChain};
 use op::{self, CommunicationGroup, ExpertGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs};
 
-use crate::batch::{group_batch, has_rows, is_uniform_decode, with_graph_rows, GraphReplay, ATTENTION, LOGITS_ROWS};
-use crate::dflash2::{check_dflash2, Dflash2Deployment};
-use crate::kv_layout::{indexer_bytes_per_layer_token, DSA_INDEX_KEY_PRECISION, KV_LORA_RANK, MLA_LATENT_PART, ROPE_DIM};
-use crate::layers::decoder::DecoderLayer;
-use crate::layers::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp};
-use crate::layers::looped_attention::{KeyBanks, NvfpCacheMlaBlock, Selection, DECODE_REQUESTS, LINEAR_QUANT_GROUP, LINEAR_SCALE_FORMAT, VALUE_QUANTIZED_WITH_UP};
-use crate::loop_config::{LayerVisit, LoopedModelCfg, Region};
-use crate::programs::data_parallel::check_deployment;
-use crate::programs::data_parallel::rules::{normalize_input, MAX_RANK_BATCH_TOKENS};
+use crate::attention::{KeyBanks, NvfpCacheMlaBlock, Selection};
+use crate::batch::{has_rows, ATTENTION, GRAPH_ROWS, LOGITS_ROWS, SCHEDULED_ROWS};
+use crate::config::{Glm54ModelCfg, LayerVisit, Region};
+use crate::ffn::{DenseMlp, MoeWeights};
+use crate::kv_layout::{draft_kv_part, kv_cache_layout};
 
-/// Rows a rank launches outside attention: the busiest rank's CUDA graph, or the rank's own rows in an eager step.
-const GRAPH_ROWS: RowCountSource = RowCountSource::Named("graph_rows");
-/// The rows that go to experts: a rank's own, without padding.
-const SCHEDULED_ROWS: RowCountSource = RowCountSource::Named("scheduled_rows");
-/// The most rows v_up runs through a GEMV per head, which does not quantize (vLLM `Fp8Gemv.MAX_TOKENS`).
-const HEAD_GEMV_MAX_ROWS: u32 = 2;
+/// One engine's step budget (vLLM's default `max_num_batched_tokens`); it bounds the grid of the MegaMoE launch.
+const MAX_RANK_BATCH_TOKENS: u32 = 8_192;
 /// Format of the shared expert in the MegaMoE launch.
 const SHARED_EXPERT_DTYPE: DType = DType::Mxfp8E4m3;
 /// The draft reads the residual stream before these visits; the last is the final norm's input (`aux_hidden_state_layer_ids`).
@@ -60,7 +51,7 @@ const DRAFT_TAPS: [usize; GLM54_DFLASH2.num_aux_layers as usize] = [82, 88, 94, 
 const DRAFT_CACHE_DTYPE: DType = DType::Bf16;
 
 #[derive(Clone, Debug)]
-pub struct LoopedDataParallel {
+pub struct Glm54DataParallel {
     /// Attention DP ranks, which are also the expert-parallel group.
     pub ep_size: u16,
     pub max_model_len: u32,
@@ -69,22 +60,13 @@ pub struct LoopedDataParallel {
     pub cudagraph_capture_sizes: Vec<u32>,
 }
 
-/// The dense MLP's two gemms, each on an input quantized just before it.
-struct DenseMlp {
-    weights: SwigluMlp,
-    intermediate: Dim,
-}
-
-impl DenseMlp {
-    fn forward(&self, normed: Tensor) -> Tensor {
-        let linear = |name: &str, input: Tensor, weight: Tensor| {
-            let quantized = op::fp8_per_token_group_quant(&format!("{name}_input_quant"), input, LINEAR_QUANT_GROUP, LINEAR_SCALE_FORMAT);
-            op::gemm(name, quantized, weight.transposed(), GemmOutput::New)
-        };
-        let [gate_up, down] = self.weights.weights();
-        let gate_up = linear("dense_ffn.gate_up", normed, gate_up);
-        linear("dense_ffn.down", op::silu_and_mul("dense_ffn.act_and_mul", gate_up, self.intermediate.clone()), down)
-    }
+/// One DFlash2 draft on each rank.
+#[derive(Clone)]
+pub struct Dflash2Deployment {
+    pub draft_tokens: u32,
+    /// Longest context each draft layer reads.
+    pub sliding_window: u32,
+    pub chain: Dflash2DraftChain,
 }
 
 enum FeedForward {
@@ -130,7 +112,7 @@ struct ExpertInputs {
     selected: [Tensor; 2],
 }
 
-struct LoopedProgram {
+struct Glm54Program {
     embedding: Tensor,
     visits: Vec<LayerVisit>,
     layers: Vec<Layer>,
@@ -144,7 +126,7 @@ struct LoopedProgram {
     draft: Option<Dflash2Draft>,
 }
 
-impl LoopedProgram {
+impl Glm54Program {
     fn each_rank<Output>(&self, region: impl FnMut(u32) -> Output) -> Vec<Output> {
         dsl::per_rank_with_local_batch(self.rank_count, region)
     }
@@ -295,12 +277,12 @@ impl LoopedProgram {
             placement: SlotPlacement::Contiguous,
             max_rows_per_rank: MAX_RANK_BATCH_TOKENS,
         };
-        let shared = FusedSharedExperts { count: moe.shared_expert_count, weights: moe.shared_experts.weights().to_vec() };
+        let shared = FusedSharedExperts { count: moe.shared_expert_count, weights: moe.shared_experts.to_vec() };
         op::mega_moe("moe.mega_moe", &ranks, SCHEDULED_ROWS, Some(shared), SHARED_EXPERT_DTYPE, &experts, false)
     }
 }
 
-/// The kernels of vLLM's nightly for this model; the attention calls are in [`crate::layers::looped_attention`].
+/// The kernels of vLLM's nightly for this model; the attention calls are in [`crate::attention`].
 fn backend_defaults() -> BackendDefaults {
     BackendDefaults::new()
         .kind::<ElementwiseSpec>(&["triton"])
@@ -335,59 +317,74 @@ fn backend_defaults() -> BackendDefaults {
         .kind::<MegaMoeSpec>(&["deepgemm_nvfp4_mxfp8_shared_sm100"])
 }
 
-/// demand is that of the MoE visits, in order: with a draft, of draft_tokens + 1 consecutive rows per request, otherwise of one.
-pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParallel, demand: &ExpertDemand, dflash2: Option<&Dflash2Deployment>, bridge: &PerfApiBridge)
-    -> Result<UnisonLoopedDpModel, BuildError> {
-    let invalid = |reason: String| BuildError::InvalidProgram { program: name.clone(), reason };
-    let model = &looped.layers;
-    if demand.num_experts() != model.num_experts.get() as usize {
-        return Err(invalid(format!("the expert demand covers {} experts, but the model has {}", demand.num_experts(), model.num_experts.get())));
+/// verify_width: rows of a decode request.
+fn check_deployment(model: &Glm54ModelCfg, parallel: &Glm54DataParallel, verify_width: u32) -> Result<(), String> {
+    let Glm54DataParallel { ep_size, max_model_len, cudagraph_capture_sizes: sizes, .. } = parallel;
+    if !matches!(ep_size, 2 | 4 | 8) {
+        return Err(format!("ep_size {ep_size} must be 2, 4 or 8"));
     }
-    check_deployment(model, parallel.ep_size, parallel.max_model_len, &parallel.cudagraph_capture_sizes).map_err(invalid)?;
-    if let Some(dflash2) = dflash2 {
-        check_dflash2(&name, dflash2)?;
+    if !(1..=model.max_context.get()).contains(max_model_len) {
+        return Err(format!("max_model_len {max_model_len} is outside the checkpoint's range"));
     }
-    let draft_tokens = dflash2.map_or(0, |dflash2| dflash2.draft_tokens);
+    if sizes.first() == Some(&0) || sizes.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(format!("CUDA graph capture sizes {sizes:?} must be positive, ascending and unique"));
+    }
     // A verify step replays the next graph that holds it, and the program fills that graph with whole requests.
-    let (mut smaller, verify_width) = (0, draft_tokens + 1);
-    for &size in &parallel.cudagraph_capture_sizes {
+    let mut smaller = 0;
+    for &size in sizes {
         if size % verify_width != 0 && size / verify_width > smaller / verify_width {
-            return Err(invalid(format!("a verify step replays CUDA graph size {size}, which does not hold whole requests of {verify_width} rows")));
+            return Err(format!("a verify step replays CUDA graph size {size}, which does not hold whole requests of {verify_width} rows"));
         }
         smaller = size;
     }
-    let mut layout = kv_cache_layout(looped);
+    Ok(())
+}
+
+fn check_dflash2(dflash2: &Dflash2Deployment) -> Result<(), String> {
+    if dflash2.draft_tokens == 0 || dflash2.sliding_window == 0 {
+        return Err("DFlash2 needs draft_tokens and sliding_window above 0".to_string());
+    }
+    dflash2.chain.validate().map_err(|reason| reason.to_string())
+}
+
+/// demand is that of the MoE visits, in order: with a draft, of draft_tokens + 1 consecutive rows per request, otherwise of one.
+pub fn build(name: String, model: &Glm54ModelCfg, parallel: &Glm54DataParallel, demand: &ExpertDemand, dflash2: Option<&Dflash2Deployment>, bridge: &PerfApiBridge)
+    -> Result<UnisonGlm54DpModel, BuildError> {
+    let invalid = |reason: String| BuildError::InvalidProgram { program: name.clone(), reason };
+    if demand.num_experts() != model.num_experts.get() as usize {
+        return Err(invalid(format!("the expert demand covers {} experts, but the model has {}", demand.num_experts(), model.num_experts.get())));
+    }
+    let draft_tokens = dflash2.map_or(0, |dflash2| dflash2.draft_tokens);
+    check_deployment(model, parallel, draft_tokens + 1).map_err(invalid)?;
+    if let Some(dflash2) = dflash2 {
+        check_dflash2(dflash2).map_err(invalid)?;
+    }
+    let mut layout = kv_cache_layout(model);
     let sm_count = common::gpu::sm_count(&parallel.gpu_name).ok_or_else(|| invalid(format!("gpu/spec.json records no sm_count for {}", parallel.gpu_name)))?;
     let rank_count = u32::from(parallel.ep_size);
     let recording = dsl::record(&parallel.gpu_name, || {
-        dsl::provide_row_counts(crate::batch::PROVIDED_ROW_COUNTS);
-        dsl::provide_row_counts(&[GRAPH_ROWS, SCHEDULED_ROWS]);
+        dsl::provide_row_counts(&[LOGITS_ROWS, GRAPH_ROWS, SCHEDULED_ROWS]);
         let hidden = model.hidden_dim.clone();
         let layer = |index: usize| Layer {
-            attention: NvfpCacheMlaBlock::new(index, looped, parallel.max_model_len, sm_count, draft_tokens + 1),
-            post_attention_norm: DecoderLayer::norm_weight(index, model),
+            attention: NvfpCacheMlaBlock::new(index, model, parallel.max_model_len, sm_count, draft_tokens + 1),
+            post_attention_norm: dsl::parameter(&format!("layers.{index}.post_attention_norm.weight"), vec![hidden.clone()], DType::Bf16),
             feed_forward: if model.mlp_layer_types[index] == "dense" {
-                let intermediate = model.dense_intermediate_dim.clone();
-                FeedForward::Dense(DenseMlp { weights: SwigluMlp::new(index, "dense_ffn", &hidden, intermediate.clone(), DType::Fp8E4m3), intermediate })
+                FeedForward::Dense(DenseMlp::new(index, model))
             } else {
-                FeedForward::Moe(MoeWeights::new(index, model, routing(model, demand), ExpertSplit::ByExpert { rank_count }, 1, DType::Nvfp4E2m1, DType::Fp8E4m3))
+                FeedForward::Moe(MoeWeights::new(index, model, demand, rank_count))
             },
         };
         let draft = dflash2.map(|dflash2| {
             let single = CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink };
             let draft = Dflash2Draft::new(&GLM54_DFLASH2, single, dflash2.draft_tokens, dflash2.sliding_window, DRAFT_CACHE_DTYPE, &dflash2.chain);
-            layout = layout.clone().with_part(
-                KvCachePart::sliding_window("dflash2_draft", dflash2.sliding_window, draft.kv_bytes_per_token(), KvPrecision::of(draft.kv_dtype()))
-                    .padded_to(unwindowed_token_bytes(looped))
-                    .held_by(ModelRole::Draft),
-            );
+            layout = layout.clone().with_part(draft_kv_part(model, &draft, dflash2.sliding_window));
             draft
         });
-        LoopedProgram {
+        Glm54Program {
             embedding: dsl::parameter("embedding.weight", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16),
-            visits: looped.schedule.visits(),
+            visits: model.schedule.visits(),
             layers: (0..model.num_layers as usize).map(layer).collect(),
-            gates: (0..looped.schedule.cycles).map(|cycle| LoopGate {
+            gates: (0..model.schedule.cycles).map(|cycle| LoopGate {
                 weight: dsl::parameter(&format!("loop_gate.{cycle}.weight"), vec![Dim::lit(1), hidden.clone()], DType::Bf16),
                 bias: dsl::parameter(&format!("loop_gate.{cycle}.bias"), vec![Dim::lit(1)], DType::Bf16),
             }).collect(),
@@ -395,7 +392,7 @@ pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParalle
             final_norm: dsl::parameter("final_norm.weight", vec![hidden.clone()], DType::Bf16),
             lm_head: dsl::parameter("lm_head.weight", vec![model.vocab_size.clone(), hidden.clone()], DType::Bf16),
             hidden,
-            window: Dim::param("loop_swa_window", looped.schedule.window),
+            window: Dim::param("loop_swa_window", model.schedule.window),
             rank_count,
             draft,
         }.forward();
@@ -405,93 +402,29 @@ pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParalle
         None => backend_defaults(),
     };
     let forward = CompiledProgram::build(&recording, "forward", &name, LayerFolding::AllIdentical, &backends, bridge)?;
-    Ok(UnisonLoopedDpModel { name, forward, parallel: parallel.clone(), draft_tokens, kv_cache_layout: layout })
-}
-
-/// One MLA layer's NVFP4 latent and FP8 rope key.
-const LATENT_BYTES: u64 = (KV_LORA_RANK / 2 + KV_LORA_RANK / 16 + ROPE_DIM) as u64;
-
-/// What the parts that keep every token store of each.
-fn unwindowed_token_bytes(looped: &LoopedModelCfg) -> u64 {
-    u64::from(looped.layers.num_layers) * LATENT_BYTES + looped.layers.full_index_layers.len() as u64 * indexer_bytes_per_layer_token()
-}
-
-/// One rank's KV. A layer that a later cycle runs again keeps a second, windowed latent; that visit has no index keys.
-/// vLLM gives each window its own blocks out of the one pool, and a block has the size the unwindowed parts need, so a
-/// window pads to it (`kv_cache_planning.py`, `_get_packed_kv_cache_groups`).
-fn kv_cache_layout(looped: &LoopedModelCfg) -> KvCacheLayout {
-    let precision = || KvPrecision::mixed(&[
-        ("latent", KvElements::block_scaled(ElementType::Fp4E2m1, ElementType::Fp8E4m3, 16)),
-        ("rope key", KvElements::plain(ElementType::Fp8E4m3)),
-    ]);
-    KvCacheLayout::new()
-        .with_part(KvCachePart::per_token(MLA_LATENT_PART, u64::from(looped.layers.num_layers) * LATENT_BYTES, precision()))
-        .with_part(
-            KvCachePart::sliding_window("mla_later_cycle", looped.schedule.window, u64::from(looped.schedule.windowed_visits()) * LATENT_BYTES, precision())
-                .padded_to(unwindowed_token_bytes(looped)),
-        )
-        .with_part(KvCachePart::per_token("indexer", looped.layers.full_index_layers.len() as u64 * indexer_bytes_per_layer_token(), DSA_INDEX_KEY_PRECISION))
+    Ok(UnisonGlm54DpModel { name, forward, parallel: parallel.clone(), draft_tokens, kv_cache_layout: layout })
 }
 
 // ───────────────────────── Sim interface ─────────────────────────
 
 /// Runs as [`IterwiseUnifiedModel`] when draft_tokens is 0, otherwise as [`SpeculativeUnifiedModel`].
-pub struct UnisonLoopedDpModel {
-    pub name: String,
-    pub forward: CompiledProgram,
-    parallel: LoopedDataParallel,
+pub struct UnisonGlm54DpModel {
+    name: String,
+    forward: CompiledProgram,
+    parallel: Glm54DataParallel,
     draft_tokens: u32,
     kv_cache_layout: KvCacheLayout,
 }
 
-impl UnisonLoopedDpModel {
-    fn iteration_batch(&self, input: &SpeculativeArchInput) -> Result<IterationBatch, String> {
-        if input.draft_tokens != self.draft_tokens {
-            return Err(format!("draft_tokens {} differs from the deployment's {}", input.draft_tokens, self.draft_tokens));
-        }
-        let verify_width = self.draft_tokens + 1;
-        let batch = normalize_input(input, self.parallel.ep_size, self.parallel.max_model_len, &self.parallel.cudagraph_capture_sizes)?;
-        if batch.gathered_tokens == 0 {
-            return Err("an iteration needs at least one token".to_string());
-        }
-        let ranks: Vec<IterationBatch> = batch.groups.iter().enumerate().map(|(rank, group)| {
-            let mut rank_batch = group_batch(group, verify_width)
-                .with_row_count("graph_rows", batch.rows[rank])
-                .with_row_count("scheduled_rows", input.groups[rank].batch_tokens);
-            rank_batch.padded_token_count = batch.rows[rank];
-            rank_batch.decode_requests = input.groups[rank].decode_requests.iter().map(|request| DecodeRequest::single(request.kv_len)).collect();
-            rank_batch
-        }).collect();
-        // The ranks agree on the lowest mode: one prefilling rank breaks every rank's graph at attention.
-        let replay = if batch.replays_graph && ranks.iter().all(is_uniform_decode) { GraphReplay::WholeStep } else { GraphReplay::BrokenAtAttention };
-        let ranks = ranks.into_iter().zip(&batch.rows).zip(&input.groups).map(|((rank_batch, &graph_rows), group)| {
-            let rank_batch = with_attention_details(with_graph_rows(rank_batch, graph_rows, replay, verify_width), replay);
-            if self.draft_tokens == 0 { rank_batch } else { draft_batches(rank_batch, group, self.draft_tokens) }
-        }).collect();
-        let scheduled = input.groups.iter().map(|group| group.batch_tokens).sum();
-        Ok(IterationBatch::from_rank_batches(ranks).with_row_count("scheduled_rows", scheduled))
-    }
-
+impl UnisonGlm54DpModel {
     fn checked_batch(&self, input: &SpeculativeArchInput) -> IterationBatch {
-        self.iteration_batch(input).unwrap_or_else(|reason| panic!("{}: {reason}", self.name))
+        self.parallel.iteration_batch(input, self.draft_tokens).unwrap_or_else(|reason| panic!("{}: {reason}", self.name))
     }
 }
 
-/// Adds to the [`ATTENTION`] batch what this engine's attention also depends on.
-fn with_attention_details(mut batch: IterationBatch, replay: GraphReplay) -> IterationBatch {
-    let attention = batch.step(BatchStep::Named(ATTENTION)).clone();
-    let decode_rows = attention.decode_row_count();
-    let decode = IterationBatch { token_count: decode_rows, padded_token_count: decode_rows, request_count: attention.decode_requests.len() as u32, decode_requests: attention.decode_requests.clone(), ..Default::default() };
-    let quantizes = replay == GraphReplay::WholeStep && attention.token_count > HEAD_GEMV_MAX_ROWS;
-    let detailed = attention.with_named_batch(DECODE_REQUESTS, decode).with_flag(VALUE_QUANTIZED_WITH_UP, quantizes);
-    let (_, slot) = batch.named_batches.iter_mut().find(|(name, _)| *name == ATTENTION).expect("found above");
-    *slot = detailed;
-    batch
-}
-
-impl IterwiseUnifiedModel for UnisonLoopedDpModel {
+impl IterwiseUnifiedModel for UnisonGlm54DpModel {
     fn check_input(&self, input: &UnifiedArchInput) -> Result<(), String> {
-        self.iteration_batch(&input.without_drafts()).map(drop)
+        self.parallel.iteration_batch(&input.without_drafts(), self.draft_tokens).map(drop)
     }
     fn eval_iter(&self, input: &UnifiedArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
         self.forward.eval(&self.checked_batch(&input.without_drafts()), slots, scratch)
@@ -521,9 +454,9 @@ impl IterwiseUnifiedModel for UnisonLoopedDpModel {
     }
 }
 
-impl SpeculativeUnifiedModel for UnisonLoopedDpModel {
+impl SpeculativeUnifiedModel for UnisonGlm54DpModel {
     fn check_input(&self, input: &SpeculativeArchInput) -> Result<(), String> {
-        self.iteration_batch(input).map(drop)
+        self.parallel.iteration_batch(input, self.draft_tokens).map(drop)
     }
     fn eval_speculative_iter(&self, input: &SpeculativeArchInput, slots: &mut Vec<LeafMetrics>, scratch: &mut Vec<LeafMetrics>) -> LeafMetrics {
         self.forward.eval(&self.checked_batch(input), slots, scratch)

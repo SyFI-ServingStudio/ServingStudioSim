@@ -7,23 +7,22 @@ use contract::ArchGroupInput;
 use model_testing::test_support::{assert_refuses_bad_steps, call_inputs, call_ran, config_file, group, iteration, tree_from, Evaluated};
 use serde_json::json;
 
-use super::{build, LoopedDataParallel, UnisonLoopedDpModel};
-use crate::dflash2::Dflash2Deployment;
-use crate::loop_config::LoopedModelCfg;
-use crate::tests::{speculative_group, speculative_iteration};
+use super::{build, Dflash2Deployment, Glm54DataParallel, UnisonGlm54DpModel};
+use crate::batch::tests::{speculative_group, speculative_iteration};
+use crate::config::Glm54ModelCfg;
 
 const RANKS: u16 = 8;
 
-fn model() -> UnisonLoopedDpModel {
+fn model() -> UnisonGlm54DpModel {
     model_with(None)
 }
 
-fn model_with(dflash2: Option<&Dflash2Deployment>) -> UnisonLoopedDpModel {
+fn model_with(dflash2: Option<&Dflash2Deployment>) -> UnisonGlm54DpModel {
     deployed(&parallel(), dflash2).unwrap()
 }
 
-fn parallel() -> LoopedDataParallel {
-    LoopedDataParallel {
+fn parallel() -> Glm54DataParallel {
+    Glm54DataParallel {
         ep_size: RANKS,
         max_model_len: 131_072,
         gpu_name: "NVIDIA B200".to_string(),
@@ -31,12 +30,12 @@ fn parallel() -> LoopedDataParallel {
     }
 }
 
-fn deployed(parallel: &LoopedDataParallel, dflash2: Option<&Dflash2Deployment>) -> Result<UnisonLoopedDpModel, BuildError> {
-    let looped = LoopedModelCfg::from_json(&config_file("glm54_nvfp4.json")).unwrap();
-    build("glm54".to_string(), &looped, parallel, &ExpertDemand::uniform(256), dflash2, &PerfApiBridge::structure_only().answering_misses())
+fn deployed(parallel: &Glm54DataParallel, dflash2: Option<&Dflash2Deployment>) -> Result<UnisonGlm54DpModel, BuildError> {
+    let model = Glm54ModelCfg::from_json(&config_file("glm54_nvfp4.json")).unwrap();
+    build("glm54".to_string(), &model, parallel, &ExpertDemand::uniform(256), dflash2, &PerfApiBridge::structure_only().answering_misses())
 }
 
-fn evaluate(model: &UnisonLoopedDpModel, groups: &[ArchGroupInput]) -> Evaluated {
+fn evaluate(model: &UnisonGlm54DpModel, groups: &[ArchGroupInput]) -> Evaluated {
     Evaluated::iterwise(model, tree_from(IterwiseUnifiedModel::cost_log_manifest(model)), &iteration(RANKS, groups))
 }
 
@@ -101,18 +100,18 @@ fn a_repeated_layer_keeps_a_window_of_latent_and_no_index_keys() {
 #[test]
 fn bad_deployments_are_refused() {
     for ep_size in [0, 3] {
-        assert!(deployed(&LoopedDataParallel { ep_size, ..parallel() }, None).is_err());
+        assert!(deployed(&Glm54DataParallel { ep_size, ..parallel() }, None).is_err());
     }
     for cudagraph_capture_sizes in [vec![8, 4], vec![0, 8], vec![8, 8]] {
-        assert!(deployed(&LoopedDataParallel { cudagraph_capture_sizes, ..parallel() }, None).is_err());
+        assert!(deployed(&Glm54DataParallel { cudagraph_capture_sizes, ..parallel() }, None).is_err());
     }
     // One request's 8 verify rows would replay the graph of 9.
     let draft = Dflash2Deployment { draft_tokens: 7, sliding_window: 2_048, chain: Default::default() };
-    let odd_graph = LoopedDataParallel { cudagraph_capture_sizes: vec![1, 2, 4, 9, 16], ..parallel() };
+    let odd_graph = Glm54DataParallel { cudagraph_capture_sizes: vec![1, 2, 4, 9, 16], ..parallel() };
     assert!(deployed(&odd_graph, Some(&draft)).is_err());
     assert!(deployed(&odd_graph, None).is_ok());
     // No verify step replays the graph of 9 after one of 8.
-    let unused_graph = LoopedDataParallel { cudagraph_capture_sizes: vec![1, 2, 4, 8, 9, 16], ..parallel() };
+    let unused_graph = Glm54DataParallel { cudagraph_capture_sizes: vec![1, 2, 4, 8, 9, 16], ..parallel() };
     assert!(deployed(&unused_graph, Some(&draft)).is_ok());
 }
 

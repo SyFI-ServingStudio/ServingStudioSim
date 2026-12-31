@@ -85,6 +85,7 @@ model-deepseek-v41 = { path = "simulator/models/deepseek_v41" }
 model-ergo = { path = "simulator/models/ergo" }
 model-glm52 = { path = "simulator/models/glm52" }
 model-glm53-flash = { path = "simulator/models/glm53_flash" }
+model-glm54 = { path = "simulator/models/glm54" }
 model-inkling = { path = "simulator/models/inkling" }
 model-kimi-k31 = { path = "simulator/models/kimi_k31" }
 model-llama3 = { path = "simulator/models/llama3" }

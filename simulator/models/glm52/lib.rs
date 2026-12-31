@@ -12,7 +12,6 @@ pub mod config;
 pub mod dflash2;
 pub mod kv_layout;
 pub mod layers;
-pub mod loop_config;
 pub mod programs;
 pub mod vllm_backends;
 pub mod vllm_rules;
