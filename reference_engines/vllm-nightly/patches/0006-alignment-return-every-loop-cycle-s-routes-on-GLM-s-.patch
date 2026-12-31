@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kanzhu <noreply@localhost>
+Date: Thu, 31 Dec 2026 02:38:34 -0800
+Subject: [PATCH] alignment: return every loop cycle's routes on GLM's MegaMoE
+ path
+
+The DP + EP MegaMoE forward bypasses MoERunner, so no routed-experts hook
+ever fired, and loop cycles share one MoE module, so one layer id could not
+name both executions. Each effective layer now owns a capture row.
+---
+ .../fused_moe/routed_experts_capturer.py      |  3 ++
+ vllm/models/glm_loop/nvidia/ep_mega_moe.py    | 34 ++++++++++++++++++-
+ vllm/models/glm_loop/nvidia/model.py          | 11 +++++-
+ 3 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py b/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py
+index db9d2a017a6e8104869581318d10782c805893f5..a03f71cfd5117c8b39fac191827511e0b90c21c1 100644
+--- a/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py
++++ b/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py
+@@ -352,6 +352,9 @@ def bind_routed_experts_capturer(
+     for module in model.modules():
+         if not isinstance(module, (MoERunner, RoutedExpertsCaptureSource)):
+             continue
++        if getattr(module, "routes_captured_by_owner", False):
++            # The owner runs its experts elsewhere and is a capture source.
++            continue
+         if not restorer_bound and isinstance(module, RoutedExpertsRowRestorer):
+             if capturer.pcp_size > 1:
+                 raise ValueError(
+diff --git a/vllm/models/glm_loop/nvidia/ep_mega_moe.py b/vllm/models/glm_loop/nvidia/ep_mega_moe.py
+index a5113533695b1f8c206d96c990de5dd021e10a83..fd50572243bd774878ab322a0b2d50f2f3ed3ccb 100644
+--- a/vllm/models/glm_loop/nvidia/ep_mega_moe.py
++++ b/vllm/models/glm_loop/nvidia/ep_mega_moe.py
+@@ -19,7 +19,7 @@ supports it.
+ """
+ 
+ import types
+-from collections.abc import Generator
++from collections.abc import Callable, Generator
+ from contextlib import contextmanager
+ from typing import Any, cast
+ 
+@@ -119,6 +119,30 @@ def _kernel_fuses_shared_expert(weight_format: MegaMoEWeightFormat) -> bool:
+     )
+ 
+ 
++class RoutingVisit(nn.Module):
++    """One execution of a MoE layer that loop cycles share: the routed-experts
++    capturer binds `capture_fn` to record its routes at row `layer_id`."""
++
++    def __init__(self, layer_id: int) -> None:
++        super().__init__()
++        self.layer_id = layer_id
++        self.capture_fn: Callable[[torch.Tensor], None] | None = None
++
++
++def add_routing_visit(moe: nn.Module, layer_id: int) -> None:
++    """Give effective layer `layer_id` its own row of `moe`'s routes, if
++    `moe` runs on MegaMoE."""
++    visits = getattr(moe, "routing_visits", None)
++    if visits is not None:
++        visits[str(layer_id)] = RoutingVisit(layer_id)
++
++
++def enter_routing_visit(moe: nn.Module, layer_id: int) -> None:
++    """Name the effective layer that runs `moe` next."""
++    if getattr(moe, "routing_visits", None) is not None:
++        cast(Any, moe).routing_visit = layer_id
++
++
+ class _SharedFusedMegaExperts(DeepGemmMegaMoEExperts):
+     """Fuses an MXFP8 shared MLP."""
+ 
+@@ -321,6 +345,11 @@ def install_ep_mega_moe(
+         shared = None
+     top_k = routed.top_k
+     scale = moe.routed_scaling_factor
++    # This forward never enters `moe.experts`, so its routes are captured here,
++    # one row per effective layer that runs `moe`.
++    visits = nn.ModuleDict()
++    moe.routing_visits = visits
++    cast(Any, moe.experts).routes_captured_by_owner = True
+ 
+     def forward(
+         hidden_states: torch.Tensor, already_sequence_parallel: bool = False
+@@ -339,6 +368,9 @@ def install_ep_mega_moe(
+             1,
+             get_moe_padding_mask(x.shape[0]),
+         )
++        capture_fn = visits[str(cast(Any, moe).routing_visit)].capture_fn
++        if capture_fn is not None:
++            capture_fn(ids)
+         out = holder.mega(x, weights, ids)
+         if shared is not None:
+             out += shared(x)
+diff --git a/vllm/models/glm_loop/nvidia/model.py b/vllm/models/glm_loop/nvidia/model.py
+index ff797e063347afa81d38964d26007a8c80777c22..044804773d51fb8ee42259b19332f45ea3c3ccc2 100644
+--- a/vllm/models/glm_loop/nvidia/model.py
++++ b/vllm/models/glm_loop/nvidia/model.py
+@@ -65,7 +65,13 @@ from .attention import (
+     GlmLoopLaterCycleAttention,
+     GlmLoopStepCache,
+ )
+-from .ep_mega_moe import ep_mega_moe_enabled, install_ep_mega_moe, stock_moe_backend
++from .ep_mega_moe import (
++    add_routing_visit,
++    enter_routing_visit,
++    ep_mega_moe_enabled,
++    install_ep_mega_moe,
++    stock_moe_backend,
++)
+ from .moe import (
+     install_decode_moe,
+     install_mega_moe,
+@@ -165,6 +171,7 @@ def _decoder_forward(
+             _normed[0] = hidden_states
+         return hidden_states, residual
+     hidden_states, residual = attention_output(self, hidden_states, residual)
++    enter_routing_visit(self.mlp, self.layer_idx)
+     return run_mlp(self, hidden_states), residual
+ 
+ 
+@@ -219,6 +226,7 @@ class GlmLoopDecoderLayer(DeepseekV32DecoderLayer):
+                     install_moe(self.mlp)
+             elif ep_mega_moe_enabled(vllm_config):
+                 install_ep_mega_moe(self.mlp, vllm_config, f"{prefix}.mlp")
++                add_routing_visit(self.mlp, self.layer_idx)
+             elif self.mlp.ep_size > 1:
+                 route_padding_rows(self.mlp)
+                 shared_expert_gemv(self.mlp)
+@@ -280,6 +288,7 @@ class GlmLoopLaterCycleDecoderLayer(DeepseekV32DecoderLayer):
+         self.input_layernorm = source.input_layernorm
+         self.post_attention_layernorm = source.post_attention_layernorm
+         self.mlp = source.mlp
++        add_routing_visit(self.mlp, self.layer_idx)
+         self.mlp_output_reduced = getattr(source, "mlp_output_reduced", False)
+ 
+ 

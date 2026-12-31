@@ -63,6 +63,8 @@ def deployment_key(cfg: Any) -> dict[str, Any]:
         if cfg.python_runtime is not None
         else {},
     }
+    if cfg.engine_build:
+        key["engine_build"] = cfg.engine_build
     # Flags a routing pass adds to the launch (EPLB's expert-load log, the routed-experts
     # return) are part of the engine config vLLM hashes into its autotune cache file, so a
     # warm-up of the timed passes' server leaves a token_corpus server's cache empty. Only a
@@ -114,7 +116,7 @@ def preflight(cfg: Any, config_path: Path, cache_dir: Path, cache_key: str) -> P
     raise AutotuneForbiddenError(
         f"no warm-caches manifest for this deployment in {cache_dir / MANIFEST_DIR} "
         f"(cache key {cache_key}), so the capture would tune kernels, which a capture "
-        f"may not. Warm it first: `just ref warm-caches {cfg.engine} {config_path}`, "
+        f"may not. Warm it first: `just ref warm-caches {cfg.image_engine} {config_path}`, "
         "or pass --allow-autotune to tune inside this capture deliberately."
         + (
             "\nManifests of this model differ in (recorded != wanted):\n" + "\n".join(nearest)

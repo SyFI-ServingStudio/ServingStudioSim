@@ -1116,7 +1116,8 @@ def _world_size(config: Path) -> int:
 def _engine(config: Path) -> str:
     import yaml
 
-    return str((yaml.safe_load(config.read_text("utf-8")) or {}).get("engine") or "vllm")
+    raw = yaml.safe_load(config.read_text("utf-8")) or {}
+    return str(raw.get("engine_build") or raw.get("engine") or "vllm")
 
 
 def _alignment_campaign(session: Session, argv: list[str]) -> int:
@@ -1164,7 +1165,7 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
     engines = {_engine(config) for config in configs}
     if len(engines) != 1:
         raise RemoteRunError(f"one remote job runs one engine; these cases use {sorted(engines)}")
-    env_name = f"{engines.pop()}_env"
+    env_name = f"{engines.pop().replace('-', '_')}_env"
     image = container_image(env_name)
     gpus = max(_world_size(config) for config in configs)
     nodes = {_nodes(config) for config in configs}

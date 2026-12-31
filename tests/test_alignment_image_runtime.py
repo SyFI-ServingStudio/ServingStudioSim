@@ -57,11 +57,11 @@ def _config(tmp_path: Path, **overrides) -> Path:
     return path
 
 
-@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+@pytest.mark.parametrize("engine", ["vllm", "vllm-nightly", "sglang"])
 def test_engine_image_serves_l1_and_captures_from_its_pinned_base(engine, tmp_path, monkeypatch):
     image = images.IMAGES[image_runtime.ENGINE_IMAGES[engine].image]
     # One image per engine: the L1 env and the captures share it.
-    assert image.envs == (f"{engine}_env",)
+    assert image.envs == (f"{engine.replace('-', '_')}_env",)
     assert image.capture_python == str(image_runtime.ENGINE_IMAGES[engine].capture_python)
     assert "alignment/load_generator/req-frontend" in image.submodules
     assert image.base_image(REPO_ROOT).split("@")[1].startswith("sha256:")

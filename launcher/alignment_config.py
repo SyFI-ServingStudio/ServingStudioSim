@@ -160,11 +160,11 @@ def load_profile_config(path: Path, *, require_python_runtime: bool = True) -> P
         fork_python = raw.pop("fork_python", "")
         if fork_python:
             fork_python = str(_config_path_preserving_symlink(base, fork_python, "fork_python"))
-        if in_image() and raw.get("engine") in ENGINE_IMAGES:
+        if in_image() and (raw.get("engine_build") or raw.get("engine")) in ENGINE_IMAGES:
             # In an engine image the engine and nsys are the image's own, whatever
             # the config names (a remote capture's config was rendered elsewhere),
             # exactly as `container_config` writes them for a host-started run.
-            fork_python = str(ENGINE_IMAGES[raw["engine"]].fork_python)
+            fork_python = str(ENGINE_IMAGES[raw.get("engine_build") or raw["engine"]].fork_python)
             nsys = replace(nsys, executable=str(NSYS))
         driver_compat_lib_dir = raw.pop("driver_compat_lib_dir", "")
         if driver_compat_lib_dir:
@@ -194,6 +194,14 @@ def load_profile_config(path: Path, *, require_python_runtime: bool = True) -> P
     if config.engine not in {"vllm", "sglang"}:
         raise ValueError(
             f"invalid profile config: engine must be 'vllm' or 'sglang', got {config.engine!r}"
+        )
+    if config.engine_build and (
+        config.engine_build not in ENGINE_IMAGES
+        or config.engine_build.partition("-")[0] != config.engine
+    ):
+        raise ValueError(
+            f"invalid profile config: engine_build {config.engine_build!r} is not an image "
+            f"of engine {config.engine!r} (images: {sorted(ENGINE_IMAGES)})"
         )
     if require_python_runtime and config.engine == "sglang" and config.python_runtime is None:
         raise ValueError(

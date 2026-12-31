@@ -221,6 +221,9 @@ class Variant:
     #: measurement. Lengths are this variant's choice, e.g. its kernels' M buckets
     #: up to its chunk size.
     prewarm: dict[str, Any] | None = None
+    #: Which build of `engine` serves this variant: the reference_engines/ directory
+    #: whose image runs its captures (`vllm-nightly`). Empty: the engine's own.
+    engine_build: str = ""
 
     def pass_named(self, name: str) -> ProfilePass | None:
         for item in self.profile_passes:
@@ -579,6 +582,7 @@ def _variant(name: str, raw: Any) -> Variant:
         checkpoint=checkpoint,
         tokenizer=tokenizer,
         engine=_typed(body.pop("engine", "vllm"), str, f"{where}.engine"),
+        engine_build=_typed(body.pop("engine_build", ""), str, f"{where}.engine_build"),
         backend=_typed(_require(body, "backend", where), str, f"{where}.backend"),
         server=dict(_typed(_require(body, "server", where), dict, f"{where}.server")),
         arch=dict(_typed(_require(body, "arch", where), dict, f"{where}.arch")),

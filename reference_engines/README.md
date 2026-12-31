@@ -14,6 +14,7 @@ kept as an official base plus our patches. One directory per engine:
 | Engine | Upstream base | Official image |
 | --- | --- | --- |
 | `vllm` | release v0.36.0, `770a0d5` (2026-12-24) | `docker.io/vllm/vllm-openai:v0.36.0` |
+| `vllm-nightly` | main `c314ea5e` (2026-12-31) | `docker.io/vllm/vllm-openai:nightly-c314ea5e...` |
 | `sglang` | main `9d547e19` (2026-11-08) | `lmsysorg/sglang:nightly-dev-cu13-20261108-9d547e19` |
 | `sglang-ergo` | `f27c133c` (2026-12-01) | `lmsysorg/sglang:ergo` (amd64 only) |
 | `deepinfer` | main `a679bb8` | none; built from source on `nvidia/cuda:13.3.1-devel-ubuntu24.04` |
@@ -21,6 +22,11 @@ kept as an official base plus our patches. One directory per engine:
 Both tags are multi-platform indexes; BASE.yaml pins both platforms' manifests.
 The vLLM arm64 image is not built or run yet on this base; the SGLang arm64
 image is build-verified only.
+
+`vllm-nightly` is a second vLLM engine for models no release serves yet: vLLM merged GLM-5.4 on
+2026-12-30, after v0.36.0. A capture selects it with `engine: vllm` and `engine_build:
+vllm-nightly`, and its kernels run in `vllm_nightly_env`. The registry deletes nightly images after
+some weeks, so keep the built image; move to the first release that serves the model.
 
 `sglang-ergo` is a second SGLang engine, not a newer base for `sglang`: SGLang serves Amazon
 Ergo only from this later build, while the other SGLang kernels and captures were measured on

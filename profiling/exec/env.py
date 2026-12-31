@@ -220,6 +220,13 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         additional_library_paths=(_VLLM_FORK_TORCH_LIB,),
         isolated_site_packages=True,
     ),
+    # vLLM's nightly (reference_engines/vllm-nightly), for kernels no release has. It runs
+    # only in its image, so this entry names the image's interpreter.
+    "vllm_nightly_env": ProfileEnv(
+        "vllm_nightly_env",
+        Path("/usr/bin/python3"),
+        isolated_site_packages=True,
+    ),
     # DeepGEMM at the revision SSEngine pins, for the kernel form vLLM does not run
     # and its own DeepGEMM no longer has. It exists only in the `vllm-deepgemm` image,
     # so, as for deepinfer_env, this entry names the image's interpreter.

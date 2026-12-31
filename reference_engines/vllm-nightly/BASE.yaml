@@ -1,0 +1,10 @@
+# vLLM nightly reference engine: the upstream commit patches/ apply to and its official image.
+# Read by reference_engines (README.md); change it with `just ref bump-base vllm-nightly`.
+upstream_repo: https://github.com/vllm-project/vllm.git
+upstream_commit: c314ea5e6cf09bdc389a86412c08f918126a1fa3
+image: docker.io/vllm/vllm-openai:nightly-c314ea5e6cf09bdc389a86412c08f918126a1fa3
+platforms:
+  linux/amd64:
+    digest: sha256:67792cad6a7a57024e4587473eaa684aeff8c3f6b3df07da3e1905b8f8a09b5f
+  linux/arm64:
+    digest: sha256:6725e89427f7c38d79ed6803223b5fd4d7512f01898bab1568d2b328acee9bec

@@ -391,6 +391,8 @@ def profile_document(
         "profile_kind": profile_pass.kind,
         "engine": variant.engine,
     }
+    if variant.engine_build:
+        document["engine_build"] = variant.engine_build
     if host.fork_python:
         document["fork_python"] = _absolute(host.fork_python, repo_root)
     if variant.python_runtime is not None:
