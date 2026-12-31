@@ -1,6 +1,5 @@
 {
  "schema_version": 1,
- "note": "Written by gen_rules.py.",
  "rules": [
   {
    "operation": "embedding",
@@ -11,6 +10,9 @@
     "embedding"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -22,6 +24,9 @@
     "attention.input_add_rms_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "deep_gemm::sm100_nvfp4_mega_moe_impl",
    "before_name": "per_token_group_quant_8bit_packed_register_kernel",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
@@ -35,6 +40,9 @@
     "attention.input_add_rms_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "dense_ffn.down",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -47,6 +55,9 @@
     "attention.input_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -58,6 +69,9 @@
     "post_attention_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.o_proj",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -70,6 +84,9 @@
     "post_attention_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "LLBf16",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -82,6 +99,9 @@
     "post_attention_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "nvjet_sm100_ts",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -94,6 +114,9 @@
     "final_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "deep_gemm::sm100_nvfp4_mega_moe_impl",
    "before_name": "<none>",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
@@ -107,6 +130,9 @@
     "attention.input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "input_norm",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -119,6 +145,9 @@
     "attention.input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "region_input_norm",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -131,6 +160,9 @@
     "attention.input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "elementwise_kernel_with_index",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -143,6 +175,9 @@
     "attention.fused_qkv_a"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.input_quant",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -155,6 +190,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -167,6 +205,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "cublasLt::splitKreduce_kernel",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -179,6 +220,9 @@
     "attention.q_norm_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "deep_gemm::sm100_fp8_fp4_gemm_1d1d_impl",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -191,6 +235,9 @@
     "attention.q_b"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "_norm_rope_kernel",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -203,6 +250,9 @@
     "attention.q_absorb"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "fused_q_cutedslFusedQKernel",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -215,6 +265,9 @@
     "attention.query_rope_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -226,6 +279,9 @@
     "indexer.key_input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.fused_qkv_a",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -238,6 +294,9 @@
     "indexer.key"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.key_input_quant",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -250,6 +309,9 @@
     "indexer.head_weights"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.key",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -262,6 +324,9 @@
     "indexer.head_weights"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.head_weights",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -274,6 +339,9 @@
     "indexer.q_proj"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.q_b",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -286,6 +354,9 @@
     "indexer.prefill_key_gather"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -297,6 +368,9 @@
     "indexer.prefill_logits"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -308,6 +382,9 @@
     "indexer.prefill_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.prefill_logits",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -320,6 +397,9 @@
     "indexer.decode_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.decode_logits",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -332,6 +412,9 @@
     "indexer.prefill_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.prefill_logits",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -344,6 +427,9 @@
     "indexer.decode_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.decode_logits",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -356,6 +442,9 @@
     "indexer.prefill_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.prefill_logits",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -368,6 +457,9 @@
     "indexer.decode_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.decode_logits",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -380,6 +472,9 @@
     "indexer.prefill_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -391,6 +486,9 @@
     "indexer.prefill_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -402,6 +500,9 @@
     "indexer.prefill_logits_topk"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -413,6 +514,9 @@
     "indexer.decode_logits"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -426,6 +530,9 @@
     "attention.index_remap_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -438,6 +545,9 @@
     "attention.sparse_decode_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -449,6 +559,9 @@
     "attention.sparse_decode_two_banks"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -461,6 +574,9 @@
     "attention.sparse_prefill_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -473,6 +589,9 @@
     "attention.sparse_prefill_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -485,6 +604,9 @@
     "attention.sparse_prefill_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -497,6 +619,9 @@
     "attention.sparse_prefill_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -509,6 +634,9 @@
     "attention.sparse_prefill_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "fwd_mla_1cta",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -522,6 +650,9 @@
     "attention.sparse_decode_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "prims_tsvariantsmla_decode",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -535,6 +666,9 @@
     "attention.join_requests_window"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -546,6 +680,9 @@
     "attention.merge_banks"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -557,6 +694,9 @@
     "attention.v_up_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -568,6 +708,9 @@
     "attention.v_up"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "per_token_group_quant_8bit_packed_register_kernel",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -580,6 +723,9 @@
     "attention.v_up"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -591,6 +737,9 @@
     "attention.o_proj_input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.v_up",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -603,6 +752,9 @@
     "attention.o_proj"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.v_up_quant",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -615,6 +767,9 @@
     "attention.o_proj"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.o_proj_input_quant",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -627,6 +782,9 @@
     "dense_ffn.gate_up_input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "post_attention_norm",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -639,6 +797,9 @@
     "dense_ffn.gate_up"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "dense_ffn.gate_up_input_quant",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -651,6 +812,9 @@
     "dense_ffn.act_and_mul"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -662,6 +826,9 @@
     "dense_ffn.down_input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "dense_ffn.act_and_mul",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -674,6 +841,9 @@
     "dense_ffn.down"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "dense_ffn.down_input_quant",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -686,6 +856,9 @@
     "moe.router"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -697,6 +870,9 @@
     "moe.router"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "single_group_topk",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -709,6 +885,9 @@
     "moe.router"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "post_attention_norm",
    "before_name": "cublasLt::splitKreduce_kernel",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
@@ -722,6 +901,9 @@
     "moe.router"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "single_group_topk",
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
@@ -734,6 +916,9 @@
     "moe.router_select"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -745,6 +930,9 @@
     "moe.input_staging"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -756,6 +944,9 @@
     "moe.mega_moe"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -773,6 +964,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -790,6 +984,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -807,6 +1004,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -824,6 +1024,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -841,6 +1044,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -858,6 +1064,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -869,6 +1078,9 @@
     "lm_head"
    ],
    "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -880,6 +1092,9 @@
     "lm_head"
    ],
    "phase": "sample",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "source_experiment": "20261231_0_glm54_dp8_capture/01_dp8_diverse_100 (Slurm job 34703)"
   },
   {
@@ -891,6 +1106,9 @@
     "attention.input_add_rms_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "attention.input_quant",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -903,6 +1121,9 @@
     "attention.input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "attention.fused_qkv_a",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -915,6 +1136,9 @@
     "attention.fused_qkv_a"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "_norm_rope_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -927,6 +1151,9 @@
     "attention.fused_qkv_a"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "indexer.key_input_quant",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -939,6 +1166,9 @@
     "indexer.key_input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "indexer.key",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -951,6 +1181,9 @@
     "indexer.key"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "indexer.head_weights",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -963,6 +1196,9 @@
     "indexer.head_weights"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "_norm_rope_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -975,6 +1211,9 @@
     "indexer.head_weights"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "_norm_rope_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -987,6 +1226,9 @@
     "indexer.head_weights"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "indexer.head_weights",
    "before_name": "cublasLt::splitKreduce_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1000,6 +1242,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "indexer.head_weights",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1012,6 +1257,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "<none>",
    "before_name": "_gather_nvfp4_to_e4m3_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1025,6 +1273,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "<none>",
    "before_name": "sparse_mla_index_remap_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1038,6 +1289,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "<none>",
    "before_name": "prims_tsvariantsmla_decode",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1051,6 +1305,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "<none>",
    "before_name": "launch_clamp_scalar",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1064,6 +1321,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "<none>",
    "before_name": "sm100_paged_mqa_logits",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1077,6 +1337,9 @@
     "attention.kv_norm_rope_write"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "<none>",
    "before_name": "<none>",
    "stream_role": "primary",
@@ -1091,6 +1354,9 @@
     "attention.q_norm_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "<none>",
    "stream_role": "concurrent",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1104,6 +1370,9 @@
     "attention.v_up"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.sparse_decode",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1116,6 +1385,9 @@
     "attention.v_up"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.sparse_decode_two_banks",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1128,6 +1400,9 @@
     "attention.v_up"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "attention.join_requests",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1140,6 +1415,9 @@
     "attention.o_proj_input_quant"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "attention.o_proj",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1152,6 +1430,9 @@
     "attention.o_proj"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "post_attention_norm",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1164,6 +1445,9 @@
     "moe.router"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "post_attention_norm",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1176,6 +1460,9 @@
     "moe.router"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "moe.router",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1188,6 +1475,9 @@
     "moe.router"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after": "moe.router",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1206,6 +1496,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "sigmoid_kernel_cuda",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1224,6 +1517,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before_name": "sigmoid_kernel_cuda",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   },
@@ -1242,6 +1538,9 @@
     "draft_tap.copy"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "before": "loop.boundary",
    "before_name": "cublasLt::splitKreduce_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1255,6 +1554,9 @@
     "attention.input_add_rms_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "CUDAFunctor_add<c10::BFloat16>",
    "before_name": "per_token_group_quant_8bit_packed_register_kernel",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
@@ -1268,584 +1570,13 @@
     "final_norm"
    ],
    "phase": "forward",
+   "excluded_slot_prefixes": [
+    "unified.dflash2."
+   ],
    "after_name": "CUDAFunctor_add<c10::BFloat16>",
    "before_name": "<none>",
    "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.aux_hidden_fc",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "projection of the target's hidden states",
-   "slot_suffixes": [
-    "dflash2.aux_hidden_fc"
-   ],
-   "phase": "draft",
-   "before": "dflash2.hidden_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.aux_hidden_fc",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "projection of the target's hidden states",
-   "slot_suffixes": [
-    "dflash2.aux_hidden_fc"
-   ],
-   "phase": "draft",
-   "before": "dflash2.hidden_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.aux_hidden_fc",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "projection of the target's hidden states",
-   "slot_suffixes": [
-    "dflash2.aux_hidden_fc"
-   ],
-   "phase": "draft",
-   "before": "dflash2.aux_hidden_fc",
-   "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.hidden_norm",
-   "name": "vllm::rms_norm_kernel",
-   "type": "model",
-   "role": "RMSNorm of the projected states",
-   "slot_suffixes": [
-    "dflash2.hidden_norm"
-   ],
-   "phase": "draft",
-   "before": "dflash2.fused_kv_proj",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.fused_kv_proj",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "context key and value of every layer",
-   "slot_suffixes": [
-    "dflash2.fused_kv_proj"
-   ],
-   "phase": "draft",
-   "before": "dflash2.layer_major_transpose",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.fused_kv_proj",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "context key and value of every layer",
-   "slot_suffixes": [
-    "dflash2.fused_kv_proj"
-   ],
-   "phase": "draft",
-   "before": "dflash2.layer_major_transpose",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.fused_kv_proj",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "context key and value of every layer",
-   "slot_suffixes": [
-    "dflash2.fused_kv_proj"
-   ],
-   "phase": "draft",
-   "before": "dflash2.fused_kv_proj",
-   "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.layer_major_transpose",
-   "name": "direct_copy_kernel_cuda",
-   "type": "model",
-   "role": "context KV to layer-major order",
-   "slot_suffixes": [
-    "dflash2.layer_major_transpose"
-   ],
-   "phase": "draft",
-   "before": "dflash2.grouped_k_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.grouped_k_norm",
-   "name": "vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)4",
-   "type": "model",
-   "role": "context key RMSNorm",
-   "slot_suffixes": [
-    "dflash2.grouped_k_norm"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.fused_rope",
-   "name": "direct_copy_kernel_cuda",
-   "type": "model",
-   "role": "context key RoPE",
-   "slot_suffixes": [
-    "dflash2.fused_rope"
-   ],
-   "phase": "draft",
-   "after": "dflash2.grouped_k_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.fused_rope",
-   "name": "vllm::rotary_embedding_kernel",
-   "type": "model",
-   "role": "context key RoPE",
-   "slot_suffixes": [
-    "dflash2.fused_rope"
-   ],
-   "phase": "draft",
-   "after": "dflash2.fused_rope",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.context_kv_append",
-   "name": "vllm::reshape_and_cache_flash_kernel",
-   "type": "model",
-   "role": "context KV write",
-   "slot_suffixes": [
-    "dflash2.context_kv_append"
-   ],
-   "phase": "draft",
-   "after": "dflash2.fused_rope",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.context_kv_append",
-   "name": "vllm::reshape_and_cache_flash_kernel",
-   "type": "model",
-   "role": "context KV write",
-   "slot_suffixes": [
-    "dflash2.context_kv_append"
-   ],
-   "phase": "draft",
-   "after_name": "<none>",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.context_kv_append",
-   "name": "vllm::reshape_and_cache_flash_kernel",
-   "type": "model",
-   "role": "context KV write",
-   "slot_suffixes": [
-    "dflash2.context_kv_append"
-   ],
-   "phase": "draft",
-   "after": "dflash2.context_kv_append",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.input_add_rms_norm",
-   "name": "vllm::rms_norm_kernel",
-   "type": "model",
-   "role": "residual add + input RMSNorm",
-   "slot_suffixes": [
-    "dflash2.input_add_rms_norm"
-   ],
-   "phase": "draft",
-   "after_name": "AUnaryFunctor",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.input_add_rms_norm",
-   "name": "vllm::fused_add_rms_norm_kernel",
-   "type": "model",
-   "role": "residual add + input RMSNorm",
-   "slot_suffixes": [
-    "dflash2.input_add_rms_norm"
-   ],
-   "phase": "draft",
-   "after": "dflash2.mlp_conv_finish",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.attn_conv_projection",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "convolution coefficients of the attention",
-   "slot_suffixes": [
-    "dflash2.attn_conv_projection"
-   ],
-   "phase": "draft",
-   "before": "dflash2.attn_conv_prepare",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.attn_conv_projection",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "convolution coefficients of the attention",
-   "slot_suffixes": [
-    "dflash2.attn_conv_projection"
-   ],
-   "phase": "draft",
-   "before": "dflash2.attn_conv_prepare",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.attn_conv_projection",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "convolution coefficients of the attention",
-   "slot_suffixes": [
-    "dflash2.attn_conv_projection"
-   ],
-   "phase": "draft",
-   "before": "dflash2.attn_conv_projection",
-   "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.attn_conv_prepare",
-   "name": "_dflash2_grouped_conv_kernel",
-   "type": "model",
-   "role": "grouped convolution before the attention",
-   "slot_suffixes": [
-    "dflash2.attn_conv_prepare"
-   ],
-   "phase": "draft",
-   "before": "dflash2.qkv_proj",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.qkv_proj",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "query, key and value projection",
-   "slot_suffixes": [
-    "dflash2.qkv_proj"
-   ],
-   "phase": "draft",
-   "before": "dflash2.q_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.qkv_proj",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "query, key and value projection",
-   "slot_suffixes": [
-    "dflash2.qkv_proj"
-   ],
-   "phase": "draft",
-   "before": "dflash2.q_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.qkv_proj",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "query, key and value projection",
-   "slot_suffixes": [
-    "dflash2.qkv_proj"
-   ],
-   "phase": "draft",
-   "before": "dflash2.qkv_proj",
-   "before_name": "cublasLt::splitKreduce_kernel",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.q_norm",
-   "name": "vllm::rms_norm_kernel",
-   "type": "model",
-   "role": "query RMSNorm",
-   "slot_suffixes": [
-    "dflash2.q_norm"
-   ],
-   "phase": "draft",
-   "before": "dflash2.k_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.k_norm",
-   "name": "vllm::rms_norm_kernel",
-   "type": "model",
-   "role": "key RMSNorm",
-   "slot_suffixes": [
-    "dflash2.k_norm"
-   ],
-   "phase": "draft",
-   "before": "dflash2.rope",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.rope",
-   "name": "vllm::rotary_embedding_kernel",
-   "type": "model",
-   "role": "query and key RoPE",
-   "slot_suffixes": [
-    "dflash2.rope"
-   ],
-   "phase": "draft",
-   "before": "dflash2.query_kv_append",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.query_kv_append",
-   "name": "vllm::reshape_and_cache_flash_kernel",
-   "type": "model",
-   "role": "KV write of the block",
-   "slot_suffixes": [
-    "dflash2.query_kv_append"
-   ],
-   "phase": "draft",
-   "before_name": "vllm_flash_attncute",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.attention",
-   "name": "vllm_flash_attncute",
-   "type": "model",
-   "role": "sliding-window attention, its scheduler and split combine",
-   "slot_suffixes": [
-    "dflash2.attention"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.o_proj",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "attention output projection",
-   "slot_suffixes": [
-    "dflash2.o_proj"
-   ],
-   "phase": "draft",
-   "after": "dflash2.attention",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.o_proj",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "attention output projection",
-   "slot_suffixes": [
-    "dflash2.o_proj"
-   ],
-   "phase": "draft",
-   "after": "dflash2.o_proj",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.attn_conv_finish",
-   "name": "_dflash2_grouped_conv_kernel",
-   "type": "model",
-   "role": "grouped convolution after the attention",
-   "slot_suffixes": [
-    "dflash2.attn_conv_finish"
-   ],
-   "phase": "draft",
-   "after": "dflash2.o_proj",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.post_attn_add_rms_norm",
-   "name": "vllm::fused_add_rms_norm_kernel",
-   "type": "model",
-   "role": "residual add + post-attention RMSNorm",
-   "slot_suffixes": [
-    "dflash2.post_attn_add_rms_norm"
-   ],
-   "phase": "draft",
-   "after": "dflash2.attn_conv_finish",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.mlp_conv_projection",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "convolution coefficients of the MLP",
-   "slot_suffixes": [
-    "dflash2.mlp_conv_projection"
-   ],
-   "phase": "draft",
-   "after": "dflash2.post_attn_add_rms_norm",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.mlp_conv_projection",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "convolution coefficients of the MLP",
-   "slot_suffixes": [
-    "dflash2.mlp_conv_projection"
-   ],
-   "phase": "draft",
-   "after": "dflash2.mlp_conv_projection",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.mlp_conv_prepare",
-   "name": "_dflash2_grouped_conv_kernel",
-   "type": "model",
-   "role": "grouped convolution before the MLP",
-   "slot_suffixes": [
-    "dflash2.mlp_conv_prepare"
-   ],
-   "phase": "draft",
-   "after": "dflash2.mlp_conv_projection",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.gate_up_proj",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "MLP gate and up",
-   "slot_suffixes": [
-    "dflash2.gate_up_proj"
-   ],
-   "phase": "draft",
-   "after": "dflash2.mlp_conv_prepare",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.gate_up_proj",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "MLP gate and up",
-   "slot_suffixes": [
-    "dflash2.gate_up_proj"
-   ],
-   "phase": "draft",
-   "after": "dflash2.gate_up_proj",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.silu_and_mul",
-   "name": "vllm::act_and_mul_kernel",
-   "type": "model",
-   "role": "MLP activation",
-   "slot_suffixes": [
-    "dflash2.silu_and_mul"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.down_proj",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "MLP down",
-   "slot_suffixes": [
-    "dflash2.down_proj"
-   ],
-   "phase": "draft",
-   "after": "dflash2.silu_and_mul",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.down_proj",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "MLP down",
-   "slot_suffixes": [
-    "dflash2.down_proj"
-   ],
-   "phase": "draft",
-   "after": "dflash2.down_proj",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.mlp_conv_finish",
-   "name": "_dflash2_grouped_conv_kernel",
-   "type": "model",
-   "role": "grouped convolution after the MLP",
-   "slot_suffixes": [
-    "dflash2.mlp_conv_finish"
-   ],
-   "phase": "draft",
-   "after": "dflash2.down_proj",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.lm_head",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "draft LM head",
-   "slot_suffixes": [
-    "dflash2.lm_head"
-   ],
-   "phase": "draft",
-   "after_name": "vectorized_gather_kernel",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.lm_head",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "draft LM head",
-   "slot_suffixes": [
-    "dflash2.lm_head"
-   ],
-   "phase": "draft",
-   "after": "dflash2.lm_head",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.candidate_topk",
-   "name": "flashinfer::sampling::RadixTopKKernel_Unified",
-   "type": "model",
-   "role": "candidates of each position",
-   "slot_suffixes": [
-    "dflash2.candidate_topk"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.candidate_topk",
-   "name": "flashinfer::sampling::StableSortTopKByValueKernel",
-   "type": "model",
-   "role": "candidates of each position",
-   "slot_suffixes": [
-    "dflash2.candidate_topk"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.hidden_projection",
-   "name": "nvjet_sm100_ts",
-   "type": "model",
-   "role": "selector projection",
-   "slot_suffixes": [
-    "dflash2.hidden_projection"
-   ],
-   "phase": "draft",
-   "after_name": "direct_copy_kernel_cuda",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.hidden_projection",
-   "name": "cublasLt::splitKreduce_kernel",
-   "type": "model",
-   "role": "selector projection",
-   "slot_suffixes": [
-    "dflash2.hidden_projection"
-   ],
-   "phase": "draft",
-   "after": "dflash2.hidden_projection",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
-  },
-  {
-   "operation": "dflash2.edge_scores",
-   "name": "_dflash2_score_edges_kernel",
-   "type": "model",
-   "role": "scores of candidate pairs",
-   "slot_suffixes": [
-    "dflash2.edge_scores",
-    "dflash2.codebook_gather"
-   ],
-   "phase": "draft",
-   "source_experiment": "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
   }
- ]
+ ],
+ "note": "Written by label_rules/gen_rules.py."
 }

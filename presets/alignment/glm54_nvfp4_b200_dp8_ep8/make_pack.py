@@ -131,18 +131,12 @@ def dflash2_variant() -> dict:
         "dp_placement": "vllm-least-loaded",
         "draft_tokens": DRAFT_TOKENS,
         "acceptance_seed": 73,
-        # vLLM admits a request once its prompt and first verify window fit, and preempts the newest one on a shortfall.
-        "kv_admission_policy": "bounded-future",
-        "kv_page_size": 1,
-        "kv_max_future_tokens": DRAFT_TOKENS + 1,
-        "kv_initial_new_token_ratio": 0.0,
-        "kv_minimum_new_token_ratio": 0.0,
-        "kv_new_token_ratio_decay_steps": 1,
-        "kv_retract_decode_steps": 1,
-        "decode_retraction_policy": "fcfs",
+        # Default (full-footprint) KV admission: the simulator models vLLM's bounded-future one for one attention partition only.
+        "max_num_seqs": MAX_NUM_SEQS,
     }
     body["input_builder"] = {"type": "speculative_engine_text", "draft_tokens": DRAFT_TOKENS, "measured_phase": "forward",
                              "group_assignment": "per_dp_rank"}
+    body["label_rules"] = "dflash2_label_rules/manifest.json"
     return body
 
 
@@ -193,6 +187,13 @@ def main() -> None:
             },
             "nsys_version": "2025.5.2",
             "device_roles": {"primary": "0,1,2,3,4,5,6,7"},
+        },
+        # Time the GPU sits between kernels, one value for both cases.
+        "gpu_time_multiplier": {
+            "value": 1.0042,
+            "status": "measured",
+            "derived_from": "mean recommended_gpu_time_multiplier of the two kernel-align reports: 1.0039 without speculation, 1.0045 with DFlash2",
+            "evidence": "logs/20261231_*_glm54_dp8*_capture/*/analysis_kernel/reports/alignment_iteration_report.json",
         },
         "variants": {"dp8_c2048_s64": variant(), "dp8_c2048_s64_dflash2": dflash2_variant()},
         "cases": [phase1_case(), dflash2_case()],

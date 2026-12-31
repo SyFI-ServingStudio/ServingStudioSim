@@ -1,6 +1,6 @@
 """Label rules for GLM-5.4 NVFP4 DP8/EP8 (vLLM nightly c314ea5e), without speculation and with a DFlash2 draft.
-Writes rules.json beside this file. The kernel side was read from the diverse_100 captures of 2026-12-31. One set serves both
-deployments: the draft's rules hold in the draft phase only.
+Writes rules.json beside this file and the draft's rules to ../dflash2_label_rules, whose manifest names both files: a rule
+whose slot a deployment lacks is an error. The kernel side was read from the diverse_100 captures of 2026-12-31.
 
 A layer visit, as captured (the query path runs on the stream that the KV write is not on):
   input norm -> FP8 quant -> fused qkv_a
@@ -26,7 +26,7 @@ rules: list[dict] = []
 def op(operation, type_, role, slots, phase="forward"):
     def rule(name, **evidence):
         rules.append({"operation": operation, "name": name, "type": type_, "role": role, "slot_suffixes": list(slots),
-                      "phase": phase, **evidence, "source_experiment": SRC})
+                      "phase": phase, **({} if phase == "draft" else {"excluded_slot_prefixes": ["unified.dflash2."]}), **evidence, "source_experiment": SRC})
     return rule
 
 
@@ -178,6 +178,8 @@ TORCH_ADD = "CUDAFunctor_add<c10::BFloat16>"
 input_norm(ADD_NORM, after_name=TORCH_ADD, before_name=FP8_QUANT)
 final_norm(ADD_NORM, after_name=TORCH_ADD, before_name="<none>")
 
+target, rules = rules, []
+
 # ---------------------------------------------------------------- the draft. A gemm is one nvjet kernel, sometimes with a split-K reduce.
 RMS_NORM = "vllm::rms_norm_kernel"
 GROUPED_CONV = "_dflash2_grouped_conv_kernel"
@@ -247,6 +249,16 @@ draft_gemm("hidden_projection", "selector projection", after_name=TORCH_COPY)
 draft("edge_scores", "scores of candidate pairs", ["edge_scores", "codebook_gather"])("_dflash2_score_edges_kernel")
 
 here = Path(__file__).resolve().parent
-(here / "rules.json").write_text(json.dumps({"schema_version": 1, "note": "Written by gen_rules.py.", "rules": rules}, indent=1) + "\n")
-(here / "manifest.json").write_text(json.dumps({"schema_version": 2, "rule_files": ["rules.json"], "note": "Written by gen_rules.py."}, indent=1) + "\n")
-print(len(rules), "rules")
+
+
+def write(directory, name, body):
+    directory.mkdir(exist_ok=True)
+    (directory / name).write_text(json.dumps(body | {"note": "Written by label_rules/gen_rules.py."}, indent=1) + "\n")
+
+
+write(here, "rules.json", {"schema_version": 1, "rules": target})
+write(here, "manifest.json", {"schema_version": 2, "rule_files": ["rules.json"]})
+draft_here = here.parent / "dflash2_label_rules"
+write(draft_here, "draft_rules.json", {"schema_version": 1, "rules": rules})
+write(draft_here, "manifest.json", {"schema_version": 2, "rule_files": ["draft_rules.json", "../label_rules/rules.json"]})
+print(len(target), "target rules,", len(rules), "draft rules")
