@@ -47,7 +47,7 @@ struct IndexerWeights {
 pub struct Selection {
     /// [rows, index_topk], as positions in the request.
     pub indices: Tensor,
-    /// The same as cache slots; only the decode kernels read them.
+    /// The same as cache slots, for a rank with only decode requests. With prefill requests each attention call maps its own.
     pub decode_slots: Tensor,
 }
 
@@ -156,7 +156,11 @@ impl NvfpCacheMlaBlock {
         let attended = dsl::when(&has_own_rows, || {
             let query = dsl::view_with_rows(query, RowCountSource::Tokens, "attention.own_query");
             match banks {
-                KeyBanks::Selected => self.attend_bank("", query, &selection, &self.selected),
+                KeyBanks::Selected => {
+                    let slots = dsl::if_else(&BatchPredicate::has_prefill(), "attention.decode_slots",
+                        || self.decode_cache_slots("attention.index_remap", selection.indices), || selection.decode_slots);
+                    self.attend_bank("", query, selection.indices, slots, &self.selected)
+                }
                 KeyBanks::SelectedAndWindow => self.attend_both_banks(query, &selection),
             }
         });
@@ -174,7 +178,9 @@ impl NvfpCacheMlaBlock {
         let compressed = op::gemm("attention.fused_qkv_a", quantized, self.fused_qkv_a.transposed(), GemmOutput::New);
         dsl::define_parts(compressed, &[("q", self.q_lora.clone()), ("latent", self.kv_lora.clone()), ("rope_key", self.rope.clone())]);
         let index_projections = indexer.map(|weights| {
-            let key = op::gemm("indexer.key", quantized, weights.key.transposed(), GemmOutput::New);
+            // The engine quantizes the same input again for this layer.
+            let key_input = self.quantize("indexer.key_input_quant", input);
+            let key = op::gemm("indexer.key", key_input, weights.key.transposed(), GemmOutput::New);
             (weights, IndexKey { key, norm: weights.key_norm }, op::gemm_fp32_output("indexer.head_weights", input, weights.head_weights))
         });
         let (kv_written, ()) = dsl::start_async(KV_WRITE_STREAM, || {
@@ -219,30 +225,40 @@ impl NvfpCacheMlaBlock {
             topk_context_mode: "uniform_random",
             page_mapping: "unique_scattered",
         };
-        let decode_slots = dsl::when(&has_rows(RowCountSource::Tokens), || {
+        dsl::when(&has_rows(RowCountSource::Tokens), || {
             let logits = op::paged_index_logits_decode("indexer.decode_logits", query, head_weights, indexer, &decode);
             op::paged_index_topk_decode("indexer.decode_topk", logits, indices, indexer, &decode);
-            // Prefill attention maps its indices itself.
-            let decode_indices = dsl::view_leading_rows(indices, RowCountSource::DecodeRows, "indexer.decode_indices");
-            dsl::on_batch(DECODE_REQUESTS, || op::sparse_index_remap("attention.index_remap", dsl::view_with_rows(decode_indices, RowCountSource::Tokens, "indexer.remapped_rows"),
-                indexer.max_model_len, CACHE_BLOCK_SIZE, 1))
         });
+        let decode_slots = dsl::when(&BatchPredicate::has_prefill().negated(), || self.decode_cache_slots("indexer.index_remap", indices));
         Selection { indices, decode_slots }
     }
 
+    /// The decode requests' token indices [Tokens, k] as cache slots.
+    fn decode_cache_slots(&self, name: &str, indices: Tensor) -> Tensor {
+        let decode_rows = dsl::view_leading_rows(indices, RowCountSource::DecodeRows, &format!("{name}.decode_rows"));
+        dsl::on_batch(DECODE_REQUESTS, || {
+            let rows = dsl::view_with_rows(decode_rows, RowCountSource::Tokens, &format!("{name}.rows"));
+            op::sparse_index_remap(name, rows, self.indexer.max_model_len, CACHE_BLOCK_SIZE, 1)
+        })
+    }
+
     /// Attention over one bank: a launch for the prefill requests and one for the decode requests. Returns [Tokens, heads·kv_lora].
-    fn attend_bank(&self, suffix: &str, query: Tensor, selection: &Selection, bank: &SparseLatentAttention) -> Tensor {
+    fn attend_bank(&self, suffix: &str, query: Tensor, indices: Tensor, decode_slots: Tensor, bank: &SparseLatentAttention) -> Tensor {
         let prefill = if bank.selected_k == self.selected.selected_k { op::sparse_mla_prefill } else { op::sparse_mla_window_prefill };
-        let attended = prefill(&format!("attention.sparse_prefill{suffix}"), query, selection.indices, self.heads.clone(), bank);
-        op::sparse_mla_spec_verify_with(&format!("attention.sparse_decode{suffix}"), query, selection.decode_slots, attended, self.heads.clone(), bank, 1, SparseDecodeContext::MeanPlusDeviation);
+        let attended = prefill(&format!("attention.sparse_prefill{suffix}"), query, indices, self.heads.clone(), bank);
+        op::sparse_mla_spec_verify_with(&format!("attention.sparse_decode{suffix}"), query, decode_slots, attended, self.heads.clone(), bank, 1, SparseDecodeContext::MeanPlusDeviation);
         attended
     }
 
     /// With prefill requests, attention over each bank and a merge of the two; a batch of decode requests reads both banks in one launch.
     fn attend_both_banks(&self, query: Tensor, selection: &Selection) -> Tensor {
         dsl::if_else(&BatchPredicate::has_prefill(), "attention.attended", || {
-            let selected = self.attend_bank("", query, selection, &self.selected);
-            let window = self.attend_bank("_window", query, selection, &self.window);
+            let selected_slots = self.decode_cache_slots("attention.index_remap", selection.indices);
+            let selected = self.attend_bank("", query, selection.indices, selected_slots, &self.selected);
+            let window_width = Extent::Fixed(Dim::param("window", self.window.selected_k));
+            let window_indices = dsl::uninitialized_activation("attention.window_indices", vec![Extent::BatchRows(RowCountSource::Tokens), window_width], DType::Fp32, false);
+            let window_slots = self.decode_cache_slots("attention.index_remap_window", window_indices);
+            let window = self.attend_bank("_window", query, window_indices, window_slots, &self.window);
             op::merge_key_banks("attention.merge_banks", selected, window, self.heads.clone())
         }, || {
             let width = self.heads.clone() * self.kv_lora.clone();
