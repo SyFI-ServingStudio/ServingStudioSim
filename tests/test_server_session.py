@@ -269,6 +269,21 @@ def test_a_failed_pass_costs_only_itself_while_the_server_lives(tmp_path, engine
     assert (tmp_path / "one" / "session" / "server.log").is_file()  # kept to look into
 
 
+def test_a_failed_nsys_pass_leaves_its_report_to_no_other(tmp_path, engine):
+    cfgs = [_pass(tmp_path, name, "nsys") for name in ("one", "two")]
+
+    def replay(name, _stop):
+        if name == "one":
+            raise RuntimeError("bad trace")
+        return "complete"
+
+    engine.replay = replay
+    with pytest.raises(alignment_runner.CaptureError, match="one: RuntimeError: bad trace"):
+        alignment_runner.capture_profiles(cfgs)
+    assert not list((tmp_path / "one").glob("nsys/*"))
+    assert (tmp_path / "two" / "nsys" / "two.qdstrm").read_text() == "two"
+
+
 def test_a_dead_server_ends_the_session(tmp_path, engine):
     cfgs = [_pass(tmp_path, name) for name in ("one", "two", "three")]
 
