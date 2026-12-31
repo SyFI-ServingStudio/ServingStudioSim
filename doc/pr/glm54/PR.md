@@ -91,7 +91,7 @@ metrics JSON.
 
 Mixed steps read short because rows start from a clean L2 cache and the engine's kernels do not, and because the GPUs run at
 their power cap. DFlash2 takes fewer steps because every request gets the same acceptance curve. The cause of the plain
-deployment's 1.5% is not isolated. `README.md` has the measurements.
+deployment's 1.6% is not isolated. `README.md` has the measurements.
 
 ## Dependencies
 
