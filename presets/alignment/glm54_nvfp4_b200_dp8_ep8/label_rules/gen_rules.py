@@ -84,6 +84,11 @@ decode_topk = op("indexer.decode_topk", "attention", "decode index top-k", ["ind
 for kernel in ("topk_decodeGvrMainKernel", "topk_decodeGvrRegClusKernel"):
     prefill_topk(kernel, after="indexer.prefill_logits")
     decode_topk(kernel, after="indexer.decode_logits")
+# FlashInfer's one-launch path, and vLLM's top-k of a prefill with few keys.
+prefill_topk("topk_decodeGvrTopkRegKernel", after="indexer.prefill_logits")
+decode_topk("topk_decodeGvrTopkRegKernel", after="indexer.decode_logits")
+for kernel in ("vllm::topKPerRowPrefill", "_canonical_topk_kernel"):
+    prefill_topk(kernel)
 op("indexer.prefill_logits_topk", "attention", "fused prefill index scores and top-k", ["indexer.prefill_logits_topk"])("fused_mqa_topk")
 op("indexer.decode_logits", "attention", "decode index scores", ["indexer.decode_logits"])("deep_gemm::sm100_paged_mqa_logits")
 
@@ -139,6 +144,35 @@ head(REDUCE)
 
 SRC = "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
 
+# ---------------------------------------------------------------- the first kernels of a folded body have nothing before them: read them
+# back from what they feed
+input_norm(ADD_NORM, before="attention.input_quant")
+input_quant(FP8_QUANT, before="attention.fused_qkv_a")
+fused_qkv_a = op("attention.fused_qkv_a", "attention", "fused q_a and kv_a projection", ["attention.fused_qkv_a"])
+fused_qkv_a(FP8_GEMM, before_name=NORM_ROPE)
+fused_qkv_a(FP8_GEMM, before="indexer.key_input_quant")
+op("indexer.key_input_quant", "attention", "FP8 quant of the index key's input", ["indexer.key_input_quant"])(FP8_QUANT, before="indexer.key")
+op("indexer.key", "attention", "index key projection", ["indexer.key"])(FP8_GEMM, before="indexer.head_weights")
+for name in (NVJET, REDUCE):
+    head_weights(name, before_name=NORM_ROPE)
+head_weights(NVJET, before="indexer.head_weights", before_name=REDUCE)
+kv_write(NORM_ROPE, after="indexer.head_weights")
+for name in ("_gather_nvfp4_to_e4m3_kernel", "sparse_mla_index_remap_kernel", MLA_DECODE, "launch_clamp_scalar", "sm100_paged_mqa_logits"):
+    kv_write(NORM_ROPE, after_name="<none>", before_name=name)
+# Alone in its segment: the KV write runs on the main stream, the query's norm beside it.
+kv_write(NORM_ROPE, after_name="<none>", before_name="<none>", stream_role="primary")
+q_norm(NORM_ROPE, before_name="<none>", stream_role="concurrent")
+for attention in ("sparse_decode", "sparse_decode_two_banks", "join_requests"):
+    v_up(NVJET, after=f"attention.{attention}")
+o_quant(FP8_QUANT, before="attention.o_proj")
+o_proj(FP8_GEMM, before="post_attention_norm")
+router(NVJET, after="post_attention_norm")
+router(NVJET, before="moe.router")
+router(REDUCE, after="moe.router")
+for name in (NVJET, REDUCE):
+    loop(name, before_name="sigmoid_kernel_cuda")
+loop(NVJET, before="loop.boundary", before_name=REDUCE)
+
 # ---------------------------------------------------------------- the target after a sum that the draft reads
 TORCH_ADD = "CUDAFunctor_add<c10::BFloat16>"
 input_norm(ADD_NORM, after_name=TORCH_ADD, before_name=FP8_QUANT)
@@ -161,28 +195,39 @@ def draft_gemm(name, role, **evidence):
     gemm(REDUCE, after=f"dflash2.{name}")
 
 
-draft_gemm("aux_hidden_fc", "projection of the target's hidden states", after_name=JOIN)
-draft("hidden_norm", "RMSNorm of the projected states")(RMS_NORM, after="dflash2.aux_hidden_fc")
-draft_gemm("fused_kv_proj", "context key and value of every layer", after="dflash2.hidden_norm")
-draft("layer_major_transpose", "context KV to layer-major order")(TORCH_COPY, after="dflash2.fused_kv_proj")
-draft("grouped_k_norm", "context key RMSNorm")(RMS_NORM, after="dflash2.layer_major_transpose")
+def gemm_before(name, role, following):
+    """A gemm told apart by the operation it feeds: folding can leave it first in its body, with nothing before it."""
+    gemm = draft(name, role)
+    for kernel in (NVJET, REDUCE):
+        gemm(kernel, before=f"dflash2.{following}")
+    gemm(NVJET, before=f"dflash2.{name}", before_name=REDUCE)
+
+
+# The context of new tokens; a mixed step does this for its prefill rows and then for its decode rows. Read back from the key norm.
+gemm_before("aux_hidden_fc", "projection of the target's hidden states", "hidden_norm")
+draft("hidden_norm", "RMSNorm of the projected states")(RMS_NORM, before="dflash2.fused_kv_proj")
+gemm_before("fused_kv_proj", "context key and value of every layer", "layer_major_transpose")
+draft("layer_major_transpose", "context KV to layer-major order")(TORCH_COPY, before="dflash2.grouped_k_norm")
+draft("grouped_k_norm", "context key RMSNorm")("vllm::rms_norm_kernel<c10::BFloat16, (int)8, (int)4")
 context_rope = draft("fused_rope", "context key RoPE")
 context_rope(TORCH_COPY, after="dflash2.grouped_k_norm")
 context_rope("vllm::rotary_embedding_kernel", after="dflash2.fused_rope")
 context_append = draft("context_kv_append", "context KV write")
-for previous in ("fused_rope", "context_kv_append"):
-    context_append(KV_APPEND, after=f"dflash2.{previous}")
+context_append(KV_APPEND, after="dflash2.fused_rope")
+context_append(KV_APPEND, after_name="<none>")
+context_append(KV_APPEND, after="dflash2.context_kv_append")
 
+# A layer up to its attention, read back from there.
 draft_input_norm = draft("input_add_rms_norm", "residual add + input RMSNorm")
 draft_input_norm(RMS_NORM, after_name="AUnaryFunctor")
 draft_input_norm(ADD_NORM, after="dflash2.mlp_conv_finish")
-draft_gemm("attn_conv_projection", "convolution coefficients of the attention", after="dflash2.input_add_rms_norm")
-draft("attn_conv_prepare", "grouped convolution before the attention")(GROUPED_CONV, after="dflash2.attn_conv_projection")
-draft_gemm("qkv_proj", "query, key and value projection", after="dflash2.attn_conv_prepare")
-draft("q_norm", "query RMSNorm")(RMS_NORM, after="dflash2.qkv_proj")
-draft("k_norm", "key RMSNorm")(RMS_NORM, after="dflash2.q_norm")
-draft("rope", "query and key RoPE")("vllm::rotary_embedding_kernel", after="dflash2.k_norm")
-draft("query_kv_append", "KV write of the block")(KV_APPEND, after="dflash2.rope")
+gemm_before("attn_conv_projection", "convolution coefficients of the attention", "attn_conv_prepare")
+draft("attn_conv_prepare", "grouped convolution before the attention")(GROUPED_CONV, before="dflash2.qkv_proj")
+gemm_before("qkv_proj", "query, key and value projection", "q_norm")
+draft("q_norm", "query RMSNorm")(RMS_NORM, before="dflash2.k_norm")
+draft("k_norm", "key RMSNorm")(RMS_NORM, before="dflash2.rope")
+draft("rope", "query and key RoPE")("vllm::rotary_embedding_kernel", before="dflash2.query_kv_append")
+draft("query_kv_append", "KV write of the block")(KV_APPEND, before_name="vllm_flash_attncute")
 draft("attention", "sliding-window attention, its scheduler and split combine")("vllm_flash_attncute")
 draft_gemm("o_proj", "attention output projection", after="dflash2.attention")
 draft("attn_conv_finish", "grouped convolution after the attention")(GROUPED_CONV, after="dflash2.o_proj")
