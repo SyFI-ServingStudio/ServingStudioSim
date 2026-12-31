@@ -36,6 +36,7 @@ pub mod candidate_compact_lens;
 pub mod candidate_index_restore;
 mod causal_rows;
 pub mod clamped_swiglu;
+pub mod compiled_decoder_graph;
 pub mod compress_state_prefill;
 pub mod compressed_sparse_mla_decode;
 pub mod compressed_sparse_mla_prefill;
@@ -264,6 +265,10 @@ pub use candidate_index_restore::{
 };
 pub use clamped_swiglu::{
     ClampedSwigluKernel, ClampedSwigluKernelConfig, ClampedSwigluKernelInput, ClampedSwigluSpec,
+};
+pub use compiled_decoder_graph::{
+    CompiledDecoderGraphKernel, CompiledDecoderGraphKernelConfig, CompiledDecoderGraphKernelInput,
+    CompiledDecoderGraphSpec, GraphPhase,
 };
 pub use compress_state_prefill::{
     CompressStatePrefillKernel, CompressStatePrefillKernelConfig, CompressStatePrefillKernelInput,

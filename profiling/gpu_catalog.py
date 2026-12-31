@@ -10,8 +10,8 @@ The profiling artifact path uses this to (a) verify that a measured job's
 requested DB cache key and the worker-observed physical GPU resolve to the same
 canonical SKU — the job fails otherwise — and (b) stamp the resolved canonical
 name into resource metadata. Backend-capability validation
-(``profiling.db.registry.BackendSupport``) also reads a GPU's CUDA compute
-capability from it. Of the catalog, only ``compute_capability`` and ``sm_count``
+(``profiling.db.registry.BackendSupport``) also reads a GPU's vendor and CUDA
+compute capability from it. Of the catalog, only ``compute_capability`` and ``sm_count``
 reach the timing path: the simulator reads them too (``simulator/common/gpu.rs``),
 for capability-keyed rules such as vLLM's FlashInfer all-reduce workspace budget
 and for kernels that run one CTA per row in waves of SM-count rows.
@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from functools import cache, lru_cache
+from functools import lru_cache
 from pathlib import Path
 
 # `profiling/` sits one level below the git root, which owns `gpu/spec.json`.
@@ -56,6 +56,7 @@ class GpuSpecResolution:
     canonical_name: str
     matched_alias: str
     provenance: str = "catalog"
+    vendor: str | None = None
     mem_bandwidth_gbps: float | None = None
     # torch.cuda.get_device_properties(0).L2_cache_size, read on that GPU.
     l2_cache_mib: float | None = None
@@ -137,6 +138,7 @@ def resolve_gpu_spec(name: str, root: Path | None = None) -> GpuSpecResolution |
         return GpuSpecResolution(
             canonical_name=canonical,
             matched_alias=matched_alias,
+            vendor=_string_or_none(gpu, "vendor"),
             mem_bandwidth_gbps=_number(gpu, "mem_bandwidth_gbps"),
             l2_cache_mib=_number(gpu, "l2_cache_mib"),
             fp16_tflops=_number(gpu, "fp16_tflops"),
@@ -150,15 +152,6 @@ def resolve_gpu_spec(name: str, root: Path | None = None) -> GpuSpecResolution |
             compute_capability=_compute_capability(gpu),
         )
     return None
-
-
-@cache
-def gpu_compute_capability(name: str) -> tuple[int, int] | None:
-    """CUDA compute capability of a GPU named by catalog name or alias (e.g.
-    ``"NVIDIA H200"`` -> ``(9, 0)``). ``None`` when the name is not in the
-    catalog or the part has no CUDA compute capability."""
-    spec = resolve_gpu_spec(name)
-    return spec.compute_capability if spec is not None else None
 
 
 def same_canonical_sku(left: str, right: str, root: Path | None = None) -> bool:

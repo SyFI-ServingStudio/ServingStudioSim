@@ -327,6 +327,7 @@ const WITHOUT_MAP: &[&str] = &[
     "glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2",
     "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark",
     "llama3_dp_attn_tp_ffn",
+    "llama3_vllm_neuron_tp",
     "minimax_m4_official_dcp8",
     "minimax_m4_official_tp7_batch",
     "qwen3_moe_dp_attn_ep_ffn",

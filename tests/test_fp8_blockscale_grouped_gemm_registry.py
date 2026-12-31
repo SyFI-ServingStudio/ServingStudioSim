@@ -130,14 +130,14 @@ def test_temp_db_query_insert_roundtrip(tmp_path: Path, monkeypatch):
     missing = perf_api.get_fp8_blockscale_grouped_gemm_times(
         [public_spec],
         backend="flashinfer_trtllm",
-        gpu_name="TestGPU",
+        gpu_name="NVIDIA H200",
     )[0]
     assert isinstance(missing, MissingEntry)
     assert (
         perf_api.count_missing_fp8_blockscale_grouped_gemm(
             [public_spec],
             backend="flashinfer_trtllm",
-            gpu_name="TestGPU",
+            gpu_name="NVIDIA H200",
         )
         == 1
     )
@@ -154,7 +154,7 @@ def test_temp_db_query_insert_roundtrip(tmp_path: Path, monkeypatch):
                     memory_bandwidth_gbps=0.34,
                     energy_j=0.01,
                 ),
-                gpu_name="TestGPU",
+                gpu_name="NVIDIA H200",
                 backend="flashinfer_trtllm",
             )
         ]
@@ -163,7 +163,7 @@ def test_temp_db_query_insert_roundtrip(tmp_path: Path, monkeypatch):
     result = perf_api.get_fp8_blockscale_grouped_gemm_times(
         [public_spec],
         backend="flashinfer_trtllm",
-        gpu_name="TestGPU",
+        gpu_name="NVIDIA H200",
     )[0]
     assert isinstance(result, ComputeMetrics)
     assert result.time_ms == 0.092
@@ -171,7 +171,7 @@ def test_temp_db_query_insert_roundtrip(tmp_path: Path, monkeypatch):
         perf_api.count_missing_fp8_blockscale_grouped_gemm(
             [public_spec],
             backend="flashinfer_trtllm",
-            gpu_name="TestGPU",
+            gpu_name="NVIDIA H200",
         )
         == 0
     )

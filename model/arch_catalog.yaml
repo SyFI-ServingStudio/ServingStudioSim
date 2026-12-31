@@ -9,6 +9,8 @@ llama3_dense_tp:
   name: "TP"
 llama3_dp_attn_tp_ffn:
   name: "DP attention, TP FFN"
+llama3_vllm_neuron_tp:
+  name: "vLLM Neuron, TP"
 qwen36_local:
   name: "Single GPU"
 qwen3_moe_dp_attn_ep_ffn:

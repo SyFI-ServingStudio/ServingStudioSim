@@ -20,8 +20,11 @@ from typing import Any
 
 from profiling.db.kind import KernelKind
 from profiling.db.registry import find_kernel_profiler_spec
+from profiling.exec import neuron_ls
+from profiling.exec.amd_smi import AmdGpu, list_amd_gpus
 from profiling.exec.container_user import container_user
 from profiling.exec.env import (
+    PROFILE_RUNTIME_ENV,
     ContainerProfileEnv,
     ProfileEnv,
     compose_library_path,
@@ -125,8 +128,11 @@ _CONTAINER_SOURCE_DIRS = ("profiling", "launcher", "gpu", "reference_engines")
 
 
 class LocalGpuPool(GpuPool):
-    def __init__(self, gpus: list[int] | None = None):
+    """This host's GPUs of one vendor. An index counts that vendor's cards only."""
+
+    def __init__(self, gpus: list[int] | None = None, vendor: str = "NVIDIA"):
         self.gpus = gpus
+        self.vendor = vendor
 
     def acquire_chunks(self, k: int, max_concurrent: int = 1) -> Iterator[GpuChunk]:
         gpus_per_chunk = k
@@ -135,20 +141,32 @@ class LocalGpuPool(GpuPool):
         if max_concurrent < 1:
             raise ValueError(f"max_concurrent must be >= 1, got {max_concurrent}")
         require_gpu("acquiring profiling GPUs")
-        available_gpus = self.gpus if self.gpus is not None else find_idle_gpus()
+        available_gpus = self.gpus if self.gpus is not None else find_idle_gpus(self.vendor)
         if len(available_gpus) < gpus_per_chunk:
-            raise RuntimeError(f"need {gpus_per_chunk} idle GPU(s), found {len(available_gpus)}")
+            raise RuntimeError(
+                f"need {gpus_per_chunk} idle {self.vendor} GPU(s), found {len(available_gpus)}"
+            )
         # Yield non-overlapping chunks. run_profile_batch decides how to split
         # specs across them; this pool only owns local GPU slot selection.
         chunk_count = min(max_concurrent, len(available_gpus) // gpus_per_chunk)
         for chunk_index in range(chunk_count):
             start_gpu_index = chunk_index * gpus_per_chunk
-            yield LocalGpuChunk(available_gpus[start_gpu_index : start_gpu_index + gpus_per_chunk])
+            yield LocalGpuChunk(
+                available_gpus[start_gpu_index : start_gpu_index + gpus_per_chunk], self.vendor
+            )
 
 
 class LocalGpuChunk(GpuChunk):
-    def __init__(self, gpus: list[int]):
+    def __init__(self, gpus: list[int], vendor: str = "NVIDIA"):
         self.gpus = gpus
+        self.vendor = vendor
+
+    def gpu_names(self) -> list[str]:
+        if self.vendor == "AMD":
+            return [gpu.name for gpu in _amd_gpus(self.gpus)]
+        if self.vendor == "AWS":
+            return [core.name for core in neuron_ls.whole_chips(self.gpus)]
+        return [row[0] for row in _nvidia_smi_query("name", self.gpus)]
 
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
         chunk_specs = specs
@@ -161,6 +179,11 @@ class LocalGpuChunk(GpuChunk):
 
         policy = autotune_policy()
         container = isinstance(profiler_env, ContainerProfileEnv)
+        if container and self.vendor != "NVIDIA":
+            raise RuntimeError(
+                f"{kernel_kind}:{backend} on an {self.vendor} GPU runs only inside its image "
+                f"({profiler_env.image}), with {PROFILE_RUNTIME_ENV}=in-image"
+            )
         gpu_uuids = gpu_uuids_for_indices(self.gpus) if container else None
         cache_dir = image_cache_dir(profiler_env.image, gpu_uuids) if container else None
         worker_env = dict(profiler_spec.worker_env)
@@ -177,7 +200,7 @@ class LocalGpuChunk(GpuChunk):
                     if cache_dir is not None
                     else tactic_cache_dir()
                 ),
-                device=gpu_name_of(self.gpus),
+                device=self.gpu_names()[0],
                 flashinfer_version=(
                     None if container else functools.partial(env_flashinfer_version, profiler_env)
                 ),
@@ -221,8 +244,19 @@ class LocalGpuChunk(GpuChunk):
                     container_name=container_name,
                 )
             else:
+                visible: Sequence[int | str] = self.gpus
+                if self.vendor == "AMD":
+                    # HIP's index depends on its other visibility variables; a UUID does not.
+                    visible = gpu_uuids_for_indices(self.gpus, "AMD")
+                elif self.vendor == "AWS":
+                    visible = []  # no CUDA device; the cores have variables of their own
+                    worker_env |= neuron_ls.worker_environment(self.gpus)
                 cmd, env = _host_worker_command(
-                    profiler_env, self.gpus, input_path, output_path, worker_env=worker_env
+                    profiler_env,
+                    visible,
+                    input_path,
+                    output_path,
+                    worker_env=worker_env,
                 )
             # The gap between this span and the worker.boot span inside it is
             # process/container start: fork, image, CUDA context.
@@ -272,7 +306,9 @@ class LocalGpuChunk(GpuChunk):
             # chunk reserved. Checked once per chunk, and only when something
             # succeeded: an all-failed chunk keeps its own errors.
             if any(result.metrics is not None for result in results):
-                mismatch = worker_gpu_mismatch(self.gpus, worker_response.get("gpu_uuids"))
+                mismatch = worker_gpu_mismatch(
+                    self.gpus, worker_response.get("gpu_uuids"), self.vendor
+                )
                 if mismatch is not None:
                     return [ChunkResult(metrics=None, error=mismatch) for _ in chunk_specs]
             return results
@@ -476,7 +512,7 @@ def _worker_failure_message(completed: subprocess.CompletedProcess[str]) -> str:
 
 def _host_worker_command(
     profiler_env: ProfileEnv,
-    gpus: list[int],
+    gpus: Sequence[int | str],
     input_path: Path,
     output_path: Path,
     *,
@@ -486,7 +522,12 @@ def _host_worker_command(
     # The row's own worker policy (KernelProfilerSpec.worker_env) wins over the
     # inherited environment; the backend-owned variables below win over both.
     env.update(worker_env or {})
+    # ROCm reads this one too, after its own two, which would renumber the cards it selects from.
     env["CUDA_VISIBLE_DEVICES"] = ",".join(str(gpu) for gpu in gpus)
+    env.pop("HIP_VISIBLE_DEVICES", None)
+    env.pop("ROCR_VISIBLE_DEVICES", None)
+    # The Neuron engine gives each rank its core through this one and refuses a preset value.
+    env.pop("NEURON_RT_VISIBLE_CORES", None)
     set_worker_python_env(profiler_env, env)
     if profiler_env.additional_library_paths:
         env["LD_LIBRARY_PATH"] = compose_library_path(profiler_env, env.get("LD_LIBRARY_PATH"))
@@ -548,7 +589,7 @@ def image_cache_key(image: str, gpu_uuids: Sequence[str]) -> str:
     return f"{label}-{gpu_arch(gpu_uuids)}"
 
 
-def _nvidia_smi_query(fields: str, gpus: Sequence[str]) -> list[list[str]]:
+def _nvidia_smi_query(fields: str, gpus: Sequence[str | int]) -> list[list[str]]:
     require_gpu("querying nvidia-smi")
     result = subprocess.run(
         [
@@ -572,12 +613,6 @@ def gpu_arch(gpus: Sequence[str | int]) -> str:
     if len(caps) != 1:
         raise RuntimeError(f"GPUs {list(gpus)} report compute capabilities {sorted(caps)}")
     return "sm" + caps.pop().replace(".", "")
-
-
-def gpu_name_of(gpus: Sequence[int]) -> str:
-    """The CUDA device name of the first of ``gpus``, as the worker's torch spells it."""
-
-    return _nvidia_smi_query("name", [str(gpus[0])])[0][0]
 
 
 # A cache directory no run has used for this long belongs to a superseded image.
@@ -786,7 +821,15 @@ def _nvidia_smi_xml() -> ET.Element | None:
     return ET.fromstring(result.stdout)
 
 
-def gpu_uuids_for_indices(gpu_indices: Sequence[int]) -> list[str]:
+def _amd_gpus(gpu_indices: Sequence[int]) -> list[AmdGpu]:
+    by_index = {gpu.index: gpu for gpu in list_amd_gpus()}
+    missing = [index for index in gpu_indices if index not in by_index]
+    if missing:
+        raise RuntimeError(f"amd-smi lists no GPU {missing}, only {sorted(by_index)}")
+    return [by_index[index] for index in gpu_indices]
+
+
+def gpu_uuids_for_indices(gpu_indices: Sequence[int], vendor: str = "NVIDIA") -> list[str]:
     """Name the cards at ``gpu_indices`` by UUID, for a reader in another view.
 
     A GPU index only means something relative to the device list the process
@@ -811,6 +854,10 @@ def gpu_uuids_for_indices(gpu_indices: Sequence[int]) -> list[str]:
     index: the fallback is exactly the mis-targeting this exists to prevent.
     """
 
+    if vendor == "AMD":
+        return [gpu.uuid for gpu in _amd_gpus(gpu_indices)]
+    if vendor == "AWS":
+        return [core.uuid for core in neuron_ls.whole_chips(gpu_indices)]
     root = _nvidia_smi_xml()
     if root is None:
         raise RuntimeError("nvidia-smi is required to address container GPUs by UUID")
@@ -831,7 +878,7 @@ def gpu_uuids_for_indices(gpu_indices: Sequence[int]) -> list[str]:
 
 
 def worker_gpu_mismatch(
-    gpu_indices: Sequence[int], worker_uuids: Sequence[str] | None
+    gpu_indices: Sequence[int], worker_uuids: Sequence[str] | None, vendor: str = "NVIDIA"
 ) -> str | None:
     """Why a worker's measurements cannot be kept, or None when it saw the reserved cards.
 
@@ -841,7 +888,7 @@ def worker_gpu_mismatch(
     from a card shared with another worker, so none of them is stored.
     """
 
-    requested = gpu_uuids_for_indices(gpu_indices)
+    requested = gpu_uuids_for_indices(gpu_indices, vendor)
     observed = list(worker_uuids or [])
     if observed == requested:
         return None
@@ -851,47 +898,42 @@ def worker_gpu_mismatch(
     )
 
 
-def find_idle_gpus(memory_threshold_mb: int = 1000, util_threshold_pct: int = 10) -> list[int]:
-    root = _nvidia_smi_xml()
-    if root is None:
-        return []
+def find_idle_gpus(
+    vendor: str = "NVIDIA", memory_threshold_mb: int = 1000, util_threshold_pct: int = 10
+) -> list[int]:
+    if vendor == "AMD":
+        gpus = [(gpu.index, gpu.uuid, gpu.used_mb, gpu.busy_pct) for gpu in list_amd_gpus()]
+        restrictions = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+    elif vendor == "AWS":
+        return [core.index for core in neuron_ls.visible_neuron_cores() if not core.busy]
+    else:
+        root = _nvidia_smi_xml()
+        gpus = [
+            (
+                index,
+                (gpu.findtext("uuid") or "").strip(),
+                int(gpu.findtext("fb_memory_usage/used", "999999 MiB").split()[0]),
+                int(gpu.findtext("utilization/gpu_util", "100 %").split()[0]),
+            )
+            for index, gpu in enumerate(root.findall("gpu") if root is not None else [])
+        ]
+        restrictions = ("CUDA_VISIBLE_DEVICES",)
 
-    visible_gpu_order = _cuda_visible_gpu_order(root, os.environ.get("CUDA_VISIBLE_DEVICES"))
-    visible_gpu_set = set(visible_gpu_order) if visible_gpu_order is not None else None
-    idle_by_index = {}
-    for gpu_index, gpu in enumerate(root.findall("gpu")):
-        if visible_gpu_set is not None and gpu_index not in visible_gpu_set:
-            continue
-        mem_used = gpu.findtext("fb_memory_usage/used", "999999 MiB")
-        util = gpu.findtext("utilization/gpu_util", "100 %")
-        mem_used_mb = int(mem_used.split()[0])
-        util_pct = int(util.split()[0])
-        if mem_used_mb < memory_threshold_mb and util_pct < util_threshold_pct:
-            idle_by_index[gpu_index] = gpu_index
-    if visible_gpu_order is None:
-        return list(idle_by_index)
-    return [gpu_index for gpu_index in visible_gpu_order if gpu_index in idle_by_index]
-
-
-def _cuda_visible_gpu_order(root: ET.Element, raw_visible_devices: str | None) -> list[int] | None:
-    if raw_visible_devices is None:
-        return None
-    visible_tokens = [token.strip() for token in raw_visible_devices.split(",") if token.strip()]
-    if not visible_tokens:
-        return []
-
-    # CUDA_VISIBLE_DEVICES is itself ordered. Preserve that order when choosing
-    # chunks so a parent mask like "3,1" stays "3,1" in worker subprocesses.
-    gpu_index_by_token: dict[str, int] = {}
-    for gpu_index, gpu in enumerate(root.findall("gpu")):
-        gpu_index_by_token[str(gpu_index)] = gpu_index
-        gpu_uuid = gpu.findtext("uuid")
-        if gpu_uuid:
-            gpu_index_by_token[gpu_uuid.strip()] = gpu_index
-
-    visible_gpu_order: list[int] = []
-    for token in visible_tokens:
-        gpu_index = gpu_index_by_token.get(token)
-        if gpu_index is not None and gpu_index not in visible_gpu_order:
-            visible_gpu_order.append(gpu_index)
-    return visible_gpu_order
+    idle = [
+        index
+        for index, _uuid, used_mb, busy_pct in gpus
+        if used_mb < memory_threshold_mb and busy_pct < util_threshold_pct
+    ]
+    masks = {os.environ[name] for name in restrictions if name in os.environ}
+    if not masks:
+        return idle
+    if len(masks) > 1:
+        # HIP applies one after the other, each renumbering what the last one left.
+        raise RuntimeError(f"{', '.join(restrictions)} are set to different GPUs: {sorted(masks)}")
+    (restricted,) = masks
+    # The variable is itself ordered. Preserve that order when choosing chunks, so a
+    # parent mask like "3,1" stays "3,1" in worker subprocesses.
+    by_token = {str(index): index for index, *_ in gpus}
+    by_token |= {uuid: index for index, uuid, *_ in gpus if uuid}
+    visible = [by_token.get(token.strip()) for token in restricted.split(",")]
+    return [index for index in dict.fromkeys(visible) if index in idle]

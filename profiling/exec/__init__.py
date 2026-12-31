@@ -27,7 +27,8 @@ def set_default_pool(pool: GpuPool | None) -> None:
     _default_pool = pool
 
 
-def get_default_pool() -> GpuPool:
+def get_default_pool(vendor: str = "NVIDIA") -> GpuPool:
+    """The pool set for this process, else one of this host's ``vendor`` GPUs."""
     if _default_pool is not None:
         return _default_pool
     # Escape hatch: VIBESIM_PROFILE_GPUS=0,1,2,3 forces profiling onto an explicit
@@ -38,8 +39,8 @@ def get_default_pool() -> GpuPool:
     if forced:
         gpus = [int(x) for x in forced.split(",") if x.strip()]
         if gpus:
-            return LocalGpuPool(gpus=gpus)
-    return LocalGpuPool()
+            return LocalGpuPool(gpus=gpus, vendor=vendor)
+    return LocalGpuPool(vendor=vendor)
 
 
 __all__ = [

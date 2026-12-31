@@ -299,7 +299,11 @@ def _add_common_profile_args(parser: argparse.ArgumentParser) -> None:
         type=Path,
         help="Profile DB directory. Defaults to profiling.perf_api.DB_PATH.",
     )
-    parser.add_argument("--gpu-name", help="DB gpu_name key. Defaults to CUDA device 0 name.")
+    parser.add_argument(
+        "--gpu-name",
+        help="GPU to query or measure, and the DB gpu_name key. A measurement refuses to "
+        "start on another GPU. Defaults to CUDA device 0 name.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
 
@@ -471,18 +475,15 @@ def _cmd_list(args: argparse.Namespace) -> int:
 def _cmd_fill(args: argparse.Namespace) -> int:
     """Measure every unit of a work list, one whole unit per idle GPU, as a cache build would."""
 
-    from profiling.exec.local import find_idle_gpus
     from profiling.gpu_policy import require_gpu
-    from profiling.plan import issue, read_units
+    from profiling.plan import gpus_to_issue_on, issue, read_units
 
     collector = read_units(args.work)
     _set_db_path(args.db)
     report_payload: dict[str, Any] = {"work": str(args.work), "specs": len(collector)}
     if collector:
         require_gpu(f"measuring {len(collector)} spec(s) from {args.work}")
-        gpus = find_idle_gpus()
-        if not gpus:
-            raise RuntimeError("no idle GPU to measure the work list on")
+        gpus = gpus_to_issue_on(collector)
         report = issue(collector, db_path=perf_api.DB_PATH, gpu_name=None, gpus=gpus)
         report_payload |= {
             "gpus": gpus,

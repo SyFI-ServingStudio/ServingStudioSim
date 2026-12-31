@@ -251,6 +251,20 @@ mod tests {
         );
     }
 
+    /// One compiled graph is the whole model, so each parameter of the arch is part of the row it reads.
+    #[test]
+    fn every_parameter_of_a_compiled_graph_affects_the_kernel_cache() {
+        let schema = list_params();
+        let own = &schema["providers"]["arch"]["iter_wise"]["llama3_vllm_neuron_tp"]["params"];
+        let params: Vec<_> = [own, &schema["arch_common"]].into_iter().flat_map(|params| params.as_array().unwrap()).collect();
+        for name in ["prefill_token_buckets", "decode_request_buckets", "kv_blocks", "block_size", "tp_size", "num_layers"] {
+            assert!(params.iter().any(|param| param["name"] == name), "{name} is not published");
+        }
+        for param in params {
+            assert_eq!(param["affects_cache"], true, "{}", param["name"]);
+        }
+    }
+
     #[test]
     fn pool_common_placement_has_choices() {
         let schema = list_params();

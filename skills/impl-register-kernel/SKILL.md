@@ -54,13 +54,14 @@ Keep these invariants:
 - every production row declares `BackendSupport`, `MetricFamily`, and
   `BatchOutlierPolicy`;
 - `BackendSupport` must match evidence from source exploration and runnable
-  correctness checks: compute dtype, KV/cache dtype if relevant, and the CUDA
-  compute capability the kernel build needs (`min_compute_capability` /
-  `sm_targets`), never the GPUs it happens to be measured on. Do not mark
-  unsupported dtype combinations or capabilities as supported. Put the source
-  evidence for the capability rule beside the registration; the worker checks
-  it against the real device before loading the runner, so the runner does not
-  repeat it and keeps only shape-dependent checks.
+  correctness checks: compute dtype, KV/cache dtype if relevant, the `vendor`
+  whose GPUs run it (NVIDIA unless stated), and the CUDA compute capability the
+  kernel build needs (`min_compute_capability` / `sm_targets`), never the GPUs
+  it happens to be measured on. Do not mark unsupported dtype combinations or
+  capabilities as supported. Put the source evidence for the capability rule
+  beside the registration; the worker checks it against the real device before
+  loading the runner, so the runner does not repeat it and keeps only
+  shape-dependent checks.
 - special Python environments go through `KernelProfilerSpec.subprocess_env` and
   `profiling.exec.env`, not runner-local environment mutation. Workers run in
   the env's image by default, so a new env also needs an image in

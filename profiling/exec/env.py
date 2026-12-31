@@ -11,6 +11,7 @@ import sys
 from collections.abc import Iterable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -227,6 +228,20 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         Path("/usr/bin/python3"),
         isolated_site_packages=True,
     ),
+    # vLLM's official ROCm image, for AMD GPUs. It exists only as the `vllm-rocm` image, so
+    # this entry too names the image's interpreter.
+    "vllm_rocm_env": ProfileEnv(
+        "vllm_rocm_env",
+        Path("/usr/bin/python3"),
+        isolated_site_packages=True,
+    ),
+    # AWS's released vLLM Neuron image, for Trainium2. It exists only as the `vllm-neuron`
+    # image, so this entry too names the image's interpreter.
+    "vllm_neuron_env": ProfileEnv(
+        "vllm_neuron_env",
+        Path("/opt/conda/bin/python"),
+        isolated_site_packages=True,
+    ),
     # The DeepInfer reference engine (reference_engines/deepinfer): its own venv with the
     # DeepGEMM/DeepEP/FlashMLA/DeepSelect builds DeepInfer vendors. It exists only in its
     # image (DeepInfer publishes none and nothing installs it on a host), so this host
@@ -355,20 +370,54 @@ def resolve_profile_env(name: str | None) -> ProfileEnv | ContainerProfileEnv:
     return env
 
 
+def read_image_manifest() -> dict[str, Any] | None:
+    """The manifest of the profiler image this process runs in; None where there is none.
+
+    A path given in ``VIBESIM_PROFILE_IMAGE_MANIFEST`` must hold one: the image's own
+    file is not read in its place. A damaged manifest is an error wherever it is.
+    """
+    from profiling.container.images import IMAGES
+
+    named = os.environ.get(IMAGE_MANIFEST_ENV)
+    path = Path(named or IMAGE_MANIFEST)
+    if not named and not path.exists():
+        return None
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("not an object")
+        envs = manifest.get("envs")
+        if not isinstance(envs, list) or not envs or not all(map(_is_name, envs)):
+            raise ValueError("envs is not a list of names")
+        if not _is_name(manifest.get("inputs")):
+            raise ValueError("inputs is not a hash")
+        # Some older images do not record their name; their first env gives it.
+        if "image" in manifest:
+            if not _is_name(manifest["image"]):
+                raise ValueError("image is not a name")
+        elif not any(envs[0] in image.envs for image in IMAGES.values()):
+            raise ValueError(f"no image name, and no image serves {envs[0]}")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} is not a profiler image manifest ({exc})") from None
+    return manifest
+
+
+def _is_name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def in_image_env(env_name: str) -> ProfileEnv:
     """Profile env ``env_name`` on the interpreter of the image this process runs in.
 
     Only an env that image serves, and only when the image is the one this
     checkout names for it: another image's rows would share the same DB key.
     """
-    path = Path(os.environ.get(IMAGE_MANIFEST_ENV) or IMAGE_MANIFEST)
-    try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    manifest = read_image_manifest()
+    if manifest is None:
         raise FileNotFoundError(
-            f"{PROFILE_RUNTIME_ENV}=in-image, but {path} is not a profiler image "
-            f"manifest ({exc}); this process does not run in a profiler image"
-        ) from None
+            f"{PROFILE_RUNTIME_ENV}=in-image, but there is no {IMAGE_MANIFEST}; "
+            "this process does not run in a profiler image"
+        )
     from profiling.container.images import DERIVED_IMAGES, manifest_identity
 
     expected = container_image(env_name)
@@ -436,6 +485,7 @@ __all__ = [
     "container_image",
     "in_image_env",
     "profile_runtime",
+    "read_image_manifest",
     "register_profile_env",
     "resolve_profile_env",
     "set_worker_python_env",

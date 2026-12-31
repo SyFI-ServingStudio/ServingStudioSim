@@ -27,7 +27,7 @@ def test_cli_count_missing_json_uses_perf_api_read_only(tmp_path, capsys):
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(db_path),
             "--spec",
@@ -57,7 +57,7 @@ def test_cli_query_json_reads_existing_row(tmp_path, capsys):
                     memory_bandwidth_gbps=0.2,
                     energy_j=0.3,
                 ),
-                gpu_name="FakeGPU",
+                gpu_name="NVIDIA B200",
                 backend="torch",
             )
         ]
@@ -70,7 +70,7 @@ def test_cli_query_json_reads_existing_row(tmp_path, capsys):
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(db_path),
             "--spec",
@@ -142,7 +142,7 @@ def test_cli_run_force_calls_shared_internal_facade_op(monkeypatch, tmp_path, ca
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -155,7 +155,7 @@ def test_cli_run_force_calls_shared_internal_facade_op(monkeypatch, tmp_path, ca
     assert exit_code == 0
     assert calls["get"]["force"] is True
     assert calls["get"]["backend"] == "torch"
-    assert calls["get"]["gpu_name"] == "FakeGPU"
+    assert calls["get"]["gpu_name"] == "NVIDIA B200"
     assert calls["get"]["db_path"] == str(tmp_path / "profile.db")
     payload = _json_stdout(capsys)
     assert payload["ok"] is True
@@ -189,7 +189,7 @@ def test_cli_run_fresh_asks_the_facade_to_measure_without_persisting(monkeypatch
                     energy_j=4.0,
                 )
             ],
-            provenance=ProfileProvenance(source="measurement", requested_gpu_name="FakeGPU"),
+            provenance=ProfileProvenance(source="measurement", requested_gpu_name="NVIDIA B200"),
         )
 
     monkeypatch.setattr(cli, "run_kind_times", fake_run_kind_times)
@@ -201,7 +201,7 @@ def test_cli_run_fresh_asks_the_facade_to_measure_without_persisting(monkeypatch
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -256,7 +256,7 @@ def test_cli_run_fresh_returns_measured_rows_and_writes_no_db(monkeypatch, tmp_p
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(db_path),
             "--spec",
@@ -310,7 +310,7 @@ def test_cli_run_fresh_counts_specs_the_runner_failed_on(monkeypatch, tmp_path, 
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -358,7 +358,7 @@ def test_run_kind_times_rejects_unpersisted_without_force(tmp_path):
             "single_gemm",
             [{"m": 8, "n": 8, "k": 8, "dtype": "fp16"}],
             backend="torch",
-            gpu_name="FakeGPU",
+            gpu_name="NVIDIA B200",
             db_path=tmp_path / "profile.db",
             jit_enabled=True,
             force=False,
@@ -418,7 +418,7 @@ def test_cli_run_accepts_batched_specs_from_flags_and_file(
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -481,7 +481,7 @@ def test_cli_run_returns_nonzero_when_rows_remain_missing(monkeypatch, tmp_path,
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -511,7 +511,7 @@ def test_cli_run_no_energy_records_the_policy_for_the_worker(monkeypatch, tmp_pa
             results=[
                 ComputeMetrics(time_ms=1.0, tflops=2.0, memory_bandwidth_gbps=3.0, energy_j=0.0)
             ],
-            provenance=ProfileProvenance(source="measurement", requested_gpu_name="FakeGPU"),
+            provenance=ProfileProvenance(source="measurement", requested_gpu_name="NVIDIA B200"),
         )
 
     monkeypatch.setattr(cli, "run_kind_times", fake_run_kind_times)
@@ -523,7 +523,7 @@ def test_cli_run_no_energy_records_the_policy_for_the_worker(monkeypatch, tmp_pa
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -563,7 +563,7 @@ def test_cli_run_keeps_an_energy_opt_out_that_came_from_the_environment(
             results=[
                 ComputeMetrics(time_ms=1.0, tflops=2.0, memory_bandwidth_gbps=3.0, energy_j=0.0)
             ],
-            provenance=ProfileProvenance(source="measurement", requested_gpu_name="FakeGPU"),
+            provenance=ProfileProvenance(source="measurement", requested_gpu_name="NVIDIA B200"),
         )
 
     monkeypatch.setattr(cli, "run_kind_times", fake_run_kind_times)
@@ -575,7 +575,7 @@ def test_cli_run_keeps_an_energy_opt_out_that_came_from_the_environment(
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -609,7 +609,7 @@ def test_cli_run_skips_energy_by_default(monkeypatch, tmp_path, capsys):
             results=[
                 ComputeMetrics(time_ms=1.0, tflops=2.0, memory_bandwidth_gbps=3.0, energy_j=0.0)
             ],
-            provenance=ProfileProvenance(source="measurement", requested_gpu_name="FakeGPU"),
+            provenance=ProfileProvenance(source="measurement", requested_gpu_name="NVIDIA B200"),
         )
 
     monkeypatch.setattr(cli, "run_kind_times", fake_run_kind_times)
@@ -621,7 +621,7 @@ def test_cli_run_skips_energy_by_default(monkeypatch, tmp_path, capsys):
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",
@@ -649,7 +649,7 @@ def test_cli_run_energy_flag_opts_back_in(monkeypatch, tmp_path, capsys):
             results=[
                 ComputeMetrics(time_ms=1.0, tflops=2.0, memory_bandwidth_gbps=3.0, energy_j=4.0)
             ],
-            provenance=ProfileProvenance(source="measurement", requested_gpu_name="FakeGPU"),
+            provenance=ProfileProvenance(source="measurement", requested_gpu_name="NVIDIA B200"),
         )
 
     monkeypatch.setattr(cli, "run_kind_times", fake_run_kind_times)
@@ -661,7 +661,7 @@ def test_cli_run_energy_flag_opts_back_in(monkeypatch, tmp_path, capsys):
             "--backend",
             "torch",
             "--gpu-name",
-            "FakeGPU",
+            "NVIDIA B200",
             "--db",
             str(tmp_path / "profile.db"),
             "--spec",

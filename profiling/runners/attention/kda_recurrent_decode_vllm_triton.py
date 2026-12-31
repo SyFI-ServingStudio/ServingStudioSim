@@ -373,6 +373,10 @@ def profile_kda_recurrent_decode_vllm_triton(
     except Exception as exc:
         raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
+    return metrics(shape, time_ms, energy_j)
+
+
+def metrics(shape: KdaRecurrentDecodeShape, time_ms: float, energy_j: float) -> ComputeMetrics:
     elapsed = time_ms / 1000.0
     return ComputeMetrics(
         time_ms=float(time_ms),
@@ -431,6 +435,7 @@ __all__ = [
     "check_correctness",
     "invoke",
     "logical_bytes",
+    "metrics",
     "pin_autotune",
     "profile_kda_recurrent_decode_vllm_triton",
     "row_provenance",

@@ -21,7 +21,11 @@ from profiling.db.batch import (
     execute_profile_batch,
 )
 from profiling.db.kind import KernelKind
-from profiling.db.registry import find_kernel_profiler_spec, iter_kernel_profiler_specs
+from profiling.db.registry import (
+    find_kernel_profiler_spec,
+    iter_kernel_profiler_specs,
+    require_backend_on_gpu,
+)
 from profiling.db.table import MissingEntry, Table
 from profiling.db.work import FusedMetrics, kernel_work_fn, with_work
 from profiling.gpu_policy import NO_GPU_ENV, gpu_disabled
@@ -168,9 +172,11 @@ def rows_present(
     db_path: Path,
 ) -> list[bool]:
     """Per spec, whether the table has its row; a miss is not recorded as work."""
+    resolved_gpu = _resolve_gpu_name(gpu_name)
+    require_backend_on_gpu(kernel_kind, backend, resolved_gpu)
     table = Table(find_kernel_profiler_spec(kernel_kind, backend), db_path)
     args_list = _coerce_input_specs(kernel_kind, backend, specs)
-    return table.exists(args_list, backend=backend, gpu_name=_resolve_gpu_name(gpu_name))
+    return table.exists(args_list, backend=backend, gpu_name=resolved_gpu)
 
 
 # Function factories. They close over KernelKind only; backend remains an
@@ -262,6 +268,7 @@ def _get_times(
         # the one shape the CLI exposes rather than inventing a second policy here.
         raise ValueError("persist=False is only defined together with force=True")
     resolved_gpu = _resolve_gpu_name(gpu_name)
+    require_backend_on_gpu(kernel_kind, backend, resolved_gpu)
     profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
     table = Table(profiler_spec, db_path)
     outcome: ProfileBatchOutcome | None = None
@@ -395,6 +402,7 @@ def _count_missing(
     db_path: Path,
 ) -> int:
     resolved_gpu = _resolve_gpu_name(gpu_name)
+    require_backend_on_gpu(kernel_kind, backend, resolved_gpu)
     profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
     table = Table(profiler_spec, db_path)
     present = table.exists(args_list, backend=backend, gpu_name=resolved_gpu)

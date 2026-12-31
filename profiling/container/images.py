@@ -224,6 +224,18 @@ IMAGES = {
             ("vllm_deepgemm_e1f418c2_env",),
             python="/usr/bin/python3",
         ),
+        Image(
+            "vllm-rocm",
+            "profiling/container/vllm_rocm.Dockerfile",
+            ("vllm_rocm_env",),
+            python="/usr/bin/python3",
+        ),
+        Image(
+            "vllm-neuron",
+            "profiling/container/vllm_neuron.Dockerfile",
+            ("vllm_neuron_env",),
+            python="/opt/conda/bin/python",
+        ),
     )
 }
 

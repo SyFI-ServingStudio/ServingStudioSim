@@ -21,7 +21,7 @@ from profiling.db.args import DType, KernelArgs
 from profiling.db.doc import BackendDoc
 from profiling.db.kind import KernelKind
 from profiling.db.outlier import BatchOutlierPolicy
-from profiling.gpu_catalog import gpu_compute_capability
+from profiling.gpu_catalog import load_gpu_catalog, resolve_gpu_spec
 from profiling.runners.metrics import Metrics, RunnerResult
 
 ProfileFn = Callable[..., Metrics]
@@ -94,22 +94,23 @@ class BackendSupport:
       ``fa3``. Keeping ``compute`` and ``kv`` separate is what lets ``fa2`` stay
       valid for fp8-KV while ``cudnn`` (bf16-kv only) is correctly excluded.
 
-    The device axis is the CUDA compute capability the kernel build genuinely
-    needs, never the GPUs it happens to be measured on: a missing profile row is
-    a data gap the profiler fills, not a reason to refuse a backend. Declare it
-    only with source evidence. The worker checks it against the real device
-    before it loads the runner, so a runner does not repeat it.
+    The device axis is the hardware the kernel build genuinely needs, never the
+    GPUs it happens to be measured on: a missing profile row is a data gap the
+    profiler fills, not a reason to refuse a backend. Declare it only with source
+    evidence. The worker checks it against the real device before it loads the
+    runner, so a runner does not repeat it.
 
+    - ``vendor`` — whose devices run it, spelled as ``gpu/spec.json`` spells it.
+      A backend for another vendor than NVIDIA names it.
     - ``min_compute_capability`` — the oldest ``(major, minor)`` that can run the
       kernel at all, e.g. ``(8, 9)`` for a Triton FP8 e4m3 conversion.
     - ``sm_targets`` — the arch-specific builds the kernel exists for, as NVIDIA
       target names: ``sm_90a`` = exactly SM90, ``sm_100f`` = the SM10x family.
       The device must match one of them.
 
-    A GPU name resolves to its compute capability through ``gpu/spec.json``
-    (``profiling.gpu_catalog``). A GPU the catalog does not know, or a call
-    without a GPU, skips the device check — the worker still checks the real
-    device when it profiles.
+    A GPU name resolves through ``gpu/spec.json`` (``profiling.gpu_catalog``),
+    and one the catalog does not know is refused. A call without a GPU asks
+    about dtypes only.
 
     The profile.db cache still keys on the full dtype tuple; this type only gates
     *which backends are legal*. Fine, per-request shape constraints (e.g. cudnn
@@ -119,6 +120,7 @@ class BackendSupport:
 
     compute: frozenset[DType] | None
     kv: frozenset[DType] | None = None
+    vendor: str = "NVIDIA"
     min_compute_capability: tuple[int, int] | None = None
     sm_targets: frozenset[str] | None = None
 
@@ -132,15 +134,26 @@ class BackendSupport:
             return False
         if self.kv is not None and kv_dtype is not None and kv_dtype not in self.kv:
             return False
-        if gpu is None:
-            return True
-        return self.allows_compute_capability(gpu_compute_capability(gpu))
+        return gpu is None or self.gpu_error(gpu) is None
 
-    def allows_compute_capability(self, capability: tuple[int, int] | None) -> bool:
-        """Whether a device of this compute capability can run the kernel;
-        ``None`` (unknown device) is not refused."""
-        if capability is None:
+    def gpu_error(self, gpu: str) -> str | None:
+        """Why the catalog GPU ``gpu`` cannot run the kernel, or ``None`` when it can."""
+        spec = resolve_gpu_spec(gpu)
+        if spec is None:
+            return f"GPU {gpu!r} is not in gpu/spec.json"
+        if self.allows_device(spec.vendor, spec.compute_capability):
+            return None
+        return f"needs {self.device_rule()}, not {gpu}"
+
+    def allows_device(self, vendor: str | None, capability: tuple[int, int] | None) -> bool:
+        """Whether a device of this vendor and CUDA compute capability can run the
+        kernel; ``capability`` is read only for an NVIDIA device."""
+        if vendor != self.vendor:
+            return False
+        if self.min_compute_capability is None and self.sm_targets is None:
             return True
+        if capability is None:
+            return False
         if self.min_compute_capability is not None and capability < self.min_compute_capability:
             return False
         if self.sm_targets is not None and not any(
@@ -149,16 +162,15 @@ class BackendSupport:
             return False
         return True
 
-    def device_rule(self) -> str | None:
-        """The device requirement in words (``"sm_90a or sm_100f"``), or ``None``
-        when the backend runs on any CUDA device."""
+    def device_rule(self) -> str:
+        """The device requirement in words, e.g. ``"sm_90a or sm_100f"``."""
         rules = []
         if self.min_compute_capability is not None:
             major, minor = self.min_compute_capability
             rules.append(f"compute capability {major}.{minor}+")
         if self.sm_targets is not None:
             rules.append(" or ".join(sorted(self.sm_targets)))
-        return " and ".join(rules) or None
+        return " and ".join(rules) or f"an {self.vendor} GPU"
 
 
 # Permissive default for specs that do not declare a capability (test fixtures);
@@ -299,6 +311,7 @@ def _validate_registry(registry: list[KernelProfilerSpec]) -> None:
     # using `table_name` as the public-function stem.
     table_contracts: dict[str, _TableContract] = {}
     registered_keys: set[tuple[KernelKind, str]] = set()
+    vendors = {gpu.get("vendor") for gpu in load_gpu_catalog()}
     for profiler_spec in registry:
         # The Rust bridge derives its perf_api call name as `get_{kernel_kind}_times`
         # (format! over `KernelSpec::KIND`), while `facade.py` derives the Python
@@ -330,6 +343,16 @@ def _validate_registry(registry: list[KernelProfilerSpec]) -> None:
                     f"{profiler_spec.kernel_kind}:{profiler_spec.backend} declares an "
                     f"empty {axis} dtype set; use None for a {axis}-agnostic axis"
                 )
+        if supports.vendor not in vendors:
+            raise ValueError(
+                f"{profiler_spec.kernel_kind}:{profiler_spec.backend} declares vendor "
+                f"{supports.vendor!r}, which gpu/spec.json does not name: {sorted(vendors)}"
+            )
+        if supports.vendor != "NVIDIA" and (supports.min_compute_capability or supports.sm_targets):
+            raise ValueError(
+                f"{profiler_spec.kernel_kind}:{profiler_spec.backend} runs on {supports.vendor} "
+                "GPUs, so it cannot declare a CUDA compute capability"
+            )
         if supports.sm_targets is not None:
             if not supports.sm_targets:
                 raise ValueError(
@@ -404,6 +427,14 @@ def backend_supports(
     return find_kernel_profiler_spec(kernel_kind, backend).supports.allows(
         compute_dtype, kv_dtype, gpu
     )
+
+
+def require_backend_on_gpu(kernel_kind: KernelKind, backend: str, gpu_name: str) -> None:
+    """Raise unless ``backend`` can run on ``gpu_name``. Every query and measurement
+    passes here first, so a row under an impossible key is neither read nor made."""
+    error = find_kernel_profiler_spec(kernel_kind, backend).supports.gpu_error(gpu_name)
+    if error is not None:
+        raise ValueError(f"{kernel_kind}:{backend} {error}")
 
 
 def supported_backends(

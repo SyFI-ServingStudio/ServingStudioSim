@@ -411,9 +411,9 @@ impl SingleKernelOp for KdaRecurrentDecode {
     fn operand_names(&self) -> OperandNames {
         OperandNames { reads: &["query", "key", "value", "beta", "gate", "a_log", "dt_bias", "state"], writes: &["output", "state"] }
     }
-    /// vLLM `models/glm5next/nvidia/ops/third_party/kda/kernels.py`: the state is updated in place, the output is the caller's.
+    /// vLLM `models/glm5next/{nvidia,amd}/ops/third_party/kda/kernels.py`: the state is updated in place, the output is the caller's.
     fn workspace(&self, query: &WorkspaceQuery) -> Option<Vec<Workspace>> {
-        (query.backend == "vllm_triton").then(Vec::new)
+        matches!(query.backend, "vllm_triton" | "vllm_rocm_triton").then(Vec::new)
     }
 }
 

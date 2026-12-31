@@ -158,6 +158,7 @@ fn build_pd(
             dg.worker
         );
     };
+    super::unified::ensure_prompts_run_beside_decodes("pd decode", &dg.arch)?;
     super::unified::ensure_batch_policy("pd decode", &dg.arch, &dg.worker)?;
     let mut decode_wc = super::unified::colocated_worker_config(
         "pd decode",
@@ -509,6 +510,36 @@ pools:
         };
         assert!(build("mix").contains("pd decode: this arch's engine never mixes"), "{}", build("mix"));
         assert!(build("separate-prefill-priority").contains("loading exact DeepSeek-V4.1-Flash model config"), "{}", build("separate-prefill-priority"));
+    }
+
+    /// The Trainium2 engine runs one whole prompt alone, which no worker schedules. An arch without a pipeline form passes as one stage, so
+    /// neither a pipeline nor a pool of this deployment may take it.
+    #[test]
+    fn an_arch_that_runs_prompts_alone_is_refused_in_pp_and_in_both_pools() {
+        const NEURON: &str = "{ type: llama3_vllm_neuron_tp, model_config: m.json, fp8: false, tp_size: 4, block_size: 32, \
+                              prefill_token_buckets: [512], decode_request_buckets: [1, 8], kv_blocks: 6782 }";
+        const OTHER: &str = "{ type: llama3_dense, model_config: m.json, fp8: false }";
+        const RUN: &str = "workload: { trace_files: [t.csv], input_file_format: text-generation-independent, arrival_mode: trace_timed, \
+                           duration_ms: 1000.0, run_to_end: true, request_rate: 1.0 }
+io: { log_dir: logs, log_level: info, log_output_token_times: false }
+pools:";
+        const PIPELINE: &str = "{ type: pipeline_chunked_prefill, attn_gpu_memory_gb: 80, max_batch_tokens: 2048, max_num_seqs: 16 }";
+        const CHUNKED: &str = "{ type: chunked_prefill, attn_gpu_memory_gb: 80, batch_policy: mix, max_batch_tokens: 2048, max_num_seqs: 16 }";
+        let pool = |name: &str, arch: &str, worker: &str| {
+            format!("\n  {name}: {{ placement: least-queued, groups: [{{ gpu: AWS Trainium2 LNC2, replicas: 1, arch: {arch}, worker: {worker} }}] }}")
+        };
+        let bridge = PerfApiBridge::structure_only();
+        let pp = |arch: &str| {
+            let cfg = serde_yaml::from_str(&format!("{RUN}{}", pool("stage", arch, PIPELINE))).expect("the config parses");
+            crate::deployment::pp::PpDeployment::build(&cfg, &bridge, SharedRequests::default()).err().expect("m.json does not exist").to_string()
+        };
+        let pd = |prefill: &str, decode: &str| {
+            let cfg = serde_yaml::from_str(&format!("{RUN}{}{}", pool("prefill", prefill, PIPELINE), pool("decode", decode, CHUNKED))).expect("the config parses");
+            PdDeployment::build(&cfg, &bridge, SharedRequests::default()).err().expect("m.json does not exist").to_string()
+        };
+        for (error, refused) in [(pp(NEURON), true), (pp(OTHER), false), (pd(NEURON, OTHER), true), (pd(OTHER, NEURON), true), (pd(OTHER, OTHER), false)] {
+            assert_eq!(error.contains("one prompt alone"), refused, "{error}");
+        }
     }
 
     /// Catches a stage of several GPUs (attention DP or TP) counted as one,

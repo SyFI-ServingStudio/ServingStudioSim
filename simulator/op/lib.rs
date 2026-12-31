@@ -27,6 +27,7 @@ mod communication;
 mod communication_across_nodes;
 mod composition;
 pub mod compound;
+mod compiled_graph;
 mod compressed_latent_attention;
 mod compressed_sparse_mla;
 mod compressed_token_indexer;
@@ -107,6 +108,7 @@ pub use compressed_sparse_mla::{
     compressed_sparse_mla_decode, compressed_sparse_mla_prefill, sparse_mla_norm_rope_cast_prefill, PrefillChunkPlanner, WindowedSparseMla,
 };
 pub use compressed_token_indexer::{chunked_token_indexer, paged_token_indexer, CandidateRole, ChunkedIndexerSchedule, CompressedTokenIndexer};
+pub use compiled_graph::compiled_decoder_graph;
 pub use composition::{fastest, repeat, Candidate};
 pub use dense_indexer_select::{dense_indexer_select_decode, dense_indexer_select_prefill, CandidateBlockUse, DecodeIndexRequests, DenseTokenIndexer, SelectedKeys};
 pub use dense_latent_attention::{dense_attention, gather_latent_cache, merge_attention_states, DenseAttentionHeads};

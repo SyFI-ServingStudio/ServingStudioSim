@@ -55,4 +55,6 @@ def test_only_the_envs_with_their_own_torch_are_isolated():
         "msa2_env",
         "deepinfer_env",
         "vllm_deepgemm_e1f418c2_env",
+        "vllm_neuron_env",
+        "vllm_rocm_env",
     }

@@ -8,9 +8,9 @@ use serde::Deserialize;
 
 /// Model identity + layer controls. Flattened into every arch tag (§4), so it
 /// carries no `deny_unknown_fields` (the flattened struct must let the arch's
-/// own sharding fields through). `model_config` / `fp8` are cache-key (model
-/// identity / dtype change which kernels are needed); `num_layers` changes the
-/// layer count, not a layer's shape, so it is not.
+/// own sharding fields through). All are cache-key: model identity and dtype
+/// change which kernels are needed, and a kernel over several layers (a compiled
+/// graph, a recurrent-state copy) has their number in its row.
 #[derive(Debug, Clone, Deserialize, ParamStruct)]
 pub struct ModelSpec {
     /// Path to the model config JSON (or a known model name).
@@ -19,6 +19,7 @@ pub struct ModelSpec {
     /// Build only the first `num_layers` layers; nothing scales the times back up. Omit for the
     /// whole checkpoint. An arch whose layers differ refuses it.
     #[serde(default)]
+    #[param(cache_key)]
     pub num_layers: Option<u32>,
     /// Use FP8 precision (DeepGEMM / fp8 prefill, halved transfers).
     #[param(cache_key)]
@@ -148,6 +149,11 @@ pub trait ArchParams {
 
     /// Whether it is split into pipeline stages, each with a worker of its own.
     fn is_pipeline(&self) -> bool {
+        false
+    }
+
+    /// Whether its engine runs one whole prompt per iteration, and never together with decodes.
+    fn runs_prompts_alone(&self) -> bool {
         false
     }
 }

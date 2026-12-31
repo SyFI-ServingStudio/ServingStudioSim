@@ -309,3 +309,33 @@ register(
         ),
     )
 )
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="vllm_rocm_triton",
+        supports=BackendSupport(compute=frozenset({DType.BF16}), vendor="AMD"),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.kda_chunk_prefill_vllm_rocm_triton",
+            function_name="profile_kda_chunk_prefill_vllm_rocm_triton",
+        ),
+        table_name=KIND,
+        args_schema=KdaChunkPrefillArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_rocm_env",
+        doc=BackendDoc(
+            summary=(
+                "vLLM's chunk_kda_with_fused_gate on ROCm. Timed with torch.profiler instead "
+                "of CUPTI; energy is not measured."
+            ),
+            url="https://github.com/vllm-project/vllm/blob/main/vllm/models/glm5next/amd/ops/third_party/kda/kernels.py",
+        ),
+        worker_env=(("TRITON_CACHE_AUTOTUNING", "0"),),
+        tunes_every_worker=True,
+        row_provenance_ref=RunnerRef(
+            module_name="profiling.runners.attention.kda_chunk_prefill_vllm_rocm_triton",
+            function_name="row_provenance",
+        ),
+    )
+)

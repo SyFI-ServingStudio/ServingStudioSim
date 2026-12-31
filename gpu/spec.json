@@ -482,9 +482,34 @@
       "dollar_per_hour": 1.47
     },
     {
+      "name": "MI210",
+      "aliases": [
+        "AMD MI210",
+        "AMD Instinct MI210"
+      ],
+      "vendor": "AMD",
+      "architecture": "CDNA2",
+      "compute_capability": null,
+      "year": 2022,
+      "mem_size_gb": 64,
+      "mem_type": "HBM2e",
+      "mem_bandwidth_gbps": 1600,
+      "fp16_tflops": 181,
+      "fp8_tflops": null,
+      "bf16_tflops": 181,
+      "fp32_tflops": 22.6,
+      "int8_tops": null,
+      "tdp_watts": 300,
+      "interconnect": "Infinity Fabric",
+      "interconnect_bandwidth_gbps": 300,
+      "nvl_domain_size": null,
+      "dollar_per_hour": null
+    },
+    {
       "name": "MI300X",
       "aliases": [
         "AMD MI300X",
+        "AMD Instinct MI300X",
         "MI300"
       ],
       "vendor": "AMD",
@@ -576,6 +601,30 @@
       "nvl_domain_size": null,
       "dollar_per_hour": null,
       "notes": "BF16 and FP8 have same peak TFLOPS by design. Not listed on getdeploying at the as_of date."
+    },
+    {
+      "name": "Trainium2-LNC2",
+      "aliases": [
+        "AWS Trainium2 LNC2"
+      ],
+      "vendor": "AWS",
+      "architecture": "Trainium2",
+      "compute_capability": null,
+      "year": 2024,
+      "mem_size_gb": 24,
+      "mem_type": "HBM3",
+      "mem_bandwidth_gbps": 725,
+      "fp16_tflops": 158,
+      "fp8_tflops": 316,
+      "bf16_tflops": 158,
+      "fp32_tflops": null,
+      "int8_tops": null,
+      "tdp_watts": null,
+      "interconnect": "NeuronLink",
+      "interconnect_bandwidth_gbps": null,
+      "nvl_domain_size": null,
+      "dollar_per_hour": null,
+      "notes": "One LNC2 logical NeuronCore, two of the chip's eight physical NeuronCore-v3; one tensor-parallel rank of vLLM Neuron runs on it. fp16/bf16 = 2 x 79 and fp8 = 2 x 158 TFLOPS are the dense Tensor Engine peaks of the two (awsdocs-neuron: neuron-core-v3). mem_size_gb is one of the chip's four 24 GB HBM banks. mem_bandwidth_gbps is an ESTIMATE, the chip's published 2.9 TB/s divided by its four banks; AWS states no per-core rate. NeuronLink-v3 is 1.28 TB/s per chip and the price is per instance, so neither is given for a core."
     },
     {
       "name": "RTX-PRO-6000-Blackwell-Server-96GB",

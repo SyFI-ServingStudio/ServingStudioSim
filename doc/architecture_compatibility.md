@@ -19,11 +19,15 @@ model per stage.
 | `llama3_dense` | dense | one GPU | `whole_prompt`, `chunked_prefill` |
 | `llama3_dense_tp` | dense | one TP group of `tp_size` | `whole_prompt`, `chunked_prefill` |
 | `llama3_dp_attn_tp_ffn` | dense | FFN over `ffn_tp_size`, attention in `ffn_tp_size / attn_tp_size` DP groups | `whole_prompt`, `chunked_prefill` |
+| `llama3_vllm_neuron_tp` | dense, each forward one compiled program (vLLM Neuron on Trainium2) | one TP group of `tp_size` LNC2 cores | none yet: only timing-predict. The engine runs one whole prompt alone, and every worker runs prompts beside decodes |
 | `qwen3_moe_dp_attn_ep_ffn` | BF16 MoE | attention TP and DP, EP, HP, NVLink domains | `whole_prompt`, `chunked_prefill` |
 | `qwen3_moe_fp8_dp_attn_ep_ffn` | FP8 MoE, DeepGEMM experts | as above | `whole_prompt`, `chunked_prefill` |
 | `qwen3_vllm_moe_dp_attn_ep_ffn` | FP8 MoE at vLLM's kernel boundaries | `attn_tp_size == ep_size`, `hp_size == 1`, no attention DP | `whole_prompt`, `chunked_prefill` |
 | `qwen3_attn_tp` with `qwen3_ffn_moe` | BF16, attention and FFN on separate GPUs | attention TP workers, one replicated EP FFN pool | deployment `afd` |
 | `qwen3_attn_tp` with `qwen3_fp8_ffn_moe` | the same in FP8 | as above | deployment `afd` |
+
+A predicted step of `llama3_vllm_neuron_tp` is the compiled program alone. It leaves out the host's work per step (scheduling, copying the inputs,
+reading the sampled tokens), so it is a lower bound until the first capture gives that work a number.
 
 ## Qwen hybrids
 

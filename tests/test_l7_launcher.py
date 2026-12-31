@@ -1594,6 +1594,28 @@ def test_cache_key_from_real_schema(debug_sim_bin):
     assert not any("request_rate" in k or "log_dir" in k for k in keys)
 
 
+def test_cache_key_distinguishes_the_programs_of_a_compiled_graph(debug_sim_bin):
+    real = load_schema("debug")
+    arch = {
+        "type": "llama3_vllm_neuron_tp",
+        "model_config": "m.json",
+        "prefill_token_buckets": [128, 512],
+        "decode_request_buckets": [1, 8],
+        "kv_blocks": 6782,
+    }
+
+    def key(**change):
+        return cache_key(normalize_params(_base(arch={**arch, **change}), real), real)
+
+    changes = [
+        {},
+        {"prefill_token_buckets": [256, 512]},
+        {"decode_request_buckets": [1, 4, 8]},
+        {"num_layers": 2},
+    ]
+    assert len({key(**change) for change in changes}) == len(changes)
+
+
 # ── log_dir templating ({name} over the resolved env / labels) ──────────────
 
 

@@ -380,12 +380,18 @@ def test_a_worker_stopped_by_the_guard_fails_the_run(monkeypatch) -> None:
 
 
 class _GoodChunk(GpuChunk):
+    def gpu_names(self) -> list[str]:
+        return ["NVIDIA H200"]
+
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
         metrics = ComputeMetrics(time_ms=1.0, tflops=0.1, memory_bandwidth_gbps=0.2, energy_j=0.0)
         return [ChunkResult(metrics=metrics, observed_gpu_name="NVIDIA H200") for _ in specs]
 
 
 class _ForbiddenChunk(GpuChunk):
+    def gpu_names(self) -> list[str]:
+        return ["NVIDIA H200"]
+
     def run(self, kernel_kind: KernelKind, specs: list[dict]) -> list[ChunkResult]:
         raise AutotuneForbiddenError("worker tuned")
 

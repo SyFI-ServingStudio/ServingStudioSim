@@ -137,10 +137,10 @@ def test_registered_for_sm100_and_sm103_only_in_their_own_env(backend: str) -> N
     spec = find_kernel_profiler_spec(KIND, backend)
     supports = spec.supports
     assert supports.allows(DType.BF16) and not supports.allows(DType.FP16)
-    assert supports.allows_compute_capability((10, 0))
-    assert supports.allows_compute_capability((10, 3))
+    assert supports.allows_device("NVIDIA", (10, 0))
+    assert supports.allows_device("NVIDIA", (10, 3))
     for capability in ((9, 0), (10, 7), (11, 0), (12, 0)):
-        assert not supports.allows_compute_capability(capability)
+        assert not supports.allows_device("NVIDIA", capability)
     assert spec.subprocess_env == "flashinfer_kda_env"
     env = ENV_REGISTRY["flashinfer_kda_env"]
     assert isinstance(env, ProfileEnv) and env.isolated_site_packages

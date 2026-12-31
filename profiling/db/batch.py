@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from profiling.db.args import DType, KernelArgs, canonical_args, field_types, optional_fields
 from profiling.db.kind import KernelKind
-from profiling.db.registry import find_kernel_profiler_spec, resolve_spec_backend
+from profiling.db.registry import (
+    find_kernel_profiler_spec,
+    require_backend_on_gpu,
+    resolve_spec_backend,
+)
 from profiling.db.table import ProfileRow, Table
 from profiling.gpu_catalog import resolve_gpu_spec
 from profiling.gpu_policy import require_gpu
@@ -138,9 +142,11 @@ def execute_profile_batch(
 ) -> ProfileBatchOutcome:
     """Internal profiling funnel: validate specs, run chunks, then persist.
 
-    This is the single measured-row camera. Every successful row is inserted under the
-    requested cache key only after GPU identity validation; a failed mismatch raises
-    before ``Table.insert`` so no row is left under the requested key. Runners
+    This is the single measured-row camera. The backend must run on the requested GPU,
+    and the reserved cards must be that GPU before a worker starts. Every successful row
+    is inserted under the requested cache key only after the same identity check of what
+    the workers observed; a mismatch raises before ``Table.insert`` so no row is left
+    under the requested key. Runners
     still return only ``Metrics``; physical GPU observations come from the execution
     layer (``ChunkResult.observed_gpu_name``). A successful execution without that
     observation is invalid; cached-only provenance exists only in the facade when
@@ -151,13 +157,9 @@ def execute_profile_batch(
     prepared_specs = _prepare_specs(kernel_kind, specs, gpu_count_fn)
     if prepared_specs:
         require_gpu(f"profiling {len(prepared_specs)} {kernel_kind} spec(s)")
-
-    if pool is None:
-        from profiling.exec import get_default_pool
-
-        selected_pool = get_default_pool()
-    else:
-        selected_pool = pool
+    if gpu_name is not None:
+        for backend in sorted({spec.backend for spec in prepared_specs}):
+            require_backend_on_gpu(kernel_kind, backend, gpu_name)
 
     # Same backend shares one profiler spec; same GPU count shares one acquired
     # chunk shape; same env one image (a backend's batch_env may send some of
@@ -181,20 +183,31 @@ def execute_profile_batch(
     attempts_by_backend: Counter[str] = Counter()
     failures_by_backend: dict[str, Counter[str]] = defaultdict(Counter)
     largest_gpu_count = 0
+    # With no GPU requested, the first group's cards decide what every later card and
+    # every worker of this batch must be.
+    expected_gpu = gpu_name
 
     # Run every group first, collecting rows plus every successful worker observation.
     # Identity validation happens once after all chunks finish, before any insert.
     for (backend, gpu_count, _env), classified_specs in classified_by_backend_gpu_count.items():
         profiler_spec = find_kernel_profiler_spec(kernel_kind, backend)
+        group_pool = pool
+        if group_pool is None:
+            from profiling.exec import get_default_pool
+
+            group_pool = get_default_pool(profiler_spec.supports.vendor)
         with span("pool.acquire", kind=kernel_kind, backend=backend):
             reserved_chunks = list(
-                selected_pool.acquire_chunks(
+                group_pool.acquire_chunks(
                     gpu_count,
                     max_concurrent=len(classified_specs),
                 )
             )
         if not reserved_chunks:
             raise RuntimeError(f"pool returned no chunks for {backend} with {gpu_count} GPU(s)")
+        expected_gpu = check_reserved_gpus(
+            kernel_kind, backend, expected_gpu, reserved_chunks, gpu_count
+        )
 
         largest_gpu_count = max(largest_gpu_count, gpu_count)
         attempts_by_backend[backend] += len(classified_specs)
@@ -233,9 +246,8 @@ def execute_profile_batch(
         _log_batch_failures(kernel_kind, backend, attempts_by_backend[backend], failures)
 
     if pending_groups:
-        effective_cache_key, observed_after_validation = _validated_gpu_identity(
-            gpu_name, observed_names
-        )
+        observed_after_validation = check_same_gpu(expected_gpu, observed_names)
+        effective_cache_key = gpu_name if gpu_name is not None else observed_after_validation
         if db_path is not None:
             for profiler_spec, successful_profiles in pending_groups:
                 profile_rows = [
@@ -322,19 +334,38 @@ def _normalize_failure_reason(reason: str | None) -> str:
     return " ".join((reason or "").split()) or _MISSING_FAILURE_REASON
 
 
-def _validated_gpu_identity(
+def check_reserved_gpus(
+    kernel_kind: KernelKind,
+    backend: str,
     requested_gpu_name: str | None,
-    observed_names: list[str],
-) -> tuple[str, str]:
-    """Validate GPU identity before any ``Table.insert``.
+    chunks: Sequence[GpuChunk],
+    gpus_per_chunk: int,
+) -> str:
+    """Before a worker starts: every reserved card is the requested GPU or, with none
+    requested, all are one GPU, and the backend runs on it. Returns the GPU's name, the
+    requested one if there is one."""
+    names = []
+    for chunk in chunks:
+        chunk_names = chunk.gpu_names()
+        if len(chunk_names) != gpus_per_chunk:
+            raise RuntimeError(
+                f"{kernel_kind}:{backend} reserved {gpus_per_chunk} GPU(s) per chunk, "
+                f"but one names {chunk_names}"
+            )
+        names += chunk_names
+    first = check_same_gpu(requested_gpu_name, names)
+    gpu_name = requested_gpu_name if requested_gpu_name is not None else first
+    require_backend_on_gpu(kernel_kind, backend, gpu_name)
+    return gpu_name
 
-    Returns ``(effective_cache_key, observed_name)``. Every observed name must
-    canonicalize via ``gpu/spec.json`` and all must share the requested key's
-    canonical SKU. Missing observations are rejected while collecting successful
-    results, before this helper and before any insert.
-    """
+
+def check_same_gpu(expected_gpu_name: str | None, observed_names: Sequence[str]) -> str:
+    """Raise unless every name is the same GPU, and the expected one when given; return
+    the first. Names are compared by the SKU ``gpu/spec.json`` resolves them to, so
+    aliases of one SKU agree. Run on the reserved cards before a worker starts, and on
+    what the workers observed before any ``Table.insert``."""
     if not observed_names:
-        raise RuntimeError("measured profiling batch has no observed GPU identity")
+        raise RuntimeError("no GPU name to check")
 
     observed_resolutions = [resolve_gpu_spec(name) for name in observed_names]
     if any(resolution is None for resolution in observed_resolutions):
@@ -344,30 +375,24 @@ def _validated_gpu_identity(
             if resolution is None
         ]
         raise ValueError(
-            "worker-observed GPU(s) not in gpu/spec.json: "
-            + ", ".join(repr(name) for name in unmatched)
+            "GPU(s) not in gpu/spec.json: " + ", ".join(repr(name) for name in unmatched)
         )
     observed_canonical_skus = {resolution.canonical_name for resolution in observed_resolutions}
     if len(observed_canonical_skus) > 1:
         raise ValueError(
-            "workers observed different physical GPU SKUs: "
+            "one batch on different physical GPU SKUs: "
             + ", ".join(sorted(observed_canonical_skus))
         )
-    single_observed_name = observed_names[0]
-    if requested_gpu_name is not None:
-        requested_resolution = resolve_gpu_spec(requested_gpu_name)
-        if requested_resolution is None:
-            raise ValueError(f"requested cache key {requested_gpu_name!r} is not in gpu/spec.json")
-        if requested_resolution.canonical_name not in observed_canonical_skus:
+    if expected_gpu_name is not None:
+        expected = resolve_gpu_spec(expected_gpu_name)
+        if expected is None:
+            raise ValueError(f"expected GPU {expected_gpu_name!r} is not in gpu/spec.json")
+        if expected.canonical_name not in observed_canonical_skus:
             raise ValueError(
-                f"GPU identity mismatch: requested cache key {requested_gpu_name!r} "
-                f"and observed physical GPU {single_observed_name!r} do not resolve to "
-                "the same canonical SKU in gpu/spec.json"
+                f"GPU identity mismatch: expected GPU {expected_gpu_name!r} and physical GPU "
+                f"{observed_names[0]!r} do not resolve to the same canonical SKU in gpu/spec.json"
             )
-        return requested_gpu_name, single_observed_name
-    # With no requested DB identity, use the agreed physical name consistently for
-    # both provenance and every inserted row.
-    return single_observed_name, single_observed_name
+    return observed_names[0]
 
 
 def _run_specs_across_chunks(

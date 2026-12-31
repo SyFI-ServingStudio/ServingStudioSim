@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from profiling.db.batch import check_reserved_gpus, check_same_gpu
 from profiling.db.kind import KernelKind
 from profiling.db.registry import (
     MetricFamily,
@@ -34,6 +35,7 @@ from profiling.exec.env import (
     set_worker_python_env,
 )
 from profiling.exec.local import (
+    LocalGpuChunk,
     _container_worker_command,
     _log_tuning,
     autotune_policy,
@@ -62,9 +64,9 @@ def measure_kernel(
 ) -> dict[str, Any]:
     """Run one trend+telemetry capture for ``spec`` and return the artifact summary."""
 
-    # ``gpu_name`` is the requested cache key for the measurement metadata (may be
-    # None). The physical GPU is selected by idleness, not by DB key; the
-    # worker-observed physical name is carried back separately as provenance.
+    # ``gpu_name`` is the GPU the caller asks to measure (None: whichever is idle).
+    # The card is picked by idleness and must be that GPU before the worker starts;
+    # the name the worker observed is carried back separately as provenance.
     spec = dict(spec)
     if backend is not None:
         spec["backend"] = backend
@@ -75,6 +77,11 @@ def measure_kernel(
             f"measure supports COMPUTE (CUPTI) kernels only; "
             f"{kernel_kind}:{resolved_backend} is {profiler_spec.metric_family.value}"
         )
+    if profiler_spec.supports.vendor != "NVIDIA":
+        raise MeasureError(
+            f"measure needs CUPTI; {kernel_kind}:{resolved_backend} runs on "
+            f"{profiler_spec.supports.device_rule()}"
+        )
 
     resolved_output_dir = Path(output_dir).resolve()
     resolved_output_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +91,9 @@ def measure_kernel(
     if not idle_gpus:
         raise MeasureError("no idle GPU found for measure")
     gpu_index = idle_gpus[0]
+    expected_gpu = check_reserved_gpus(
+        kernel_kind, resolved_backend, gpu_name, [LocalGpuChunk([gpu_index])], 1
+    )
 
     profiler_env = resolve_profile_env(profiler_spec.env_for_specs([spec]))
     profiler_env.validate()
@@ -119,6 +129,8 @@ def measure_kernel(
     results = response.get("results") or []
     first = results[0] if results else {}
     runner_ok = bool(first.get("ok"))
+    if runner_ok:
+        check_same_gpu(expected_gpu, [first["gpu_name"]] if first.get("gpu_name") else [])
     return {
         "kernel_kind": kernel_kind,
         "backend": resolved_backend,

@@ -356,6 +356,10 @@ def profile_kda_chunk_prefill_vllm_triton(
     except Exception as exc:
         raise KernelLaunchFailed(f"{_BACKEND} failed: {exc}") from exc
 
+    return metrics(shape, time_ms, energy_j)
+
+
+def metrics(shape: KdaChunkPrefillShape, time_ms: float, energy_j: float) -> ComputeMetrics:
     elapsed = time_ms / 1000.0
     return ComputeMetrics(
         time_ms=float(time_ms),
@@ -377,7 +381,12 @@ def _autotune_state(shape: KdaChunkPrefillShape) -> tuple[int, int, str]:
 
 
 def pin_autotune(
-    torch: Any, callable_: Any, shape: KdaChunkPrefillShape, *, device: Any
+    torch: Any,
+    callable_: Any,
+    shape: KdaChunkPrefillShape,
+    *,
+    device: Any,
+    pin: AutotunePin = _PIN,
 ) -> str:
     """Tune once per worker and state key at the anchor, before any other call."""
     anchor = anchor_shape(shape)
@@ -390,7 +399,7 @@ def pin_autotune(
         invoke(callable_, build_operands(torch, anchor, device=device))
         torch.cuda.synchronize()
 
-    return _PIN.ensure(_autotune_state(shape), label, tune)
+    return pin.ensure(_autotune_state(shape), label, tune)
 
 
 def row_provenance(
@@ -439,6 +448,7 @@ __all__ = [
     "guard_shape",
     "invoke",
     "logical_bytes",
+    "metrics",
     "num_chunks",
     "anchor_shape",
     "pin_autotune",
