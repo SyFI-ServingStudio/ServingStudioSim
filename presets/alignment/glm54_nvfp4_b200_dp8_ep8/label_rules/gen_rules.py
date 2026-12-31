@@ -1,5 +1,6 @@
-"""Label rules for GLM-5.4 NVFP4 DP8/EP8 (vLLM nightly c314ea5e) against glm54_vllm_nvfp4_dp_attn_ep_moe.
-Writes rules.json beside this file. The kernel side was read from the diverse_100 capture of 2026-12-31.
+"""Label rules for GLM-5.4 NVFP4 DP8/EP8 (vLLM nightly c314ea5e), without speculation and with a DFlash2 draft.
+Writes rules.json beside this file. The kernel side was read from the diverse_100 captures of 2026-12-31. One set serves both
+deployments: the draft's rules hold in the draft phase only.
 
 A layer visit, as captured (the query path runs on the stream that the KV write is not on):
   input norm -> FP8 quant -> fused qkv_a
@@ -9,7 +10,8 @@ A layer visit, as captured (the query path runs on the stream that the KV write 
   attention, one launch chain per kind of request and per bank of keys, then a join and the merge of the banks
   W_UV with the output's quant in one launch, or W_UV -> FP8 quant -> o_proj
   post norm -> router -> top-k -> staging -> MegaMoE, or FP8 quant -> gate_up -> SiLU*mul -> FP8 quant -> down
-A loop boundary adds, normalizes, multiplies and blends with torch's elementwise kernels.
+A loop boundary adds, normalizes, multiplies and blends with torch's elementwise kernels. With a draft, torch also adds hidden
+state and residual before the visits it reads.
 
 Run from the repo root:
   uv run python presets/alignment/glm54_nvfp4_b200_dp8_ep8/label_rules/gen_rules.py
@@ -48,9 +50,10 @@ input_norm(ADD_NORM, after="dense_ffn.down")
 op("region_input_norm", "model", "input RMSNorm after the residual stream is summed", ["attention.input_norm"])("vllm::rms_norm_kernel")
 post_norm = op("post_attention_norm", "ffn", "residual add + post-attention RMSNorm", ["post_attention_norm"])
 post_norm(ADD_NORM, after="attention.o_proj")
-post_norm(ADD_NORM, before_name="LLBf16Dotprod")
+post_norm(ADD_NORM, before_name="LLBf16")
 post_norm(ADD_NORM, before_name=NVJET)
-op("final_norm", "model", "final residual add + RMSNorm", ["final_norm"])(ADD_NORM, after_name=MEGA_MOE, before_name="<none>")
+final_norm = op("final_norm", "model", "final residual add + RMSNorm", ["final_norm"])
+final_norm(ADD_NORM, after_name=MEGA_MOE, before_name="<none>")
 
 # ---------------------------------------------------------------- MLA projections
 input_quant = op("attention.input_quant", "attention", "FP8 quant of the attention input", ["attention.input_quant"])
@@ -115,7 +118,7 @@ op("dense_ffn.act_and_mul", "ffn", "dense MLP activation", ["dense_ffn.act_and_m
 op("dense_ffn.down_input_quant", "ffn", "FP8 quant before the dense MLP's down", ["dense_ffn.down_input_quant"])(FP8_QUANT, after="dense_ffn.act_and_mul")
 op("dense_ffn.down", "ffn", "dense MLP down", ["dense_ffn.down"])(FP8_GEMM, after="dense_ffn.down_input_quant")
 router = op("moe.router", "ffn", "router projection", ["moe.router"])
-router("LLBf16Dotprod")
+router("LLBf16")
 router(NVJET, before_name=TOPK)
 router(NVJET, after="post_attention_norm", before_name=REDUCE)
 router(REDUCE, before_name=TOPK)
@@ -125,14 +128,78 @@ op("moe.mega_moe", "ffn", "exchange, routed experts and shared expert", ["moe.me
 
 # ---------------------------------------------------------------- loop boundaries: one operation over all of their slots, because one torch
 # kernel name serves several of them
-loop = op("loop.boundary", "model", "residual sum, blend and gate of a loop boundary",
-          ["loop.residual_sum", "loop.blend", "loop.gate_norm", "loop.gate_proj", "loop.gate_sigmoid"])
+loop = op("loop.boundary", "model", "residual sum, blend and gate of a loop boundary, and the sums a draft reads",
+          ["loop.residual_sum", "loop.blend", "loop.gate_norm", "loop.gate_proj", "loop.gate_sigmoid", "draft_tap.sum", "draft_tap.copy"])
 for name in ("CUDAFunctor_add<c10::BFloat16>", "vectorized_layer_norm_kernel", "sigmoid_kernel_cuda", "BinaryFunctor<c10::BFloat16", "dot_kernel<float", "reduce_1Block_kernel<float"):
     loop(name)
 
 head = op("lm_head", "model", "LM head", ["lm_head"], phase="sample")
 head(NVJET)
 head(REDUCE)
+
+SRC = "20261231_1_glm54_dp8_dflash2_capture/02_dp8_dflash2_diverse_100 (Slurm job 34725)"
+
+# ---------------------------------------------------------------- the target after a sum that the draft reads
+TORCH_ADD = "CUDAFunctor_add<c10::BFloat16>"
+input_norm(ADD_NORM, after_name=TORCH_ADD, before_name=FP8_QUANT)
+final_norm(ADD_NORM, after_name=TORCH_ADD, before_name="<none>")
+
+# ---------------------------------------------------------------- the draft. A gemm is one nvjet kernel, sometimes with a split-K reduce.
+RMS_NORM = "vllm::rms_norm_kernel"
+GROUPED_CONV = "_dflash2_grouped_conv_kernel"
+KV_APPEND = "vllm::reshape_and_cache_flash_kernel"
+TORCH_COPY = "direct_copy_kernel_cuda"
+
+
+def draft(name, role, slots=None):
+    return op(f"dflash2.{name}", "model", role, [f"dflash2.{slot}" for slot in slots or [name]], phase="draft")
+
+
+def draft_gemm(name, role, **evidence):
+    gemm = draft(name, role)
+    gemm(NVJET, **evidence)
+    gemm(REDUCE, after=f"dflash2.{name}")
+
+
+draft_gemm("aux_hidden_fc", "projection of the target's hidden states", after_name=JOIN)
+draft("hidden_norm", "RMSNorm of the projected states")(RMS_NORM, after="dflash2.aux_hidden_fc")
+draft_gemm("fused_kv_proj", "context key and value of every layer", after="dflash2.hidden_norm")
+draft("layer_major_transpose", "context KV to layer-major order")(TORCH_COPY, after="dflash2.fused_kv_proj")
+draft("grouped_k_norm", "context key RMSNorm")(RMS_NORM, after="dflash2.layer_major_transpose")
+context_rope = draft("fused_rope", "context key RoPE")
+context_rope(TORCH_COPY, after="dflash2.grouped_k_norm")
+context_rope("vllm::rotary_embedding_kernel", after="dflash2.fused_rope")
+context_append = draft("context_kv_append", "context KV write")
+for previous in ("fused_rope", "context_kv_append"):
+    context_append(KV_APPEND, after=f"dflash2.{previous}")
+
+draft_input_norm = draft("input_add_rms_norm", "residual add + input RMSNorm")
+draft_input_norm(RMS_NORM, after_name="AUnaryFunctor")
+draft_input_norm(ADD_NORM, after="dflash2.mlp_conv_finish")
+draft_gemm("attn_conv_projection", "convolution coefficients of the attention", after="dflash2.input_add_rms_norm")
+draft("attn_conv_prepare", "grouped convolution before the attention")(GROUPED_CONV, after="dflash2.attn_conv_projection")
+draft_gemm("qkv_proj", "query, key and value projection", after="dflash2.attn_conv_prepare")
+draft("q_norm", "query RMSNorm")(RMS_NORM, after="dflash2.qkv_proj")
+draft("k_norm", "key RMSNorm")(RMS_NORM, after="dflash2.q_norm")
+draft("rope", "query and key RoPE")("vllm::rotary_embedding_kernel", after="dflash2.k_norm")
+draft("query_kv_append", "KV write of the block")(KV_APPEND, after="dflash2.rope")
+draft("attention", "sliding-window attention, its scheduler and split combine")("vllm_flash_attncute")
+draft_gemm("o_proj", "attention output projection", after="dflash2.attention")
+draft("attn_conv_finish", "grouped convolution after the attention")(GROUPED_CONV, after="dflash2.o_proj")
+draft("post_attn_add_rms_norm", "residual add + post-attention RMSNorm")(ADD_NORM, after="dflash2.attn_conv_finish")
+draft_gemm("mlp_conv_projection", "convolution coefficients of the MLP", after="dflash2.post_attn_add_rms_norm")
+draft("mlp_conv_prepare", "grouped convolution before the MLP")(GROUPED_CONV, after="dflash2.mlp_conv_projection")
+draft_gemm("gate_up_proj", "MLP gate and up", after="dflash2.mlp_conv_prepare")
+draft("silu_and_mul", "MLP activation")("vllm::act_and_mul_kernel")
+draft_gemm("down_proj", "MLP down", after="dflash2.silu_and_mul")
+draft("mlp_conv_finish", "grouped convolution after the MLP")(GROUPED_CONV, after="dflash2.down_proj")
+
+draft_gemm("lm_head", "draft LM head", after_name="vectorized_gather_kernel")
+candidates = draft("candidate_topk", "candidates of each position")
+candidates("flashinfer::sampling::RadixTopKKernel_Unified")
+candidates("flashinfer::sampling::StableSortTopKByValueKernel")
+draft_gemm("hidden_projection", "selector projection", after_name=TORCH_COPY)
+draft("edge_scores", "scores of candidate pairs", ["edge_scores", "codebook_gather"])("_dflash2_score_edges_kernel")
 
 here = Path(__file__).resolve().parent
 (here / "rules.json").write_text(json.dumps({"schema_version": 1, "note": "Written by gen_rules.py.", "rules": rules}, indent=1) + "\n")

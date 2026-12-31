@@ -21,7 +21,7 @@ single_gemm:
   sglang_tiny_or_linear: ['^(?!.*splitKreduce).*(tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
   sglang_triton_block32_fp8: ['per_token_group_quant_8bit', '_w8a8_block_fp8_matmul|sm120_fp8_gemv_kernel']
 gemm_fp32_output:
-  vllm_gate_linear: ['LLBf16Dotprod|^(?!.*splitKreduce).*(nvjet_sm\d+_t|cublasLt::)', '? splitKreduce']
+  vllm_gate_linear: ['LLBf16(Dotprod|SplitK)|^(?!.*splitKreduce).*(nvjet_sm\d+_t|cublasLt::)', '? splitKreduce']
   deepgemm_cublaslt: [gemm, '? splitKreduce']
   torch_cublas: [gemm, '? splitKreduce']
   sglang_linear_bf16_fp32: [gemm, '? splitKreduce']
