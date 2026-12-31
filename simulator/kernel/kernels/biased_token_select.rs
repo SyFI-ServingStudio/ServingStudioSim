@@ -36,7 +36,7 @@ impl KernelSpec for BiasedTokenSelectSpec {
     type Input = BiasedTokenSelectKernelInput;
 
     const KIND: KernelKind = "biased_token_select";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![token_points(config.max_rows)])

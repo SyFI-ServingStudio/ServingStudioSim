@@ -37,7 +37,7 @@ impl KernelSpec for RopeRotateSpec {
     type Input = RopeRotateKernelInput;
 
     const KIND: KernelKind = "rope_rotate";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(config.output_heads.get() >= config.num_heads.get(), "output_heads {} are fewer than num_heads {}", config.output_heads.get(), config.num_heads.get());

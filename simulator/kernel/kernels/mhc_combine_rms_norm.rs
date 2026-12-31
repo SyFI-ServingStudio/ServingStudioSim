@@ -49,7 +49,7 @@ impl KernelSpec for MhcCombineRmsNormSpec {
     type Input = MhcRmsNormKernelInput;
 
     const KIND: KernelKind = "mhc_combine_rms_norm";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         config.sweep_grid()
