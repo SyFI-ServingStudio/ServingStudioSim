@@ -128,3 +128,22 @@ def test_gs_runs_every_chunk_in_its_derived_image() -> None:
     assert spec.env_for_specs([{"ep_size": 4}]) == "deepinfer_dg_upstream_nvfp4_gs_moe_env"
     sgl = find_kernel_profiler_spec("mega_moe", "sgl_deepgemm_nvfp4")
     assert sgl.env_for_specs([{"ep_size": 4}]) == "sglang_env"
+
+
+def test_mxfp8_shared_backend_takes_only_its_formats() -> None:
+    from profiling.runners.moe import mega_moe_nvfp4_deepgemm as dg
+
+    shared = {**_SPEC, "num_shared_experts": 1}
+    dg._validate_mxfp8_shared(**shared)
+    dg._validate_mxfp8_shared(**{**shared, "shared_dtype": "mxfp8_e4m3"})
+    with pytest.raises(Exception, match="mxfp8_e4m3"):
+        dg._validate_mxfp8_shared(**{**shared, "shared_dtype": "bf16"})
+    with pytest.raises(Exception, match="bf16"):
+        dg._validate(**{**shared, "shared_dtype": "mxfp8_e4m3"})
+
+
+def test_block_size_follows_the_groups_mean_token_count() -> None:
+    from profiling.runners.moe.mega_moe_nvfp4_deepgemm import _mean_tokens
+
+    assert _mean_tokens([2048, 1, 1, 1, 1, 1, 1, 1]) == 257
+    assert _mean_tokens([4] * 8) == 4

@@ -64,6 +64,28 @@ def _validate(
     base.validate_geometry(**spec)
 
 
+def profile_mega_moe_nvfp4_mxfp8_shared_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
+    return base.run_batch(
+        kwargs_list, layer_cls=_Nvfp4Mxfp8SharedLayer, validate=_validate_mxfp8_shared
+    )
+
+
+def _validate_mxfp8_shared(
+    *,
+    activation_dtype: DType | str,
+    weight_dtype: DType | str,
+    shared_dtype: DType | str | None = None,
+    **spec: Any,
+) -> None:
+    for name, value in (("activation_dtype", activation_dtype), ("weight_dtype", weight_dtype)):
+        if DType.from_value(value) is not DType.NVFP4_E2M1:
+            raise ProfilerNotImplemented(f"this mega_moe backend needs {name}=nvfp4_e2m1")
+    # Absent means mxfp8_e4m3 (MegaMoeArgs.shared_dtype).
+    if shared_dtype is not None and DType.from_value(shared_dtype) is not DType.MXFP8_E4M3:
+        raise ProfilerNotImplemented("this mega_moe backend fuses an mxfp8_e4m3 shared expert")
+    base.validate_geometry(**spec)
+
+
 def l2_activation_scale(clamp: float) -> float:
     """Global scale of the routed L2 input: the clamped SwiGLU output is at most
     ``clamp * silu(clamp)`` in magnitude, mapped onto the NVFP4 range (vLLM
@@ -88,6 +110,9 @@ def _activate(torch: Any, h: Any, clamp: float) -> Any:
 
 class _Nvfp4Layer(base._Layer):
     """One rank's NVFP4 weights and ``NVFP4SymmBuffer`` for one MoE geometry."""
+
+    clamp: float | None = ACTIVATION_CLAMP
+    shared_bytes = 2  # per value of the shared expert's weights and activations
 
     def _make_weights(self) -> None:
         from vllm.third_party.deep_gemm.utils.nvfp4 import per_token_cast_to_nvfp4
@@ -135,9 +160,32 @@ class _Nvfp4Layer(base._Layer):
                 torch.randn((hidden, shared_inter), device="cuda", dtype=torch.bfloat16)
                 / shared_inter**0.5
             )
-            self._raw_shared = (s1, s2)
-            t1, t2 = dg.transform_weights_for_mega_moe(s1, s2)
+            t1, t2 = dg.transform_weights_for_mega_moe(*self._shared_weights(s1, s2))
             self.shared_kwargs = {"shared_l1_weights": t1, "shared_l2_weights": t2}
+
+    def _shared_weights(self, s1: Any, s2: Any) -> tuple[Any, Any]:
+        """The shared expert's weights as the kernel takes them, kept for the check."""
+        self._raw_shared = (s1, s2)
+        return s1, s2
+
+    def _shared_dtype(self) -> Any:
+        return self.torch.bfloat16
+
+    def _shared_reference(self, hidden_states: Any) -> Any:
+        torch = self.torch
+        s1, s2 = self._raw_shared
+        a = _activate(torch, hidden_states.bfloat16().float() @ s1.float().t(), self._clamp())
+        return (a.bfloat16().float() @ s2.float().t()).bfloat16().float()
+
+    def _clamp(self) -> float:
+        return float("inf") if self.clamp is None else self.clamp
+
+    def _shared_scales(self, block_m: int) -> dict[str, Any]:
+        """Extra staging arguments of a shared expert whose input has block scales."""
+        return {}
+
+    def _launch_kwargs(self) -> dict[str, Any]:
+        return {}
 
     def allocate(self, capacity: int) -> None:
         import torch.distributed as dist
@@ -151,7 +199,7 @@ class _Nvfp4Layer(base._Layer):
             self.hidden,
             self.intermediate,
             num_shared_experts=self.num_shared,
-            shared_dtype=self.torch.bfloat16,
+            shared_dtype=self._shared_dtype(),
         )
 
     def _inputs(
@@ -183,6 +231,7 @@ class _Nvfp4Layer(base._Layer):
             w2_global_scale=self.l2_global_scale,
             l2_alpha=self.l2_alpha,
             l2_activation_scale=self.l2_scale,
+            **self._shared_scales(block_m),
         )
 
     def _block_m(self, num_tokens: int) -> int:
@@ -201,12 +250,13 @@ class _Nvfp4Layer(base._Layer):
             self.l2,
             self.buffer,
             **self.shared_kwargs,
-            activation_clamp=ACTIVATION_CLAMP,
+            activation_clamp=self.clamp,
             fast_math=True,
             l1_alpha=self.l1_alpha,
             l2_alpha=self.l2_alpha,
             l2_activation_scale=self.l2_scale,
             use_x_scales=True,
+            **self._launch_kwargs(),
         )
 
     # ---- correctness ---------------------------------------------------
@@ -251,17 +301,14 @@ class _Nvfp4Layer(base._Layer):
                 continue
             w13 = cast_back_from_nvfp4(l1[local], l1_sf[local], float(l1_gs[local]))
             w2 = cast_back_from_nvfp4(l2[local], l2_sf[local], float(l2_gs[local]))
-            a = _activate(torch, all_x[token] @ w13.t(), ACTIVATION_CLAMP)
+            a = _activate(torch, all_x[token] @ w13.t(), self._clamp())
             a = round_trip(a, self.l2_scale)
             out = (a @ w2.t()).bfloat16().float() * all_w[token, choice].unsqueeze(-1)
             partial.index_add_(0, token, out)
         dist.all_reduce(partial)
         expected = partial[self.rank * num_tokens : (self.rank + 1) * num_tokens]
         if self._raw_shared is not None:
-            s1, s2 = self._raw_shared
-            a = _activate(torch, hidden_states.bfloat16().float() @ s1.float().t(), ACTIVATION_CLAMP)
-            shared = (a.bfloat16().float() @ s2.float().t()).bfloat16().float()
-            expected = expected + shared
+            expected = expected + self._shared_reference(hidden_states)
         out, ref = y.double(), expected.double()
         diff = float(1 - 2 * (out * ref).sum() / (out * out + ref * ref).sum())
         diffs = [None] * self.world_size
@@ -274,7 +321,7 @@ class _Nvfp4Layer(base._Layer):
 
     def _work(self, topk_idx: Any, num_tokens: int) -> tuple[float, float]:
         """Rank-local FLOPs and HBM bytes: NVFP4 routed weights and activations
-        (0.5 B per value), bf16 shared expert and outputs."""
+        (0.5 B per value), the shared expert at its own width, bf16 outputs."""
         import torch.distributed as dist
 
         torch = self.torch
@@ -290,7 +337,81 @@ class _Nvfp4Layer(base._Layer):
         nbytes = (
             touched * 3 * hidden * inter * 0.5  # FP4 routed weights
             + recv * (0.5 * hidden + 2 * 0.5 * inter + 2 * hidden)  # fp4 in, fp4 mid, bf16 out
-            + 3 * hidden * shared_inter * 2  # bf16 shared weights
-            + num_tokens * (2 * hidden + 2 * 2 * shared_inter + 2 * hidden)
+            + 3 * hidden * shared_inter * self.shared_bytes  # shared weights
+            + num_tokens * (self.shared_bytes * (hidden + 2 * shared_inter) + 2 * hidden)
         )
         return flops, float(nbytes)
+
+
+def _mean_tokens(rank_tokens: list[int]) -> int:
+    """vLLM ``DeepGemmMegaMoEExperts._mean_num_tokens``: the ceiling of the group's mean."""
+    return -(-sum(rank_tokens) // len(rank_tokens))
+
+
+class _Nvfp4Mxfp8SharedLayer(_Nvfp4Layer):
+    """The launch of vLLM's nightly: an MXFP8 shared expert, no SwiGLU clamp, and one block
+    size on every rank, chosen from the group's mean token count
+    (``num_tokens_for_block_m``)."""
+
+    clamp = None
+    shared_bytes = 1
+
+    def allocate(self, capacity: int) -> None:
+        super().allocate(capacity)
+        self._block_tokens: int | None = None
+
+    def _shared_dtype(self) -> Any:
+        return self.torch.float8_e4m3fn
+
+    def _shared_weights(self, s1: Any, s2: Any) -> tuple[Any, Any]:
+        from vllm.third_party.deep_gemm.utils import align, per_token_cast_to_fp8
+
+        torch = self.torch
+        raw, tma = [], []
+        for w in (s1, s2):
+            fp8, sf = per_token_cast_to_fp8(w, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+            rows, packed_k = sf.shape
+            sf_tma = torch.empty_strided(
+                (rows, packed_k), (1, align(rows, 4)), dtype=sf.dtype, device=sf.device
+            )
+            sf_tma.copy_(sf)
+            raw.append((fp8, sf))
+            tma.append((fp8, sf_tma))
+        self._raw_shared = tuple(raw)
+        return tma[0], tma[1]
+
+    def _shared_reference(self, hidden_states: Any) -> Any:
+        from vllm.third_party.deep_gemm.utils import cast_back_from_fp8, per_token_cast_to_fp8
+
+        torch = self.torch
+
+        def back(fp8: Any, sf: Any) -> Any:
+            return cast_back_from_fp8(fp8, sf, gran_k=32, use_packed_ue8m0=True).float()
+
+        def round_trip(x: Any) -> Any:
+            return back(
+                *per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+            )
+
+        w1, w2 = (back(*w) for w in self._raw_shared)
+        a = _activate(torch, round_trip(hidden_states) @ w1.t(), self._clamp())
+        return (round_trip(a) @ w2.t()).bfloat16().float()
+
+    def _shared_scales(self, block_m: int) -> dict[str, Any]:
+        if not self.num_shared:
+            return {}
+        return {"shared_x_sf": self.buffer.shared_l1_acts_sf, "shared_block_m": block_m}
+
+    def _block_m(self, num_tokens: int) -> int:
+        # The launch gets the same count, so the staged scales match its blocks.
+        if self._block_tokens is None:
+            self._block_tokens = num_tokens
+        return super()._block_m(self._block_tokens)
+
+    def _launch_kwargs(self) -> dict[str, Any]:
+        return {"num_tokens_for_block_m": self._block_tokens}
+
+    def measure(self, rank_tokens: list[int], per_slot_rows: Any, padded: bool = False) -> dict:
+        entering = [max(rank_tokens)] * len(rank_tokens) if padded else rank_tokens
+        self._block_tokens = _mean_tokens(entering)
+        return super().measure(rank_tokens, per_slot_rows, padded)
