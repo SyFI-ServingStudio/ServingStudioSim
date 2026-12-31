@@ -1,7 +1,5 @@
 //! `attention_state_merge`: merges two attention results of the same queries over two disjoint sets of keys, weighted by their
 //! logsumexp (vLLM's `merge_attn_states`): w = exp(lse − max(lse_a, lse_b)), output = (w_a·a + w_b·b) / (w_a + w_b).
-//!
-//! No Python `AttentionStateMergeArgs` and no row in profile.db yet: the kernel does not build until a runner fills these payload fields.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
@@ -35,12 +33,25 @@ impl KernelSpec for AttentionStateMergeSpec {
     const KIND: KernelKind = "attention_state_merge";
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
+    fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
+        // vLLM `glm_loop/common/ops/kernels.py` `merge_banks`: one Triton program per head, as wide as the head.
+        let head_dim = config.head_dim.get();
+        anyhow::ensure!(head_dim.is_power_of_two(), "attention_state_merge needs a power-of-two head_dim, got {head_dim}");
+        anyhow::ensure!(config.dtype == DType::Bf16, "attention_state_merge merges bf16 outputs, not {}", config.dtype.as_str());
+        Ok(())
+    }
+
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])
     }
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    /// Two outputs in and one out.
+    fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
+        grid.too_large_to_profile(|cell| cell[0] * f64::from(3 * config.num_heads.get() * config.head_dim.get() * config.dtype.size_bytes()))
     }
 
     fn enumerate(config: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
@@ -61,13 +72,24 @@ register_kernel!(AttentionStateMergeKernel, AttentionStateMergeSpec);
 mod tests {
     use super::*;
 
-    /// These payload fields are the contract with Python.
+    fn config(head_dim: u32, dtype: DType) -> AttentionStateMergeKernelConfig {
+        AttentionStateMergeKernelConfig { backends: vec!["vllm_triton"], gpu_name: "NVIDIA B200".into(), num_heads: Dim::lit(64), head_dim: Dim::lit(head_dim), dtype }
+    }
+
+    /// Catches a payload that differs from the Python args, which would miss every row.
     #[test]
-    fn enumerate_emits_contract_fields() {
-        let config = AttentionStateMergeKernelConfig { backends: vec!["placeholder"], gpu_name: "NVIDIA B200".into(), num_heads: Dim::lit(16), head_dim: Dim::lit(256), dtype: DType::Bf16 };
-        let payloads = AttentionStateMergeSpec::enumerate(&config, &AttentionStateMergeSpec::sweep_grid(&config), "placeholder");
-        let mut fields: Vec<&str> = payloads[0].fields().keys().map(String::as_str).collect();
-        fields.sort_unstable();
-        assert_eq!(fields, ["backend", "dtype", "head_dim", "num_heads", "num_tokens"]);
+    fn payload_matches_the_python_args() {
+        let rows = AttentionStateMergeSpec::enumerate(&config(512, DType::Bf16), &SweepGrid::new(vec![Axis::values([2048])]), "vllm_triton");
+        assert_eq!(
+            serde_json::to_value(rows[0].fields()).unwrap(),
+            serde_json::json!({"backend": "vllm_triton", "num_tokens": 2048, "num_heads": 64, "head_dim": 512, "dtype": "bf16"})
+        );
+    }
+
+    #[test]
+    fn outputs_the_kernel_does_not_merge_are_errors() {
+        assert!(AttentionStateMergeSpec::validate_config(&config(512, DType::Bf16)).is_ok());
+        assert!(AttentionStateMergeSpec::validate_config(&config(384, DType::Bf16)).is_err());
+        assert!(AttentionStateMergeSpec::validate_config(&config(512, DType::Fp16)).is_err());
     }
 }

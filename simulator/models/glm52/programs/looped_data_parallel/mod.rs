@@ -15,7 +15,6 @@
 #[cfg(test)]
 mod tests;
 
-use common::Fabric;
 use contract::kv_layout::{ElementType, KvCacheLayout, KvCachePart, KvElements, KvPrecision};
 use contract::{IterwiseUnifiedModel, UnifiedArchInput};
 use kernel::bridge::DType;
@@ -30,13 +29,13 @@ use kernel::{BackendDefaults, BuildError, CostManifest, Dim, LeafMetrics, PerfAp
 use language::batch::{BatchStep, DecodeRequest, IterationBatch, RowCountSource};
 use language::compile::{CompiledProgram, LayerFolding};
 use language::dsl::{self, program, Approximation, Extent, Tensor};
-use op::{self, ExpertGroup, ExpertParallelGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs};
+use op::{self, ExpertGroup, FusedSharedExperts, GemmOutput, MegaMoeRankInputs};
 
 use crate::batch::{group_batch, has_rows, is_uniform_decode, with_graph_rows, GraphReplay, ATTENTION, LOGITS_ROWS};
 use crate::kv_layout::{indexer_bytes_per_layer_token, DSA_INDEX_KEY_PRECISION, KV_LORA_RANK, MLA_LATENT_PART, ROPE_DIM};
 use crate::layers::decoder::DecoderLayer;
 use crate::layers::ffn::{routing, ExpertSplit, MoeWeights, SwigluMlp};
-use crate::layers::looped_attention::{KeyBanks, NvfpCacheMlaBlock, Selection, DECODE_REQUESTS, LATENT_CACHE_DTYPE, LINEAR_QUANT_GROUP, LINEAR_SCALE_FORMAT, VALUE_QUANTIZED_WITH_UP};
+use crate::layers::looped_attention::{KeyBanks, NvfpCacheMlaBlock, Selection, DECODE_REQUESTS, LINEAR_QUANT_GROUP, LINEAR_SCALE_FORMAT, VALUE_QUANTIZED_WITH_UP};
 use crate::loop_config::{LayerVisit, LoopedModelCfg, Region};
 use crate::programs::data_parallel::rules::{normalize_input, MAX_RANK_BATCH_TOKENS};
 use crate::vllm_backends::common_backends_by_kind;

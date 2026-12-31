@@ -13,7 +13,7 @@
 use kernel::bridge::DType;
 use kernel::Dim;
 use language::batch::{BatchPredicate, RowCountSource};
-use language::dsl::{self, Approximation, AsyncStream, Extent, Stash, Tensor};
+use language::dsl::{self, AsyncStream, Extent, Stash, Tensor};
 use op::compound::vllm_prefill_chunks::{FusedTopk, VllmPrefillBudget, VLLM_INDEXER_MAX_LOGITS_MB};
 use op::{self, dsa::batched_gemm, DecodeIndexing, GemmOutput, IndexKey, IndexQuery, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer};
 
