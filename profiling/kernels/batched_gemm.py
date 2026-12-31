@@ -88,7 +88,7 @@ DOC = KernelDoc(
         "storage the strided views skip.",
         "Each MLA backend fixes k and n to its layout: k = 192 or 256, n = 512 for "
         "query absorption and k = 512, n = 256 for value expansion. "
-        "torch_bmm_packed_lhs takes any k and n.",
+        "torch_bmm_packed_lhs and torch_bmm_head_weights take any k and n.",
         "torch_mla_v_up reads an attention output padded to 64 heads, so it takes "
         "at most 64 heads.",
         "DeepGEMM's grouped output projection reads the FP8 attention output "
@@ -336,6 +336,41 @@ for _mode, _summary in (
                     "9d547e19ff519f0d1b964b0b1c014d98dc65caf4/python/sglang/srt/models/"
                     "deepseek_v4.py"
                 ),
+            ),
+        )
+    )
+
+# Weights stored as contiguous [heads, k, n] tensors, one per half, instead of views of the
+# packed projection, on a token-major activation and output. vLLM's nightly multiplies one
+# token with its per-head GEMV and more with torch.bmm.
+for _backend, _summary in (
+    (
+        "torch_bmm_head_weights",
+        "torch.bmm over the heads with a contiguous [heads, k, n] weight.",
+    ),
+    (
+        "vllm_cutedsl_head_gemv",
+        "vLLM nightly's (c314ea5e) head_matmul, a CuTe DSL GEMV with one block per head and "
+        "128 output columns, for one or two tokens.",
+    ),
+):
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=_backend,
+            supports=BackendSupport(compute=frozenset({DType.BF16})),
+            runner_ref=RunnerRef(
+                module_name="profiling.runners.gemm.batched_gemm_head_weights_vllm",
+                function_name=f"profile_{_backend}",
+            ),
+            table_name=KIND,
+            args_schema=BatchedGemmArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            subprocess_env="vllm_nightly_env",
+            doc=BackendDoc(
+                summary=_summary,
+                url="https://github.com/vllm-project/vllm/blob/main/vllm/models/glm_loop/nvidia/attention.py",
             ),
         )
     )

@@ -44,7 +44,13 @@ DOC = KernelDoc(
     ),
     default_metric="memory_bandwidth_gbps",
     method=f"{CUPTI_METHOD} The output is checked before timing.",
-    caveats=("Rotary angles are real; queries are random.",),
+    caveats=(
+        "Rotary angles are real; queries are random.",
+        "The launch is timed alone. It may start before the launch ahead of it on its stream "
+        "ends; queued behind the per-head multiply that writes its latent half, it took 52.2 us "
+        "against 36.6 alone on a B200 at 2,048 tokens and 64 heads, and 38.4 with that early "
+        "start turned off.",
+    ),
     reference=None,
 )
 
