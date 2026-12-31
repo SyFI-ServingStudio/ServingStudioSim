@@ -10,19 +10,19 @@
       "directory": "logs/20261231_0_glm54_dp8_capture/01_dp8_diverse_100",
       "issues": [],
       "metrics": {
-        "decode_batch_mean_pct": -1.4803775459513169,
-        "e2e_mean_pct": -1.9987566449229277,
+        "decode_batch_mean_pct": -1.6172239309455327,
+        "e2e_mean_pct": -2.173859727142935,
         "gpu_time_multiplier": 1.0039212785968195,
-        "iteration_cycle_mean_pct": 0.5444432507991426,
-        "iterations_pct": 1.5026220250100808,
+        "iteration_cycle_mean_pct": 0.2017997867470811,
+        "iterations_pct": 1.6438079870915612,
         "kernel_abs_pct": 4.2382214091881085,
         "kernel_signed_pct": -3.995477169717824,
         "map_coverage_pct": 99.68173166545844,
-        "output_tps_pct": -2.1524328617332444,
-        "prefill_tokens_mean_pct": -1.4803775459513169,
-        "scheduled_kv_mean_pct": -1.4796568317703929,
-        "server_tpot_mean_pct": -9.151421465966191,
-        "server_ttft_mean_pct": 0.6197625910459026
+        "output_tps_pct": -1.9542051032869212,
+        "prefill_tokens_mean_pct": -1.6172239309455216,
+        "scheduled_kv_mean_pct": -1.6165024336201705,
+        "server_tpot_mean_pct": -9.47747387212987,
+        "server_ttft_mean_pct": 0.5357530043033965
       },
       "provenance": {
         "analysis_log_dir": "logs/20261231_0_glm54_dp8_capture/01_dp8_diverse_100/analysis_kernel",

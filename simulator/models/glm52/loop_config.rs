@@ -10,6 +10,7 @@ use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use kernel::bridge::DType;
+use kernel::kernels::dsa_sparse_mla_attention::WINDOW_SLOTS;
 use kernel::Dim;
 use serde::Deserialize;
 
@@ -144,6 +145,8 @@ fn parse(text: &str) -> Result<LoopedModelCfg> {
     };
     let layer_count = raw.num_hidden_layers;
     ensure!(schedule.cycles > 0 && schedule.loop_layers > 0, "the loop must have layers and cycles");
+    ensure!(schedule.prelude_layers > 0 && schedule.coda_layers > 0, "the loop must have a layer before it and one after it");
+    ensure!(schedule.window == WINDOW_SLOTS, "the later cycles' window must be the {WINDOW_SLOTS} tokens the decode kernel is measured with, got {}", schedule.window);
     ensure!(schedule.prelude_layers + schedule.loop_layers + schedule.coda_layers == layer_count, "prelude, loop and coda must add up to {layer_count} layers");
     for (name, kinds, allowed) in [("mlp_layer_types", &raw.mlp_layer_types, ["dense", "sparse"]), ("indexer_types", &raw.indexer_types, ["full", "shared"])] {
         ensure!(kinds.len() == layer_count as usize, "{name} must have {layer_count} entries");
@@ -197,5 +200,21 @@ mod tests {
         assert_eq!(model.layers.full_index_layers.len(), 21);
         // The loop span starts on a layer with an indexer, so a cycle never needs the prelude's top-k.
         assert!(model.layers.full_index_layers.contains(&model.schedule.prelude_layers));
+    }
+
+    /// Catches a layout the program would panic on or leave a gate out of, and a window with no measured rows.
+    #[test]
+    fn unsupported_loops_are_refused() {
+        let text = std::fs::read_to_string(model_testing::test_support::config_file("glm54_nvfp4.json")).unwrap();
+        let refusal = |fields: &[(&str, u32)]| {
+            let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            for &(name, value) in fields {
+                json["text_config"][name] = value.into();
+            }
+            parse(&json.to_string()).unwrap_err().to_string()
+        };
+        assert!(refusal(&[("loop_prelude_layers", 0), ("loop_coda_layers", 50)]).contains("a layer before it"));
+        assert!(refusal(&[("loop_prelude_layers", 50), ("loop_coda_layers", 0)]).contains("one after it"));
+        assert!(refusal(&[("loop_swa_window", 256)]).contains("window must be the 128 tokens"));
     }
 }

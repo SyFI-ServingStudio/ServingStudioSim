@@ -47,8 +47,8 @@ moved the plain kernel error from -5.4% to -4.0% and its mean TPOT error from -1
 | Plain | 987 | all | -4.00% | 4.24% | 99.68% | 1.0039 |
 | Plain | 662 | decode | +0.54% | 0.64% | 99.68% | 1.0039 |
 | Plain | 325 | mixed | -5.06% | 5.08% | 99.68% | 1.0039 |
-| DFlash2 | 512 | all | -4.89% | 4.92% | 99.70% | 1.0045 |
-| DFlash2 | 213 | decode | -0.55% | 0.62% | 99.70% | 1.0045 |
+| DFlash2 | 512 | all | -4.91% | 4.93% | 99.70% | 1.0045 |
+| DFlash2 | 213 | decode | -0.72% | 0.76% | 99.70% | 1.0045 |
 | DFlash2 | 299 | mixed | -5.39% | 5.41% | 99.70% | 1.0045 |
 
 These steps ran with every rank busy. In a mixed step, read only the total. The Analyzer's per-operation table and breakdown
@@ -57,46 +57,55 @@ that runs the prefill.
 
 ## Checks 2 and 3: host gaps and end to end
 
-The GPU is idle between kernels for 0.4-0.7% of a step. The pack uses 1.0042 for both deployments.
+The GPU is idle between kernels for 0.4-0.7% of a step. The end-to-end simulation leaves this out (multiplier 1.0): both cases are
+in the pack, and a multiplier must come from another workload.
 
 | Deployment | Metric | Simulated | Measured | Error |
 |---|---|---:|---:|---:|
-| Plain | TTFT p50 | 822.3 ms | 914.6 ms | -10.1% |
-| Plain | TTFT p90 | 6,840.9 ms | 7,233.0 ms | -5.4% |
-| Plain | TTFT p99 | 10,649.4 ms | 10,983.9 ms | -3.0% |
-| Plain | TPOT p50 | 48.2 ms | 51.9 ms | -7.2% |
-| Plain | TPOT p90 | 151.0 ms | 166.2 ms | -9.2% |
-| Plain | TPOT p99 | 178.5 ms | 182.5 ms | -2.2% |
-| Plain | E2E mean | 44,224.0 ms | 45,126.0 ms | -2.0% |
-| Plain | E2E p50 | 15,697.3 ms | 17,532.8 ms | -10.5% |
-| Plain | E2E p99 | 206,966.4 ms | 204,664.4 ms | +1.1% |
-| DFlash2 | TTFT p50 | 641.9 ms | 873.3 ms | -26.5% |
-| DFlash2 | TTFT p90 | 6,921.6 ms | 6,767.0 ms | +2.3% |
-| DFlash2 | TTFT p99 | 10,392.6 ms | 11,006.9 ms | -5.6% |
-| DFlash2 | TPOT p50 | 18.0 ms | 19.3 ms | -7.0% |
-| DFlash2 | TPOT p90 | 74.0 ms | 73.8 ms | +0.2% |
-| DFlash2 | TPOT p99 | 93.8 ms | 94.5 ms | -0.7% |
-| DFlash2 | E2E mean | 17,651.2 ms | 18,291.5 ms | -3.5% |
-| DFlash2 | E2E p50 | 8,703.7 ms | 10,682.2 ms | -18.5% |
-| DFlash2 | E2E p99 | 89,485.1 ms | 95,654.8 ms | -6.4% |
+| Plain | TTFT mean | 2,295.3 ms | 2,283.1 ms | +0.5% |
+| Plain | TTFT p50 | 797.6 ms | 914.6 ms | -12.8% |
+| Plain | TTFT p90 | 6,853.5 ms | 7,233.0 ms | -5.2% |
+| Plain | TTFT p99 | 10,610.8 ms | 10,983.9 ms | -3.4% |
+| Plain | TPOT mean | 65.2 ms | 72.0 ms | -9.5% |
+| Plain | TPOT p50 | 48.3 ms | 51.9 ms | -6.9% |
+| Plain | TPOT p90 | 149.9 ms | 166.2 ms | -9.8% |
+| Plain | TPOT p99 | 177.8 ms | 182.5 ms | -2.6% |
+| Plain | E2E mean | 44,145.0 ms | 45,126.0 ms | -2.2% |
+| Plain | E2E p50 | 15,645.9 ms | 17,532.8 ms | -10.8% |
+| Plain | E2E p99 | 206,390.6 ms | 204,664.4 ms | +0.8% |
+| DFlash2 | TTFT mean | 2,092.8 ms | 2,214.2 ms | -5.5% |
+| DFlash2 | TTFT p50 | 675.8 ms | 873.3 ms | -22.6% |
+| DFlash2 | TTFT p90 | 6,912.3 ms | 6,767.0 ms | +2.1% |
+| DFlash2 | TTFT p99 | 10,338.5 ms | 11,006.9 ms | -6.1% |
+| DFlash2 | TPOT mean | 30.5 ms | 31.3 ms | -2.7% |
+| DFlash2 | TPOT p50 | 16.3 ms | 19.3 ms | -15.7% |
+| DFlash2 | TPOT p90 | 73.7 ms | 73.8 ms | -0.2% |
+| DFlash2 | TPOT p99 | 93.9 ms | 94.5 ms | -0.6% |
+| DFlash2 | E2E mean | 17,560.4 ms | 18,291.5 ms | -4.0% |
+| DFlash2 | E2E p50 | 8,541.3 ms | 10,682.2 ms | -20.0% |
+| DFlash2 | E2E p99 | 89,316.3 ms | 95,654.8 ms | -6.6% |
+
+Read the mean and the whole distribution, not the median alone: with 98 requests it moves with small
+changes of timing. For DFlash2, multipliers from 1.0 to 1.0045 move the TPOT p50 error between -7% and -16% and the mean error between
+-1.3% and -2.7%. Seven other acceptance seeds give a mean error of -3% to +8%.
 
 ## Misses and their causes
 
-- `dp8_c2048_s64/01_dp8_diverse_100` **decode_batch_mean_pct** -1.48% exceeds 1
-- `dp8_c2048_s64/01_dp8_diverse_100` **iterations_pct** +1.50% exceeds 1
-- `dp8_c2048_s64/01_dp8_diverse_100` **prefill_tokens_mean_pct** -1.48% exceeds 1
-- `dp8_c2048_s64/01_dp8_diverse_100` **scheduled_kv_mean_pct** -1.48% exceeds 1
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **decode_batch_mean_pct** +6.05% exceeds 1
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **iterations_pct** -6.51% exceeds 1
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **prefill_tokens_mean_pct** +6.97% exceeds 1
-- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **scheduled_kv_mean_pct** +8.90% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **decode_batch_mean_pct** -1.62% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **iterations_pct** +1.64% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **prefill_tokens_mean_pct** -1.62% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **scheduled_kv_mean_pct** -1.62% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **decode_batch_mean_pct** +5.47% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **iterations_pct** -6.00% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **prefill_tokens_mean_pct** +6.38% exceeds 1
+- `dp8_c2048_s64_dflash2/02_dp8_dflash2_diverse_100` **scheduled_kv_mean_pct** +8.29% exceeds 1
 
 | Item | Cause | Checked by |
 |---|---|---|
 | Mixed steps read 5% short | Several rows are timed from a clean L2, while the engine's kernels read what the previous kernel left dirty: `mla_query_rope_fp8_quant` 36.6 us alone, 52.2 us after the multiply that writes its input, 52.6 us in the capture; the join copy 37.4, 45.0 and 45.1 us. The attention kernel also slows by about 3% when it runs for 5 s at the 1000 W cap. At a 34k prefix about 8% of its time has no explanation yet. | One-GPU probes of the same callables |
 | Decode steps with fewer than 12 requests read 7-8% long | The nightly's kernels start before the previous one ends. In steps of 4-7 requests the kernel times of a rank add up to 113% of its span; the simulator adds them one after the other. Steps with 24 or more requests are within 1.2%. Check 1 does not show this, because it leaves out steps with an idle rank. | Overlap of the capture's launches; step time by batch size in the run without nsys |
-| Plain: iterations +1.5%, and the per-step means -1.5% | The total work is the same in slightly more steps: decode steps and prefill steps have the errors above in opposite directions. Not isolated further. | - |
-| DFlash2: iterations -6.5%, per-step means +6.1% to +8.9% | Acceptance differs between requests: long requests emit 3.6 to 7.6 tokens a step, and the simulator gives every request one curve by output position (5.3 to 5.9). The verify steps summed over requests are within 0.9%. 24 acceptance seeds all give -4.8% to -9.5%. The GLM-5.3 DFlash2 pack has the same limit. | Per-request step counts; seeds |
+| Plain: iterations +1.6%, and the per-step means -1.6% | The total work is the same in slightly more steps: decode steps and prefill steps have the errors above in opposite directions. Not isolated further. | - |
+| DFlash2: iterations -6.0%, per-step means +5.5% to +8.3% | Acceptance differs between requests: long requests emit 3.6 to 7.6 tokens a step, and the simulator gives every request one curve by output position (5.3 to 5.9). The verify steps summed over requests are within 0.9%. 24 acceptance seeds all give -4.8% to -9.5%. The GLM-5.3 DFlash2 pack has the same limit. | Per-request step counts; seeds |
 
 ## Known gaps
 
@@ -108,6 +117,8 @@ The GPU is idle between kernels for 0.4-0.7% of a step. The pack uses 1.0042 for
   request in each wave, so a chunk that mixes long and short requests reads short.
 - Decode attention at 40 rows or more per GPU is measured but was not checked against a capture: the pure decode steps of both
   captures are smaller.
+- The decode attention rows read the last slots of the cache for every query. In the engine the top-k is scattered, and the window
+  slides along the rows of a verify step. The effect on time was not measured for the decode kernels.
 - MegaMoE rows at 1,024 and 1,536 tokens moved by 2-6% between profiling runs.
 - About ten positions per capture have no label where a repeated layer is cut (`q_b` against `indexer.q_proj`, and one router).
 

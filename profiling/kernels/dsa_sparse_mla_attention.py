@@ -186,7 +186,7 @@ for _backend, _summary in (
         "vllm_sparse_decode_nvfp4",
         "vLLM's nightly (c314ea5e) decode kernel for two key banks under one softmax over an"
         " NVFP4 cache. selected_k is both banks' width; the last 128 slots are the second,"
-        " window bank.",
+        " window bank. A valid count is the context a query sees; each bank fills to its width.",
     ),
 ):
     register(

@@ -106,6 +106,14 @@ fn bad_deployments_are_refused() {
     for cudagraph_capture_sizes in [vec![8, 4], vec![0, 8], vec![8, 8]] {
         assert!(deployed(&LoopedDataParallel { cudagraph_capture_sizes, ..parallel() }, None).is_err());
     }
+    // One request's 8 verify rows would replay the graph of 9.
+    let draft = Dflash2Deployment { draft_tokens: 7, sliding_window: 2_048, chain: Default::default() };
+    let odd_graph = LoopedDataParallel { cudagraph_capture_sizes: vec![1, 2, 4, 9, 16], ..parallel() };
+    assert!(deployed(&odd_graph, Some(&draft)).is_err());
+    assert!(deployed(&odd_graph, None).is_ok());
+    // No verify step replays the graph of 9 after one of 8.
+    let unused_graph = LoopedDataParallel { cudagraph_capture_sizes: vec![1, 2, 4, 8, 9, 16], ..parallel() };
+    assert!(deployed(&unused_graph, Some(&draft)).is_ok());
 }
 
 #[test]

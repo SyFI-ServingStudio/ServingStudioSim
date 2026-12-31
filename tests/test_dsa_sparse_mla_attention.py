@@ -1170,6 +1170,7 @@ def test_nvfp4_backends_count_the_stored_row_once():
     from profiling.runners.attention.dsa_sparse_mla_attention import moved_bytes
 
     args = {
+        "backend": "flashinfer_prims_ts_nvfp4",
         "num_queries": 2,
         "num_cache_tokens": 4096,
         "num_heads": 64,
@@ -1190,4 +1191,35 @@ def test_prims_ts_plans_for_the_next_cuda_graph_size():
     from profiling.runners.attention.dsa_sparse_mla_attention_nvfp4 import plan_capacity
 
     rows = [1, 2, 3, 5, 8, 9, 16, 17, 24, 25, 33, 72, 256, 257, 1056]
-    assert [plan_capacity(n) for n in rows] == [1, 2, 4, 8, 8, 16, 16, 24, 24, 32, 40, 72, 256, 272, 1056]
+    assert [plan_capacity(n) for n in rows] == [
+        1,
+        2,
+        4,
+        8,
+        8,
+        16,
+        16,
+        24,
+        24,
+        32,
+        40,
+        72,
+        256,
+        272,
+        1056,
+    ]
+
+
+def test_each_bank_fills_to_its_own_width():
+    """Catches a short context that leaves the window bank empty: the engine reads the
+    latest tokens from both caches."""
+    from profiling.runners.attention import dsa_sparse_mla_attention_nvfp4 as runner
+
+    counts = (64, 512, 2100, 2176)
+    assert runner.bank_shapes(runner.SPARSE_DECODE, 2176, counts) == [
+        (2048, (64, 512, 2048, 2048)),
+        (128, (64, 128, 128, 128)),
+    ]
+    assert runner.bank_shapes(runner.PRIMS_TS, 2048, (64, 2048)) == [(2048, (64, 2048))]
+    rows = runner._cache_rows(runner.SPARSE_DECODE, 8, "u:512x8", 512, 2176, "recent_contiguous")
+    assert rows == 512 + 128

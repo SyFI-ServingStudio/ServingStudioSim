@@ -184,13 +184,6 @@ def main() -> None:
             "nsys_version": "2025.5.2",
             "device_roles": {"primary": "0,1,2,3,4,5,6,7"},
         },
-        # Time the GPU sits between kernels, one value for both cases.
-        "gpu_time_multiplier": {
-            "value": 1.0042,
-            "status": "measured",
-            "derived_from": "mean recommended_gpu_time_multiplier of the two kernel-align reports: 1.0039 without speculation, 1.0045 with DFlash2",
-            "evidence": "logs/20261231_*_glm54_dp8*_capture/*/analysis_kernel/reports/alignment_iteration_report.json",
-        },
         "variants": {"dp8_c2048_s64": variant(), "dp8_c2048_s64_dflash2": dflash2_variant()},
         "cases": [phase1_case(), dflash2_case()],
     }

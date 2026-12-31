@@ -185,7 +185,8 @@ impl LoopedProgram {
         }
     }
 
-    /// Copies the residual stream before visit `index` out for the draft, if it reads that one.
+    /// Copies the residual stream before visit `index` out for the draft, if it reads that one. Only the launch is recorded: the draft's
+    /// graph does not read the copies, so their lifetime is not modeled.
     fn tap_for_draft(&self, index: usize, inputs: &[LayerInput]) {
         if self.draft.is_none() || !DRAFT_TAPS.contains(&index) {
             return;
@@ -347,6 +348,14 @@ pub fn build(name: String, looped: &LoopedModelCfg, parallel: &LoopedDataParalle
         check_dflash2(&name, dflash2)?;
     }
     let draft_tokens = dflash2.map_or(0, |dflash2| dflash2.draft_tokens);
+    // A verify step replays the next graph that holds it, and the program fills that graph with whole requests.
+    let (mut smaller, verify_width) = (0, draft_tokens + 1);
+    for &size in &parallel.cudagraph_capture_sizes {
+        if size % verify_width != 0 && size / verify_width > smaller / verify_width {
+            return Err(invalid(format!("a verify step replays CUDA graph size {size}, which does not hold whole requests of {verify_width} rows")));
+        }
+        smaller = size;
+    }
     let mut layout = kv_cache_layout(looped);
     let sm_count = common::gpu::sm_count(&parallel.gpu_name).ok_or_else(|| invalid(format!("gpu/spec.json records no sm_count for {}", parallel.gpu_name)))?;
     let rank_count = u32::from(parallel.ep_size);

@@ -5293,3 +5293,17 @@ def test_glm54_dflash2_draft_params_match_the_checkpoint(glm54):
     body = glm54.label(replace(wl, stages={})).params["total"]
     # The parameter count in the model card of Inferact/GLM-5.4-DFlash2.
     assert draft.label(wl).params["total"] - body == 1_921_442_432
+
+
+@pytest.mark.parametrize(
+    ("arch_type", "config", "kv_bytes"),
+    [
+        ("glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2", GLM54, 2.0),
+        ("glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2", GLM52.with_name("glm52_nvfp4.json"), 1.0),
+    ],
+)
+def test_the_draft_cache_has_the_dtype_its_arch_stores(arch_type, config, kv_bytes):
+    """GLM-5.4's speculative config sets a BF16 draft cache; GLM-5.3's draft uses the target's FP8."""
+    model = work_floors._model_for_spec({"arch_type": arch_type, "config": str(config)})
+    (draft_kv,) = [s.attn for s in model.layers if s.tag == "dflash2_context_kv"]
+    assert draft_kv.kv_dtype_bytes == kv_bytes

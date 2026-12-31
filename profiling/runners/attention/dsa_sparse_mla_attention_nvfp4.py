@@ -9,24 +9,29 @@ vLLM's nightly (c314ea5e) has two kernels for it, one backend each:
 - ``vllm_sparse_decode_nvfp4``: two key banks under one softmax
   (``models/glm_loop/nvidia/ops/sparse_decode.py``), the later-cycle visits of a
   looped model. ``selected_k`` is both banks' width; the second bank is the
-  ``WINDOW`` last slots. The engine keeps the banks in separate caches; here they are
-  slices of one index list over one cache.
+  ``WINDOW`` last slots. Each bank has a cache of its own, as in the engine. A valid
+  count is the context a query sees, and each bank fills up to its own width
+  (:func:`bank_shapes`): 512 tokens are 512 slots of the first bank and 128 of the second.
+  The slots are the last ones of the cache for every query, so the window does not slide
+  along the rows of a verify step as it does in the engine.
 
 The cache row format is `dsa_sparse_mla_prefill_nvfp4`'s.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from functools import lru_cache
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners.attention.distinct_rows import distinct_rows
 from profiling.runners.attention.dsa_sparse_mla_attention import (
     _LATENT_DIM,
     _SCORE_DIM,
-    _cache_rows,
+    _decode_valid_counts,
     _logical_flops,
     _selected_rows,
     _validate_args,
@@ -48,8 +53,51 @@ _FILL_ROWS = 1 << 22
 _CHECK_MAX_DIFF = 1e-3
 
 
+def bank_shapes(
+    backend: str, selected_k: int, valid_counts: Sequence[int]
+) -> list[tuple[int, tuple[int, ...]]]:
+    """Width and valid counts of each key bank."""
+    widths = [selected_k - WINDOW, WINDOW] if backend == SPARSE_DECODE else [selected_k]
+    return [(width, tuple(min(count, width) for count in valid_counts)) for width in widths]
+
+
+@lru_cache(maxsize=64)
+def _cache_rows(
+    backend: str,
+    num_queries: int,
+    valid_counts: str,
+    num_cache_tokens: int,
+    selected_k: int,
+    distribution: str,
+) -> int:
+    """Distinct cache rows the queries read, summed over the banks."""
+    import torch
+
+    counts = _decode_valid_counts(
+        valid_counts,
+        num_queries=num_queries,
+        selected_k=selected_k,
+        num_cache_tokens=num_cache_tokens,
+    )
+    return sum(
+        distinct_rows(
+            torch,
+            _selected_rows(
+                torch,
+                valid_counts=valid,
+                num_cache_tokens=num_cache_tokens,
+                selected_k=width,
+                distribution=distribution,
+                device="cpu",
+            ),
+        )
+        for width, valid in bank_shapes(backend, selected_k, counts)
+    )
+
+
 def moved_bytes(
     *,
+    backend: str,
     num_queries: int,
     num_cache_tokens: int,
     num_heads: int,
@@ -59,7 +107,9 @@ def moved_bytes(
     **_: Any,
 ) -> int:
     """Query, indices, each selected cache row once, and the BF16 output."""
-    rows = _cache_rows(num_queries, valid_counts, num_cache_tokens, selected_k, index_distribution)
+    rows = _cache_rows(
+        backend, num_queries, valid_counts, num_cache_tokens, selected_k, index_distribution
+    )
     return (
         num_queries * num_heads * (_SCORE_DIM + 2 * _LATENT_DIM)
         + 4 * num_queries * selected_k
@@ -113,11 +163,13 @@ def _prims_ts(torch: Any, q: Any, cache: Any, indices: Any, counts: Any, scale: 
     return launch
 
 
-def _sparse_decode(torch: Any, q: Any, cache: Any, indices: Any, scale: float) -> Callable:
+def _sparse_decode(
+    torch: Any, q: Any, caches: Sequence[Any], indices: Sequence[Any], scale: float
+) -> Callable:
     from vllm.models.glm_loop.nvidia.ops.sparse_decode import sparse_decode
 
     queries, heads, _ = q.shape
-    blocks = cache.shape[0] // _BLOCK_SIZE
+    blocks = caches[0].shape[0] // _BLOCK_SIZE
     # The kernel maps token ids through the block table itself.
     mapping = (
         torch.zeros(queries, dtype=torch.int32, device=q.device),
@@ -125,8 +177,7 @@ def _sparse_decode(torch: Any, q: Any, cache: Any, indices: Any, scale: float) -
         _BLOCK_SIZE,
         _BLOCK_SIZE,
     )
-    split = indices.shape[1] - WINDOW
-    banks = [(cache, indices[:, :split], mapping), (cache, indices[:, split:], mapping)]
+    banks = [(cache, rows, mapping) for cache, rows in zip(caches, indices, strict=True)]
     out = q.new_empty((queries, heads, _LATENT_DIM), dtype=torch.bfloat16)
     lse = torch.empty((queries, heads), dtype=torch.float32, device=q.device)
 
@@ -163,31 +214,38 @@ def _profile(backend: str, args: dict[str, Any]) -> ComputeMetrics:
         for start in range(0, rows, _FILL_ROWS):
             stop = min(start + _FILL_ROWS, rows)
             cache[start:stop] = stored[torch.arange(start, stop, device=device) % _TEMPLATE_ROWS]
-        indices = _selected_rows(
-            torch,
-            valid_counts=shape.valid_counts,
-            num_cache_tokens=shape.num_cache_tokens,
-            selected_k=selected_k,
-            distribution=shape.index_distribution,
-            device=device,
-        )
+        banks = bank_shapes(backend, selected_k, shape.valid_counts)
+        caches = [cache] + [cache.clone() for _ in banks[1:]]
+        indices = [
+            _selected_rows(
+                torch,
+                valid_counts=valid,
+                num_cache_tokens=shape.num_cache_tokens,
+                selected_k=width,
+                distribution=shape.index_distribution,
+                device=device,
+            )
+            for width, valid in banks
+        ]
         counts = torch.tensor(shape.valid_counts, dtype=torch.int32, device=device)
         gen = torch.Generator(device=device).manual_seed(1)
         q = torch.randn((shape.num_queries, heads, _SCORE_DIM), device=device, generator=gen).to(
             torch.float8_e4m3fn
         )
         launch = (
-            _prims_ts(torch, q, cache, indices, counts, scale)
+            _prims_ts(torch, q, cache, indices[0], counts, scale)
             if backend == PRIMS_TS
-            else _sparse_decode(torch, q, cache, indices, scale)
+            else _sparse_decode(torch, q, caches, indices, scale)
         )
         out = launch()
         torch.cuda.synchronize()
         for row in sorted({0, shape.num_queries // 2, shape.num_queries - 1}):
-            count = shape.valid_counts[row]
-            if not count:
+            if not shape.valid_counts[row]:
                 continue
-            keys = decoded[indices[row, :count].long() % _TEMPLATE_ROWS].float()
+            slots = torch.cat(
+                [rows[row, : valid[row]] for rows, (_, valid) in zip(indices, banks, strict=True)]
+            )
+            keys = decoded[slots.long() % _TEMPLATE_ROWS].float()
             prob = torch.softmax(q[row].float() @ keys.t() * scale, dim=-1)
             want, got = (prob @ keys[:, :_LATENT_DIM]).double(), out[row].double()
             diff = float(1 - 2 * (got * want).sum() / (got * got + want * want).sum())
@@ -205,8 +263,10 @@ def _profile(backend: str, args: dict[str, Any]) -> ComputeMetrics:
     return ComputeMetrics(
         time_ms=float(time_ms),
         energy_j=float(energy_j),
-        tflops=_logical_flops(num_heads=heads, valid_counts=shape.valid_counts) / seconds / 1e12,
-        memory_bandwidth_gbps=moved_bytes(**args) / seconds / 1e9,
+        tflops=sum(_logical_flops(num_heads=heads, valid_counts=valid) for _, valid in banks)
+        / seconds
+        / 1e12,
+        memory_bandwidth_gbps=moved_bytes(backend=backend, **args) / seconds / 1e9,
     )
 
 

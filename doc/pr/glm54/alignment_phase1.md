@@ -6,11 +6,11 @@ Every number is read from a completed Analyzer report by the formula table in
 
 | Case | kernel_abs_pct | kernel_signed_pct | map_coverage_pct | e2e_mean_pct | output_tps_pct | server_tpot_mean_pct | server_ttft_mean_pct |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dp8_c2048_s64/01_dp8_diverse_100 | +4.24% | -4.00% | 99.68% | -2.00% | -2.15% | -9.15% | +0.62% |
+| dp8_c2048_s64/01_dp8_diverse_100 | +4.24% | -4.00% | 99.68% | -2.17% | -1.95% | -9.48% | +0.54% |
 
 ## Out of tolerance
 
-- `dp8_c2048_s64/01_dp8_diverse_100` **decode_batch_mean_pct** -1.48% exceeds 1
-- `dp8_c2048_s64/01_dp8_diverse_100` **iterations_pct** +1.50% exceeds 1
-- `dp8_c2048_s64/01_dp8_diverse_100` **prefill_tokens_mean_pct** -1.48% exceeds 1
-- `dp8_c2048_s64/01_dp8_diverse_100` **scheduled_kv_mean_pct** -1.48% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **decode_batch_mean_pct** -1.62% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **iterations_pct** +1.64% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **prefill_tokens_mean_pct** -1.62% exceeds 1
+- `dp8_c2048_s64/01_dp8_diverse_100` **scheduled_kv_mean_pct** -1.62% exceeds 1

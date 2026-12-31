@@ -741,6 +741,7 @@ def _logical_bytes(
 
 def moved_bytes(
     *,
+    backend: str,
     num_queries: int,
     num_cache_tokens: int,
     num_heads: int,
@@ -758,6 +759,7 @@ def moved_bytes(
         from profiling.runners.attention import dsa_sparse_mla_attention_nvfp4 as nvfp4
 
         return nvfp4.moved_bytes(
+            backend=backend,
             num_queries=num_queries,
             num_cache_tokens=num_cache_tokens,
             num_heads=num_heads,
