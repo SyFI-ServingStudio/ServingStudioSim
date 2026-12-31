@@ -31,6 +31,10 @@ pub struct MoeNvfp4InputStagingKernelInput {
 
 pub struct MoeNvfp4InputStagingSpec;
 
+/// 2^32 values. On B200, 524,288 rows of 6,144 (3.2e9 values) run and 1,048,576
+/// rows (6.4e9) read an illegal address.
+const MAX_HIDDEN_VALUES: f64 = 4_294_967_296.0;
+
 impl KernelSpec for MoeNvfp4InputStagingSpec {
     type Config = MoeNvfp4InputStagingKernelConfig;
     type Input = MoeNvfp4InputStagingKernelInput;
@@ -59,9 +63,9 @@ impl KernelSpec for MoeNvfp4InputStagingSpec {
         CacheKind::Cache1DLinear
     }
 
-    /// Bf16 rows in, NVFP4 and MXFP8 rows out, and the ids and weights.
+    /// The launch faults on a hidden tensor of more than [`MAX_HIDDEN_VALUES`].
     fn infeasible_mask(config: &Self::Config, grid: &SweepGrid) -> Vec<bool> {
-        grid.too_large_to_profile(|cell| cell[0] * f64::from(4 * config.hidden_size.get() + 16 * config.top_k))
+        grid.expand(|cell| cell[0] * f64::from(config.hidden_size.get()) > MAX_HIDDEN_VALUES)
     }
 
     fn enumerate(config: &Self::Config, grid: &SweepGrid, backend: &'static str) -> Vec<ArgsPayload> {
@@ -104,6 +108,16 @@ mod tests {
                 serde_json::json!({"backend": "vllm_triton", "num_tokens": 64, "hidden_size": 6144, "top_k": 8, "num_local_experts": 32, "shared_dtype": wire})
             );
         }
+    }
+
+    /// Catches a grid that measures the row count the launch faults on.
+    #[test]
+    fn the_grid_stops_before_the_launch_faults() {
+        let config = config(6144, None);
+        let grid = MoeNvfp4InputStagingSpec::sweep_grid(&config);
+        let mask = MoeNvfp4InputStagingSpec::infeasible_mask(&config, &grid);
+        let masked: Vec<f64> = grid.axes()[0].iter().zip(&mask).filter(|(_, masked)| **masked).map(|(rows, _)| *rows).collect();
+        assert_eq!(masked, [1_048_576.0]);
     }
 
     #[test]

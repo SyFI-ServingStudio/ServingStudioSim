@@ -14,12 +14,24 @@ _SCALE = 2.5
 _SIGMOID = 1
 
 
-def reference(torch: Any, logits: Any, bias: Any, top_k: int) -> tuple[Any, Any]:
-    """Weights and expert IDs of each row, in ID order."""
+def check_selection(torch: Any, name: str, logits: Any, bias: Any, weights: Any, ids: Any) -> None:
+    """Raise unless ``ids`` are ``top_k`` distinct best experts of each row, with their weights.
+
+    Two experts can tie for the last place, and either is right, so this compares
+    the selected scores and not the IDs.
+    """
     scores = logits.sigmoid()
-    ids = (scores + bias).topk(top_k, dim=-1).indices.sort(dim=-1).values
-    weights = scores.gather(1, ids)
-    return weights / weights.sum(dim=-1, keepdim=True) * _SCALE, ids
+    ranked = scores + bias
+    top_k = ids.shape[1]
+    ordered = ids.sort(dim=-1).values
+    if bool((ordered[:, 1:] == ordered[:, :-1]).any()):
+        raise KernelLaunchFailed(f"{name} selected an expert twice for one token")
+    chosen = ranked.gather(1, ids).sort(dim=-1, descending=True).values
+    if not torch.allclose(chosen, ranked.topk(top_k, dim=-1).values, rtol=0.0, atol=1e-6):
+        raise KernelLaunchFailed(f"{name} selected experts below the best {top_k}")
+    want = scores.gather(1, ids)
+    want = want / want.sum(dim=-1, keepdim=True) * _SCALE
+    torch.testing.assert_close(weights, want, rtol=1e-4, atol=1e-5)
 
 
 def profile_moe_grouped_topk(
@@ -43,11 +55,7 @@ def profile_moe_grouped_topk(
             return ops.grouped_topk(logits, 1, 1, top_k, True, _SCALE, bias, _SIGMOID, padding)
 
         weights, ids = launch()
-        ids, order = ids.long().sort(dim=-1)
-        want_weights, want_ids = reference(torch, logits, bias, top_k)
-        if not torch.equal(ids, want_ids):
-            raise KernelLaunchFailed(f"{name} selected other experts than the reference")
-        torch.testing.assert_close(weights.gather(1, order), want_weights, rtol=1e-4, atol=1e-5)
+        check_selection(torch, name, logits, bias, weights, ids.long())
         return launch
 
     num_bytes = 4 * (num_tokens * (num_experts + 2 * top_k) + num_experts) + num_tokens
