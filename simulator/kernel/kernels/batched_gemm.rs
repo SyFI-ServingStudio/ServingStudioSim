@@ -48,7 +48,7 @@ impl KernelSpec for BatchedGemmSpec {
     type Input = BatchedGemmKernelInput;
 
     const KIND: KernelKind = "batched_gemm";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])

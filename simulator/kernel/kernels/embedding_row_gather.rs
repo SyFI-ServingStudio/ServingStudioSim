@@ -61,7 +61,7 @@ impl KernelSpec for EmbeddingRowGatherSpec {
     type Config = EmbeddingRowGatherKernelConfig;
     type Input = EmbeddingRowGatherKernelInput;
     const KIND: KernelKind = "embedding_row_gather";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(config.num_heads >= 1, "num_heads must be positive");

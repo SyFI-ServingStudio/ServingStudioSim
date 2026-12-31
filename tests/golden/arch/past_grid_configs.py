@@ -4,8 +4,8 @@ Per kernel and backend that a deployment runs, up to eight of the configs it run
 over the sorted list; those already in the file go first. A kernel that no deployment runs keeps
 what it has.
 
-``--add NAME`` only adds: the backends that deployment NAME runs and the file lacks, less the
-kernels of ``--leave``. Every config that is there stays, also one a new recording would replace.
+``--add NAME`` only adds: every backend that deployment NAME runs and the file lacks. Every config
+that is there stays, also one a new recording would replace.
 """
 
 import argparse
@@ -51,9 +51,7 @@ def run_configs(name="*"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--add", metavar="NAME", help="only add the backends it brings")
-    parser.add_argument("--leave", metavar="KIND", nargs="*", default=[], help="but not these")
-    args = parser.parse_args()
-    name = args.add
+    name = parser.parse_args().add
     live, have = run_configs(name or "*"), collections.defaultdict(list)
     if name and not live:
         parser.error(f"no deployment is called {name}")
@@ -61,7 +59,7 @@ def main():
         for config in configs:
             have[kind, config["backends"][0]].append(config)
     if name:
-        live = {k: v for k, v in live.items() if k not in have and k[0] not in args.leave}
+        live = {k: v for k, v in live.items() if k not in have}
     out = collections.defaultdict(list)
     for pair in sorted(live.keys() | have.keys()):
         kept = [c for c in have[pair] if pair not in live or key(c) in live[pair]]
