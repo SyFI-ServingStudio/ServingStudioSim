@@ -1,0 +1,91 @@
+//! Which kernels run in each kind of step, without `profile.db`.
+
+use kernel::expert_demand::ExpertDemand;
+use kernel::PerfApiBridge;
+use contract::IterwiseUnifiedModel;
+use contract::ArchGroupInput;
+use model_testing::test_support::{assert_refuses_bad_steps, call_inputs, call_ran, config_file, group, iteration, tree_from, Evaluated};
+use serde_json::json;
+
+use super::{build, LoopedDataParallel, UnisonLoopedDpModel};
+use crate::loop_config::LoopedModelCfg;
+
+const RANKS: u16 = 8;
+
+fn model() -> UnisonLoopedDpModel {
+    let looped = LoopedModelCfg::from_json(&config_file("glm54_nvfp4.json")).unwrap();
+    let parallel = LoopedDataParallel {
+        ep_size: RANKS,
+        max_model_len: 131_072,
+        gpu_name: "NVIDIA B200".to_string(),
+        cudagraph_capture_sizes: [1, 2, 4].into_iter().chain((8..256).step_by(8)).chain((256..=2048).step_by(16)).collect(),
+    };
+    let demand = ExpertDemand::uniform(256);
+    build("glm54".to_string(), &looped, &parallel, &demand, &PerfApiBridge::structure_only().answering_misses()).unwrap()
+}
+
+fn evaluate(model: &UnisonLoopedDpModel, groups: &[ArchGroupInput]) -> Evaluated {
+    Evaluated::iterwise(model, tree_from(model.cost_log_manifest()), &iteration(RANKS, groups))
+}
+
+/// Catches a decode step that attends to the two banks of keys in two launches, or a mixed step that does it in one.
+#[test]
+fn only_a_rank_with_prefill_attends_to_the_banks_in_turn() {
+    let model = model();
+    let decode = evaluate(&model, &[group(&[], &[9_000, 9_001, 9_002])]);
+    assert!(call_ran(&decode, "attention.sparse_decode_two_banks"));
+    for call in ["attention.merge_banks", "attention.sparse_decode_window", "attention.index_remap", "attention.join_requests"] {
+        assert!(!call_ran(&decode, call), "{call}");
+    }
+    let mixed = evaluate(&model, &[group(&[(63_457, 2_047)], &[32_363])]);
+    assert!(!call_ran(&mixed, "attention.sparse_decode_two_banks"));
+    for call in ["attention.merge_banks", "attention.sparse_decode_window", "attention.sparse_prefill_window", "attention.index_remap_window", "attention.join_requests"] {
+        assert!(call_ran(&mixed, call), "{call}");
+    }
+    let prefill = evaluate(&model, &[group(&[(16_384, 2_048)], &[])]);
+    assert!(call_ran(&prefill, "attention.merge_banks") && !call_ran(&prefill, "attention.join_requests"));
+}
+
+/// Catches v_up's quantization in the wrong launch: fused only when the whole step replays a graph of more than two rows.
+#[test]
+fn v_up_quantizes_only_in_a_whole_graph_of_three_or_more_rows() {
+    let model = model();
+    for (rows, fused) in [(1, false), (2, false), (3, true), (64, true)] {
+        let step = evaluate(&model, &[group(&[], &vec![9_000; rows])]);
+        assert_eq!((call_ran(&step, "attention.v_up_quant"), call_ran(&step, "attention.v_up")), (fused, !fused), "{rows} rows");
+    }
+    let mixed = evaluate(&model, &[group(&[(0, 2_040)], &[9_000; 8])]);
+    assert!(call_ran(&mixed, "attention.v_up") && call_ran(&mixed, "attention.o_proj_input_quant") && !call_ran(&mixed, "attention.v_up_quant"));
+}
+
+/// Catches the fused score and top-k running below its 65,536 keys, or the dense pair running beside it.
+#[test]
+fn long_contexts_score_and_select_in_one_launch() {
+    let model = model();
+    for (context, fused) in [(65_504, false), (65_536, true)] {
+        let step = evaluate(&model, &[group(&[(context - 2_048, 2_048)], &[])]);
+        assert_eq!((call_ran(&step, "indexer.prefill_logits_topk"), call_ran(&step, "indexer.prefill_topk")), (fused, !fused), "{context} keys");
+    }
+}
+
+/// Catches the window of a later cycle growing with the context: a chunk reads at most itself and the 127 tokens before it.
+#[test]
+fn the_window_bank_reads_only_the_last_tokens() {
+    let step = evaluate(&model(), &[group(&[(16_384, 2_048)], &[])]);
+    assert_eq!(call_inputs(&step, "attention.sparse_prefill_window", "query_context_pairs")[0], json!([[2_048, 2_175]]));
+    assert_eq!(call_inputs(&step, "attention.sparse_prefill", "query_context_pairs")[0], json!([[2_048, 18_432]]));
+}
+
+/// Catches the later cycle's cache counted with the context, or with index keys of its own.
+#[test]
+fn a_repeated_layer_keeps_a_window_of_latent_and_no_index_keys() {
+    let layout = model().kv_cache_layout();
+    let bytes: Vec<u64> = [1_000, 2_000].iter().map(|&context| layout.pool_parts().map(|part| part.one_copy_bytes_at(context)).sum()).collect();
+    assert_eq!(bytes[1] - bytes[0], 1_000 * (78 * 352 + 21 * 132));
+    assert_eq!(bytes[0], 1_000 * (78 * 352 + 21 * 132) + 128 * 28 * 352);
+}
+
+#[test]
+fn bad_steps_are_refused() {
+    assert_refuses_bad_steps(&model(), 131_072);
+}
