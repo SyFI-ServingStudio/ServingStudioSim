@@ -407,6 +407,11 @@ workload passes share servers with nsys passes. Qwen3.8-27B-NVFP4 on one B200, o
 trace at 96 concurrent requests, output tokens/s averaged per server start: 4795
 and 4791 bare, 4758 and 4820 under nsys before its first window; TTFT p90 880 and
 858 ms against 896 and 862 ms. Replays after a window read like those before it.
+GLM-5.3-Flash on four B200s, two bare servers and two under nsys, two cases:
+decode steps on one nsys server take as long as on the bare ones (within 0.6%), on
+the other up to 1.1% longer; that one started on a heavily loaded host, so the
+runs do not tell nsys from the load. Where 1% matters, give the workload passes a
+server of their own by capturing each phase with its own command.
 
 After a window closes, nsys spends seconds to minutes converting its raw
 `.qdstrm` into the report, and the server waits. The prefix therefore announces
