@@ -394,7 +394,8 @@ def test_profile_config_is_profile_only_and_config_relative(tmp_path, monkeypatc
     profiled = []
     monkeypatch.setattr(alignment_launcher, "capture_profiles", profiled.extend)
 
-    assert alignment_launcher.main(["profile", str(paths["profile"]), "--runtime", "host", "--capture-only"]) == 0
+    argv = ["profile", str(paths["profile"]), "--runtime", "host", "--capture-only"]
+    assert alignment_launcher.main(argv) == 0
     config = profiled[0]
     assert not hasattr(config, "analysis")
     assert not hasattr(config, "output_dirs")

@@ -171,7 +171,8 @@ def test_an_image_captures_paths_are_read_as_host_paths(tmp_path):
     assert image_runtime.on_host(summary, tmp_path) == {
         "source_trace": "/data/trace.csv", "log_path": f"{tmp_path}/x", "other": "/outside",
     }
-    assert image_runtime.capture_runtime(tmp_path)["capture_runtime"]["kind"] == image_runtime.IN_IMAGE
+    runtime = image_runtime.capture_runtime(tmp_path)["capture_runtime"]
+    assert runtime["kind"] == image_runtime.IN_IMAGE
 
 
 def test_two_passes_of_one_container_share_mounts_but_not_directories(tmp_path):
