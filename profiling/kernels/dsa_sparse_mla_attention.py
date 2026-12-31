@@ -174,3 +174,42 @@ register(
         ),
     )
 )
+
+for _backend, _summary in (
+    (
+        "flashinfer_prims_ts_nvfp4",
+        "FlashInfer's prims_ts sparse MLA decode over vLLM's NVFP4 cache, planned as vLLM's"
+        " nightly (c314ea5e) plans it: the smallest power-of-two row capacity holding the"
+        " queries. Its reduction launch, where the plan has one, counts.",
+    ),
+    (
+        "vllm_sparse_decode_nvfp4",
+        "vLLM's nightly (c314ea5e) decode kernel for two key banks under one softmax over an"
+        " NVFP4 cache. selected_k is both banks' width; the last 128 slots are the second,"
+        " window bank.",
+    ),
+):
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=_backend,
+            supports=BackendSupport(
+                compute=frozenset({DType.FP8_E4M3}),
+                kv=frozenset({DType.NVFP4_E2M1}),
+                sm_targets=frozenset({"sm_100f"}),
+            ),
+            runner_ref=RunnerRef(
+                module_name="profiling.runners.attention.dsa_sparse_mla_attention_nvfp4",
+                function_name=f"profile_dsa_sparse_mla_attention_{_backend}",
+            ),
+            table_name=KIND,
+            args_schema=DsaSparseMlaAttentionArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            subprocess_env="vllm_nightly_env",
+            doc=BackendDoc(
+                summary=_summary,
+                url="https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py",
+            ),
+        )
+    )

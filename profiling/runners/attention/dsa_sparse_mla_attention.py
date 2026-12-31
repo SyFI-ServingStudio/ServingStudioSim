@@ -754,6 +754,17 @@ def moved_bytes(
     **_: Any,
 ) -> int:
     """The bytes a stored row's call moves, from its args alone."""
+    if DType.from_value(cache_dtype) is DType.NVFP4_E2M1:
+        from profiling.runners.attention import dsa_sparse_mla_attention_nvfp4 as nvfp4
+
+        return nvfp4.moved_bytes(
+            num_queries=num_queries,
+            num_cache_tokens=num_cache_tokens,
+            num_heads=num_heads,
+            selected_k=selected_k,
+            valid_counts=valid_counts,
+            index_distribution=index_distribution,
+        )
     return _logical_bytes(
         valid_counts=_decode_valid_counts(
             valid_counts,

@@ -96,6 +96,8 @@ def test_registration_support_family_environment_and_facades() -> None:
         "torch",
         "flashinfer_trtllm_fp8",
         "vllm_flashmla_bf16",
+        "flashinfer_prims_ts_nvfp4",
+        "vllm_sparse_decode_nvfp4",
     ]
     for spec in (torch_spec, flashmla_spec):
         assert spec.kernel_kind == spec.table_name == KIND
@@ -1162,3 +1164,22 @@ def test_rope_free_composite_matches_reference() -> None:
     expected = dsa_sparse_mla_attention_reference(q, cache, indices, softmax_scale=0.0625)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert actual.shape == (3, 2, 512)
+
+
+def test_nvfp4_backends_count_the_stored_row_once():
+    from profiling.runners.attention.dsa_sparse_mla_attention import moved_bytes
+
+    args = {
+        "num_queries": 2,
+        "num_cache_tokens": 4096,
+        "num_heads": 64,
+        "selected_k": 2048,
+        "latent_dim": 512,
+        "rope_dim": 64,
+        "q_dtype": "fp8_e4m3",
+        "cache_dtype": "nvfp4_e2m1",
+        "valid_counts": "u:2048x2",
+        "index_distribution": "recent_contiguous",
+    }
+    # Both queries select the same 2,048 rows of 352 bytes.
+    assert moved_bytes(**args) == 2 * 64 * (576 + 1024) + 4 * 2 * 2048 + 2048 * 352
