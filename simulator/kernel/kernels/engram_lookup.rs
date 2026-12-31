@@ -37,7 +37,7 @@ const QUANT_BLOCK_SIZE: u32 = 32;
 const MAX_LOCAL_HEADS: u32 = 24;
 /// The runner's largest pinned table (400M rows, 98 GiB).
 const MAX_TABLE_ROWS: u64 = 400_000_000;
-const RESIDENCIES: [&str; 2] = ["host_uva", "device"];
+const RESIDENCIES: [&str; 4] = ["host_uva", "host_shared", "host_private", "device"];
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EngramLookupKernelConfig {
@@ -51,10 +51,18 @@ pub struct EngramLookupKernelConfig {
     /// Rows of this rank's table slice (`part_num_embeddings`).
     /// Exact identity: sets the gather's TLB footprint.
     pub table_rows: u64,
-    /// `host_uva` (pinned host, half-SM grid) or `device` (HBM, full grid).
+    /// `host_uva` (pinned host, half-SM grid), `host_shared` (one table for all ranks of the host) or `host_private` (a table per rank),
+    /// both on huge pages with the full grid, or `device` (HBM, full grid).
     pub residency: String,
     #[compute_dtype]
     pub weight_dtype: DType,
+    /// Hash columns of the ids given to the call, when it also gets those of other ranks and writes zero rows for them. Unset, and absent
+    /// from the row's key: `local_heads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_heads: Option<u32>,
+    /// Largest token count of one call. Bounds the token axis only; unset, the axis runs to 16,384.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_rank: Option<u32>,
 }
 
 #[derive(SweepCoords, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -94,16 +102,24 @@ impl KernelSpec for EngramLookupSpec {
             "residency must be one of {RESIDENCIES:?}, got {}",
             config.residency
         );
+        if let Some(hash_heads) = config.hash_heads {
+            anyhow::ensure!(
+                (config.local_heads + 1..=MAX_LOCAL_HEADS).contains(&hash_heads),
+                "hash_heads {hash_heads}: leave it unset unless the call gets the ids of more than its own {} columns, at most {MAX_LOCAL_HEADS}",
+                config.local_heads
+            );
+        }
         // The kernel dequantizes fp8 rows with UE8M0 scales.
         anyhow::ensure!(config.weight_dtype == DType::Fp8E4m3, "engram_lookup reads fp8_e4m3 tables, not {}", config.weight_dtype.as_str());
         Ok(())
     }
 
-    fn sweep_grid(_config: &Self::Config) -> SweepGrid {
-        SweepGrid::new(vec![Axis::values([
+    fn sweep_grid(config: &Self::Config) -> SweepGrid {
+        let tokens = Axis::values([
             1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072,
             4096, 6144, 8192, 12288, 16384,
-        ])])
+        ]);
+        SweepGrid::new(vec![Axis::through(tokens, config.max_tokens_per_rank.unwrap_or(u32::MAX))])
     }
 
     fn cache_kind(_: &'static str) -> CacheKind {
@@ -116,7 +132,7 @@ impl KernelSpec for EngramLookupSpec {
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
         grid.expand_1d(|tokens| {
-            ArgsPayload::new()
+            let row = ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_tokens", tokens as u32)
                 .with("local_heads", config.local_heads)
@@ -124,7 +140,11 @@ impl KernelSpec for EngramLookupSpec {
                 .with("quant_block_size", config.quant_block_size)
                 .with("table_rows", config.table_rows)
                 .with("residency", config.residency.clone())
-                .with("weight_dtype", config.weight_dtype.as_str())
+                .with("weight_dtype", config.weight_dtype.as_str());
+            match config.hash_heads {
+                Some(hash_heads) => row.with("hash_heads", hash_heads),
+                None => row,
+            }
         })
     }
 }
@@ -145,6 +165,8 @@ mod tests {
             table_rows: 96_000_564,
             residency: residency.to_string(),
             weight_dtype: DType::Fp8E4m3,
+            hash_heads: None,
+            max_tokens_per_rank: None,
         }
     }
 
@@ -174,6 +196,17 @@ mod tests {
         assert_eq!(fields["num_tokens"], 48);
         assert_eq!(fields["table_rows"], 96_000_564u64);
         assert_eq!(fields["residency"], "host_uva");
+    }
+
+    /// Catches a key change of existing rows, and a per-rank table that is keyed as if it got only its own ids.
+    #[test]
+    fn a_rank_that_gets_all_ids_says_so_and_stops_at_its_largest_call() {
+        let config = EngramLookupKernelConfig { hash_heads: Some(24), max_tokens_per_rank: Some(2048), ..config("host_private") };
+        EngramLookupSpec::validate_config(&config).unwrap();
+        let rows = EngramLookupSpec::enumerate(&config, &EngramLookupSpec::sweep_grid(&config), "sglang_triton");
+        let last = rows.last().unwrap();
+        assert_eq!([last.uint("num_tokens"), last.uint("local_heads"), last.uint("hash_heads")], [2048, 6, 24]);
+        assert!(EngramLookupSpec::validate_config(&EngramLookupKernelConfig { hash_heads: Some(6), ..config }).is_err());
     }
 
     /// The runner only places tables in pinned host memory or HBM.

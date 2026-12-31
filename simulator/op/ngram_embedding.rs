@@ -19,6 +19,8 @@ pub struct RowGatherTable {
     pub heads: u32,
     /// "device" (GPU memory) or "host_uva" (pinned host memory that the GPU reads through UVA).
     pub residency: String,
+    /// The range of the ids when it is wider than the table: a vocabulary shard gets every token and writes zeros for the others' ids.
+    pub id_rows: Option<u64>,
 }
 
 /// For each token, gathers `heads` rows from the table by row_ids [rows, heads] and concatenates them unchanged to [rows, heads·head_dim].
@@ -35,6 +37,7 @@ pub fn embedding_row_gather(name: &str, row_ids: Tensor, source: &RowGatherTable
             table_rows: u64::from(table_info.shape[0].fixed().get()),
             residency: source.residency.clone(),
             weight_dtype: table_info.dtype,
+            id_rows: source.id_rows,
         },
         row_count_source: id_info.row_count_source(),
     };

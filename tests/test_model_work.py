@@ -3357,9 +3357,18 @@ def test_dspark_stage_flop_and_byte_goldens(dsv41):
     assert draft_flops == expected
 
 
-def test_dspark_rejects_a_depth_other_than_its_block(dsv41):
-    with pytest.raises(ValueError, match="5 query rows"):
-        dsv41.label(_dspark_workload([], [[100, 4]], depth=3))
+def test_dspark_drafts_as_deep_as_the_engine_was_asked(dsv41):
+    # SGLang runs the block that --speculative-dspark-block-size names, here 6 on a
+    # block-5 checkpoint. Two verifies (width 7) ending at contexts 100 and 4104.
+    label = dsv41.label(_dspark_workload([], [[100, 7], [4104, 7]], depth=6))
+    seg = {s.name: s for s in label.segments}
+    rows = 2 * 6
+    assert seg["dspark_draft.wq_b"].flops_total == V41_DS_L * 2 * rows * V41_NH * V41_HD * V41_Q
+    pairs = 6 * ((100 + 6) + (128 + 6))
+    assert seg["dspark_draft.attn"].flops_total == V41_DS_L * 2 * V41_NH * 2 * V41_HD * pairs
+    assert seg["dspark_draft.attn"].bytes_total == V41_DS_L * (100 + 128) * 528
+    assert seg["dspark_markov.markov_head"].flops_total == 2 * rows * V41_DS_RANK * V41_V
+    assert seg["lm_head"].flops_total == 2 * 14 * V41_H * V41_V
 
 
 def test_dspark_never_touches_a_non_speculative_label(dsv41):

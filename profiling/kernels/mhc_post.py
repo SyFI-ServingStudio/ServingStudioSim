@@ -101,4 +101,30 @@ register(
     )
 )
 
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_auto",
+        # Triton or TileLang by row count, both compiled for the device.
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.mhc.mhc_sglang",
+            function_name="profile_mhc_post_sglang_auto",
+        ),
+        table_name=KIND,
+        args_schema=MhcRmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's post for a model that takes the pre mixes from the previous "
+                "sub-layer: the split-hidden Triton kernel up to 384 rows on Blackwell, else "
+                "the TileLang one."
+            ),
+            url="https://github.com/sgl-project/sglang",
+        ),
+    )
+)
+
 __all__ = ["KIND"]

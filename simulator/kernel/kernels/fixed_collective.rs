@@ -1,4 +1,4 @@
-//! Equal-count byte collectives on one NVLink group. Each point measures
+//! Equal-count byte collectives on one node's group of GPUs. Each point measures
 //! one complete NCCL operation over all the participating ranks.
 
 use common::Fabric;
@@ -56,8 +56,15 @@ impl KernelSpec for FixedCollectiveSpec {
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(config.num_gpus >= 2, "a collective needs at least 2 GPUs, got {}", config.num_gpus);
-        // The runner launches one node's rank group (`fixed_collective.py`).
-        anyhow::ensure!(config.fabric == Fabric::Nvlink, "fixed_collective is measured over nvlink only, not {}", config.fabric.as_str());
+        // The runners launch one node's rank group (`fixed_collective.py`).
+        for &backend in &config.backends {
+            let measured = match backend {
+                "sglang_nccl" => config.operation == FixedCollectiveOp::AllGather
+                    && matches!(config.fabric, Fabric::Nvlink | Fabric::Pcie | Fabric::PcieP2p),
+                _ => config.fabric == Fabric::Nvlink,
+            };
+            anyhow::ensure!(measured, "fixed_collective/{backend} does not measure {} over {}", config.operation.as_str(), config.fabric.as_str());
+        }
         anyhow::ensure!(!config.extra_bytes_per_peer.contains(&0), "a collective grid payload must be positive");
         Ok(())
     }
@@ -106,6 +113,25 @@ register_kernel!(FixedCollectiveKernel, FixedCollectiveSpec);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sglangs_all_gather_is_measured_over_pcie() {
+        let check = |backend, operation, fabric| {
+            FixedCollectiveSpec::validate_config(&FixedCollectiveKernelConfig {
+                backends: vec![backend],
+                gpu_name: "NVIDIA B200".into(),
+                num_gpus: 4,
+                operation,
+                fabric,
+                extra_bytes_per_peer: Vec::new(),
+            })
+        };
+        for fabric in [Fabric::Nvlink, Fabric::Pcie, Fabric::PcieP2p] {
+            assert!(check("sglang_nccl", FixedCollectiveOp::AllGather, fabric).is_ok());
+        }
+        assert!(check("sglang_nccl", FixedCollectiveOp::AllToAll, Fabric::Pcie).is_err());
+        assert!(check("nccl", FixedCollectiveOp::AllGather, Fabric::Pcie).is_err());
+    }
 
     #[test]
     fn whole_prefix_broadcast_enumerates_sizes_beyond_four_gibibytes() {

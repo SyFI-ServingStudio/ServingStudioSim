@@ -441,8 +441,9 @@ that run, and count, only when a workload carries the DSpark stages; a
 non-speculative label is unchanged. Sources: the reference `inference/model.py`
 (`DSparkBlock`, `DSparkAttention`, `DSparkMarkovHead`, `forward_spec`) and the
 safetensors headers (14,225,356,770 draft parameters: every `mtp.*` tensor less the
-never-run `confidence_head` and the image-only `bias_vl`). With `k =
-dspark_block_size` (= `draft_tokens`, verify width `k + 1`), `speculative.py` builds:
+never-run `confidence_head` and the image-only `bias_vl`). With `k = draft_tokens`
+(vLLM requires the config's `dspark_block_size`, SGLang runs the block it is asked for;
+verify width `k + 1`), `speculative.py` builds:
 
 - `dspark_context`, over every target row `C`: `main_proj` (FP8, the
   `dspark_target_layer_ids` layers' hc-mean hidden states, `3·hidden -> hidden`),
@@ -461,6 +462,13 @@ dspark_block_size` (= `draft_tokens`, verify width `k + 1`), `speculative.py` bu
 
 The draft's embedding (the target's table), hc expand/collapse, the logit-bias add
 and greedy argmax carry no row. Every scheduled request drafts.
+
+The label counts more than an engine may run, so R7 can fall below 1 in such a step:
+
+- an engine with bounded encoder-window replay runs layers 20-39 and the context pass on
+  the last 128 rows of each request's prompt chunk; the label counts every row there.
+- SGLang drafts in decode steps only; the label also counts a draft for each request of a
+  prefill step.
 
 Request-side admission/completion telemetry separately records completed rounds,
 emitted outputs, resident KV, and pending work. Conservation uses those facts,

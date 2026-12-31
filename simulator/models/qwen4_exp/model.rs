@@ -133,7 +133,7 @@ impl<'a> Qwen4Exp<'a> {
             model,
             demand,
             draft_tokens: parallel.draft_tokens,
-            embedding: RowGatherTable { table: dsl::parameter("embedding.weight", vec![vocab_size.clone(), hidden.clone()], ACTIVATION), heads: 1, residency: "device".to_string() },
+            embedding: RowGatherTable { table: dsl::parameter("embedding.weight", vec![vocab_size.clone(), hidden.clone()], ACTIVATION), heads: 1, residency: "device".to_string(), id_rows: None },
             layers: model.mixers.iter().enumerate().map(|(index, mixer)| {
                 let weights = format!("layers.{index}");
                 Layer {

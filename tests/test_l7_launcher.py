@@ -45,6 +45,7 @@ from launcher.schema import (
     validate_params,
     validate_unique_log_dirs,
 )
+from launcher.schema.expand import normalize_arch
 from launcher.schema.loader import load_schema, schema_from_dict
 from launcher.sweep import (
     COMPLETE_MARKER,
@@ -1539,21 +1540,41 @@ def test_cache_key_distinguishes_the_backends_override(schema):
     assert key("sglang_trtllm_gen_kv_splits32") != key("sglang_trtllm_gen_kv_splits_auto")
 
 
-def test_worker_limits_key_model_builds(debug_sim_bin):
+@pytest.mark.parametrize(
+    ("arch_type", "worker_type", "tokens", "requests"),
+    [
+        ("deepseek_v41_vllm", "chunked_prefill", "max_num_batched_tokens", "max_num_seqs"),
+        (
+            "deepseek_v41_sglang_dspark",
+            "speculative",
+            "chunked_prefill_size",
+            "max_running_requests",
+        ),
+    ],
+)
+def test_worker_limits_key_model_builds(debug_sim_bin, arch_type, worker_type, tokens, requests):
+    """A run (`/simulate`) takes the engine's two limits from the worker only; a prediction
+    (`/predict`) gives them under the engine's own names, and no schema lists them twice."""
     registry = load_schema("debug")
     cfg = _base(
-        arch={"type": "deepseek_v41_vllm", "model_config": "m.json"},
-        worker={"type": "chunked_prefill", "max_batch_tokens": 2048, "max_num_seqs": 64},
+        arch={"type": arch_type, "model_config": "m.json"},
+        worker={"type": worker_type, "max_batch_tokens": 2048, "max_num_seqs": 64},
     )
-    arch = {p["name"] for p in registry.arch_params("iter_wise", "deepseek_v41_vllm")}
-    assert arch.isdisjoint({"max_num_seqs", "max_num_batched_tokens"})
+    provider = registry.arch_providers["iter_wise"][arch_type]
+    assert {p["name"] for p in provider["params"]}.isdisjoint({tokens, requests})
+    assert {p["name"]: p["worker_key"] for p in provider["worker_inputs"]} == {
+        tokens: "max_batch_tokens",
+        requests: "max_num_seqs",
+    }
     keys = dict(cache_key(cfg, registry))
     assert keys["pools.main.groups.0.worker.max_num_seqs"] == 64
     assert keys["pools.main.groups.0.worker.max_batch_tokens"] == 2048
     group = cfg["pools"]["main"]["groups"][0]
     predictor = registry.prediction_arch(group["arch"], group["worker"])
-    assert predictor == {**group["arch"], "max_num_batched_tokens": 2048, "max_num_seqs": 64}
+    assert predictor == {**group["arch"], tokens: 2048, requests: 64}
     assert registry.run_arch(predictor) == group["arch"]
+    standalone = normalize_arch({**predictor, tokens: "2048"}, registry)
+    assert (standalone[tokens], standalone[requests]) == (2048, 64)
 
 
 def test_cache_key_from_real_schema(debug_sim_bin):

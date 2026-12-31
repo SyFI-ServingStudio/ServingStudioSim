@@ -147,8 +147,11 @@ def test_single_gemm_known_backends_include_framework_dispatches():
         "torch",
         "torch_linear",
         "torch_linear_vllm",
+        "torch_linear_sglang",
+        "sglang_tiny_or_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
+        "sglang_triton_block32_fp8",
         "deepgemm",
         "flashinfer_fp8_tensor",
         "vllm_cutlass_fp8_tensor",
@@ -208,6 +211,32 @@ def test_vllm_torch_linear_backend_registered_sharing_table_and_args():
     assert spec.runner_ref.function_name == "profile_single_gemm_linear"
     assert spec.subprocess_env == "vllm_env"
     assert spec.supports.compute == frozenset({DType.BF16})
+
+
+def test_sglang_torch_linear_runs_the_same_call_in_sglang_env():
+    spec = find_kernel_profiler_spec("single_gemm", "torch_linear_sglang")
+    vllm = find_kernel_profiler_spec("single_gemm", "torch_linear_vllm")
+    assert spec.runner_ref == vllm.runner_ref
+    assert spec.subprocess_env == "sglang_env"
+
+
+def test_sglang_block32_fp8_runs_wherever_triton_reads_fp8():
+    spec = find_kernel_profiler_spec("single_gemm", "sglang_triton_block32_fp8")
+    assert spec.subprocess_env == "sglang_env"
+    assert spec.supports.compute == frozenset({DType.FP8_E4M3})
+    assert spec.supports.min_compute_capability == (8, 9)
+    assert spec.supports.sm_targets is None
+
+
+@pytest.mark.parametrize(
+    ("shape", "message"),
+    [((0, 512, 5120), "positive"), ((8, 512, 5000), "multiple of 32")],
+)
+def test_sglang_block32_fp8_refuses_shapes_it_cannot_scale(shape, message):
+    from profiling.runners.gemm.sglang_block32_fp8 import _validate
+
+    with pytest.raises(ValueError, match=message):
+        _validate(*shape, "fp8_e4m3")
 
 
 def test_dtype_from_value_accepts_runner_aliases():
@@ -1715,6 +1744,19 @@ def test_mxfp8_activation_bound_matches_the_simulator():
     assert int(value) == flashinfer_mxfp8.MAX_ACTIVATION_ELEMENTS
     with pytest.raises(ValueError, match="m \\* k"):
         flashinfer_mxfp8._validate(524288, 1152, 5120, "mxfp8_e4m3")
+
+
+def test_sglang_triton_fp8_bound_matches_the_simulator():
+    # Defect: a shape past the bound kills the worker, and with it the whole batch.
+    from profiling.runners.gemm import sglang_block32_fp8 as runner
+
+    rust = Path(__file__).resolve().parents[1] / "simulator/kernel/kernels/single_gemm.rs"
+    (value,) = re.findall(r"const SGLANG_TRITON_FP8_ELEMENTS: u64 = ([\d_]+);", rust.read_text())
+    assert int(value) == runner.MAX_ELEMENTS
+    assert runner._validate(262_144, 8192, 1280, "fp8_e4m3") == (262_144, 8192, 1280)
+    for shape in [(524_288, 1152, 5120), (131_072, 25_600, 6144)]:
+        with pytest.raises(ValueError, match="m \\* n and m \\* k"):
+            runner._validate(*shape, "fp8_e4m3")
 
 
 def test_flashinfer_cutedsl_bf16_is_a_pinned_tactic_bf16_sm10x_row():

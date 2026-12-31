@@ -202,14 +202,17 @@ def test_default_draft_depths_match_the_simulator_defaults(debug_sim_bin):
         [debug_sim_bin, "list-params"], capture_output=True, text=True, check=True
     )
     archs = json.loads(listing.stdout)["providers"]["arch"]["iter_wise"]
-    rust = {
-        arch_type: param["default"]
+    depths = {
+        arch_type: param
         for arch_type, arch in archs.items()
         for param in arch["params"]
-        if param["name"] == "draft_tokens" and "default" in param
+        if param["name"] == "draft_tokens"
     }
-    assert rust == floors._DEFAULT_DRAFT_TOKENS
-    assert set(rust) == floors._SPECULATIVE_ARCHS
+    defaults = {arch: param["default"] for arch, param in depths.items() if "default" in param}
+    assert defaults == floors._DEFAULT_DRAFT_TOKENS
+    # An arch without a default must refuse a config that leaves the depth out.
+    assert set(defaults) <= floors._SPECULATIVE_ARCHS
+    assert all(depths[arch]["required"] for arch in floors._SPECULATIVE_ARCHS - set(defaults))
 
 
 def test_locked_floors_do_not_depend_on_the_process_count(tmp_path, monkeypatch):

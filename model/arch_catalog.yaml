@@ -67,6 +67,8 @@ deepseek_v41_vllm_serial_streams:
   name: "vLLM, TP attention, EP MoE, side streams serialized"
 deepseek_v41_vllm_dspark:
   name: "vLLM, TP attention, EP MoE, DSpark speculative decoding"
+deepseek_v41_sglang_dspark:
+  name: "SGLang, TP attention, EP MoE, DSpark speculative decoding"
 deepseek_v41_vllm_dp_attn_ep_moe_dspark:
   name: "vLLM, DP attention, EP MoE, DSpark speculative decoding"
 deepseek_v41_vllm_dp_attn_ep_moe:

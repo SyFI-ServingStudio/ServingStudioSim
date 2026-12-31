@@ -103,6 +103,8 @@ pub struct DeepseekV41ModelCfg {
     /// `engram_max_ngram_size - 1` (fork `common/engram.py:444`).
     pub engram_lookback_depth: u32,
     pub engram_head_dim: u32,
+    /// Rows of each Engram layer's table, in the order of `engram_layer_ids`.
+    pub engram_table_rows: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +156,7 @@ pub(crate) struct JsonDeepseekV41Config {
     engram_max_ngram_size: u32,
     engram_n_heads: u32,
     engram_head_dim: u32,
+    engram_num_embeddings: Vec<u64>,
 }
 
 impl DeepseekV41ModelCfg {
@@ -240,6 +243,11 @@ impl DeepseekV41ModelCfg {
             "engram_layer_ids must be {ENGRAM_LAYERS:?}, got {:?}",
             raw.engram_layer_ids
         );
+        ensure!(
+            raw.engram_num_embeddings.len() == ENGRAM_LAYERS.len(),
+            "engram_num_embeddings must have one entry per Engram layer, got {:?}",
+            raw.engram_num_embeddings
+        );
         let body = BODY_LAYERS as usize;
         ensure!(
             raw.compress_ratios.len() == body + MTP_LAYERS as usize
@@ -286,6 +294,7 @@ impl DeepseekV41ModelCfg {
             engram_hash_heads: (raw.engram_max_ngram_size - 1) * raw.engram_n_heads,
             engram_lookback_depth: raw.engram_max_ngram_size - 1,
             engram_head_dim: raw.engram_head_dim,
+            engram_table_rows: raw.engram_num_embeddings,
         })
     }
 

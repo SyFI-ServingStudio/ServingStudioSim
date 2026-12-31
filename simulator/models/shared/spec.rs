@@ -142,6 +142,11 @@ pub trait ArchParams {
         None
     }
 
+    /// Whether its engine runs a step with only prefills or only decodes, so the worker must not mix them.
+    fn separates_prefill_and_decode(&self) -> bool {
+        false
+    }
+
     /// Whether it is split into pipeline stages, each with a worker of its own.
     fn is_pipeline(&self) -> bool {
         false

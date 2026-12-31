@@ -45,6 +45,15 @@ const CUTEDSL_BF16_M_MAX: u32 = 32;
 /// (`MAX_ACTIVATION_ELEMENTS`); `tests/test_l1_single_gemm.py` compares the two.
 const CUTEDSL_MXFP8_ACTIVATION_ELEMENTS: u64 = 2_147_483_648;
 
+/// `sglang_triton_block32_fp8` takes at most this many elements in its activation
+/// (`m * k`) and in its product (`m * n`): the Triton kernel offsets both with
+/// 32-bit row times stride products (sglang/kernels/ops/gemm/fp8_kernel.py,
+/// `_w8a8_block_fp8_matmul`), and past them the worker dies with an illegal address
+/// (seen on a B200 at 524,288 x 25,600 x 6,144 and 1,048,576 x 5,120 x 15,360).
+/// `profiling/runners/gemm/sglang_block32_fp8.py` holds the same bound
+/// (`MAX_ELEMENTS`); `tests/test_l1_single_gemm.py` compares the two.
+const SGLANG_TRITON_FP8_ELEMENTS: u64 = 2_147_483_648;
+
 /// `m` axis of the backends FlashInfer tunes per hybrid token bucket
 /// (`flashinfer_mxfp8*`'s `mm_mxfp8`, `flashinfer_fp8_tensor`'s `bmm_fp8`).
 ///
@@ -95,7 +104,7 @@ impl KernelSpec for SingleGemmSpec {
     type Input = SingleGemmKernelInput;
 
     const KIND: KernelKind = "single_gemm";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     /// Dense decode routinely evaluates GEMMs below the shared token axis'
     /// m=32 floor, so 1..16 are measured too.
@@ -132,6 +141,7 @@ impl KernelSpec for SingleGemmSpec {
         match backend {
             "flashinfer_cutedsl_bf16" => dim("m") <= u64::from(CUTEDSL_BF16_M_MAX),
             "flashinfer_mxfp8" | "flashinfer_mxfp8_prequantized" => dim("m") * dim("k") < CUTEDSL_MXFP8_ACTIVATION_ELEMENTS,
+            "sglang_triton_block32_fp8" => dim("m") * dim("k").max(dim("n")) <= SGLANG_TRITON_FP8_ELEMENTS,
             _ => true,
         }
     }
@@ -251,6 +261,27 @@ mod tests {
         };
         assert_eq!(most_rows("flashinfer_cutedsl_bf16"), Some(32));
         assert!(most_rows("torch_linear_vllm") > Some(8192));
+    }
+
+    #[test]
+    fn the_sglang_triton_fp8_backend_stops_at_32_bit_offsets_of_either_side() {
+        let backend = "sglang_triton_block32_fp8";
+        let most_rows = |n: u32, k: u32| {
+            let cfg = SingleGemmKernelConfig {
+                backends: vec![backend],
+                gpu_name: "NVIDIA B200".to_string(),
+                n: n.into(),
+                k: k.into(),
+                dtype: DType::Fp8E4m3,
+            };
+            SingleGemmSpec::enumerate(&cfg, &SingleGemmSpec::sweep_grid(&cfg), backend)
+                .iter()
+                .filter(|cell| SingleGemmSpec::backend_runs(&cfg, backend, cell))
+                .map(|cell| cell.fields()["m"].as_u64().unwrap())
+                .max()
+        };
+        assert_eq!(most_rows(8192, 1280), Some(262_144));
+        assert_eq!(most_rows(5120, 15360), Some(131_072));
     }
 
     /// The build asks `backend_runs` about every cell, those too large to

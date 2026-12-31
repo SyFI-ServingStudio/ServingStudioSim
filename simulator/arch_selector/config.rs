@@ -89,6 +89,7 @@ pub enum IterArchSel {
     DeepseekV41VllmPp(deepseek_v41::archs::DeepseekV41VllmPp),
     DeepseekV41VllmSerialStreams(deepseek_v41::archs::DeepseekV41VllmSerialStreams),
     DeepseekV41VllmDspark(deepseek_v41::archs::DeepseekV41VllmDspark),
+    DeepseekV41SglangDspark(deepseek_v41::archs::DeepseekV41SglangDspark),
     DeepseekV41VllmDpAttnEpMoeDspark(deepseek_v41::archs::DeepseekV41VllmDpAttnEpMoeDspark),
     Glm52VllmDsaMoe(glm52::archs::Glm52VllmDsaMoe),
     Glm52VllmNvfp4DsaMoe(glm52::archs::Glm52VllmNvfp4DsaMoe),
@@ -141,6 +142,7 @@ impl IterArchSel {
             Self::DeepseekV41VllmPp(arch) => arch,
             Self::DeepseekV41VllmSerialStreams(arch) => arch,
             Self::DeepseekV41VllmDspark(arch) => arch,
+            Self::DeepseekV41SglangDspark(arch) => arch,
             Self::DeepseekV41VllmDpAttnEpMoeDspark(arch) => arch,
             Self::Glm52VllmDsaMoe(arch) => arch,
             Self::Glm52VllmNvfp4DsaMoe(arch) => arch,
@@ -189,6 +191,11 @@ impl IterArchSel {
     /// Whether an iteration is one whole prompt or decodes only.
     pub fn runs_prompts_alone(&self) -> bool {
         self.arch().runs_prompts_alone()
+    }
+
+    /// Whether this arch refuses a step that mixes prefills and decodes.
+    pub fn separates_prefill_and_decode(&self) -> bool {
+        self.arch().separates_prefill_and_decode()
     }
 
     /// The model identity/dims this arch operates on.

@@ -82,6 +82,7 @@ def test_comm_and_elementwise_are_dtype_agnostic():
 def test_supported_backends_filters_options_by_dtype():
     # The dry-run `options` column: filter registered backends to a dtype.
     assert supported_backends("single_gemm", DType.FP8_E4M3) == [
+        "sglang_triton_block32_fp8",
         "deepgemm",
         "flashinfer_fp8_tensor",
         "vllm_cutlass_fp8_tensor",
@@ -108,6 +109,8 @@ def test_supported_backends_filters_options_by_dtype():
         "torch",
         "torch_linear_vllm",
         "torch_linear",
+        "torch_linear_sglang",
+        "sglang_tiny_or_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
         "flashinfer_cutedsl_bf16",

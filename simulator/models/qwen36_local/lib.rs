@@ -293,6 +293,7 @@ impl Qwen36 {
                 table: dsl::parameter("embedding.weight", vec![model.vocab_size.clone(), model.hidden.clone()], model.activation_dtype),
                 heads: 1,
                 residency: "device".to_string(),
+                id_rows: None,
             },
             layers: (0..model.num_layers).map(|layer| Layer {
                 input_norm: norm(format!("layers.{layer}.input_norm.weight")),

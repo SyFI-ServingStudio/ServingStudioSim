@@ -1,0 +1,35 @@
+{
+ "borrowed": true,
+ "stands_for": "the DSpark draft's three MoE layers; no capture of them exists",
+ "source": {
+  "dataset": "hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106",
+  "manifest": {
+   "schema_version": 1,
+   "data_file": "routes.u16",
+   "num_tokens": 135144,
+   "num_layers": 40,
+   "num_experts": 384,
+   "top_k": 6,
+   "checksum_fnv1a64": 13881761150229718128
+  },
+  "routes_sha256": "29d0f2fe2303fe7694ff7e4c17b130045bf1d5cf822fc046ea7c93c5e3237e9b"
+ },
+ "source_layer_of_each_draft_layer": [
+  37,
+  38,
+  39
+ ],
+ "expert_map": "draft expert e = target expert 3e + 0",
+ "busiest_rank_over_mean": [
+  1.218,
+  1.3245,
+  1.2637
+ ],
+ "busiest_expert_over_mean": [
+  8.6855,
+  10.7002,
+  19.8786
+ ],
+ "script": "model/expert_popularity/derive_borrowed_dsv41_draft.py",
+ "derived_file_sha256": "3f1aac75834c09deecebae0c4b5ceaa7afac84c2bbd274da0dac94bffda10f27"
+}

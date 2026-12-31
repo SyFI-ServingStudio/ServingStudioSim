@@ -33,9 +33,7 @@ def test_args_field_contract_matches_runner_kwargs():
 
 
 def test_args_are_frozen_and_dtype_coerces():
-    args = AllReduceArgs(
-        num_gpus=8, message_size_bytes=1 << 20, dtype=DType.BF16, fabric="nvlink"
-    )
+    args = AllReduceArgs(num_gpus=8, message_size_bytes=1 << 20, dtype=DType.BF16, fabric="nvlink")
     assert args.num_gpus == 8
     assert args.message_size_bytes == 1 << 20
     assert args.dtype is DType.BF16
@@ -64,9 +62,7 @@ def test_register_call_built_a_comm_spec(backend: str, module_name: str):
     spec = KernelProfilerSpec(
         kernel_kind=KIND,
         backend=backend,
-        runner_ref=RunnerRef(
-            module_name=module_name, function_name="profile_all_reduce_batch"
-        ),
+        runner_ref=RunnerRef(module_name=module_name, function_name="profile_all_reduce_batch"),
         table_name=KIND,
         args_schema=AllReduceArgs,
         metric_family=MetricFamily.COMM,
@@ -128,3 +124,30 @@ def test_sglangs_all_reduce_is_timed_only_where_its_graphs_take_the_same_kernel(
         assert isinstance(time_ms, RefusedTime)
     else:
         assert time_ms == 0.25
+
+
+def test_sglang_nccl_runs_in_the_sglang_image():
+    # A rented pod runs one image; a default_env row would be refused there.
+    from profiling.db.registry import find_kernel_profiler_spec
+
+    spec = find_kernel_profiler_spec(KIND, "sglang_nccl")
+    assert spec.subprocess_env == "sglang_env"
+    assert spec.gpu_count_fn({"num_gpus": 4}) == 4
+    assert spec.row_provenance_ref.function_name == "row_provenance"
+
+
+def test_sglang_nccl_refuses_a_size_it_would_round():
+    from profiling.runners.comm.sglang_nccl import element_count
+
+    assert element_count(4096, 2) == 2048
+    for size in (0, 1, 4097):
+        with pytest.raises(ValueError, match="whole number"):
+            element_count(size, 2)
+
+
+def test_sglang_nccl_needs_two_gpus():
+    from profiling.runners.comm.sglang_nccl import profile_all_reduce_batch
+
+    spec = {"num_gpus": 1, "message_size_bytes": 4096, "dtype": "bf16", "fabric": "pcie"}
+    (result,) = profile_all_reduce_batch([spec])
+    assert "at least 2 GPUs" in result.error

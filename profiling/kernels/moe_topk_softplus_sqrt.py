@@ -38,7 +38,7 @@ DOC = KernelDoc(
         "learned mode it selects the top_k experts by score plus a correction "
         "bias; in hash mode the experts come from a table indexed by token ID. "
         "Both modes renormalize the selected scores and scale the weights by "
-        "1.5, in one vLLM CUDA kernel. Logits are random fp32 values."
+        "1.5, in one kernel. Logits are random fp32 values."
     ),
     category="MoE",
     subcategory="Routing and combine",
@@ -51,11 +51,12 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "Only topkGatingSoftplusSqrt launches are counted. Outputs are checked "
-        "before timing."
+        "vllm_cuda counts only topkGatingSoftplusSqrt launches, sglang_auto every launch of its "
+        "call. Outputs are checked before timing."
     ),
     caveats=(
         "Hash mode uses a 129,280-entry table.",
+        "sglang_auto selects by learned scores only.",
         "The correction bias, the hash table and the token IDs are synthetic.",
         "GB/s counts logical inputs and outputs, not the whole hash table.",
     ),
@@ -85,6 +86,30 @@ register(
             summary=(
                 "vLLM topk_hash_softplus_sqrt, with learned and hash selection in one CUDA kernel."
             )
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_auto",
+        supports=BackendSupport(compute=frozenset({DType.FP32})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.moe_topk_softplus_sqrt_sglang",
+            function_name="profile_moe_topk_softplus_sqrt_sglang",
+        ),
+        table_name=KIND,
+        args_schema=MoeTopkSoftplusSqrtArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's moe_fused_gate, which picks a one-warp-per-token or a Triton kernel by "
+                "the shape."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/moe/moe_fused_gate.py",
         ),
     )
 )

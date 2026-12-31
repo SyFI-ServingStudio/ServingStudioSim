@@ -4,9 +4,11 @@
 
 Compares one step of a capture, on one device, with `launcher export` of the same batch. The
 engine's kernels are named by `kernel_names.yaml`, which goes by L1 kernel kind and backend, never
-by model. Every step is compared by how often each name is launched. A step on one stream is also
-compared in order: kernels are paired by the longest common order, those left over by name within
-their layer. A step on several streams is not, because names repeat and streams interleave.
+by model. Every step is compared by count: each launch goes to at most one listed kernel whose name
+it fits, and what stays over on either side is a difference. A step on one stream is also compared
+in order: kernels are paired by the longest common order, those left over by name within their
+layer. A step on several streams is not, because names repeat and streams interleave. There, how
+often a kernel ran that may run any number of times stays undecided.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from __future__ import annotations
 import argparse
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,6 +37,8 @@ class Expected:
 
     pattern: str
     optional: bool
+    #: launched any number of times, such as once per request
+    repeats: bool
     shared: bool
     #: any elementwise kernel fits, so finding one says little
     vague: bool
@@ -52,6 +56,41 @@ class Launched:
     stream: int
 
 
+@dataclass(frozen=True)
+class Repeated:
+    """Consecutive kernels of one op that it launches any number of times, in any order."""
+
+    patterns: tuple[str, ...]
+    call: int
+    #: the launches between the paired kernels around it; None: that place is not known
+    place: range | None
+
+    def fits(self, name: str) -> bool:
+        return any(re.search(pattern, name) for pattern in self.patterns)
+
+
+@dataclass
+class Counts:
+    """One step by count. Each launch is in one place."""
+
+    #: listed kernels with a launch
+    matched: int = 0
+    #: launches of kernels the engine may leave out, or repeat, in the place of their op
+    optional: int = 0
+    #: launches that fit only a repeated kernel whose place is not known, by name
+    undecided: Counter = field(default_factory=Counter)
+    #: listed kernels without a launch, as indices into expected
+    missing: list[int] = field(default_factory=list)
+    #: launches beyond the listed ones of a name that is listed
+    surplus: Counter = field(default_factory=Counter)
+    #: launches whose name is not listed, or only by a name that says little
+    unlisted: Counter = field(default_factory=Counter)
+
+    @property
+    def differences(self) -> int:
+        return len(self.missing) + self.surplus.total() + self.unlisted.total()
+
+
 @dataclass
 class Comparison:
     calls: list[dict]
@@ -59,6 +98,7 @@ class Comparison:
     launched: list[Launched]
     #: index into expected → index into launched
     pairs: dict[int, int]
+    repeated: list[Repeated] = field(default_factory=list)
     #: kernels the table has no names for
     unnamed: Counter = field(default_factory=Counter)
 
@@ -76,45 +116,106 @@ def expected_kernels(calls: list[dict], names: dict) -> tuple[list[Expected], Co
                     unnamed[what] += kernel["repeat"]
                     continue
                 for text in known[0] * kernel["repeat"]:
-                    name = text.removeprefix("? ")
+                    name = text.removeprefix("? ").removeprefix("* ")
+                    repeats = text.startswith("* ")
                     shared = name in names["shared"]
                     pattern = names["shared"][name] if shared else name
                     expected.append(
                         Expected(
-                            pattern, text.startswith("? "), shared, name == _VAGUE, index, what
+                            pattern,
+                            optional=repeats or text.startswith("? "),
+                            repeats=repeats,
+                            shared=shared,
+                            vague=name == _VAGUE,
+                            call=index,
+                            what=what,
                         )
                     )
     return expected, unnamed
 
 
 def longest_common_order(expected: list[Expected], launched: list[Launched]) -> dict[int, int]:
+    """Pairs the listed kernels, without the repeated ones: those only take the launches between
+    two pairs, which moves a pair where it leaves them room."""
+    # A launch for a repeated kernel counts, but all of them less than any pair.
+    unit = len(launched) + 1
+    rows = [(entries, [expected[i].pattern for i in entries]) for entries in _rows(expected)]
     fits: dict[tuple[str, str], bool] = {}
 
-    def gain(entry: Expected, kernel: Launched) -> int:
-        key = (entry.pattern, kernel.name)
-        if key not in fits:
-            fits[key] = re.search(entry.pattern, kernel.name) is not None
-        return (_SHARED if entry.shared else _OWN) if fits[key] else 0
+    def fit(patterns: list[str], kernel: Launched) -> bool:
+        for pattern in patterns:
+            key = (pattern, kernel.name)
+            if key not in fits:
+                fits[key] = re.search(pattern, kernel.name) is not None
+            if fits[key]:
+                return True
+        return False
 
     best = [[0] * (len(launched) + 1)]
-    for entry in expected:
+    for entries, patterns in rows:
+        entry = expected[entries[0]]
+        own = unit * (_SHARED if entry.shared else _OWN)
         above, row = best[-1], [0]
         for column, kernel in enumerate(launched):
-            score = max(above[column + 1], row[column])
-            if own := gain(entry, kernel):
-                score = max(score, above[column] + own)
+            fitting = fit(patterns, kernel)
+            if entry.repeats:
+                score = max(above[column + 1], row[column] + fitting)
+            else:
+                score = max(above[column + 1], row[column])
+                if fitting:
+                    score = max(score, above[column] + own)
             row.append(score)
         best.append(row)
-    pairs, row_index, column = {}, len(expected), len(launched)
+    pairs, row_index, column = {}, len(rows), len(launched)
     while row_index and column:
+        entries, _ = rows[row_index - 1]
         if best[row_index][column] == best[row_index - 1][column]:
             row_index -= 1
-        elif best[row_index][column] == best[row_index][column - 1]:
+        elif expected[entries[0]].repeats or (
+            best[row_index][column] == best[row_index][column - 1]
+        ):
             column -= 1
         else:
             row_index, column = row_index - 1, column - 1
-            pairs[row_index] = column
+            pairs[entries[0]] = column
     return pairs
+
+
+def _rows(expected: list[Expected]) -> list[list[int]]:
+    """Every kernel by itself, but the repeated ones that follow each other in one op together."""
+    rows: list[list[int]] = []
+    for index, entry in enumerate(expected):
+        last = expected[rows[-1][0]] if rows else None
+        if entry.repeats and last and last.repeats and last.call == entry.call:
+            rows[-1].append(index)
+        else:
+            rows.append([index])
+    return rows
+
+
+def _repeated(
+    expected: list[Expected], launched: list[Launched], pairs: dict[int, int]
+) -> list[Repeated]:
+    one_stream = len({kernel.stream for kernel in launched}) <= 1
+    needed = [index for index, entry in enumerate(expected) if not entry.optional]
+    found = []
+    for entries in _rows(expected):
+        if not expected[entries[0]].repeats:
+            continue
+        before = max((index for index in needed if index < entries[0]), default=None)
+        after = min((index for index in needed if index > entries[-1]), default=None)
+        # The step's own ends bound the first and the last op.
+        start = -1 if before is None else pairs.get(before)
+        end = len(launched) if after is None else pairs.get(after)
+        known = one_stream and start is not None and end is not None and start < end
+        found.append(
+            Repeated(
+                tuple(expected[index].pattern for index in entries),
+                expected[entries[0]].call,
+                range(start + 1, end) if known else None,
+            )
+        )
+    return found
 
 
 def _pair_within_layers(
@@ -145,7 +246,8 @@ def compare(calls: list[dict], launched: list[Launched], names: dict) -> Compari
     expected, unnamed = expected_kernels(calls, names)
     pairs = longest_common_order(expected, launched)
     _pair_within_layers(calls, expected, launched, pairs)
-    return Comparison(calls, expected, launched, pairs, unnamed)
+    repeated = _repeated(expected, launched, pairs)
+    return Comparison(calls, expected, launched, pairs, repeated, unnamed)
 
 
 def order_errors(result: Comparison) -> list[str]:
@@ -161,22 +263,109 @@ def order_errors(result: Comparison) -> list[str]:
     ]
 
 
+def count(result: Comparison) -> Counts:
+    """Gives every launch to at most one listed kernel it fits, so that as many as possible of both
+    have a partner. Listed kernels come before those the engine may leave out, these before the
+    repeated ones. A name that says little takes no launch that a more telling one in the listing
+    fits, so it cannot hide that such a kernel ran too often."""
+    expected, repeated = result.expected, result.repeated
+    # Launches of one name are alike, but for the repeated kernels in whose place they are.
+    placed = [
+        (repeat, {index for index in repeat.place if repeat.fits(result.launched[index].name)})
+        for repeat in repeated
+        if repeat.place is not None
+    ]
+    alike: Counter = Counter(
+        (kernel.name, frozenset(i for i, (_, inside) in enumerate(placed) if index in inside))
+        for index, kernel in enumerate(result.launched)
+    )
+    launches = list(alike)
+    room = [alike[launch] for launch in launches]
+    telling = {entry.pattern for entry in expected if not entry.vague}
+    told = [any(re.search(pattern, name) for pattern in telling) for name, _ in launches]
+
+    # What can take launches: (which of them, by index into launches; how many; what it stands for).
+    takers: list[tuple[list[int], int, list[int] | str]] = []
+    entries: dict[tuple, list[int]] = defaultdict(list)
+    for index, entry in enumerate(expected):
+        if not entry.repeats:
+            entries[(entry.optional, entry.vague, entry.shared, entry.pattern)].append(index)
+    for key in sorted(entries):
+        fitting = [
+            i
+            for i, (name, _) in enumerate(launches)
+            if re.search(key[-1], name) and not (key[1] and told[i])
+        ]
+        takers.append((fitting, len(entries[key]), "optional" if key[0] else entries[key]))
+    for number in range(len(placed)):
+        inside = [i for i, (_, places) in enumerate(launches) if number in places]
+        takers.append((inside, len(result.launched), "optional"))
+    for repeat in repeated:
+        if repeat.place is None:
+            fitting = [i for i, (name, _) in enumerate(launches) if repeat.fits(name)]
+            takers.append((fitting, len(result.launched), "undecided"))
+
+    given: list[Counter] = [Counter() for _ in launches]
+
+    def place(taker: int, tried: set[int]) -> bool:
+        """One more launch for `taker`, moving other takers' launches where that makes room."""
+        for launch in takers[taker][0]:
+            if launch not in tried and given[launch].total() < room[launch]:
+                given[launch][taker] += 1
+                return True
+        for launch in takers[taker][0]:
+            if launch in tried:
+                continue
+            tried.add(launch)
+            for other in [other for other, number in given[launch].items() if number]:
+                if other != taker and place(other, tried):
+                    given[launch][other] -= 1
+                    given[launch][taker] += 1
+                    return True
+        return False
+
+    counts = Counts()
+    for taker, (_, wanted, stands_for) in enumerate(takers):
+        placed_now = 0
+        while placed_now < wanted and place(taker, set()):
+            placed_now += 1
+        if isinstance(stands_for, list):
+            counts.matched += placed_now
+            counts.missing += stands_for[placed_now:]
+        elif stands_for == "optional":
+            counts.optional += placed_now
+    for launch, (name, _) in enumerate(launches):
+        for taker, number in given[launch].items():
+            if number and takers[taker][2] == "undecided":
+                counts.undecided[name] += number
+        if over := room[launch] - given[launch].total():
+            (counts.surplus if told[launch] else counts.unlisted)[name] += over
+    return counts
+
+
 def count_differences(result: Comparison) -> list[str]:
-    """How often each kernel name is listed and launched, where the two differ."""
-    listed: Counter = Counter()
-    optional: Counter = Counter()
-    ops: dict[str, set[str]] = defaultdict(set)
-    for entry in result.expected:
-        if not entry.vague:
-            (optional if entry.optional else listed)[entry.pattern] += 1
-            ops[entry.pattern].add(result.calls[entry.call]["name"])
-    lines = []
-    for pattern in ops:
-        count = sum(re.search(pattern, kernel.name) is not None for kernel in result.launched)
-        if not listed[pattern] <= count <= listed[pattern] + optional[pattern]:
-            names = ", ".join(sorted(ops[pattern])[:6])
-            lines.append(f"{pattern}: listed {listed[pattern]}, launched {count} ({names})")
+    """What stays over on either side when each launch goes to one listed kernel."""
+    counts, lines = count(result), []
+    missing: dict[str, list[int]] = defaultdict(list)
+    for index in counts.missing:
+        missing[result.expected[index].pattern].append(index)
+    for pattern, indices in missing.items():
+        # A name does not say which of the ops that share it went without.
+        ops = _ops(result, lambda entry, pattern=pattern: entry.pattern == pattern)
+        lines.append(f"listed, not launched ×{len(indices)}: {pattern} ({ops})")
+    for name, number in counts.surplus.items():
+        ops = _ops(result, lambda entry, name=name: bool(re.search(entry.pattern, name)))
+        lines.append(f"launched beyond the listing ×{number}: {_short(name)} ({ops})")
+    for name, number in counts.unlisted.items():
+        lines.append(f"launched, not listed ×{number}: {_short(name)}")
     return lines
+
+
+def _ops(result: Comparison, wanted: Callable[[Expected], bool]) -> str:
+    entries = [entry for entry in result.expected if not entry.vague and wanted(entry)]
+    entries = entries or [entry for entry in result.expected if wanted(entry)]
+    names = sorted({result.calls[entry.call]["name"] for entry in entries})
+    return ", ".join(names[:6]) + (f" and {len(names) - 6} more" if len(names) > 6 else "")
 
 
 def _label(call: dict) -> str:
@@ -200,9 +389,17 @@ def report(result: Comparison) -> str:
         f"   not in kernel_names.yaml: {what} ×{count}"
         for what, count in result.unnamed.most_common()
     ]
-    counts = count_differences(result)
-    lines.append(f"   kernel names launched another number of times than listed: {len(counts)}")
-    lines += [f"      {line}" for line in counts]
+    counts = count(result)
+    lines.append(
+        f"   counts: matched {counts.matched}, optional {counts.optional}, "
+        f"undecided {counts.undecided.total()}, not matched {counts.differences} "
+        f"(listed without a launch {len(counts.missing)}, launched beyond the listing "
+        f"{counts.surplus.total()}, launched and not listed {counts.unlisted.total()})"
+    )
+    lines += [f"      {line}" for line in count_differences(result)]
+    lines += [
+        f"      undecided ×{number}: {_short(name)}" for name, number in counts.undecided.items()
+    ]
     if len(streams) > 1:
         # Names repeat, so across streams a kernel cannot be told from its like by order.
         return "\n".join([*lines, "   order: not compared, the step runs on several streams"])
@@ -210,6 +407,8 @@ def report(result: Comparison) -> str:
     needed = [index for index, entry in enumerate(expected) if not entry.optional]
     missing = [index for index in needed if index not in pairs]
     taken = set(pairs.values())
+    for repeat in result.repeated:
+        taken |= {i for i in repeat.place or () if repeat.fits(launched[i].name)}
     own = sum(not expected[index].shared for index in pairs)
     lines.append(
         f"   listed {len(needed)} engine kernels, {len(expected) - len(needed)} more optional; "
@@ -310,7 +509,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = compare(calls, launched, names)
         print(f"== iteration {iteration}, device {options.device}: {case_of[iteration]}"[:300])
         print(report(result))
-        agrees &= not result.unnamed and not count_differences(result)
+        counts = count(result)
+        agrees &= not (result.unnamed or counts.undecided or counts.differences)
     return 0 if agrees else 1
 
 
