@@ -9,9 +9,9 @@ ever fired, and loop cycles share one MoE module, so one layer id could not
 name both executions. Each effective layer now owns a capture row.
 ---
  .../fused_moe/routed_experts_capturer.py      |  3 ++
- vllm/models/glm_loop/nvidia/ep_mega_moe.py    | 34 ++++++++++++++++++-
+ vllm/models/glm_loop/nvidia/ep_mega_moe.py    | 38 ++++++++++++++++++-
  vllm/models/glm_loop/nvidia/model.py          | 11 +++++-
- 3 files changed, 46 insertions(+), 2 deletions(-)
+ 3 files changed, 50 insertions(+), 2 deletions(-)
 
 diff --git a/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py b/vllm/model_executor/layers/fused_moe/routed_experts_capturer.py
 index db9d2a017a6e8104869581318d10782c805893f5..a03f71cfd5117c8b39fac191827511e0b90c21c1 100644
@@ -28,7 +28,7 @@ index db9d2a017a6e8104869581318d10782c805893f5..a03f71cfd5117c8b39fac191827511e0
              if capturer.pcp_size > 1:
                  raise ValueError(
 diff --git a/vllm/models/glm_loop/nvidia/ep_mega_moe.py b/vllm/models/glm_loop/nvidia/ep_mega_moe.py
-index a5113533695b1f8c206d96c990de5dd021e10a83..fd50572243bd774878ab322a0b2d50f2f3ed3ccb 100644
+index a5113533695b1f8c206d96c990de5dd021e10a83..7b09b5d649193736677bd69a747a782425a01278 100644
 --- a/vllm/models/glm_loop/nvidia/ep_mega_moe.py
 +++ b/vllm/models/glm_loop/nvidia/ep_mega_moe.py
 @@ -19,7 +19,7 @@ supports it.
@@ -71,7 +71,18 @@ index a5113533695b1f8c206d96c990de5dd021e10a83..fd50572243bd774878ab322a0b2d50f2
  class _SharedFusedMegaExperts(DeepGemmMegaMoEExperts):
      """Fuses an MXFP8 shared MLP."""
  
-@@ -321,6 +345,11 @@ def install_ep_mega_moe(
+@@ -285,6 +309,10 @@ class _MegaExperts:
+         self.shared.clear()
+ 
+     # EPLB reaches the experts through ``moe_layers`` before they are built.
++    @property
++    def moe_config(self):
++        return cast(Any, self.moe.experts).moe_config
++
+     @property
+     def eplb_state(self):
+         assert self.mega is not None
+@@ -321,6 +349,11 @@ def install_ep_mega_moe(
          shared = None
      top_k = routed.top_k
      scale = moe.routed_scaling_factor
@@ -83,7 +94,7 @@ index a5113533695b1f8c206d96c990de5dd021e10a83..fd50572243bd774878ab322a0b2d50f2
  
      def forward(
          hidden_states: torch.Tensor, already_sequence_parallel: bool = False
-@@ -339,6 +368,9 @@ def install_ep_mega_moe(
+@@ -339,6 +372,9 @@ def install_ep_mega_moe(
              1,
              get_moe_padding_mask(x.shape[0]),
          )
