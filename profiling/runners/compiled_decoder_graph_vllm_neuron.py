@@ -1,8 +1,10 @@
 """Time vLLM Neuron's compiled forward by running the released engine (``compiled_decoder_graph``).
 
 One engine run times one prefill and one decode bucket. The engine gets those two buckets and
-the largest of each kind, which it requires, so short prompts of at most ``max_num_seqs``
-requests can reach only the two programs asked for. A warm-up pass comes first.
+the largest of each kind, which it requires, and runs a count in the smallest bucket that holds
+it. It prefills every waiting prompt before it decodes (``NeuronScheduler.schedule``), so all the
+requests it has at once end up in one decode: ``workload`` keeps them within the bucket asked
+for, and the prompts within theirs. A warm-up pass comes first.
 
 The engine reads its weights and geometry from a checkpoint, so ``CHECKPOINT_ENV`` names one of
 the spec's geometry. The raw trace, its export and the engine's arguments stay under
@@ -35,7 +37,7 @@ CHECKPOINT_ENV = "VIBESIM_COMPILED_GRAPH_CHECKPOINT"
 ARTIFACTS_ENV = "VIBESIM_COMPILED_GRAPH_ARTIFACTS"
 _PROMPT_TOKENS = 16
 _OUTPUT_TOKENS = 32
-_MIN_PROMPTS = 8
+_MIN_PREFILLS = 8
 # Of the trace buffer; a run needs far fewer.
 _TRACE_EVENTS_PER_CORE = 4_000_000
 
@@ -113,6 +115,15 @@ def engine_arguments(spec: dict[str, Any], prefill: int, decode: int, profiles: 
     }
 
 
+def workload(prefill: int, decode: int) -> tuple[int, int, int]:
+    """The (rounds, requests of a round, tokens of a prompt) that run only these two buckets.
+
+    More requests at once would decode in the largest bucket, and a longer prompt would prefill
+    in it: one program of each phase all the same, so the trace could not tell.
+    """
+    return -(-_MIN_PREFILLS // decode), decode, min(_PROMPT_TOKENS, prefill)
+
+
 def check_checkpoint(config: dict[str, Any], spec: dict[str, Any]) -> None:
     """Refuse a checkpoint whose compiled programs would not be ``spec``'s."""
     heads = config["num_attention_heads"]
@@ -169,26 +180,27 @@ def _run(
     root.mkdir(parents=True)
     arguments = engine_arguments(deployment, prefill, decode, root / "profiles")
     (root / "engine.json").write_text(json.dumps(arguments, indent=2))
-    prompts = max(decode, _MIN_PROMPTS)
+    work = workload(prefill, decode)
     # An engine leaves its process in no state to start another.
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as process:
-        process.submit(_generate, str(checkpoint), arguments, prompts).result()
+        process.submit(_generate, str(checkpoint), arguments, work).result()
     runs = executions(export_trace(root / "profiles", root / "trace.json"), deployment["tp_size"])
-    prefills, decodes = split_phases(runs, prompts)
+    prefills, decodes = split_phases(runs, prompts=work[0] * work[1])
     version = importlib.metadata.version("vllm-neuron")
     for index in pair.values():
         _provenance[_key(specs[index])] = f"vllm-neuron {version}; run {root.name}"
     return {"prefill": prefills, "decode": decodes}
 
 
-def _generate(checkpoint: str, arguments: dict[str, Any], prompts: int) -> None:
-    """The engine's whole life: start, warm up, and one traced pass of the same prompts."""
+def _generate(checkpoint: str, arguments: dict[str, Any], work: tuple[int, int, int]) -> None:
+    """The engine's whole life: start, warm up with one round, and trace all of them."""
     from vllm import LLM, SamplingParams
 
+    rounds, requests, tokens = work
     llm = LLM(checkpoint, **arguments)
     inputs = [
-        {"prompt_token_ids": [1000 + prompt + token for token in range(_PROMPT_TOKENS)]}
-        for prompt in range(prompts)
+        {"prompt_token_ids": [1000 + prompt + token for token in range(tokens)]}
+        for prompt in range(requests)
     ]
     sampling = SamplingParams(
         temperature=0, max_tokens=_OUTPUT_TOKENS, ignore_eos=True, detokenize=False
@@ -196,7 +208,8 @@ def _generate(checkpoint: str, arguments: dict[str, Any], prompts: int) -> None:
     llm.generate(inputs, sampling)
     llm.start_profile()
     try:
-        llm.generate(inputs, sampling)
+        for _ in range(rounds):
+            llm.generate(inputs, sampling)
     finally:
         llm.stop_profile()
 

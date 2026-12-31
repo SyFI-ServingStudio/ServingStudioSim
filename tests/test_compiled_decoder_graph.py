@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,7 @@ from profiling.db.table import MissingEntry
 from profiling.exec import get_default_pool, local, neuron_ls
 from profiling.exec.env import ProfileEnv
 from profiling.gpu_policy import NO_GPU_ENV
-from profiling.profilers.neuron import executions, split_phases
+from profiling.profilers.neuron import Execution, executions, split_phases
 from profiling.runners import compiled_decoder_graph_vllm_neuron as runner
 from profiling.runners.device import unsupported_device
 
@@ -208,6 +209,63 @@ def test_the_engine_can_reach_only_the_two_graphs_asked_for(tmp_path):
     largest = runner.engine_arguments(_spec("decode", 128), 512, 128, tmp_path)
     buckets = largest["additional_config"]["neuron_config"]
     assert buckets == {"num_batched_tokens_buckets": [512], "num_seqs_buckets": [128]}
+
+
+class _Engine:
+    """vLLM Neuron 0.29's choice of a program: a waiting prompt goes first and alone, else every
+    running request decodes (``NeuronScheduler.schedule``), each in the smallest bucket that
+    holds it (``get_bucket_for_count``)."""
+
+    first_decodes_alone: bool
+    ran: list[tuple[str, int]]
+
+    def __init__(self, _checkpoint, **arguments):
+        self.buckets = arguments["additional_config"]["neuron_config"]
+        self.context = arguments["max_model_len"]
+
+    def start_profile(self):
+        type(self).ran = []
+
+    def stop_profile(self):
+        pass
+
+    def _run(self, phase, buckets, count):
+        self.ran.append((phase, min(size for size in self.buckets[buckets] if size >= count)))
+
+    def generate(self, inputs, sampling):
+        waiting = [len(prompt["prompt_token_ids"]) for prompt in inputs]
+        assert max(waiting) + sampling["max_tokens"] <= self.context
+        running: list[int] = []
+        while waiting or running:
+            # The other requests may reach the engine one step after the first.
+            if waiting and not (self.first_decodes_alone and running == [1]):
+                self._run("prefill", "num_batched_tokens_buckets", waiting.pop(0))
+                running.append(1)
+                continue
+            self._run("decode", "num_seqs_buckets", len(running))
+            running = [done + 1 for done in running if done + 1 < sampling["max_tokens"]]
+
+
+@pytest.mark.parametrize("first_decodes_alone", [False, True])
+@pytest.mark.parametrize("prefill", [8, 16, 128, 512])
+@pytest.mark.parametrize("decode", [1, 2, 4, 8, 16, 128])
+def test_a_run_executes_only_the_graphs_its_rows_name(
+    tmp_path, monkeypatch, decode, prefill, first_decodes_alone
+):
+    # Defect caught: eight requests for a decode of 1, 2 or 4 ran in the graph of 128 and were
+    # stored as the small one: there is one program of each phase in the trace either way.
+    engine = types.ModuleType("vllm")
+    engine.LLM, engine.SamplingParams = _Engine, dict
+    monkeypatch.setitem(sys.modules, "vllm", engine)
+    monkeypatch.setattr(_Engine, "first_decodes_alone", first_decodes_alone, raising=False)
+    monkeypatch.setattr(_Engine, "ran", [], raising=False)
+    work = runner.workload(prefill, decode)
+    arguments = runner.engine_arguments(_spec("decode", decode), prefill, decode, tmp_path)
+    runner._generate("checkpoint", arguments, work)
+    assert set(_Engine.ran) == {("prefill", prefill), ("decode", decode)}
+    runs = [Execution(i, f"{phase}{size}", 1.0) for i, (phase, size) in enumerate(_Engine.ran)]
+    prefills, decodes = split_phases(runs, prompts=work[0] * work[1])
+    assert len(prefills) == max(8, decode) and len(decodes) >= 31
 
 
 CHECKPOINT = {
