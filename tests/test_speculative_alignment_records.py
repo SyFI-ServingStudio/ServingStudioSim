@@ -260,6 +260,7 @@ def test_request_records_reach_speculative_predict_cases(request_details, tmp_pa
     assert manifest["input_builder"]["draft_tokens"] == 5
     assert json.loads(result.cases.read_text()) == [
         {
+            "drafts_unused": False,
             "groups": [
                 {
                     "prefill_chunk_pairs": [[0, 8], [20, 4]],
