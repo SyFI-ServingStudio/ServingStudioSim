@@ -7,6 +7,10 @@ import pytest
 
 ENGINE = """
 def scale(x, factor): return x
+class LazyAnnotations(type):
+    @property
+    def __signature__(cls): raise NameError("OnlyForTheTypeChecker")
+class Inputs(metaclass=LazyAnnotations): ...
 def _flag(): return False
 if _flag():
     def needs_a_gpu(): ...
@@ -78,6 +82,7 @@ def test_a_name_the_engine_does_not_have_is_reported(missing, helper, problem):
     [
         "from toy_engine import ops\nops.scale(1, factor=2)",
         "from toy_engine.ops import needs_a_gpu",
+        "from toy_engine.ops import Inputs\nInputs(rows=1)",
         "from an_engine_of_another_image import anything",
         "try:\n    from toy_engine.ops import renamed\nexcept ImportError:\n    renamed = None",
         "from toy_engine import ops\nif hasattr(ops, 'renamed'):\n    ops.renamed()",

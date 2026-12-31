@@ -10,7 +10,7 @@
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind, INDEX_32BIT_ELEMENTS};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{BackendGrid, Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Dim, KernelConfig, SweepCoords};
 
@@ -31,6 +31,16 @@ pub struct BatchedGemmKernelInput {
     pub m: u32,
 }
 
+/// SGLang's grouped output projection picks its kernel by the row count
+/// (`_apply_wo_a_bf16_matmul`, `srt/models/deepseek_v4.py`), so each phase is measured on
+/// both sides of its changes: verify at 1|2 and 8|9 rows.
+const O_PROJ_VERIFY: &str = "sglang_grouped_o_proj_verify";
+const O_PROJ_VERIFY_ROWS: [u32; 8] = [1, 2, 8, 9, 16, 32, 64, 128];
+const O_PROJ_PREFILL: &str = "sglang_grouped_o_proj_prefill";
+const O_PROJ_PREFILL_ROWS: [u32; 5] = [1, 128, 512, 1024, 2048];
+/// From here prefill runs a kernel that is not measured.
+const O_PROJ_PREFILL_END: u64 = 4096;
+
 pub struct BatchedGemmSpec;
 
 impl KernelSpec for BatchedGemmSpec {
@@ -38,7 +48,7 @@ impl KernelSpec for BatchedGemmSpec {
     type Input = BatchedGemmKernelInput;
 
     const KIND: KernelKind = "batched_gemm";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])
@@ -55,11 +65,32 @@ impl KernelSpec for BatchedGemmSpec {
         })
     }
 
+    fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
+        let rows = match backend {
+            O_PROJ_VERIFY => Axis::values(O_PROJ_VERIFY_ROWS),
+            O_PROJ_PREFILL => Axis::values(O_PROJ_PREFILL_ROWS),
+            _ => return None,
+        };
+        let grid = SweepGrid::new(vec![rows]);
+        let specs = Self::enumerate(config, &grid, backend);
+        Some(BackendGrid::new(grid, &["m"], Self::cache_kind(backend), Vec::new(), specs))
+    }
+
     /// These two layouts return a wrong product at 2^33 output elements and a right
     /// one at 2^32 (B200, 64 heads); the other MLA layouts are right at both.
     fn backend_runs(_config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
-        !matches!(backend, "torch_mla_q_absorb_no_rope" | "torch_mla_v_up_unpadded")
-            || spec.uint("num_batches") * spec.uint("m") * spec.uint("n") <= INDEX_32BIT_ELEMENTS
+        match backend {
+            "torch_mla_q_absorb_no_rope" | "torch_mla_v_up_unpadded" => {
+                spec.uint("num_batches") * spec.uint("m") * spec.uint("n") <= INDEX_32BIT_ELEMENTS
+            }
+            O_PROJ_PREFILL => spec.uint("m") < O_PROJ_PREFILL_END,
+            _ => true,
+        }
+    }
+
+    fn backend_limit(_config: &Self::Config, backend: &'static str) -> Option<String> {
+        (backend == O_PROJ_PREFILL)
+            .then(|| format!("prefill of {O_PROJ_PREFILL_END} rows or more runs another kernel, which is not measured"))
     }
 
     fn enumerate(
@@ -317,5 +348,23 @@ mod tests {
             assert_eq!(cfg.compute_dtype(), Some(DType::Bf16));
             assert_eq!(cfg.kv_dtype(), None);
         }
+    }
+
+    /// Catches a price for the kernel that SGLang switches to at 4,096 prefill rows, and a
+    /// grid that interpolates between two of its kernels.
+    #[test]
+    fn grouped_o_proj_is_measured_around_its_kernel_changes() {
+        let axis = |backend| BatchedGemmSpec::backend_grid(&wo_a_config(), backend).unwrap().grid.axes()[0].clone();
+        assert_eq!(axis(super::O_PROJ_VERIFY)[..4], [1.0, 2.0, 8.0, 9.0]);
+        assert_eq!(axis(super::O_PROJ_PREFILL).last(), Some(&2048.0));
+        assert!(BatchedGemmSpec::backend_grid(&wo_a_config(), WO_A_BACKEND).is_none());
+
+        let runs = |m: u32| {
+            let grid = crate::sweep::SweepGrid::new(vec![vec![f64::from(m)]]);
+            let spec = &BatchedGemmSpec::enumerate(&wo_a_config(), &grid, super::O_PROJ_PREFILL)[0];
+            BatchedGemmSpec::backend_runs(&wo_a_config(), super::O_PROJ_PREFILL, spec)
+        };
+        assert!(runs(4095));
+        assert!(!runs(4096));
     }
 }

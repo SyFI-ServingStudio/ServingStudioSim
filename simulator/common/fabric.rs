@@ -14,6 +14,11 @@ pub enum Fabric {
     InfinityFabric,
     #[serde(rename = "pcie")]
     Pcie,
+    /// PCIe where the GPUs read each other's memory. Communication kernels are measured
+    /// separately for it, because NCCL otherwise copies through host memory. The kernel's
+    /// profile documentation says what each of its `pcie` rows ran on.
+    #[serde(rename = "pcie_p2p")]
+    PcieP2p,
     #[serde(rename = "infiniband")]
     Infiniband,
     #[serde(rename = "roce")]
@@ -31,6 +36,7 @@ impl Fabric {
             Fabric::Nvlink => "nvlink",
             Fabric::InfinityFabric => "infinity_fabric",
             Fabric::Pcie => "pcie",
+            Fabric::PcieP2p => "pcie_p2p",
             Fabric::Infiniband => "infiniband",
             Fabric::Roce => "roce",
             Fabric::Ethernet => "ethernet",

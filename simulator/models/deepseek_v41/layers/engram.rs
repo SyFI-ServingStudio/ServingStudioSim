@@ -21,6 +21,8 @@ pub fn lookup(layer: u32, geometry: &Geometry, hash_ids: Tensor, table_rows: u64
         quant_block_size: QUANT_BLOCK_SIZE,
         table_rows,
         residency: "host_uva",
+        hash_heads: None,
+        max_rows: None,
         weight_dtype: DType::Fp8E4m3,
     };
     op::engram_lookup(&format!("engram.lookup.layer{layer}"), hash_ids, &table)

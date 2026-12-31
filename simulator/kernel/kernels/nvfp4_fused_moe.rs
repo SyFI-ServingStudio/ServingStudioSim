@@ -33,6 +33,9 @@
 //! profiler reads the first `num_local_experts` entries as the rank it times,
 //! and `folded_rank_position = 0` puts the fold's critical rank there.
 //!
+//! `flashinfer_cutlass_sm120_mxfp4` is FlashInfer's CUTLASS call (`cutlass_fused_moe`), which SGLang takes on SM120, where TRT-LLM's does
+//! not run. Same weights and routing; its row starts at the BF16 hidden states and includes their MXFP8 quantization.
+//!
 //! The MXFP4/BF16 backend `flashinfer_trtllm_sm100_mxfp4_bf16`
 //! (`trtllm_fp4_block_scale_moe`, vLLM's `FLASHINFER_TRTLLM_MXFP4_BF16`
 //! monolithic experts) takes the same `mxfp4_e2m1` / group 32 weights but never
@@ -117,7 +120,7 @@ pub struct Nvfp4FusedMoeKernelInput {
 /// routers write for padding (0.36.0 `fused_moe/runner/moe_runner.py` 649-677, `experts/trtllm_nvfp4_moe.py`). None: some do, some do not.
 pub fn selects_experts_itself(backends: &[&str]) -> Option<bool> {
     let given_ids = |backend: &&str| match *backend {
-        "flashinfer_trtllm_routed_sm100" | "flashinfer_trtllm_routed_sm100_fork" | "flashinfer_trtllm_sm100_mxfp4" | "cutedsl_routed_fused_fc1_fc2_sm100" => true,
+        "flashinfer_trtllm_routed_sm100" | "flashinfer_trtllm_routed_sm100_fork" | "flashinfer_trtllm_sm100_mxfp4" | "flashinfer_cutlass_sm120_mxfp4" | "cutedsl_routed_fused_fc1_fc2_sm100" => true,
         "flashinfer_trtllm_sm100" | "flashinfer_trtllm_sm100_deferred_finalize" | "flashinfer_trtllm_fp8_block_sm100" | "flashinfer_trtllm_sm100_mxfp4_bf16" => false,
         other => panic!("nvfp4_fused_moe backend {other}: say here whether it selects the experts itself"),
     };
@@ -173,7 +176,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
     }
 
     /// One launch of an MXFP4 backend holds at most [`mxfp4_tokens_per_call`], one
-    /// of the other TRT-LLM backends at most [`routed_rows_per_call`].
+    /// of the other TRT-LLM and the SM120 backends at most [`routed_rows_per_call`].
     fn backend_runs(config: &Self::Config, backend: &'static str, spec: &ArgsPayload) -> bool {
         let num_tokens = spec.uint("num_tokens");
         if let Some(most) = rows_per_expert(backend) {
@@ -251,7 +254,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
 /// where the tile rows of every expert, 8 routed tokens to a row at worst, would
 /// pass CUDA's 65,535-row launch grid. `None` for the other backends.
 fn mxfp4_tokens_per_call(config: &Nvfp4FusedMoeKernelConfig, backend: &str) -> Option<u32> {
-    backend.contains("_mxfp4").then(|| {
+    (backend.starts_with("flashinfer_trtllm") && backend.contains("_mxfp4")).then(|| {
         ((65_535 - config.num_experts.get()) * 8 / config.top_k).clamp(1, 300_000)
     })
 }
@@ -266,8 +269,16 @@ fn rows_per_expert(backend: &str) -> Option<u64> {
 /// format; it refuses a longer one with an error. bf16 ran 2,097,152 rows and refused 3,145,728 (524,288 tokens at
 /// top-6), FP8 ran 4,194,304 and refused 5,242,880, NVFP4 ran 10,485,760 and refused 16,777,216. Where between them
 /// they stop was not located. Halving with each doubling of the weight width fits the 65,535-row launch grid that
-/// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public. `None` for a kernel that is not TRT-LLM's.
+/// [`mxfp4_tokens_per_call`] keeps to, but the runner's source is not public.
+///
+/// The SM120 CUTLASS backend is limited by its workspace (`CutlassMoeFCRunner::getWorkspaceDeviceBufferSizes`): 60.6 GiB for
+/// 3,145,728 rows of hidden size 5120. With the call's other tensors at top-3 (1,048,576 tokens) that was a peak of 87.3 GiB on a
+/// B200 held to 94.1 GiB of PyTorch memory. An RTX PRO 6000 (96 GB) is expected to hold it, and not twice as many rows; the point
+/// at the limit has not run there yet. `None` for the rest.
 pub(super) fn routed_rows_per_call(backend: &str, weights: DType) -> Option<u64> {
+    if backend == "flashinfer_cutlass_sm120_mxfp4" {
+        return Some(3_145_728);
+    }
     if !backend.starts_with("flashinfer_trtllm") {
         return None;
     }
@@ -356,6 +367,8 @@ mod tests {
         let fp8 = "flashinfer_trtllm_fp8_block_sm100";
         assert!(runs(fp8, 8, 524_288) && !runs(fp8, 8, 1_048_576) && !runs(fp8, 10, 524_288));
         let nvfp4 = "flashinfer_trtllm_routed_sm100";
+        let sm120 = "flashinfer_cutlass_sm120_mxfp4";
+        assert!(runs(sm120, 6, 524_288) && !runs(sm120, 6, 1_048_576) && runs(sm120, 3, 1_048_576));
         assert!(runs(nvfp4, 10, 1_048_576) && runs(nvfp4, 16, 524_288) && !runs(nvfp4, 16, 1_048_576));
         let cute = |largest: u64| {
             let spec = ArgsPayload::new().with("num_tokens", 131_072u64).with("per_expert_batches", vec![1, largest]);

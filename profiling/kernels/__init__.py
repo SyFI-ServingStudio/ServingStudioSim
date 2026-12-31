@@ -18,6 +18,7 @@ from profiling.kernels import (
     batched_gemm,  # noqa: F401
     batched_gemm_static_fp8_quant,  # noqa: F401
     bf16_fused_moe,  # noqa: F401
+    biased_token_select,  # noqa: F401
     block_sparse_gqa_prefill,  # noqa: F401
     candidate_block_mask,  # noqa: F401
     candidate_block_max,  # noqa: F401
@@ -33,6 +34,8 @@ from profiling.kernels import (
     cute_gemm_rs,  # noqa: F401
     deep_select_logits_topk,  # noqa: F401
     deep_select_topk,  # noqa: F401
+    dense_indexer_select_decode,  # noqa: F401
+    dense_indexer_select_prefill,  # noqa: F401
     dsa_compressed_mqa_logits_prefill,  # noqa: F401
     dsa_compressed_topk_prefill,  # noqa: F401
     dsa_fp32_split_state_update,  # noqa: F401
@@ -116,9 +119,12 @@ from profiling.kernels import (
     mega_mhc,  # noqa: F401
     mega_moe,  # noqa: F401
     mega_moe_relu2_postnorm,  # noqa: F401
+    mhc_combine_rms_norm,  # noqa: F401
     mhc_fused_post_pre_rms_norm,  # noqa: F401
     mhc_fused_sum_post_pre_rms_norm,  # noqa: F401
+    mhc_mix_stats_sinkhorn,  # noqa: F401
     mhc_post,  # noqa: F401
+    mhc_post_combine_rms_norm,  # noqa: F401
     mhc_pre_rms_norm,  # noqa: F401
     mhc_shifted_pre,  # noqa: F401
     mhc_sum_post,  # noqa: F401
@@ -159,6 +165,7 @@ from profiling.kernels import (
     paged_kv_cache_load,  # noqa: F401
     paged_kv_cache_store,  # noqa: F401
     paged_mqa_logits_metadata,  # noqa: F401
+    paged_sparse_mla,  # noqa: F401
     paired_rms_norm,  # noqa: F401
     partial_output_all_to_all,  # noqa: F401
     ple_gate,  # noqa: F401
@@ -174,9 +181,11 @@ from profiling.kernels import (
     reduce_scatter,  # noqa: F401
     rel_bias_attention,  # noqa: F401
     residual_rms_norm,  # noqa: F401
+    residual_stream_map,  # noqa: F401
     rms_norm,  # noqa: F401
     rms_norm_backward,  # noqa: F401
     rms_norm_mxfp8,  # noqa: F401
+    rope_rotate,  # noqa: F401
     row_all_gather,  # noqa: F401
     row_scatter_gather,  # noqa: F401
     rs_sconv_ag_residual_rms_norm,  # noqa: F401

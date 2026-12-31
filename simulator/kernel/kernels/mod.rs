@@ -3,9 +3,14 @@
 pub mod all_reduce;
 // Training kernels.
 pub mod all_gather;
+pub mod biased_token_select;
+pub mod mhc_combine_rms_norm;
+pub mod mhc_mix_stats_sinkhorn;
+pub mod mhc_post_combine_rms_norm;
 pub mod reduce_scatter;
 pub mod gemm_dgrad;
 pub mod gemm_wgrad;
+pub mod residual_stream_map;
 pub mod rms_norm_backward;
 pub mod flash_attention_train_forward;
 pub mod flash_attention_train_backward;
@@ -39,6 +44,9 @@ pub mod copy_engine_batch;
 pub mod cute_gemm_rs;
 pub mod deep_select_logits_topk;
 pub mod deep_select_topk;
+pub mod dense_indexer_select;
+pub mod dense_indexer_select_decode;
+pub mod dense_indexer_select_prefill;
 pub mod dsa_compressed_mqa_logits_prefill;
 pub mod dsa_compressed_topk_prefill;
 pub mod dsa_fp32_split_state_update;
@@ -158,8 +166,10 @@ pub mod paged_attn_batch_prefill;
 pub mod paged_kv_cache_load;
 pub mod paged_kv_cache_store;
 pub mod paged_mqa_logits_metadata;
+pub mod paged_sparse_mla;
 pub mod paired_rms_norm;
 pub mod recurrent_state_copy;
+pub mod rope_rotate;
 pub mod speculative_rejection_sample;
 pub mod partial_output_all_to_all;
 pub mod ple_gate;
@@ -290,6 +300,19 @@ pub use deep_select_topk::{
 pub use dsa_compressed_mqa_logits_prefill::{
     DsaCompressedMqaLogitsPrefillKernel, DsaCompressedMqaLogitsPrefillKernelConfig,
     DsaCompressedMqaLogitsPrefillSpec, DsaCompressedPrefillKernelInput,
+};
+pub use dense_indexer_select::DenseIndexSelection;
+pub use dense_indexer_select_decode::{
+    DenseIndexerSelectDecodeKernel, DenseIndexerSelectDecodeKernelConfig,
+    DenseIndexerSelectDecodeKernelInput, DenseIndexerSelectDecodeSpec,
+};
+pub use dense_indexer_select_prefill::{
+    DenseIndexerSelectPrefillKernel, DenseIndexerSelectPrefillKernelConfig,
+    DenseIndexerSelectPrefillKernelInput, DenseIndexerSelectPrefillSpec,
+};
+pub use paged_sparse_mla::{
+    PagedQueryRows, PagedSparseMlaKernel, PagedSparseMlaKernelConfig, PagedSparseMlaKernelInput,
+    PagedSparseMlaSpec, SwaVisibility,
 };
 pub use dsa_compressed_topk_prefill::{
     DsaCompressedTopkPrefillKernel, DsaCompressedTopkPrefillKernelConfig,
@@ -589,6 +612,12 @@ pub use mhc_fused_post_pre_rms_norm::{MhcFusedPostPreRmsNormKernel, MhcFusedPost
 pub use mhc_fused_sum_post_pre_rms_norm::{
     MhcFusedSumKernelConfig, MhcFusedSumPostPreRmsNormKernel, MhcFusedSumPostPreRmsNormSpec,
 };
+pub use biased_token_select::{BiasedTokenSelectKernel, BiasedTokenSelectKernelConfig, BiasedTokenSelectKernelInput, BiasedTokenSelectSpec};
+pub use mhc_combine_rms_norm::{MhcCombineRmsNormKernel, MhcCombineRmsNormKernelConfig, MhcCombineRmsNormSpec};
+pub use mhc_mix_stats_sinkhorn::{MhcMixStatsSinkhornKernel, MhcMixStatsSinkhornKernelConfig, MhcMixStatsSinkhornSpec};
+pub use mhc_post_combine_rms_norm::{MhcPostCombineRmsNormKernel, MhcPostCombineRmsNormSpec};
+pub use residual_stream_map::{ResidualStreamMapKernel, ResidualStreamMapKernelConfig, ResidualStreamMapKernelInput, ResidualStreamMapSpec, StreamMapOperation};
+pub use rope_rotate::{RopeRotateKernel, RopeRotateKernelConfig, RopeRotateKernelInput, RopeRotateSpec};
 pub use mhc_post::{MhcPostKernel, MhcPostSpec};
 pub use mhc_shifted_pre::{MhcShiftedPreKernel, MhcShiftedPreSpec};
 pub use mhc_sum_post::{MhcSumPostKernel, MhcSumPostSpec};

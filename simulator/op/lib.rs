@@ -15,8 +15,10 @@
 
 mod all_reduce_norm;
 mod attention;
+mod biased_token_select;
 mod block_draft;
 pub mod block_sparse_attention;
+mod dense_indexer_select;
 mod dense_latent_attention;
 pub mod dsa;
 pub mod dsa_fused;
@@ -48,6 +50,7 @@ mod logits_sampling;
 mod marlin_moe;
 mod mega_moe;
 mod mhc;
+mod mhc_carried_mixes;
 mod mla_rope;
 mod moe;
 mod moe_alltoall;
@@ -61,9 +64,12 @@ pub mod official_decode_graph;
 mod ngram_embedding;
 mod optimizer;
 mod paged_attention;
+mod paged_sparse_mla;
 mod quant;
 mod rectangular_attention;
 mod residual_norm;
+mod residual_stream_map;
+mod rope_rotate;
 mod paired_norm;
 mod recurrent_state_copy;
 mod speculative_sampling;
@@ -89,7 +95,8 @@ pub use communication_across_nodes::{
     all_gather_parameters_across_nodes, all_reduce_gradients_across_nodes, moe_alltoall_across_nodes, reduce_scatter_gradients_across_nodes,
     remote_nodes_per_token, DEFAULT_CROSS_NODE_PROFILE_GPU,
 };
-pub use block_draft::{grouped_conv_residual_rms_norm, layered_kv_norm_rope_cache_write, logits_topk, pairwise_candidate_scores, BlockGroupedConv};
+pub use biased_token_select::{select_tokens, store_biased_logits, store_logits};
+pub use block_draft::{grouped_conv_residual_rms_norm, latent_norm_rope_cache_write, layered_kv_norm_rope_cache_write, logits_topk, pairwise_candidate_scores, BlockGroupedConv};
 pub use context_parallel::{gather_rows, kda_state_scan, nccl_broadcast_prefixes, scatter_rows, send_request_state};
 pub use group_exchange::{broadcast_rows, reduce_rows};
 pub use compressed_latent_attention::{
@@ -101,6 +108,7 @@ pub use compressed_sparse_mla::{
 };
 pub use compressed_token_indexer::{chunked_token_indexer, paged_token_indexer, CandidateRole, ChunkedIndexerSchedule, CompressedTokenIndexer};
 pub use composition::{fastest, repeat, Candidate};
+pub use dense_indexer_select::{dense_indexer_select_decode, dense_indexer_select_prefill, CandidateBlockUse, DecodeIndexRequests, DenseTokenIndexer, SelectedKeys};
 pub use dense_latent_attention::{dense_attention, gather_latent_cache, merge_attention_states, DenseAttentionHeads};
 pub use engram::{engram_gate, engram_lookup, EngramTable};
 pub use fused_all_reduce_limit::{fused_all_reduce_refusal, FusedAllReduceLimit};
@@ -129,15 +137,19 @@ pub use mhc::{
     mega_mhc, mhc_fused_post_pre_rms_norm, mhc_fused_sum_post_pre_rms_norm, mhc_post, mhc_pre_rms_norm, mhc_pre_rms_norm_without_weights, mhc_shifted_pre, mhc_sum_post, mhc_terminal_head,
     residual_stream_shape, MhcBoundary, MhcHeadWeights, MhcMix, StreamUpdate,
 };
+pub use mhc_carried_mixes::{mhc_combine_rms_norm, mhc_mix_stats_sinkhorn, mhc_post_combine_rms_norm, MhcCarriedMixes, MhcMixWeights};
 pub use mla_rope::{dsa_index_query_rope_quant, mla_query_rope, mla_rope_quantize, QuantizedMla};
 pub use moe_finalize_shared::moe_finalize_fuse_shared;
 pub use moe::{bf16_fused_moe, fused_moe, ExpertRouting, ExpertWeights, MoeOutputs};
 pub use moe_ep::{gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe_ep_quantized_all_gather, moe_ep_reduce_scatter, ExpertParallelGroup};
 pub use moe_p2p::{moe_p2p_combine, moe_p2p_dispatch, PointToPointExchange};
 pub use moe_select::{moe_align_block_size, moe_sink_gate_select, ExpertBlockRows};
+pub use paged_sparse_mla::{paged_sparse_mla, CompressedKeys, PagedLatentAttention};
 pub use paged_attention::{DecodeWindow, fused_fp8_qkv_kv_cache, paged_batch_decode, paged_batch_prefill, qk_rms_norm_rope_gate};
 pub use quant::{attach_expert_weight_scale, attach_packed_weight_scale, fp8_quant_with_scale_layout, fp8_per_token_group_quant, gated_static_fp8_quant, hadamard_fp8_quant, nvfp4_quant, static_fp8_quant, transpose_block_scale};
 pub use rectangular_attention::rectangular_attention;
+pub use residual_stream_map::{broadcast_to_streams, mean_over_streams};
+pub use rope_rotate::{rope_rotate_in_place, rope_rotate_into, RopeDirection, RopeHeads};
 pub use residual_norm::{
     residual_rms_norm, residual_rms_norm_cast, rms_norm_cast, sandwich_gated_residual_rms_norm, NormCast, NormCastOutputs, SandwichNormWeights,
 };

@@ -2,8 +2,8 @@
 
 All Python-side per-kernel knowledge for ``all_reduce`` lives here: the wire
 string ``KIND``, the ``AllReduceArgs`` schema, and the ``register(...)`` calls
-that wire the ``nccl``, ``nvshmem`` and ``vllm_communicator`` backends into
-``profiling.db.registry``.
+that wire the ``nccl``, ``nvshmem``, ``vllm_communicator`` and ``sglang_nccl`` backends
+into ``profiling.db.registry``.
 
 Wire string: ``"all_reduce"`` — matches Rust ``KernelSpec::KIND`` in
 ``simulator/kernel/kernels/all_reduce.rs`` and the Python facade stem used
@@ -117,10 +117,29 @@ _BACKEND_DOCS = {
         ),
         url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py",
     ),
+    "sglang_nccl": BackendDoc(
+        summary=(
+            "GroupCoordinator.all_reduce of an SGLang tensor-parallel group whose custom "
+            "all-reduce is off, as it is on GPUs without NVLink: torch.distributed.all_reduce "
+            "in place, with the NCCL of SGLang's image. NCCL's own log shows the transport of "
+            "every connection, and a batch has rows only if all of them match: fabric pcie_p2p "
+            "is P2P between the GPUs without NVLink, pcie is SHM through host memory, nvlink "
+            "is P2P over NVLink. The row's version note has the connections."
+        ),
+        url=(
+            "https://github.com/sgl-project/sglang/blob/"
+            "9d547e19ff519f0d1b964b0b1c014d98dc65caf4/python/sglang/srt/distributed/"
+            "parallel_state.py"
+        ),
+    ),
 }
 
 # The backends that run an engine's own communicator.
-_ENVS = {"vllm_communicator": "vllm_env", "sglang_communicator": "sglang_ergo_env"}
+_ENVS = {
+    "vllm_communicator": "vllm_env",
+    "sglang_communicator": "sglang_ergo_env",
+    "sglang_nccl": "sglang_env",
+}
 
 
 def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
@@ -149,6 +168,14 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
             else (lambda spec: int(spec["num_gpus"]))
         ),
         list_native=True,
+        row_provenance_ref=(
+            RunnerRef(
+                module_name="profiling.runners.comm._nccl_transport",
+                function_name="row_provenance",
+            )
+            if backend == "sglang_nccl"
+            else None
+        ),
         doc=_BACKEND_DOCS[backend],
     )
 
@@ -157,3 +184,4 @@ register(_spec("nccl", "profiling.runners.comm.nccl"))
 register(_spec("nvshmem", "profiling.runners.comm.nvshmem"))
 register(_spec("vllm_communicator", "profiling.runners.comm.vllm_communicator"))
 register(_spec("sglang_communicator", "profiling.runners.comm.sglang_communicator"))
+register(_spec("sglang_nccl", "profiling.runners.comm.sglang_nccl"))

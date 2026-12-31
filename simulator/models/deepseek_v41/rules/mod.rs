@@ -7,4 +7,5 @@ pub mod deepinfer_dflash;
 pub mod dspark;
 pub mod engram_fetch;
 pub mod pipeline;
+pub mod sglang;
 pub mod vllm;

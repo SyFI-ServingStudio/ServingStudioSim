@@ -1,6 +1,7 @@
 //! The ways this model can be deployed: one file per `arch` type and named after it, with its parameters and how they become a built
 //! model. How the model computes is in [`programs`](crate::programs).
 
+mod deepseek_v41_sglang_dspark;
 mod deepseek_v41_vllm;
 mod deepseek_v41_vllm_dp_attn_ep_moe;
 mod deepseek_v41_vllm_dp_attn_ep_moe_dspark;
@@ -17,6 +18,7 @@ use kernel::expert_demand::ExpertDemand;
 use language::config_constants::ConfigConstants;
 use serde::Deserialize;
 
+pub use deepseek_v41_sglang_dspark::DeepseekV41SglangDspark;
 pub use deepseek_v41_vllm::DeepseekV41Vllm;
 pub use deepseek_v41_vllm_dp_attn_ep_moe::DeepseekV41VllmDpAttnEpMoe;
 pub use deepseek_v41_vllm_dp_attn_ep_moe_dspark::DeepseekV41VllmDpAttnEpMoeDspark;

@@ -1,0 +1,27 @@
+# DRAFT, NOT PUBLISHED, and it does not run: it prices the engine's own shared Engram table (`sglang_triton`),
+# whose 36 rows are not measured, and this format cannot name another backend. See ../README.md.
+# SGLang 9d547e19 DeepSeek-V4.1-Flash-1017 with its DSpark proposer drafting 6 tokens, on
+# four RTX PRO 6000 (PCIe, no NVLink): TP4 attention and EP4 experts over the same ranks.
+checkpoint: deepseek-ai/DeepSeek-V4.1-Flash-1017
+gpu: NVIDIA RTX PRO 6000 Blackwell Server Edition
+arch:
+  type: deepseek_v41_sglang_dspark
+  fp8: true
+  draft_tokens: 6  # --speculative-dspark-block-size
+  # A prediction reads the two limits here; a run writes its worker's.
+  max_running_requests: 16
+  chunked_prefill_size: 2048
+  # One Engram table per host in shared memory. It needs huge pages:
+  # /sys/kernel/mm/transparent_hugepage/shmem_enabled at advise, within_size or always.
+  engram_placement: host_shared
+  fabric: pcie  # collectives through host memory; the 61 rows of pcie_p2p are not measured
+  routing: ${routing}
+  token_corpus_file: ${token_corpus_file}
+  # The draft's three MoE layers have no capture. They borrow the target's layers 37-39.
+  draft_routing: popularity
+  draft_expert_popularity_file: model/expert_popularity/dsv41_dspark_draft_borrowed_target_layers_37_39.popularity.json
+compound:
+  workload:
+    diverse_100:
+      routing: corpus
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@9c64b393b4d5769ffb88d5d74a1f67f6985dea4f/deepseek_v41_flash/vllm_dspark_k5/diverse_100/capture/20261106/manifest.json

@@ -32,13 +32,16 @@ DOC = KernelDoc(
     title="Speculative rejection sampling",
     summary="Accept a prefix of each request's draft tokens, then sample the token after it.",
     description=(
-        "Four launches. The first reduces every draft position's logits row in vocabulary "
+        "vllm_triton takes four launches. The first reduces every draft position's logits row in "
+        "vocabulary "
         "blocks, the second accepts drafts up to the first mismatch, the third reads one whole "
         "logits row per request to draw the token after the accepted drafts, and the fourth "
         "inserts that token. Requests are greedy, so the first launch keeps only the maximum "
         "of a block. Every draft is accepted, so every request reads its bonus row. "
         "The kernels read each request's temperature and seed from host memory, where vLLM "
-        "keeps them; for small batches that sets most of the time."
+        "keeps them; for small batches that sets most of the time. sglang_greedy only compares: it "
+        "takes the largest entry of every logits row, accepts the drafts that agree, and writes "
+        "the lengths and tokens the host reads."
     ),
     category="Other",
     formula=(
@@ -52,7 +55,7 @@ DOC = KernelDoc(
     ),
     caveats=(
         "A greedy request that rejects a draft skips the third launch's read, so a batch with "
-        "rejections takes less time than the row.",
+        "rejections takes less time than the row (vllm_triton).",
         "Sampling at a temperature also sums the exponentials of each block; it is not measured.",
     ),
     reference=None,
@@ -79,6 +82,27 @@ register(
         doc=BackendDoc(
             summary="vLLM's rejection_sample, one-hot drafts (no draft logits).",
             url="https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_greedy",
+        supports=BackendSupport(compute=frozenset({DType.FP32})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.sampling.speculative_rejection_sample_sglang",
+            function_name="profile_speculative_rejection_sample_sglang_greedy",
+        ),
+        table_name=KIND,
+        args_schema=SpeculativeRejectionSampleArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary="The greedy accept at the end of SGLang's captured verify step.",
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/speculative/dspark_components/dspark_verify.py",
         ),
     )
 )

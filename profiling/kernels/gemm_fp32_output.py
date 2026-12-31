@@ -34,8 +34,9 @@ DOC = KernelDoc(
         "KV-compressor projections and MoE router logits from bf16 inputs with "
         "torch.mm and out_dtype=float32, and the DSA indexer's head weights "
         "from fp32 inputs with a plain torch.mm; both are measured by "
-        "torch_cublas. SGLang's MoE router computes router logits in fp32, "
-        "measured by sglang_router_auto. The alignment vLLM fork's "
+        "torch_cublas. SGLang's linear_bf16_fp32, which its KV compressors call, is "
+        "measured by sglang_linear_bf16_fp32; its MoE router, which takes another "
+        "kernel at few tokens, by sglang_router_auto. The alignment vLLM fork's "
         "_linear_with_fp32_out, which picks cute-DSL ll_bf16 or cuBLAS by m, is "
         "measured by vllm_ll_bf16_auto; vLLM's MoE GateLinear (ll_bf16 up to 16 "
         "tokens, cuBLAS above) by vllm_gate_linear. DeepInfer's lm_head "
@@ -52,14 +53,14 @@ DOC = KernelDoc(
     default_metric="tflops",
     method=(
         f"{CUPTI_METHOD} torch_cublas counts every launch of the call, one kernel "
-        "or a split-K pair. sglang_router_auto and vllm_ll_bf16_auto count "
+        "or a split-K pair. The SGLang backends and vllm_ll_bf16_auto count "
         "overlapping launches once, by the time the GPU is busy."
     ),
     caveats=(
         "The fp32 form runs at float32 matmul precision highest; the cast of "
         "the activation to fp32 is a separate launch, not timed here.",
-        "Outside its dedicated shapes, sglang_router_auto calls linear_bf16_fp32, "
-        "whose kernel (cuBLAS, HPC-Ops or DeepGEMM) is chosen by "
+        "sglang_linear_bf16_fp32, and sglang_router_auto outside its dedicated "
+        "shapes, call linear_bf16_fp32, whose kernel (cuBLAS, HPC-Ops or DeepGEMM) is chosen by "
         "SGLANG_OPT_BF16_FP32_GEMM_ALGO in the profiling environment.",
         "vllm_ll_bf16_auto switches kernels at m = 64 (cute-DSL ll_bf16 at "
         "or below, cuBLAS above); within ll_bf16 it runs the dot-product kernel "
@@ -104,7 +105,7 @@ register(
         kernel_kind=KIND,
         backend="sglang_router_auto",
         runner_ref=RunnerRef(
-            module_name="profiling.runners.gemm.gemm_fp32_output_sglang_router",
+            module_name="profiling.runners.gemm.sglang_bf16_dispatch",
             function_name="profile_gemm_fp32_output_sglang_router",
         ),
         table_name=KIND,
@@ -122,6 +123,32 @@ register(
                 "can_use_tiny_gemm accepts, else never); otherwise linear_bf16_fp32."
             ),
             url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/deepseek_v2.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_linear_bf16_fp32",
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.sglang_bf16_dispatch",
+            function_name="profile_gemm_fp32_output_sglang_linear",
+        ),
+        table_name=KIND,
+        args_schema=GemmFp32OutputArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+        ),
+        subprocess_env="sglang_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's linear_bf16_fp32 at every m: by default torch.mm with "
+                "out_dtype=float32, in SGLang's pinned environment."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/gemm/bf16_fp32.py",
         ),
     )
 )

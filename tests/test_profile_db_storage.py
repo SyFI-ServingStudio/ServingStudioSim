@@ -505,3 +505,16 @@ def test_a_table_without_exposed_time_refuses_it(tmp_path: Path) -> None:
         backend="torch",
     )
     assert metrics.exposed_time_ms is None
+
+
+def test_no_arg_name_is_an_sql_keyword() -> None:
+    # Defect caught: an arg named `select` registers and measures, then its rows cannot be stored.
+    refused = set()
+    with closing(sqlite3.connect(":memory:")) as conn:
+        for spec in iter_kernel_profiler_specs():
+            for field in fields(spec.args_schema):
+                try:
+                    conn.execute(f"SELECT 1 AS {field.name}")
+                except sqlite3.OperationalError:
+                    refused.add(f"{spec.kernel_kind}.{field.name}")
+    assert not refused

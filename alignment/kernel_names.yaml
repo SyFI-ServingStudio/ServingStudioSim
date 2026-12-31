@@ -1,12 +1,14 @@
 # The engine kernels that one launch of an L1 kernel stands for, in order: kind → backend → regexes
-# over the CUDA kernel name. "? " marks one that the engine may leave out (a shape decides it).
+# over the CUDA kernel name. "? " marks one that the engine may leave out (a shape decides it),
+# "* " one that it runs any number of times (such as once per request).
 # `shared`: names that many ops launch, used below by their key.
 shared:
-  gemm: 'nvjet_sm\d+_t|nvjet_\w*gemm|cutlass::Kernel2|cublasLt::(?!splitKreduce)'
+  gemm: '^(?!.*splitKreduce).*(nvjet_sm\d+_t|nvjet_\w*gemm|cutlass::Kernel2|cublasLt::|internal::gemvx)'
   any elementwise: 'elementwise_kernel|triton_poi_fused|act_and_mul_kernel|gather_kernel|CatArray|index_kernel|reduce_kernel|embedding_kernel|states_kernel|^_\w+_kernel$|^mhc_pre_big_fuse|MXFP8QuantizeLinear'
 
 all_reduce:
   nccl: ['ncclDevKernel']
+  sglang_nccl: ['ncclDevKernel_AllReduce']
 all_reduce_fusion:
   flashinfer_mnnvl: ['trtllm_mnnvl_allreduce::(one|two)shot']
 single_gemm:
@@ -15,12 +17,19 @@ single_gemm:
   flashinfer_mxfp8: ['quantizeMXFP8QuantizeSwizzled', 'dense_(mxfp8|blockscaled)_gemm']
   flashinfer_mxfp8_prequantized: ['dense_(mxfp8|blockscaled)_gemm']
   deepgemm: ['sm100_fp8_fp4_gemm_1d1d']
+  torch_linear_sglang: [gemm, '? splitKreduce']
+  sglang_tiny_or_linear: ['^(?!.*splitKreduce).*(tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
+  sglang_triton_block32_fp8: ['per_token_group_quant_8bit', '_w8a8_block_fp8_matmul|sm120_fp8_gemv_kernel']
 gemm_fp32_output:
   torch_cublas: [gemm, '? splitKreduce']
+  sglang_linear_bf16_fp32: [gemm, '? splitKreduce']
+  sglang_router_auto: ['^(?!.*splitKreduce).*(tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
 batched_gemm:
   deepgemm_mxfp8_einsum_grouped_o_proj: ['sm100_fp8_fp4_gemm_1d1d']
   torch_mla_q_absorb_no_rope: [gemm]
   torch_mla_v_up_unpadded: [gemm]
+  sglang_grouped_o_proj_prefill: [gemm, '? splitKreduce', '? any elementwise']
+  sglang_grouped_o_proj_verify: ['^(?!.*splitKreduce).*(_wo_a_(partial|bf16_gemv)|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? _wo_a_reduce|splitKreduce']
 fp8_per_token_group_quant:
   vllm_cuda: ['per_token_group_quant_8bit']
 static_fp8_quant:
@@ -29,8 +38,10 @@ elementwise:
   triton: [any elementwise]
   torch_vllm: [any elementwise]
   torch_strided_copy: [any elementwise]
+  torch_sglang: [any elementwise]
 rms_norm:
   vllm_cuda: ['rms_norm_kernel']
+  sglang_cuda: ['RMSNormKernel']
 mhc_pre_rms_norm:
   vllm_tilelang: ['hc_prenorm_gemm', 'mhc_pre_big_fuse_with_norm']
 mhc_fused_post_pre_rms_norm:
@@ -94,6 +105,17 @@ nvfp4_fused_moe:
     - '^bmm_'
     - '^bmm_'
     - 'finalizeKernel'
+  flashinfer_cutlass_sm120_mxfp4:
+    - 'quantize_with_block_size'
+    - 'fusedBuildExpertMapsSortFirstTokenKernel|blockExpertPrefixSumKernel'
+    - '? globalExpertPrefixSumKernel'
+    - '? mergeExpertPrefixSumKernel'
+    - 'computeStridesTmaWarpSpecializedKernel'
+    - 'expandInputRowsKernel'
+    - 'GemmUniversal<cutlass::gemm::GroupProblemShape'
+    - 'doActivationKernel'
+    - 'GemmUniversal<cutlass::gemm::GroupProblemShape'
+    - 'finalizeMoeRoutingKernel'
 q_pad_kv_rope_mxfp8_insert:
   vllm_cuda: ['QNormRopeKVRopeQuantInsert']
 compressed_sparse_mla_rope_cast:
@@ -101,3 +123,51 @@ compressed_sparse_mla_rope_cast:
   swapab_cutedsl: ['^kernel_cutlass_device_kernel_tensorptrbf16gmemalign16o5125121']
 engram_lookup:
   vllm_triton: ['_engram_lookup']
+  sglang_triton: ['_engram_gather_kernel']
+  sglang_triton_anonymous_table: ['_engram_gather_kernel']
+fixed_collective:
+  sglang_nccl: ['ncclDevKernel_AllGather']
+embedding_row_gather:
+  sglang_triton: ['_vocab_parallel_embedding_kernel']
+  torch_sglang: [any elementwise]
+engram_gate:
+  sglang_triton: ['_engram_gate_kernel']
+ple_ngram_ids:
+  sglang_triton_extend: ['_engram_hash_kernel']
+  sglang_triton_verify: ['_engram_hash_kernel']
+residual_stream_map:
+  sglang_triton: ['_hc_broadcast_kernel|_mhc_stream_mean_kernel']
+  torch_sglang: [any elementwise]
+mhc_mix_stats_sinkhorn:
+  sglang_triton: ['_hc_mix_stats_partial_kernel', '_hc_mix_reduce_sinkhorn_kernel']
+mhc_combine_rms_norm:
+  sglang_triton: ['_hc_combine_norm']
+  sglang_combine_then_rmsnorm: ['_mhc_combine_kernel', 'RMSNormKernel']
+mhc_post:
+  sglang_auto: ['_mhc_post_split_h_kernel|mhc_post_tilelang_kernel']
+mhc_post_combine_rms_norm:
+  sglang_auto: ['mhc_post_combine_norm_(decode|prefill)_kernel|_mhc_post_split_h_kernel|mhc_post_tilelang_kernel', '? _hc_combine_norm']
+rope_rotate:
+  sglang_jit: ['deepseek_rope_kernel']
+layered_kv_norm_rope_cache_write:
+  sglang_jit: ['fused_k_norm_rope_flashmla']
+kv_compress_store:
+  sglang_decode: ['flash_c[12]_decode_kernel']
+  sglang_prefill: ['flash_c[12]_decode_kernel', '? c2_prefill_store_kernel']
+dsa_index_cache_append:
+  sglang_norm_rope_fp4_store: ['index_k_kernel']
+dense_indexer_select_decode:
+  sglang_torch_topk: ['_rope_tail_fake_quant_fp4_kernel', '_fp4_index_logits_kernel', '(mb|sb)topk::gatherTopK', '? (mb|sb)topk::gatherTopK']
+dense_indexer_select_prefill:
+  sglang_torch_topk: ['_rope_tail_fake_quant_fp4_kernel', '* gemm', '* (mb|sb)topk::gatherTopK']
+paged_sparse_mla:
+  sglang_flashinfer_sm120: [any elementwise, '_page_mark_kernel', '_page_split_kernel', 'sparse_mla_(?!\w*merge)\w+_kernel', '? sparse_mla_\w*merge\w*_kernel']
+moe_topk_softplus_sqrt:
+  sglang_auto: ['route_warp_kernel|_router_triton_kernel']
+clamped_swiglu:
+  sglang_jit: ['silu_mul_clamp_kernel']
+biased_token_select:
+  sglang_triton: ['_markov_sample_partial_kernel', '? _markov_sample_finish_kernel']
+  sglang_cast: ['softcap_inplace_logits_kernel']
+speculative_rejection_sample:
+  sglang_greedy: ['_medium_argmax_partial_kernel', '_medium_argmax_final_kernel', '_static_accept_tail_kernel|_fused_correct_drafts_and_bonus_kernel', '? _finalize_accept_lens_kernel', '? _build_out_tokens_kernel']

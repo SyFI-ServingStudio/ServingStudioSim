@@ -39,7 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from profiling.db.args import DType, KernelArgs
-from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg
+from profiling.db.doc import CUPTI_METHOD, BackendDoc, KernelDoc, arg, optional_arg
 from profiling.db.outlier import BatchOutlierPolicy
 from profiling.db.registry import (
     BackendSupport,
@@ -62,10 +62,20 @@ class EngramLookupArgs(KernelArgs):
     residency: str = arg(
         doc=(
             "Where the table lives: host_uva (pinned host memory read over UVA, "
-            "half-SM background grid) or device (HBM, full-SM grid)."
+            "half-SM background grid), host_shared (one table for all ranks of a host) or "
+            "host_private (one table per rank, holding its own hash columns), both on huge "
+            "pages with the full grid, or device (HBM, full-SM grid)."
         )
     )
     weight_dtype: DType = arg(doc="Element type of the table rows.")
+    hash_heads: int | None = optional_arg(
+        same_as="local_heads",
+        unit="heads",
+        doc=(
+            "Hash columns of the ids handed to the call, when it also takes those of other "
+            "GPUs and writes zero rows for them. Absent, it takes only this GPU's columns."
+        ),
+    )
 
 
 DOC = KernelDoc(
@@ -93,8 +103,8 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} "
-        "Every launch of the call counts: the lookup kernel and, from 36,864 rows on, the "
-        "sort of the ids before it. Each timed launch reads "
+        "Every launch of the call counts: the lookup kernel and the sort of the ids before it "
+        "(vLLM sorts from 36,864 rows on, SGLang always on PCIe GPUs). Each timed launch reads "
         "another id set from a pool of at least about a million distinct rows, "
         "so repeats find no rows left in L2 or the TLBs by an earlier launch. "
         "Before timing, the output must equal a PyTorch gather and dequantize "
@@ -105,6 +115,11 @@ DOC = KernelDoc(
         "at most 24 local heads, 65,536 tokens and 400 million table rows.",
         "Ids are uniform within each head's slice of the table; real n-gram "
         "hashes may hit some rows more often and cache better.",
+        "The rows of SGLang's host tables need a host that gives the table huge pages; their "
+        "time depends on the host's memory and PCIe as well as the GPU. One GPU reads alone.",
+        "A row of an anonymous mapping approximates a shared table on a host that gives shared "
+        "memory huge pages: same call and page size, but one process places the whole table.",
+        "A host_private row leaves out the all-reduce that completes its zero rows.",
         "TFLOPS is not computed.",
     ),
     # The runner's bit-exact check is its own PyTorch gather; no separate module.
@@ -139,5 +154,40 @@ register(
         ),
     )
 )
+
+for _backend, _summary in (
+    (
+        "sglang_triton",
+        "SGLang's engram_gather on a host table, shared or per rank: a sort of the ids "
+        "on GPUs that do not use the host page tables, then one Triton program per row.",
+    ),
+    (
+        "sglang_triton_anonymous_table",
+        "SGLang's engram_gather on a host_shared table, measured on an anonymous mapping of one "
+        "process in place of the shared one: for hosts that give shared memory no huge pages. "
+        "An approximation of sglang_triton on a host that does.",
+    ),
+):
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=_backend,
+            runner_ref=RunnerRef(
+                module_name="profiling.runners.embedding.engram_sglang",
+                function_name=f"profile_engram_lookup_{_backend}",
+            ),
+            table_name=KIND,
+            args_schema=EngramLookupArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            # The kernel loads tl.float8e4nv rows, which Triton lowers only on SM89+.
+            supports=BackendSupport(
+                compute=frozenset({DType.FP8_E4M3}),
+                min_compute_capability=(8, 9),
+            ),
+            subprocess_env="sglang_env",
+            doc=BackendDoc(summary=_summary, url="https://github.com/sgl-project/sglang"),
+        )
+    )
 
 __all__ = ["EngramLookupArgs", "KIND"]

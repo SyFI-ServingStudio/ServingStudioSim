@@ -11,6 +11,7 @@
 //! | `deepseek_v41_vllm_dspark` | `Deployment::tensor_parallel_dspark` |
 //! | `deepseek_v41_vllm_dp_attn_ep_moe_dspark` (with DeepInfer: [`rules::deepinfer_dflash`]) | `Deployment::data_parallel_dspark` |
 //! | `deepseek_v41_vllm_pp` | `Pipeline`: one program per stage, recording the same layers |
+//! | `deepseek_v41_sglang_dspark` | [`programs::sglang`]: SGLang 9d547e19's own forward, with its rules in [`rules::sglang`] |
 //!
 //! [`layers`] holds the building blocks both programs share, [`rules`] what the engines decide before a layer runs.
 //!

@@ -15,6 +15,7 @@
 use serde::Serialize;
 
 use crate::kernels::{
+    BiasedTokenSelectKernelInput, ResidualStreamMapKernelInput, RopeRotateKernelInput,
     AllGatherKernelInput, ReduceScatterKernelInput, GemmDgradKernelInput, GemmWgradKernelInput, RmsNormBackwardKernelInput, AttentionStateMergeKernelInput, ContiguousVarlenAttentionKernelInput, MlaCacheGatherDequantKernelInput, FlashAttentionTrainForwardKernelInput, FlashAttentionTrainBackwardKernelInput, MultiTensorAdamKernelInput, MultiTensorL2normKernelInput,
     KdaChunkTrainBackwardKernelInput, DsaSparseMlaTrainBackwardKernelInput, GroupedGemmWgradKernelInput,
     AllReduceFusionKernelInput, AllReduceKernelInput, AllReduceResidualRmsNormKernelInput,
@@ -55,6 +56,9 @@ use crate::kernels::DsaPooledTopkPageTableKernelInput;
 use crate::kernels::SparseMlaNormRopeCastPrefillKernelInput;
 use crate::kernels::EmbeddingRowGatherKernelInput;
 use crate::kernels::EngramLookupKernelInput;
+use crate::kernels::{
+    DenseIndexerSelectDecodeKernelInput, DenseIndexerSelectPrefillKernelInput, PagedSparseMlaKernelInput,
+};
 use crate::kernels::QkNormRopeFp8KvWritePooledIndexKernelInput;
 use crate::kernels::Fp32RowSplitLayerNormKernelInput;
 use crate::kernels::HadamardFp8QuantKernelInput;
@@ -214,6 +218,9 @@ log_inputs! {
     MegaMoeRelu2Postnorm => MegaMoeRelu2PostnormKernelInput,
     MegaGate => MegaGateKernelInput,
     MegaMhc => MegaMhcKernelInput,
+    RopeRotate => RopeRotateKernelInput,
+    ResidualStreamMap => ResidualStreamMapKernelInput,
+    BiasedTokenSelect => BiasedTokenSelectKernelInput,
     EngramGate => EngramGateKernelInput,
     FusedFp8QkvKvCache => FusedFp8QkvKvCacheKernelInput,
     FusedNormRopeCast => FusedNormRopeCastKernelInput,
@@ -289,6 +296,9 @@ log_inputs! {
     SparseMlaNormRopeCastPrefill => SparseMlaNormRopeCastPrefillKernelInput,
     QPadKvRopeMxfp8Insert => QPadKvRopeMxfp8InsertKernelInput,
     EngramLookup => EngramLookupKernelInput,
+    DenseIndexerSelectDecode => DenseIndexerSelectDecodeKernelInput,
+    DenseIndexerSelectPrefill => DenseIndexerSelectPrefillKernelInput,
+    PagedSparseMla => PagedSparseMlaKernelInput,
     EmbeddingRowGather => EmbeddingRowGatherKernelInput,
     PleNgramIds => PleNgramIdsKernelInput,
     PleGate => PleGateKernelInput,

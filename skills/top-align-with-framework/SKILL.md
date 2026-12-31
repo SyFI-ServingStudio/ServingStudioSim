@@ -91,8 +91,8 @@ full-run popularity aggregation, route the focused diagnosis through
 attribution.
 
 **First, coverage — is a large chunk missing?** `python -m alignment.kernel_order`
-(`operate-run-alignment`) lists the kernels that one captured step and the model program
-launch a different number of times, without labels. Before scoring deviations, scan
+(`operate-run-alignment`) lists the kernels that only one of a captured step and the
+model program launches, and those whose count it cannot decide, without labels. Before scoring deviations, scan
 for a big **measured** kernel with no simulated counterpart (an unmapped measured
 kernel), or a large **simulated** slot with no measured kernel. A genuinely
 missing large-chunk kernel is a structural hole in the model, not a mistimed

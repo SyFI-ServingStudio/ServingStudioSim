@@ -26,7 +26,7 @@ use crate::{KernelConfig, SweepCoords};
 const RESIDENCIES: [&str; 2] = ["host_uva", "device"];
 /// The one residency each backend runs on: the fork's pinned lookup reads a
 /// host table over UVA, `F.embedding` an HBM one.
-const BACKEND_RESIDENCY: [(&str, &str); 2] = [("vllm_triton", "host_uva"), ("torch", "device")];
+const BACKEND_RESIDENCY: [(&str, &str); 4] = [("vllm_triton", "host_uva"), ("torch", "device"), ("sglang_triton", "device"), ("torch_sglang", "device")];
 
 #[derive(KernelConfig, Hash, PartialEq, Eq, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EmbeddingRowGatherKernelConfig {
@@ -43,6 +43,10 @@ pub struct EmbeddingRowGatherKernelConfig {
     pub residency: String,
     #[compute_dtype]
     pub weight_dtype: DType,
+    /// Range the ids come from, when it is wider than the table: a vocabulary shard gets every token and writes zeros for the ids of the
+    /// other ranks. Unset, and absent from the row's key: `table_rows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_rows: Option<u64>,
 }
 
 #[derive(SweepCoords, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -57,7 +61,7 @@ impl KernelSpec for EmbeddingRowGatherSpec {
     type Config = EmbeddingRowGatherKernelConfig;
     type Input = EmbeddingRowGatherKernelInput;
     const KIND: KernelKind = "embedding_row_gather";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn validate_config(config: &Self::Config) -> anyhow::Result<()> {
         anyhow::ensure!(config.num_heads >= 1, "num_heads must be positive");
@@ -72,6 +76,9 @@ impl KernelSpec for EmbeddingRowGatherSpec {
             "residency must be one of {RESIDENCIES:?}, got {}",
             config.residency
         );
+        if let Some(id_rows) = config.id_rows {
+            anyhow::ensure!(id_rows > config.table_rows, "id_rows {id_rows}: leave it unset unless ids reach past the {} table_rows", config.table_rows);
+        }
         for backend in &config.backends {
             let runs_on = BACKEND_RESIDENCY.iter().find(|(name, _)| name == backend).map(|(_, residency)| *residency);
             anyhow::ensure!(
@@ -105,14 +112,18 @@ impl KernelSpec for EmbeddingRowGatherSpec {
         backend: &'static str,
     ) -> Vec<ArgsPayload> {
         grid.expand_1d(|tokens| {
-            ArgsPayload::new()
+            let row = ArgsPayload::new()
                 .with("backend", backend)
                 .with("num_tokens", tokens as u32)
                 .with("num_heads", config.num_heads)
                 .with("head_dim", config.head_dim)
                 .with("table_rows", config.table_rows)
                 .with("residency", config.residency.clone())
-                .with("weight_dtype", config.weight_dtype.as_str())
+                .with("weight_dtype", config.weight_dtype.as_str());
+            match config.id_rows {
+                Some(id_rows) => row.with("id_rows", id_rows),
+                None => row,
+            }
         })
     }
 }
@@ -132,6 +143,7 @@ mod tests {
             table_rows: 320_001_536,
             residency: residency.to_string(),
             weight_dtype: DType::Fp8E4m3,
+            id_rows: None,
         }
     }
 

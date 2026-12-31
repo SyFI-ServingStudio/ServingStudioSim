@@ -10,15 +10,17 @@ compressor, no indexer) whose attention has two inputs:
   layer's own sliding-window cache (:class:`DSparkContextKv`). Only the last
   ``window`` rows of a request's chunk survive in the ring, so only they are a
   compulsory write; the entry is the target's 528-byte FP8 + UE8M0 window entry.
-- the **block**, ``block_size`` query rows per request (the anchor token, then
-  noise tokens). They run the layer's full query path (``wq_a`` -> ``q_norm`` ->
-  ``wq_b``), project their own keys with ``wkv``, and attend non-causally: every
-  block query sees the request's ``min(window, context)`` cached context entries
-  plus all ``block_size`` block keys (:class:`DSparkBlockAttention`). The block's
-  keys are fused activations, never written to the cache.
+- the **block**, one query row per draft token (the anchor token, then noise
+  tokens): the config's ``dspark_block_size``, or the depth the engine was asked
+  for (SGLang drafts 6 with a block-5 checkpoint). The rows run the layer's full
+  query path (``wq_a`` -> ``q_norm`` -> ``wq_b``), project their own keys with
+  ``wkv``, and attend non-causally: every block query sees the request's
+  ``min(window, context)`` cached context entries plus all the block's own keys
+  (:class:`DSparkBlockAttention`). The block's keys are fused activations, never
+  written to the cache.
 
 So per request and layer the block attends
-``block_size * (min(window, context) + block_size)`` (query, key) pairs and reads
+``block * (min(window, context) + block)`` (query, key) pairs and reads
 ``min(window, context)`` cached entries. Each pair costs a 512-wide dot product
 plus a 512-wide value update per head, exactly as in the target's attention.
 """
@@ -42,24 +44,18 @@ class DSparkBlockAttention(DeepseekV41Attention):
     ``num_cached_key`` the context the request drafts against.
     """
 
-    block_size: int = 0
-
     split_attention_phases = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.compress_ratio != 0 or self.index_role != INDEX_NONE or self.kv_source:
             raise ValueError("a DSpark draft layer is sliding-window only")
-        if self.block_size < 1:
-            raise ValueError("DSpark block_size must be positive")
 
     def _check(self, interaction: AttnInteraction) -> None:
         if interaction.mask != "full":
             raise ValueError("a DSpark query block is non-causal; expected mask='full'")
-        if interaction.num_query != self.block_size:
-            raise ValueError(
-                f"a DSpark block has {self.block_size} query rows, got {interaction.num_query}"
-            )
+        if interaction.num_query < 1:
+            raise ValueError("a DSpark block has at least the anchor token")
         if interaction.num_cached_key != interaction.num_key - interaction.num_query:
             raise ValueError("a DSpark block attends its cached context plus itself")
 
@@ -70,8 +66,8 @@ class DSparkBlockAttention(DeepseekV41Attention):
         total = 0.0
         for interaction in wl.attn:
             self._check(interaction)
-            keys = self._context_entries(interaction) + self.block_size
-            total += interaction.multiplicity * self.block_size * keys
+            keys = self._context_entries(interaction) + interaction.num_query
+            total += interaction.multiplicity * interaction.num_query * keys
         return total
 
     def semantic_segments(self, wl: Workload) -> list[AttentionSemantic]:

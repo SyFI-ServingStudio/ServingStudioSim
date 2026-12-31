@@ -71,6 +71,7 @@ pub fn speculative(sel: &IterArchSel, gpu: &str, name: &str, bridge: &PerfApiBri
         IterArchSel::MinimaxM4OwnerAttnEpMoeDspark(arch) if arch.draft_tokens > 0 => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::MinimaxM4OfficialDcp8(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::MinimaxM4OfficialTp7Batch(arch) => Arc::new(arch.build(name, gpu, bridge)?),
+        IterArchSel::DeepseekV41SglangDspark(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41VllmDspark(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::DeepseekV41VllmDpAttnEpMoeDspark(arch) => Arc::new(arch.build(name, gpu, bridge)?),
         IterArchSel::Glm52VllmNvfp4DsaMoeSpeculative(arch) => Arc::new(arch.build(name, gpu, bridge)?),
