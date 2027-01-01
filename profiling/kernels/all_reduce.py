@@ -117,6 +117,16 @@ _BACKEND_DOCS = {
         ),
         url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py",
     ),
+    "sglang_communicator_eager": BackendDoc(
+        summary=(
+            "GroupCoordinator.all_reduce of an SGLang process group as a step outside CUDA graphs "
+            "runs it: of the two size tables SGLang keeps, the one for eager calls, at every size. "
+            "On 2 Blackwell GPUs its custom all-reduce pushes into the peer's memory up to "
+            "16 MiB and NCCL takes the rest, so the time jumps there. Inside a graph SGLang "
+            "pushes up to 8 MiB too; from there to 16 MiB it may pull, which has no row."
+        ),
+        url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py",
+    ),
     "sglang_nccl": BackendDoc(
         summary=(
             "GroupCoordinator.all_reduce of an SGLang tensor-parallel group whose custom "
@@ -138,11 +148,14 @@ _BACKEND_DOCS = {
 _ENVS = {
     "vllm_communicator": "vllm_env",
     "sglang_communicator": "sglang_ergo_env",
+    "sglang_communicator_eager": "sglang_hy41_env",
     "sglang_nccl": "sglang_env",
 }
 
 
-def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
+def _spec(
+    backend: str, module_name: str, function_name: str = "profile_all_reduce_batch"
+) -> KernelProfilerSpec:
     return KernelProfilerSpec(
         kernel_kind=KIND,
         backend=backend,
@@ -151,7 +164,7 @@ def _spec(backend: str, module_name: str) -> KernelProfilerSpec:
         # list_native: the runner spawns its rank group once per chunk and loops
         # every size inside, so the worker hands it the whole spec list (no per-shape
         # re-init). function_name points at the batch entry, not the single-spec one.
-        runner_ref=RunnerRef(module_name=module_name, function_name="profile_all_reduce_batch"),
+        runner_ref=RunnerRef(module_name=module_name, function_name=function_name),
         table_name=KIND,
         args_schema=AllReduceArgs,
         metric_family=MetricFamily.COMM,
@@ -184,4 +197,11 @@ register(_spec("nccl", "profiling.runners.comm.nccl"))
 register(_spec("nvshmem", "profiling.runners.comm.nvshmem"))
 register(_spec("vllm_communicator", "profiling.runners.comm.vllm_communicator"))
 register(_spec("sglang_communicator", "profiling.runners.comm.sglang_communicator"))
+register(
+    _spec(
+        "sglang_communicator_eager",
+        "profiling.runners.comm.sglang_communicator",
+        "profile_all_reduce_outside_graphs_batch",
+    )
+)
 register(_spec("sglang_nccl", "profiling.runners.comm.sglang_nccl"))

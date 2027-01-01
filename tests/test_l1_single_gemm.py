@@ -151,6 +151,8 @@ def test_single_gemm_known_backends_include_framework_dispatches():
         "sglang_tiny_or_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
+        "sglang_bf16_dispatch",
+        "sglang_fused_a_dispatch",
         "sglang_triton_block32_fp8",
         "deepgemm",
         "flashinfer_fp8_tensor",

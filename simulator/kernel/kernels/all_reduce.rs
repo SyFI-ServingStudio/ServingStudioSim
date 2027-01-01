@@ -31,7 +31,7 @@
 use common::Fabric;
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;
-use crate::kernels::engine::{Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{BackendGrid, Basis, KernelSpec, PastGrid, register_kernel};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{KernelConfig, SweepCoords};
 
@@ -59,6 +59,11 @@ pub struct AllReduceKernelInput {
 
 pub struct AllReduceSpec;
 
+/// SGLang's communicator outside CUDA graphs. On 2 GPUs of SM10x its own kernel takes up to
+/// 16 MiB and NCCL the rest, so the ladder has the first larger size too.
+const SGLANG_EAGER: &str = "sglang_communicator_eager";
+const SGLANG_EAGER_FIRST_NCCL_BYTES: u32 = (1 << 24) + (1 << 12);
+
 impl KernelSpec for AllReduceSpec {
     type Config = AllReduceKernelConfig;
     type Input = AllReduceKernelInput;
@@ -73,6 +78,16 @@ impl KernelSpec for AllReduceSpec {
 
     fn cache_kind(_backend: &'static str) -> CacheKind {
         CacheKind::Cache1DLinear
+    }
+
+    fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
+        if backend != SGLANG_EAGER {
+            return None;
+        }
+        let ladder = Axis::chain([Axis::pow2(12, 24), Axis::values([SGLANG_EAGER_FIRST_NCCL_BYTES]), Axis::pow2(25, 30)]);
+        let grid = SweepGrid::new(vec![ladder]);
+        let rows = Self::enumerate(config, &grid, backend);
+        Some(BackendGrid::new(grid, &["message_size_bytes"], Self::cache_kind(backend), Vec::new(), rows))
     }
 
     fn enumerate(
@@ -152,6 +167,16 @@ mod tests {
             AllReduceSpec::cache_kind("nccl"),
             CacheKind::Cache1DLinear
         ));
+    }
+
+    #[test]
+    fn sglangs_eager_all_reduce_is_measured_on_both_sides_of_its_switch_to_nccl() {
+        let sizes = |backend| AllReduceSpec::backend_grid(&cfg(), backend).map(|own| own.grid.axes()[0].clone());
+        let sizes_eager = sizes("sglang_communicator_eager").unwrap();
+        let last = sizes_eager.iter().position(|&bytes| bytes == f64::from(1 << 24)).unwrap();
+        assert_eq!(sizes_eager[last + 1], f64::from((1 << 24) + 4096));
+        assert!(sizes_eager.windows(2).all(|w| w[0] < w[1]));
+        assert!(sizes("nccl").is_none());
     }
 
     #[test]

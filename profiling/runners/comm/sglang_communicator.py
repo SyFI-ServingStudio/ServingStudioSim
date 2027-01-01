@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from functools import partial
 
 from profiling.db.args import DType
 from profiling.runners.comm._batch import all_error, run_comm_batch
@@ -14,15 +16,28 @@ from profiling.runners.metrics import RefusedTime, RunnerResult
 
 def profile_all_reduce_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
     """All specs share ``num_gpus``: one group of ranks runs them all."""
+    return _profile(kwargs_list, _time_ms)
+
+
+def profile_all_reduce_outside_graphs_batch(kwargs_list: list[dict]) -> list[RunnerResult]:
+    """The implementation SGLang takes outside its own CUDA graphs, at every size."""
+    return _profile(kwargs_list, _time)
+
+
+def _profile(kwargs_list: list[dict], time_call: Callable[..., float]) -> list[RunnerResult]:
     if not kwargs_list:
         return []
     num_gpus = int(kwargs_list[0]["num_gpus"])
     if num_gpus < 2:
         return all_error(len(kwargs_list), "all-reduce needs at least 2 GPUs")
-    return run_comm_batch(TorchMpLauncher(num_gpus), _per_rank_batch, kwargs_list)
+    return run_comm_batch(
+        TorchMpLauncher(num_gpus), partial(_per_rank_batch, time_call=time_call), kwargs_list
+    )
 
 
-def _per_rank_batch(*, rank: int, world_size: int, specs: list[dict]) -> list[dict] | None:
+def _per_rank_batch(
+    *, rank: int, world_size: int, specs: list[dict], time_call: Callable[..., float]
+) -> list[dict] | None:
     # SGLang asks the driver whether the GPUs reach each other, instead of starting a process per
     # pair to copy a tensor. Either way the answer only turns the custom all-reduce on or off.
     os.environ.setdefault("SGLANG_SKIP_P2P_CHECK", "1")
@@ -48,7 +63,7 @@ def _per_rank_batch(*, rank: int, world_size: int, specs: list[dict]) -> list[di
         if not bool((reduced == world_size * (world_size + 1) / 2).all()):
             raise KernelLaunchFailed("the all-reduce returned a wrong sum")
         del reduced
-        time_ms = _time_ms(torch, group, tensor, nbytes)
+        time_ms = time_call(torch, group, tensor, nbytes)
         if rank == 0:
             tier = "custom all-reduce" if group.ca_comm.should_custom_ar(tensor) else "NCCL"
             print(f"[all_reduce] {nbytes} bytes: {tier}")
@@ -59,6 +74,10 @@ def _per_rank_batch(*, rank: int, world_size: int, specs: list[dict]) -> list[di
     # The ranks release the custom all-reduce's shared buffers together, while their group exists.
     group.destroy()
     return results if rank == 0 else None
+
+
+def _time(torch, group, tensor, _nbytes: int) -> float:
+    return collective_time_ms(torch, lambda: group.all_reduce(tensor))
 
 
 def _time_ms(torch, group, tensor, nbytes: int) -> float:
@@ -72,4 +91,4 @@ def _time_ms(torch, group, tensor, nbytes: int) -> float:
     )
     if in_graph != outside:
         return RefusedTime(f"in a CUDA graph SGLang takes {in_graph}, the timer {outside}")
-    return collective_time_ms(torch, lambda: group.all_reduce(tensor))
+    return _time(torch, group, tensor, nbytes)

@@ -374,3 +374,42 @@ for _backend, _summary in (
             ),
         )
     )
+
+# SGLang's MLA stores each half of kv_b_proj as its own contiguous [heads, n, k] tensor and
+# reads the query next to its RoPE part. Its attention output has padding heads.
+for _half, _summary in (
+    (
+        "q_absorb",
+        "SGLang's torch.bmm for query absorption: a token-major query whose heads are k + 64 wide, "
+        "a contiguous weight per layer, a head-major product.",
+    ),
+    (
+        "v_up",
+        "SGLang's torch.bmm for value expansion: an attention output padded to 64 heads "
+        "(128 above 32 heads), a contiguous weight per layer, a token-major product without "
+        "padding.",
+    ),
+):
+    register(
+        KernelProfilerSpec(
+            kernel_kind=KIND,
+            backend=f"sglang_mla_{_half}",
+            supports=BackendSupport(compute=frozenset({DType.BF16})),
+            runner_ref=RunnerRef(
+                module_name="profiling.runners.gemm.batched_gemm_head_weights_sglang",
+                function_name=f"profile_sglang_mla_{_half}",
+            ),
+            table_name=KIND,
+            args_schema=BatchedGemmArgs,
+            metric_family=MetricFamily.COMPUTE,
+            batch_outlier_policy=BatchOutlierPolicy(),
+            subprocess_env="sglang_hy41_env",
+            doc=BackendDoc(
+                summary=_summary,
+                url=(
+                    "https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/"
+                    "deepseek_common/attention_forward_methods/forward_mla.py"
+                ),
+            ),
+        )
+    )
