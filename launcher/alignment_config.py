@@ -15,7 +15,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from alignment.credentials import is_credential_name
 from alignment.image_runtime import ENGINE_IMAGES, NSYS, in_image
 from alignment.load_generator.config import LoadGeneratorConfig
 from alignment.profiler.config import (
@@ -404,12 +403,6 @@ def _validate_python_runtime(config: PythonRuntimeConfig) -> None:
         raise ValueError(
             "invalid profile config: python_runtime.environment must map non-empty "
             "variable names to strings"
-        )
-    credentials = sorted(filter(is_credential_name, config.environment))
-    if credentials:
-        raise ValueError(
-            "invalid profile config: python_runtime.environment is saved with the capture "
-            f"and must not hold credentials: {credentials}"
         )
     launcher_owned = {
         "CUDA_VISIBLE_DEVICES",

@@ -14,9 +14,17 @@ and may expose several devices when tensor parallelism is enabled.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from ..credentials import is_credential_name
 from ..load_generator.config import LoadGeneratorConfig
+
+
+def _refuse_credentials(where: str, names: Iterable[str]) -> None:
+    """A config is saved with the capture, and so are the server's argv and environment."""
+    if found := sorted(name for name in names if is_credential_name(name.lstrip("-"))):
+        raise ValueError(f"invalid profile config: {where} must not hold credentials: {found}")
 
 
 @dataclass(frozen=True)
@@ -44,6 +52,10 @@ class PythonRuntimeConfig:
     environment: dict[str, str] = field(default_factory=dict)
     lock_timeout_seconds: float = 900.0
     install_timeout_seconds: float = 1800.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.environment, dict):
+            _refuse_credentials("python_runtime.environment", map(str, self.environment))
 
 
 @dataclass
@@ -97,6 +109,10 @@ class ServerConfig:
     # one node's devices, the same on every node.
     nnodes: int = 1
     extra_args: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        options = [str(arg).partition("=")[0] for arg in self.extra_args or []]
+        _refuse_credentials("server.extra_args", [o for o in options if o.startswith("--")])
 
 
 @dataclass

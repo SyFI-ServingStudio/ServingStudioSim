@@ -31,13 +31,22 @@ _VARIABLE = re.compile(
     rb"|AUTHORIZATION)(?:_[A-Z0-9_]+)?)"
     rb"(?:=|\x12(?:[\x01-\x7f]|[\x80-\xff][\x01-\x7f])|[\"']?: ?)[\"']?" + _VALUE % b"{1,64}"
 )
-#: A config key or option, searched in lower-cased data.
+#: A config key, searched in lower-cased data. An unquoted short value is prose.
 _CONFIG_KEY = re.compile(
-    rb"(?P<name>key|password|passwd|passphrase|authorization)"
-    rb"[\"']?(?:=|: ?)[\"']?" + _VALUE % b"{8,64}"
+    rb"(?P<name>key|token|secret|password|passwd|passphrase|authorization)"
+    rb"[\"']?(?:=|: ?)\[?(?:[\"'](?=[^\"']{1,64}[\"'])"
+    + (_VALUE % b"{1,64}")
+    + rb"|(?P<bare>[!#-&(-+\--~]{8,64}))"
+)
+#: A command-line option and its value, in one string or in a list of them.
+_OPTION = re.compile(
+    rb"--(?P<name>[a-z][a-z_-]{2,40})(?:=|[\"']?,?\s{1,40}(?:- )?)[\"']?" + _VALUE % b"{1,64}"
 )
 #: `cache_key: ...` is no credential, `api_key: ...` is.
-_CONFIG_NAME = re.compile(r"(?:(?:api|access|secret|private)[_-]?key|pass\w+|authorization)$")
+_CONFIG_NAME = re.compile(
+    r"(?:(?:api|access|secret|private)[_-]?key|(?:access|auth|refresh|bearer|api|hf)[_-]?token"
+    r"|secret|pass\w+|authorization)$"
+)
 _KNOWN_FORMAT = re.compile(
     rb"(?:hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{30,}"
     rb"|github_pat_\w{30,}|sk-[A-Za-z0-9_-]{30,}|rpa_[A-Z0-9]{30,}|pplx-[A-Za-z0-9]{30,}"
@@ -45,7 +54,7 @@ _KNOWN_FORMAT = re.compile(
     rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 #: No value, or a reference to one.
-_PLACEHOLDER = re.compile(rb"(?i:null|none|true|false)\b|\$|<|\{|\*\*\*")
+_PLACEHOLDER = re.compile(rb"(?i:null|none|true|false)\b|\$|<|\{|\*\*\*|--")
 #: Shorter names (`KEY=`, `PAT=`) turn up by chance in gigabytes of compressed data.
 _MIN_NAME = 5
 
@@ -61,15 +70,18 @@ def find_credential(data: bytes) -> str | None:
     for match in _KNOWN_FORMAT.finditer(data):
         if not re.match(rb"[A-Za-z0-9_-]", data[max(0, match.start() - 1) : match.start()]):
             return match.group(0)[:4].decode() + "..."
-    for pattern, text in ((_VARIABLE, data), (_CONFIG_KEY, data.lower())):
+    for pattern, text in ((_VARIABLE, data), (_CONFIG_KEY, data.lower()), (_OPTION, data)):
         for match in pattern.finditer(text):
-            before = text[max(0, match.start() - 64) : match.start()]
-            name = (re.search(rb"[A-Za-z0-9_-]*$", before).group(0) + match["name"]).decode()
+            name = match["name"]
+            if pattern is not _OPTION:
+                before = text[max(0, match.start() - 64) : match.start()]
+                name = re.search(rb"[A-Za-z0-9_-]*$", before).group(0) + name
+            name = name.decode()
             if (
                 len(name) >= _MIN_NAME
                 and is_credential_name(name)
-                and (pattern is _VARIABLE or _CONFIG_NAME.search(name))
-                and not _PLACEHOLDER.match(match["value"])
+                and (pattern is not _CONFIG_KEY or _CONFIG_NAME.search(name))
+                and not _PLACEHOLDER.match(match["value"] or match["bare"])
             ):
                 return name
     return None

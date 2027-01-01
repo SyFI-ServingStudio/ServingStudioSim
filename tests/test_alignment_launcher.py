@@ -662,6 +662,12 @@ def test_python_runtime_cannot_override_launcher_owned_environment(tmp_path):
         load_profile_config(paths["profile"])
 
 
+@pytest.mark.parametrize("arguments", [["--api-key", "x"], ["--api-key=x"]])
+def test_server_arguments_refuse_credentials(arguments):
+    with pytest.raises(ValueError, match=r"server.extra_args .*\['--api-key'\]"):
+        ServerConfig(model_path="model", extra_args=["--port", "1", *arguments])
+
+
 def test_python_runtime_environment_refuses_credentials(tmp_path):
     paths = _phase_configs(tmp_path)
     raw = yaml.safe_load(paths["profile"].read_text())

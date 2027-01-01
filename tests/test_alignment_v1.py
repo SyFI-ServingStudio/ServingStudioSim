@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -50,10 +51,7 @@ def test_cuda_profiler_api_nsys_prefix_targets_spawned_worker(tmp_path):
         tmp_path / "profile",
     )
 
-    assert prefix[: prefix.index("profile")] == [
-        *nsys_capture.private_processes(),
-        str(executable.path),
-    ]
+    assert prefix[: prefix.index("profile")] == [str(executable.path)]
     assert "--trace-fork-before-exec=true" in prefix
     assert "--cuda-event-trace=false" in prefix
     assert "--cuda-flush-interval=10000" in prefix
@@ -1888,8 +1886,9 @@ def test_forward_ordinal_ranks_may_start_at_different_forwards(tmp_path):
 
 
 def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path, monkeypatch):
-    # As in a container, whose paths and host name are neutral already.
+    # As in an engine image, whose host name and output path are neutral already.
     monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "OUT", tmp_path)
     root = tmp_path / "nsight"
     for name, body in (
         ("target-linux-x64/nsys", "#!/bin/sh\n"),
@@ -1957,13 +1956,12 @@ def test_a_host_without_user_namespaces_still_converts(tmp_path, monkeypatch, un
         refused = subprocess.CompletedProcess([], 1)
         monkeypatch.setattr(nsys_capture.subprocess, "run", lambda *_a, **_k: refused)
     raw = tmp_path / "nsys" / "a.qdstrm"
-    raw.parent.mkdir()
-    nsys_capture.record_capture(raw)
+    assert nsys_capture.start_capture([raw]) == nsys_capture.private_processes() != []
     argv = nsys_capture.import_argv(Path("/importer"), raw, raw.with_suffix(".rep"))
     assert argv == ["/importer", "-i", str(raw), "-o", str(raw.with_suffix(".rep")), "-f"]
     assert json.loads((tmp_path / "nsys/a.privacy.json").read_text())["private"] == [
         "captured under this host's name",
-        "converted under this host's name and path",
+        "converted under this machine's name and path",
     ]
     assert raw.parent.stat().st_mode & 0o777 == 0o700
 
@@ -1974,7 +1972,42 @@ def test_a_container_report_is_private_only_if_a_credential_was_readable(
 ):
     monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
     monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: seen)
-    nsys_capture.record_capture(tmp_path / "a.nsys-rep")
+    assert nsys_capture.start_capture([tmp_path / "a.nsys-rep"]) == []
     reasons = json.loads((tmp_path / "a.privacy.json").read_text())["private"]
     assert len(reasons) == len(seen)
     assert all("RUNPOD_API_KEY" in reason for reason in reasons)
+
+
+def test_a_report_converted_under_a_path_of_its_own_is_private(tmp_path, monkeypatch):
+    """A container may mount the run where the host has it."""
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: [])
+    record = tmp_path / "a.privacy.json"
+    nsys_capture.start_capture([tmp_path / "a.nsys-rep"], converted_in=tmp_path)
+    assert json.loads(record.read_text())["private"] == ["converted under this machine's path"]
+    monkeypatch.setattr(nsys_capture, "OUT", tmp_path)
+    nsys_capture.start_capture([tmp_path / "a.nsys-rep"], converted_in=tmp_path)
+    assert json.loads(record.read_text())["private"] == []
+
+
+def test_a_proc_of_other_processes_counts_as_the_hosts(monkeypatch):
+    monkeypatch.setattr(nsys_capture.os, "readlink", lambda _path: str(os.getpid() + 1))
+    assert nsys_capture.shares_host("pid")
+
+
+def test_a_record_is_sealed_to_the_first_finished_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: [])
+    report, old = tmp_path / "a.nsys-rep", tmp_path / "old.nsys-rep"
+    old.write_bytes(b"captured before there were records")
+    nsys_capture.start_capture([report])
+    record = tmp_path / "a.privacy.json"
+    assert "report_sha256" not in json.loads(record.read_text())
+    report.write_bytes(b"events")
+    nsys_capture.seal_reports(tmp_path)
+    sealed = record.read_text()
+    assert json.loads(sealed)["report_sha256"] == hashlib.sha256(b"events").hexdigest()
+    report.write_bytes(b"other events")
+    nsys_capture.seal_reports(tmp_path)
+    assert record.read_text() == sealed
+    assert not (tmp_path / "old.privacy.json").exists()

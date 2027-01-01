@@ -22,15 +22,18 @@ instrument that child before its `exec` rather than only tracing the API server.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from alignment.credentials import readable_credentials
+from alignment.image_runtime import OUT
 
 from .config import NsysConfig
 
@@ -95,8 +98,10 @@ def shares_host(kind: str) -> bool:
     """Whether this process sees the host's own processes (`pid`) or host name (`uts`).
 
     True on a host, and in a container started without a namespace of its own
-    (enroot), whatever started it.
+    (enroot) or with the host's `/proc`, whatever started it.
     """
+    if kind == "pid" and os.readlink("/proc/self") != str(os.getpid()):
+        return True
     return os.stat(f"/proc/self/ns/{kind}").st_ino == _HOST_NAMESPACES[kind]
 
 
@@ -116,6 +121,29 @@ def private_processes() -> list[str]:
         *("unshare", "--map-current-user", "--pid", "--mount-proc", "--fork", "--kill-child"),
         *("sh", "-c", '"$@"; exit $?', "sh"),
     ]
+
+
+def start_capture(reports: Sequence[Path], *, converted_in: Path | None = None) -> list[str]:
+    """The argv prefix for nsys on this machine, which is about to capture `reports`.
+
+    Called where nsys will run, a peer node included. It records beside each
+    report what speaks against publishing it: `alignment-campaign bundle` takes
+    only a report with nothing against it. Searching the report afterwards is no
+    substitute: parts of it are compressed, and another machine does not know
+    this one's name. `converted_in` is the directory in which nsys converts the
+    report itself, if it does.
+    """
+    reasons = []
+    if shares_host("uts"):
+        reasons.append("captured under this host's name")
+    if not shares_host("pid") and (names := readable_credentials()):
+        reasons.append(f"nsys could read {', '.join(names)} of a process in this container")
+    if converted_in is not None and not _in_image_output(converted_in):
+        reasons.append("converted under this machine's path")
+    for report in reports:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        _write_privacy(report, {"private": reasons})
+    return private_processes()
 
 
 def build_nsys_prefix(
@@ -141,7 +169,6 @@ def build_nsys_prefix(
         )
 
     prefix = [
-        *private_processes(),
         str(executable.path),
         "profile",
         # Required by vLLM's own Nsight profiling guide. Without this, a trace
@@ -180,33 +207,36 @@ PRIVACY_SUFFIX = ".privacy.json"
 
 
 def privacy_record(report: Path) -> Path:
-    """The record beside a report (raw or converted) of why it must stay private.
-
-    A report with a reason is published by nobody and its directory readable only
-    by this user."""
+    """The record beside a report (raw or converted) of why it must stay private."""
     return report.with_suffix(PRIVACY_SUFFIX)
 
 
-def _write_privacy(report: Path, reasons: list[str]) -> None:
-    privacy_record(report).write_text(json.dumps({"private": reasons}, indent=2) + "\n")
-    if reasons:
+def _read_privacy(report: Path) -> dict | None:
+    path = privacy_record(report)
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def _write_privacy(report: Path, record: dict) -> None:
+    """Write `record`; the directory of a report that must stay private is this user's alone."""
+    privacy_record(report).write_text(json.dumps(record, indent=2) + "\n")
+    if record["private"]:
         report.parent.chmod(0o700)
-        print(f"[profile] {report.stem}: nsys report for local use only: {'; '.join(reasons)}")
+        reasons = "; ".join(record["private"])
+        print(f"[profile] {report.stem}: nsys report for local use only: {reasons}")
 
 
-def record_capture(report: Path) -> None:
-    """Record, on the machine about to capture `report`, what nsys will see there.
+def seal_reports(nsys_dir: Path) -> None:
+    """Bind each new record in `nsys_dir` to its finished report, by checksum.
 
-    `alignment-campaign bundle` publishes a report only if nothing was recorded
-    against it. Searching the report afterwards is no substitute: parts of it are
-    compressed, and another machine does not know this one's name.
+    Until then the record vouches for nothing: the capture may have failed and
+    left another report under that name.
     """
-    reasons = []
-    if shares_host("uts"):
-        reasons.append("captured under this host's name")
-    if not shares_host("pid") and (names := readable_credentials()):
-        reasons.append(f"nsys could read {', '.join(names)} of a process in this container")
-    _write_privacy(report, reasons)
+    for report in sorted(nsys_dir.glob("*.nsys-rep")):
+        record = _read_privacy(report)
+        if record is not None and "report_sha256" not in record:
+            with report.open("rb") as handle:
+                record["report_sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
+            _write_privacy(report, record)
 
 
 def importer_of(executable: ResolvedNsysExecutable) -> Path:
@@ -221,26 +251,31 @@ def importer_of(executable: ResolvedNsysExecutable) -> Path:
 _NEUTRAL = 'hostname capture; mount --bind "$1" /mnt; shift; cd /; exec "$@"'
 
 
+def _in_image_output(directory: Path) -> bool:
+    """Whether `directory` is a pass directory as an engine image mounts it."""
+    return not shares_host("uts") and directory.resolve().is_relative_to(OUT)
+
+
 def import_argv(importer: Path, raw_path: Path, partial_path: Path) -> list[str]:
     """The importer's argv, so that the report names neither this host nor its paths.
 
     The importer records the absolute input path and the host name in the
-    report. On a host it therefore runs in its own user, host-name and mount
-    namespaces. A container with a host name of its own has neutral paths too,
-    and may not create another. A host that forbids them still converts: the
-    report is as good for local use, and is recorded as private.
+    report. Outside an engine image's own output directory it therefore runs in
+    its own user, host-name and mount namespaces. Where those are forbidden it
+    still converts: the report is as good for local use, and is recorded as
+    private.
     """
     plain = [str(importer), "-i", str(raw_path), "-o", str(partial_path), "-f"]
-    if not shares_host("uts"):
+    if _in_image_output(raw_path.parent):
         return plain
     namespaces = ["unshare", "--map-root-user", "--uts", "--mount"]
     if (
         shutil.which("unshare") is None
         or subprocess.run([*namespaces, "hostname", "capture"], capture_output=True).returncode
     ):
-        record = privacy_record(raw_path)
-        known = json.loads(record.read_text())["private"] if record.is_file() else []
-        _write_privacy(raw_path, [*known, "converted under this host's name and path"])
+        record = _read_privacy(raw_path) or {"private": []}
+        record["private"].append("converted under this machine's name and path")
+        _write_privacy(raw_path, record)
         return plain
     return [
         *namespaces,

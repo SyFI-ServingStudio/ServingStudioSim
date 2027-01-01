@@ -157,7 +157,8 @@ def begin_capture(log_dir: Path) -> None:
     _write_record(log_dir, {"complete": False, "started_at": time.time()})
     for name in ("profile_result.json", ".complete"):
         (log_dir / name).unlink(missing_ok=True)
-    shutil.rmtree(log_dir / "nsys", ignore_errors=True)
+    if (log_dir / "nsys").exists():
+        shutil.rmtree(log_dir / "nsys")
 
 
 def write_capture_record(log_dir: Path, record: dict[str, Any]) -> None:

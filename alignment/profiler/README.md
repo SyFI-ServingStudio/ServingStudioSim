@@ -435,13 +435,15 @@ agent of yours, with the API keys they export. So:
 - the server is started with only the variables that an engine, its libraries or
   its compilers read, and never a credential such as `HF_TOKEN`
   (`alignment/profiler/engine_env.py`). Put any other variable a capture needs in
-  the config's `python_runtime.environment`, which refuses a credential.
+  the config's `python_runtime.environment`. That and `server.extra_args` refuse a
+  credential, because both are saved with the capture.
 
 Beside each report, `<case>.privacy.json` lists what speaks against publishing it:
-captured or converted under a host's own name, or in a container where a process
-holds a credential (a RunPod pod's `RUNPOD_API_KEY`). Such a report is fine for
+captured or converted under a host's own name or path, or in a container where a
+process holds a credential (a RunPod pod's `RUNPOD_API_KEY`). Each node writes its
+own, and the finish step adds the finished report's sha256. Such a report is fine for
 local use; its directory is made readable only by you, and `alignment-campaign
-bundle` refuses it, as it does a report without that file.
+bundle` refuses it, as it does a report that no such file describes.
 Never run a bare `nsys profile` on a host for a report you mean to share.
 
 NSYS exports the CUPTI runtime and kernel tables without lookup indexes. Before

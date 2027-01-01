@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from alignment.image_runtime import container_cache_path, image_tag
+from alignment.profiler import nsys_capture
 from launcher.alignment_campaign import bundle as bundle_module
 from launcher.alignment_campaign import check as check_module
 from launcher.alignment_campaign import execute
@@ -110,10 +111,14 @@ def _write_capture(case_dir: Path, pass_name: str, *, host, home: Path) -> Path:
     (capture / "trace.sqlite").write_bytes(b"regenerable")
     # nsys keeps each device's bare UUID; that is published, not refused.
     (capture / "blob.nsys-rep").write_bytes(b"\x00" + UUIDS[0][4:].encode() + b"\x01measured\x02")
-    for name in ("blob", "trace"):
-        (capture / f"{name}.privacy.json").write_text('{"private": []}')
+    _publishable(capture / "blob.nsys-rep")
     mark_complete(capture)
     return capture
+
+
+def _publishable(report: Path) -> None:
+    nsys_capture._write_privacy(report, {"private": []})
+    nsys_capture.seal_reports(report.parent)
 
 
 def _bundle(campaign, dest):
@@ -207,7 +212,7 @@ def test_bundle_follows_a_symlinked_subdirectory(campaign, tmp_path):
     real = tmp_path / "elsewhere"
     real.mkdir()
     (real / "trace.nsys-rep").write_bytes(b"\x00kernels\x00")
-    (real / "trace.privacy.json").write_text('{"private": []}')
+    _publishable(real / "trace.nsys-rep")
     (out_root / case.slug / pass_name / "nsys").symlink_to(real)
     report = _bundle(campaign, tmp_path / "bundle")
     assert (report.dest / case.slug / pass_name / "nsys" / "trace.nsys-rep").is_file()
@@ -228,6 +233,7 @@ def test_bundle_refuses_a_binary_that_names_the_user_or_a_host_path(campaign, tm
     (out_root / case.slug / pass_name / "trace.nsys-rep").write_bytes(
         b"\x00ENV=" + payload.encode() + b"\x00"
     )
+    _publishable(out_root / case.slug / pass_name / "trace.nsys-rep")
     with pytest.raises(bundle_module.BundleError, match="trace.nsys-rep"):
         _bundle(campaign, tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
@@ -245,7 +251,14 @@ def test_bundle_refuses_a_report_that_is_not_recorded_as_publishable(campaign, t
     record.unlink()
     with pytest.raises(bundle_module.BundleError, match="no record"):
         _bundle(campaign, tmp_path / "bundle")
-    record.write_text('{"private": []}')
+    record.write_text('{"private": []}')  # the capture never finished
+    with pytest.raises(bundle_module.BundleError, match="no record"):
+        _bundle(campaign, tmp_path / "bundle")
+    record.write_text('{"private": [], "report_sha256": "0"}')
+    with pytest.raises(bundle_module.BundleError, match="is not the report"):
+        _bundle(campaign, tmp_path / "bundle")
+    record.unlink()
+    _publishable(capture / "blob.nsys-rep")
     for name in ("blob.qdstrm", "blob.partial.nsys-rep"):
         (capture / name).write_bytes(b"events")
         with pytest.raises(bundle_module.BundleError, match="unfinished nsys report"):
@@ -273,12 +286,18 @@ _FAKE = "x1" * 20
         ("env.json", json.dumps({"HF_TOKEN": _FAKE}), "HF_TOKEN"),
         ("env.json", json.dumps({"DB_PASSWORD": "p@s!"}), "DB_PASSWORD"),
         ("server.yaml", f"api_key: {_FAKE}", "api_key"),
+        ("server.json", json.dumps({"access_token": "abc"}), "access_token"),
+        ("server.json", json.dumps({"client_secret": "a!c"}), "client_secret"),
+        ("launch.json", json.dumps({"argv": ["serve", "--api-key", "abc"]}, indent=2), "api-key"),
+        ("server.log", "serve --api-key=abc --port 1", "api-key"),
         ("note.txt", f"header ghp_{_FAKE}", "ghp_"),
     ],
 )
 def test_bundle_refuses_a_credential_without_printing_it(campaign, tmp_path, name, payload, named):
     _, _, out_root, case, pass_name = campaign
     (out_root / case.slug / pass_name / name).write_bytes(payload.encode())
+    if name.endswith(".nsys-rep"):
+        _publishable(out_root / case.slug / pass_name / name)
     with pytest.raises(bundle_module.BundleError, match=f"a credential .{named}") as error:
         _bundle(campaign, tmp_path / "bundle")
     assert _FAKE not in str(error.value)
@@ -289,7 +308,8 @@ def test_bundle_accepts_variables_that_only_look_like_credentials(campaign, tmp_
     (out_root / case.slug / pass_name / "note.txt").write_text(
         "TOKENIZERS_PARALLELISM=false HF_TOKEN= MAX_TOKENS=123456789 task-0123456789abcdef0123456789abcdef\n"
         "NUM_TOKEN_BLOCKS=12345678901 HF_TOKEN_PATH=/cache/token HF_TOKEN=$HF_TOKEN api_key=None\n"
-        "cache_key: 0123456789abcdef\n"
+        "cache_key: 0123456789abcdef pad_token: '<pad>' password: see the docs\n"
+        "--skip-tokenizer-init --api-key --port 1\n"
     )
     _bundle(campaign, tmp_path / "bundle")
 

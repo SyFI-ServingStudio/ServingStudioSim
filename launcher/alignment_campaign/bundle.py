@@ -40,8 +40,9 @@ format. A hit refuses the bundle and is named without its value.
 
 Both searches see only plain text, and only this machine's names, so for a
 `.nsys-rep` they are a backstop. What decides is the record the capture left
-beside it (`nsys_capture.record_capture`): a report is bundled only if that
-exists and holds nothing against it. A raw or half-converted report is refused.
+beside it (`nsys_capture.start_capture`): a report is bundled only if that exists, is of
+this very file and holds nothing against it. A raw or half-converted report is
+refused.
 
 GPU UUIDs are replaced in text but not refused: nsys stores each device's bare
 UUID in the `.nsys-rep`, and blocking it would refuse every capture. A
@@ -212,10 +213,15 @@ def _unpublishable_report(path: Path) -> str | None:
         return "is an unfinished nsys report; run `alignment profile --resume` on the pass"
     if path.suffix != ".nsys-rep":
         return None
-    reasons = _read_json(privacy_record(path)).get("private")
-    if not isinstance(reasons, list):
+    record = _read_json(privacy_record(path))
+    reasons = record.get("private")
+    if reasons:
+        return f"must stay private: {'; '.join(map(str, reasons))}"
+    if reasons is None or "report_sha256" not in record:
         return "has no record that it was captured without this machine's data; capture it again"
-    return f"must stay private: {'; '.join(map(str, reasons))}" if reasons else None
+    if record["report_sha256"] != _sha256(path):
+        return f"is not the report that {privacy_record(path).name} describes"
+    return None
 
 
 def _gpu_uuids(pass_dir: Path) -> list[str]:

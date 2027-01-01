@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .engine_env import engine_environment
-from .nsys_capture import record_capture
+from .nsys_capture import start_capture
 
 PEER_DIR_ENV = "VIBESIM_PEER_DIR"
 NODE_RANK_ENV = "VIBESIM_NODE_RANK"
@@ -506,11 +506,13 @@ def _serve_one(topo: Topology, rundir: Path) -> None:
         env.update(spec["env"])
         log_path = Path(spec["log"])
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = spec["argv"]
         if spec.get("nsys_report"):
-            record_capture(Path(spec["nsys_report"]))
+            report = Path(spec["nsys_report"])
+            argv = start_capture([report], converted_in=report.parent) + argv
         log = log_path.open("w")
         proc = subprocess.Popen(
-            spec["argv"],
+            argv,
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,

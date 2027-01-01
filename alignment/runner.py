@@ -580,7 +580,8 @@ class _Session:
         for item in self.passes:
             server_session.begin_capture(item.log_dir)
         shutil.rmtree(self.dir, ignore_errors=True)
-        self.dir.mkdir(parents=True)
+        # Whole reports are written here, and stay if the capture fails.
+        self.dir.mkdir(parents=True, mode=0o700)
         cfgs = [item.cfg for item in self.passes]
         self.driver, fork_python, server_argv, env, runtime_provenance = _server_launch(cfgs)
         facts = capture_facts.record(self.lead, env, self.passes[0].log_dir)
@@ -590,16 +591,20 @@ class _Session:
         prefix: list[str] = []
         if nsys_cfgs:
             self.nsys = nsys_capture.resolve_nsys_executable(nsys_cfgs[0].executable)
-            for item in self.passes:
-                if item.is_nsys:
-                    item.nsys_dir.mkdir(parents=True, exist_ok=True)
-                    nsys_capture.record_capture(item.nsys_dir / f"{item.cfg.name}.nsys-rep")
             if not self.whole_at_exit:
                 # nsys puts them in its TMPDIR; the server keeps the one it had.
                 self.raw_reports = Path(tempfile.mkdtemp(prefix="nsys-"))
                 server_tmp = env.get("TMPDIR") or "/tmp"
                 env["TMPDIR"] = str(self.raw_reports)
-            prefix = nsys_capture.build_nsys_prefix(
+            prefix = nsys_capture.start_capture(
+                [
+                    item.nsys_dir / f"{item.cfg.name}.nsys-rep"
+                    for item in self.passes
+                    if item.is_nsys
+                ],
+                converted_in=self.dir if self.whole_at_exit else None,
+            )
+            prefix += nsys_capture.build_nsys_prefix(
                 self.nsys,
                 nsys_cfgs[0],
                 self.report_stem,
@@ -1343,6 +1348,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
             nsys_capture.resolve_nsys_executable(cfg.nsys.executable), raw
         )
     rep = rep_alt if rep_alt.exists() else out_rep
+    nsys_capture.seal_reports(rep.parent)
     sqlite_path = rep.with_suffix(".sqlite")
     # A pure function of the immutable `.nsys-rep`, so an existing export is kept.
     if not sqlite_path.is_file():
