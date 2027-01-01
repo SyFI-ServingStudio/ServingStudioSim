@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -48,7 +49,10 @@ def test_cuda_profiler_api_nsys_prefix_targets_spawned_worker(tmp_path):
         tmp_path / "profile",
     )
 
-    assert prefix[0] == str(executable.path)
+    assert prefix[: prefix.index("profile")] == [
+        *nsys_capture.private_processes(),
+        str(executable.path),
+    ]
     assert "--trace-fork-before-exec=true" in prefix
     assert "--cuda-event-trace=false" in prefix
     assert "--cuda-flush-interval=10000" in prefix
@@ -1882,7 +1886,9 @@ def test_forward_ordinal_ranks_may_start_at_different_forwards(tmp_path):
     ) == 5
 
 
-def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path):
+def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path, monkeypatch):
+    # As in an image, whose paths and host name are neutral already.
+    monkeypatch.setenv("VIBESIM_CAPTURE_RUNTIME", "in-image")
     root = tmp_path / "nsight"
     for name, body in (
         ("target-linux-x64/nsys", "#!/bin/sh\n"),
@@ -1898,3 +1904,50 @@ def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path):
     report = nsys_capture.import_report(executable, raw)
     assert (report.name, report.read_text()) == ("case.a.nsys-rep", "events")
     assert sorted(path.name for path in tmp_path.iterdir()) == ["case.a.nsys-rep", "nsight"]
+
+
+@pytest.mark.skipif(
+    subprocess.run(["unshare", "-rum", "true"], capture_output=True).returncode != 0,
+    reason="this host forbids unprivileged user namespaces",
+)
+def test_on_a_host_the_importer_sees_a_neutral_path_and_host_name(tmp_path, monkeypatch):
+    monkeypatch.delenv("VIBESIM_CAPTURE_RUNTIME", raising=False)
+    importer = tmp_path / "nsight/host-linux-x64/QdstrmImporter"
+    importer.parent.mkdir(parents=True)
+    importer.write_text('#!/bin/sh\necho "$2 $(hostname) $(pwd)" > "$4"\n')
+    importer.chmod(0o755)
+    executable = nsys_capture.ResolvedNsysExecutable(
+        tmp_path / "nsight/target-linux-x64/nsys", "1", True
+    )
+    raw = tmp_path / "a case.qdstrm"
+    raw.write_text("events")
+    report = nsys_capture.import_report(executable, raw)
+    assert report.read_text() == "/mnt/a case.qdstrm capture /\n"
+    assert not raw.exists()
+
+
+@pytest.mark.skipif(
+    subprocess.run(["unshare", "-cpf", "--mount-proc", "true"], capture_output=True).returncode
+    != 0,
+    reason="this host forbids unprivileged user namespaces",
+)
+def test_on_a_host_nsys_sees_no_process_but_its_own(monkeypatch):
+    """nsys copies the environment of every process it can read into the report."""
+    monkeypatch.delenv("VIBESIM_CAPTURE_RUNTIME", raising=False)
+    listing = [*nsys_capture.private_processes(), "sh", "-c", "echo /proc/[0-9]*; id -u; exit 7"]
+    seen = subprocess.run(listing, capture_output=True, text=True)
+    processes, uid = seen.stdout.split("\n")[:2]
+    assert processes.split() == ["/proc/1", "/proc/2"]
+    assert (int(uid), seen.returncode) == (os.getuid(), 7)
+
+    monkeypatch.setenv("VIBESIM_CAPTURE_RUNTIME", "in-image")
+    assert nsys_capture.private_processes() == []
+
+
+def test_a_host_without_user_namespaces_still_converts(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("VIBESIM_CAPTURE_RUNTIME", raising=False)
+    refused = subprocess.CompletedProcess([], 1)
+    monkeypatch.setattr(nsys_capture.subprocess, "run", lambda *_a, **_k: refused)
+    argv = nsys_capture.import_argv(Path("/importer"), tmp_path / "a.qdstrm", tmp_path / "a.rep")
+    assert argv == ["/importer", "-i", f"{tmp_path}/a.qdstrm", "-o", f"{tmp_path}/a.rep", "-f"]
+    assert "not publishable" in capsys.readouterr().out

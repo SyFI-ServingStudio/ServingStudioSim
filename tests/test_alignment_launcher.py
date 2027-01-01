@@ -557,6 +557,25 @@ def test_profile_server_env_drops_inherited_vllm_api_key(tmp_path, monkeypatch):
     assert server_env["PATH"] == f"{fork_python.parent}:/ambient/bin"
 
 
+@pytest.mark.parametrize("driver", [vllm_server, sglang_server])
+@pytest.mark.parametrize("runtime", ["in-image", ""])
+def test_profile_server_env_has_no_credentials_or_unrelated_variables(
+    tmp_path, monkeypatch, driver, runtime
+):
+    """nsys writes this environment into a report that may be published."""
+    monkeypatch.setenv("VIBESIM_CAPTURE_RUNTIME", runtime)
+    for name in ("RUNPOD_API_KEY", "HF_TOKEN", "AWS_SECRET_ACCESS_KEY", "VLLM_API_KEY", "SSH_CLIENT"):
+        monkeypatch.setenv(name, "private-value")
+    kept = {"HF_HUB_CACHE": "/hub", "TOKENIZERS_PARALLELISM": "false", "NCCL_DEBUG": "WARN"}
+    for name, value in kept.items():
+        monkeypatch.setenv(name, value)
+
+    server_env = driver.build_server_env(str(tmp_path / "venv/bin/python"), "0")
+
+    assert "private-value" not in server_env.values()
+    assert kept.items() <= server_env.items()
+
+
 def test_sglang_nsys_preflight_rejects_a_venv_without_nvtx(tmp_path):
     fork_python = tmp_path / "python"
     fork_python.write_text("#!/bin/sh\necho missing-nvtx >&2\nexit 1\n")

@@ -700,6 +700,7 @@ class _Session:
                 "argv": argv,
                 "env": overlay,
                 "unset": unset,
+                "engine_server": True,
                 "cwd": str(REPO_ROOT),
                 "log": str(item.engine_dir / f"{cfg.name}_server.node{k}.log"),
                 "wrapped": self.nsys is not None,

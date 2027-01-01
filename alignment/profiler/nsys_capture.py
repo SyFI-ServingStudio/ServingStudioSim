@@ -28,6 +28,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from alignment.image_runtime import in_image
+
 from .config import NsysConfig
 
 
@@ -83,6 +85,24 @@ def resolve_nsys_executable(configured_path: str | None) -> ResolvedNsysExecutab
     )
 
 
+def private_processes() -> list[str]:
+    """The argv prefix that shows nsys no process but its own.
+
+    nsys copies the environment of every process it can read under `/proc` into
+    the report: on a host, all of this user's shells, editors and agents, with
+    the API keys they hold. It therefore gets a process namespace of its own. A
+    container has one. A host that forbids them cannot capture (`--runtime host`
+    only): that report would hold live keys. `sh` is the namespace's first
+    process because nsys does not reap the orphans which that process inherits.
+    """
+    if in_image():
+        return []
+    return [
+        *("unshare", "--map-current-user", "--pid", "--mount-proc", "--fork", "--kill-child"),
+        *("sh", "-c", '"$@"; exit $?', "sh"),
+    ]
+
+
 def build_nsys_prefix(
     executable: ResolvedNsysExecutable,
     config: NsysConfig,
@@ -106,6 +126,7 @@ def build_nsys_prefix(
         )
 
     prefix = [
+        *private_processes(),
         str(executable.path),
         "profile",
         # Required by vLLM's own Nsight profiling guide. Without this, a trace
@@ -150,6 +171,36 @@ def importer_of(executable: ResolvedNsysExecutable) -> Path:
     return found[0]
 
 
+#: Runs "$@" where the host is called `capture` and directory $1 is /mnt.
+_NEUTRAL = 'hostname capture; mount --bind "$1" /mnt; shift; cd /; exec "$@"'
+
+
+def import_argv(importer: Path, raw_path: Path, partial_path: Path) -> list[str]:
+    """The importer's argv, so that the report names neither this host nor its paths.
+
+    The importer records the absolute input path and the host name in the
+    report. On a host it therefore runs in its own user, host-name and mount
+    namespaces. A container is already one, and may not create another. A host
+    that forbids them still converts: the report is as good for local use, and
+    `alignment-campaign bundle` refuses to publish it.
+    """
+    plain = [str(importer), "-i", str(raw_path), "-o", str(partial_path), "-f"]
+    if in_image():
+        return plain
+    namespaces = ["unshare", "--map-root-user", "--uts", "--mount"]
+    if subprocess.run([*namespaces, "hostname", "capture"], capture_output=True).returncode:
+        print(
+            "[profile] this host forbids unprivileged user namespaces, so the nsys report "
+            "will name the host and its path: fine for local use, not publishable"
+        )
+        return plain
+    return [
+        *namespaces,
+        *("sh", "-ec", _NEUTRAL, "sh", str(raw_path.parent.resolve())),
+        *(str(importer), "-i", f"/mnt/{raw_path.name}", "-o", f"/mnt/{partial_path.name}", "-f"),
+    ]
+
+
 def import_report(executable: ResolvedNsysExecutable, raw_path: Path) -> Path:
     """Convert a raw `.qdstrm` into its sibling `.nsys-rep`, as `nsys` would have.
 
@@ -158,7 +209,7 @@ def import_report(executable: ResolvedNsysExecutable, raw_path: Path) -> Path:
     report_path = raw_path.with_suffix(".nsys-rep")
     partial_path = raw_path.with_suffix(".partial.nsys-rep")
     subprocess.run(
-        [str(importer_of(executable)), "-i", str(raw_path), "-o", str(partial_path), "-f"],
+        import_argv(importer_of(executable), raw_path, partial_path),
         check=True,
         stdout=subprocess.DEVNULL,
     )

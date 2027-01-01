@@ -42,6 +42,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .engine_env import engine_environment
+
 PEER_DIR_ENV = "VIBESIM_PEER_DIR"
 NODE_RANK_ENV = "VIBESIM_NODE_RANK"
 NODE_COUNT_ENV = "VIBESIM_NODE_COUNT"
@@ -496,7 +498,10 @@ def _serve_one(topo: Topology, rundir: Path) -> None:
     write_clock(rundir, k)
     try:
         spec = json.loads((rundir / "launch.json").read_text())[str(k)]
-        env = {key: value for key, value in os.environ.items() if key not in spec["unset"]}
+        # This node's own variables reach an engine under the head's rule; the
+        # head cannot name them in `unset`.
+        own = engine_environment() if spec.get("engine_server") else os.environ
+        env = {key: value for key, value in own.items() if key not in spec["unset"]}
         env.update(spec["env"])
         log_path = Path(spec["log"])
         log_path.parent.mkdir(parents=True, exist_ok=True)

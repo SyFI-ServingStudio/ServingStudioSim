@@ -34,8 +34,12 @@ host name of at least `MIN_BARE_TOKEN` characters anywhere (also inside a
 longer word such as `/raid/<user>_data`, which the replacement leaves); any
 hit refuses the bundle. A hit in a binary is a leak to fix where
 the capture writes it (as `container_cache_path` did for the autotune preflight
-variable). The search sees only plain text, so in a compressed `.nsys-rep`
-section it is a backstop, not a proof.
+variable). Every file is also searched for credentials (`CREDENTIAL`): an API
+key, token or password variable with a value, or a value in a known token
+format. A hit refuses the bundle and is named without its value. Both searches
+see only plain text, so in a compressed `.nsys-rep` section they are a
+backstop, not a proof; the capture keeps credentials out in the first place
+(`nsys_capture.private_processes`, `alignment/profiler/engine_env.py`).
 
 GPU UUIDs are replaced in text but not refused: nsys stores each device's bare
 UUID in the `.nsys-rep`, and blocking it would refuse every capture. A
@@ -87,6 +91,16 @@ MIN_BARE_TOKEN = 5
 #: Written last when placing a pass, so an interrupted copy never looks complete.
 COMPLETE_MARKER = ".complete"
 _CHUNK = 64 << 20
+#: A credential in plain text: a variable with a value (`NAME=value`, JSON or
+#: YAML, or the protobuf string pair nsys stores), or a known token format.
+CREDENTIAL = re.compile(
+    rb"(?P<variable>(?:API_?KEY|ACCESS_KEY|PRIVATE_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)"
+    rb"(?:_[A-Z0-9_]+)?)(?:=|\x12[\x08-\xff]\x01?|[\"']?: ?[\"']?)[A-Za-z0-9+/_.-]{8,}"
+    rb"|(?<![A-Za-z0-9_-])(?:hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}"
+    rb"|sk-[A-Za-z0-9_-]{30,}|rpa_[A-Z0-9]{30,}|pplx-[A-Za-z0-9]{30,}"
+    rb"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9-]{20,})"
+    rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
 _REVISION = re.compile(r"[0-9a-f]{40}|refs/pr/\d+")
 
 
@@ -177,8 +191,9 @@ def _name_blocked(name: str) -> bytes | None:
 
 
 def find_blocked(path: Path, pattern: re.Pattern[bytes]) -> str | None:
-    """The first blocklisted string in `path`, or None. Reads in chunks with an
-    overlap, so a token across a chunk boundary is still found."""
+    """What must not be published in `path`, or None: a blocklisted string, or a
+    credential, described without its value. Reads in chunks with an overlap,
+    so a token across a chunk boundary is still found."""
     overlap = 4096
     tail = b""
     with open(path, "rb") as handle:
@@ -186,9 +201,17 @@ def find_blocked(path: Path, pattern: re.Pattern[bytes]) -> str | None:
             chunk = handle.read(_CHUNK)
             if not chunk:
                 return None
-            match = pattern.search(tail + chunk)
+            data = tail + chunk
+            match = pattern.search(data)
             if match:
-                return match.group(0).decode(errors="replace")
+                return repr(match.group(0).decode(errors="replace"))
+            match = CREDENTIAL.search(data)
+            if match:
+                if match["variable"] is None:
+                    return f"a credential ({match.group(0)[:4].decode()}...)"
+                before = data[max(0, match.start() - 64) : match.start()]
+                name = re.search(rb"[A-Z0-9_]*$", before).group(0) + match["variable"]
+                return f"a credential ({name.decode()})"
             tail = chunk[-overlap:]
 
 
@@ -469,7 +492,7 @@ def bundle(
                 hit = find_blocked(target, pattern)
                 if hit is not None:
                     raise BundleError(
-                        f"{slug}/{relative} still contains {hit!r} after scrubbing; fix where "
+                        f"{slug}/{relative} still contains {hit} after scrubbing; fix where "
                         "the capture writes it (a binary cannot be scrubbed)"
                     )
                 record = {"sha256": _sha256(target), "size": target.stat().st_size}

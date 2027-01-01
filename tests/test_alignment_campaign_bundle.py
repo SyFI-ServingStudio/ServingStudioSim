@@ -230,6 +230,34 @@ def test_bundle_refuses_a_binary_that_names_the_user_or_a_host_path(campaign, tm
     assert not (tmp_path / "bundle").exists()
 
 
+_FAKE = "x1" * 20
+
+
+@pytest.mark.parametrize(
+    "name, payload, named",
+    [
+        ("trace.nsys-rep", f"\0RUNPOD_API_KEY={_FAKE}\0", "RUNPOD_API_KEY"),
+        ("trace.nsys-rep", f"\n\x0eRUNPOD_API_KEY\x12\x28{_FAKE}", "RUNPOD_API_KEY"),
+        ("env.json", json.dumps({"HF_TOKEN": _FAKE}), "HF_TOKEN"),
+        ("note.txt", f"header ghp_{_FAKE}", "ghp_"),
+    ],
+)
+def test_bundle_refuses_a_credential_without_printing_it(campaign, tmp_path, name, payload, named):
+    _, _, out_root, case, pass_name = campaign
+    (out_root / case.slug / pass_name / name).write_bytes(payload.encode())
+    with pytest.raises(bundle_module.BundleError, match=f"a credential .{named}") as error:
+        _bundle(campaign, tmp_path / "bundle")
+    assert _FAKE not in str(error.value)
+
+
+def test_bundle_accepts_variables_that_only_look_like_credentials(campaign, tmp_path):
+    _, _, out_root, case, pass_name = campaign
+    (out_root / case.slug / pass_name / "note.txt").write_text(
+        "TOKENIZERS_PARALLELISM=false HF_TOKEN= MAX_TOKENS=123456789 task-0123456789abcdef0123456789abcdef\n"
+    )
+    _bundle(campaign, tmp_path / "bundle")
+
+
 def test_a_short_user_name_is_never_rewritten(campaign, tmp_path, monkeypatch):
     monkeypatch.setattr(bundle_module.getpass, "getuser", lambda: "vllm")
     _, _, _, case, pass_name = campaign
