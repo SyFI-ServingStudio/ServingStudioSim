@@ -377,7 +377,9 @@ def wait_for_idle(
                 loads = json.loads(body)["loads"]
             except (json.JSONDecodeError, KeyError, TypeError):
                 loads = None
-            if loads is not None and all(
+            # A rank without a snapshot yet is missing from the list, not idle.
+            ranks = 1 if cfg is None else cfg.dp_size
+            if loads is not None and len(loads) >= ranks and all(
                 load["num_running_reqs"] == 0 and load["num_waiting_reqs"] == 0 for load in loads
             ):
                 return True

@@ -73,8 +73,11 @@ def test_a_whole_process_report_and_a_multi_node_server_are_never_shared(tmp_pat
         _pass(tmp_path, "b", "nsys", nsys=whole),
         _pass(tmp_path, "c", server={"nnodes": 2}),
         _pass(tmp_path, "d", server={"nnodes": 2}),
+        # Nothing would show that the server drained before the next pass.
+        _pass(tmp_path, "e", idle=IdleWaitConfig(enabled=False)),
+        _pass(tmp_path, "f", idle=IdleWaitConfig(enabled=False)),
     ]
-    assert _names(server_session.group_by_server(cfgs)) == [["a"], ["b"], ["c"], ["d"]]
+    assert _names(server_session.group_by_server(cfgs)) == [[name] for name in "abcdef"]
 
 
 def test_a_pass_log_has_the_startup_and_its_own_span(tmp_path):
@@ -271,7 +274,7 @@ def test_a_failed_pass_costs_only_itself_while_the_server_lives(tmp_path, engine
     assert [server_session.is_captured(tmp_path / cfg.name) for cfg in cfgs] == [True, False, True]
     assert (tmp_path / "one" / "session" / "server.log").is_file()  # kept to look into
     # Nor can the older files in its directory be finished in its place.
-    with pytest.raises(RuntimeError, match="did not complete"):
+    with pytest.raises(RuntimeError, match="did not complete.*capture it again"):
         alignment_runner.finalize_profile(cfgs[1])
 
 

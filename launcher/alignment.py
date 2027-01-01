@@ -541,7 +541,7 @@ def _run_profile(args: argparse.Namespace) -> int:
     from reference_engines.autotune_guard import POLICY_ENV
 
     configs = [
-        load_profile_config(path, require_python_runtime=not args.resume) for path in args.configs
+        load_profile_config(path, new_capture=not args.resume) for path in args.configs
     ]
     if args.resume and args.capture_only:
         raise ValueError("--resume finishes a capture and --capture-only makes one; pick one")

@@ -316,7 +316,9 @@ equal engine, GPUs, server settings, backend arguments, prewarm and nsys launch
 options. Traces and capture windows may differ, and a workload pass may run on a
 server that is under nsys (`alignment/profiler/README.md` has the measurement).
 Routing passes, which turn the timing instrumentation off, share only with each
-other. A `full` or `nvtx` nsys capture and a multi-node server run alone.
+other. A `full` or `nvtx` nsys capture and a multi-node server run alone,
+and so does a pass whose server cannot be seen to drain (`idle.enabled: false`, or vLLM
+without `enable_server_load_tracking`).
 
 The passes run in turn, the ones that time the engine first and the nsys passes
 last. Before each one the server must be idle and its prefix cache reset, and an

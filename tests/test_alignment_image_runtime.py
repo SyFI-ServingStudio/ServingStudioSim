@@ -277,7 +277,7 @@ def test_the_gpu_count_is_tp_dp_and_pp(tmp_path, engine, server, gpus):
 
     devices = ",".join(str(index) for index in range(gpus))
     cfg = load_profile_config(
-        _with_server(_config(tmp_path), engine, devices, **server), require_python_runtime=False
+        _with_server(_config(tmp_path), engine, devices, **server), new_capture=False
     )
     assert cfg.gpu_count == gpus
     assert cfg.replica_ranks == gpus // cfg.server.dp_size
@@ -292,7 +292,7 @@ def test_the_gpu_count_is_tp_dp_and_pp(tmp_path, engine, server, gpus):
     with pytest.raises(ValueError, match=f"={gpus} devices"):
         load_profile_config(
             _with_server(_config(tmp_path / "x"), engine, fewer, **server),
-            require_python_runtime=False,
+            new_capture=False,
         )
 
 
@@ -303,7 +303,7 @@ def test_an_expert_group_spans_one_pipeline_stage_including_prefill_cp(tmp_path)
         tp_size=2, expert_parallel_size=4, expert_count_reduction_group_size=4,
         extra_args=["-pcp", "2"],
     )
-    assert load_profile_config(path, require_python_runtime=False).expert_parallel_world == 4
+    assert load_profile_config(path, new_capture=False).expert_parallel_world == 4
     # ... while PP stages do not share one: tp2 pp2 does not.
     path = _with_server(
         _config(tmp_path / "pp"), "vllm", "0,1,2,3",
@@ -311,14 +311,14 @@ def test_an_expert_group_spans_one_pipeline_stage_including_prefill_cp(tmp_path)
         extra_args=["-pp", "2"],
     )
     with pytest.raises(ValueError, match="expert group can span"):
-        load_profile_config(path, require_python_runtime=False)
+        load_profile_config(path, new_capture=False)
     # SGLang's expert group lies inside one TP group: tp4 dp2 cannot hold ep8.
     path = _with_server(
         _config(tmp_path / "sgl"), "sglang", ",".join(map(str, range(8))),
         tp_size=4, dp_size=2, expert_parallel_size=8, expert_count_reduction_group_size=4,
     )
     with pytest.raises(ValueError, match="expert group can span"):
-        load_profile_config(path, require_python_runtime=False)
+        load_profile_config(path, new_capture=False)
 
 
 def test_sglangs_deprecated_dp_attention_spelling_is_refused_with_the_new_one(tmp_path):
@@ -327,7 +327,7 @@ def test_sglangs_deprecated_dp_attention_spelling_is_refused_with_the_new_one(tm
         tp_size=4, dp_size=4, extra_args=["--enable-dp-attention"],
     )
     with pytest.raises(ValueError, match="--attn-dp-size 4"):
-        load_profile_config(path, require_python_runtime=False)
+        load_profile_config(path, new_capture=False)
 
 
 def _unhosted(tmp_path: Path, monkeypatch, *, manifest_present: bool):

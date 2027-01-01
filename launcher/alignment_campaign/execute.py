@@ -63,6 +63,7 @@ from alignment.profiler.server_session import (
     group_by_server,
     is_captured,
     read_capture_record,
+    reject_capture,
 )
 
 from ..alignment_config import load_profile_config
@@ -673,6 +674,7 @@ def _capture_record(plan: PhasePlan) -> dict | None:
 
 #: `alignment profile` exits with it when a pass is lost and the others are sound.
 _SOME_PASSES_LOST = 1
+_UNACCOUNTED = "the capture process failed or left process-group descendants"
 
 
 async def _run_session(
@@ -682,7 +684,8 @@ async def _run_session(
 
     Each succeeds or fails on its own evidence as long as the process accounts for
     what it did: it exits 0, or 1 with some pass lost. Any other end (killed, left
-    descendants, failed with every pass captured) fails them all.
+    descendants, failed with every pass captured) fails them all, and takes back
+    the records it wrote so that no later run finishes them.
     """
     spec = ProcessSpec(
         argv=session.command, cwd=REPO_ROOT, name="alignment_campaign_capture"
@@ -710,6 +713,14 @@ async def _run_session(
             captured = {
                 plan for plan in plans if _capture_record(plan) not in (None, before[plan])
             }
+            accounted = result.succeeded or (
+                result.exit_code == _SOME_PASSES_LOST
+                and len(captured) < len(plans)
+                and replace(result, exit_code=0).succeeded
+            )
+            if not accounted:
+                for plan in captured:
+                    reject_capture(plan.directory / plan.phase, _UNACCOUNTED)
             record(StageState.EXITED, result=result)
     except asyncio.CancelledError:
         record(StageState.CANCELLED, result=result)
@@ -717,17 +728,8 @@ async def _run_session(
     except OSError as error:
         record(StageState.FAILED, result=result, error=f"{type(error).__name__}: {error}")
         return [PhaseResult(plan=plan, returncode=1) for plan in plans]
-    accounted = result.succeeded or (
-        result.exit_code == _SOME_PASSES_LOST
-        and len(captured) < len(plans)
-        and replace(result, exit_code=0).succeeded
-    )
     if not accounted:
-        record(
-            StageState.FAILED,
-            result=result,
-            error="process failed or left process-group descendants",
-        )
+        record(StageState.FAILED, result=result, error=_UNACCOUNTED)
         return [PhaseResult(plan=plan, returncode=result.exit_code or 1) for plan in plans]
     record(StageState.SUCCEEDED, [plan for plan in plans if plan in captured], result=result)
     record(

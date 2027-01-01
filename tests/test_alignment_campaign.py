@@ -30,6 +30,7 @@ import pytest
 
 from alignment.labeling import load_rules, subsumptions
 from alignment.profiler import server_session
+from alignment.runner import finalize_profile
 from launcher.alignment_campaign import check as check_module
 from launcher.alignment_campaign import compare as compare_module
 from launcher.alignment_campaign import execute, label
@@ -1613,7 +1614,7 @@ def test_one_server_captures_every_case_and_pass_of_a_deployment(tmp_path, monke
 def _load_without_engine(path):
     from launcher.alignment_config import load_profile_config
 
-    return load_profile_config(path, require_python_runtime=False)
+    return load_profile_config(path, new_capture=False)
 
 
 @pytest.mark.parametrize("capture_only", [True, False])
@@ -1689,6 +1690,11 @@ def test_a_capture_process_that_ends_unaccounted_for_fails_every_pass(
     report = execute.run_phases(pack, tmp_path, phases, cases=cases)
     assert len(report.failures) == 4 and all(item.returncode for item in report.failures)
     assert len(ran) == 1  # nothing is finished
+    # Nor by the next run, which captures them again.
+    plans = execute.plan_phases(pack, tmp_path, phases, cases=cases)
+    assert {plan.state for plan in plans} == {"ready"}
+    with pytest.raises(RuntimeError, match="left process-group descendants"):
+        finalize_profile(_load_without_engine(plans[0].directory / f"{phases[0]}.yaml"))
 
 
 def test_only_profile_passes_share_an_invocation(tmp_path):

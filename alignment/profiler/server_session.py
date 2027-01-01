@@ -85,9 +85,15 @@ def needs_own_server(cfg: ProfileConfig) -> bool:
     return whole_process or cfg.server.nnodes > 1
 
 
+def _shows_idle(cfg: ProfileConfig) -> bool:
+    """Whether the server can be seen to drain after the pass, before the next one."""
+    tracked = cfg.engine != "vllm" or cfg.server.enable_server_load_tracking
+    return cfg.idle.enabled and tracked
+
+
 def _can_join(cfg: ProfileConfig, group: Sequence[ProfileConfig]) -> bool:
     first = group[0]
-    if needs_own_server(cfg) or needs_own_server(first):
+    if any(needs_own_server(item) or not _shows_idle(item) for item in (cfg, first)):
         return False
     if server_identity(cfg) != server_identity(first):
         return False
@@ -156,6 +162,13 @@ def begin_capture(log_dir: Path) -> None:
 
 def write_capture_record(log_dir: Path, record: dict[str, Any]) -> None:
     _write_record(log_dir, {"complete": True, "captured_at": time.time(), **record})
+
+
+def reject_capture(log_dir: Path, reason: str) -> None:
+    """Take back a record whose capture process turned out not to be sound. The
+    evidence stays to look into; the pass has to be captured again."""
+    record = read_capture_record(log_dir)
+    _write_record(log_dir, {**record, "complete": False, "rejected": reason})
 
 
 def _write_record(log_dir: Path, record: dict[str, Any]) -> None:

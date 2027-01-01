@@ -1076,12 +1076,20 @@ def _server_failure(
 ):
     """A poll for `run_replay`: why the server can no longer answer, or None.
 
-    Reads only the log written since the previous poll.
+    Reads only the log written since the previous poll, and keeps answering with
+    the first failure it saw.
     """
 
     offset = server_log.stat().st_size
+    failed: str | None = None
 
     def poll() -> str | None:
+        nonlocal failed
+        if failed is None:
+            failed = look()
+        return failed
+
+    def look() -> str | None:
         nonlocal offset
         code = proc.poll()
         if code is not None:
@@ -1166,7 +1174,8 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
     log_dir = _resolved_log_dir(cfg)
     record = server_session.read_capture_record(log_dir)
     if record is not None and not record["complete"]:
-        raise RuntimeError(f"the last capture in {log_dir} did not complete; capture it again")
+        why = record.get("rejected", "it did not complete")
+        raise RuntimeError(f"the last capture in {log_dir} is unusable ({why}); capture it again")
     engine_dir = log_dir / cfg.engine
     server_log = engine_dir / f"{cfg.name}_server.log"
     if not server_log.is_file():

@@ -148,10 +148,14 @@ def test_server_failure_reads_new_log_lines_and_the_process(tmp_path):
     with log.open("a") as out:
         out.write(" code 1. Triggering SIGQUIT for cleanup...\n")
     assert "scheduler_0 (pid=432) crashed" in poll()
+    # The parent lives on; the line was read once and still counts.
+    assert "scheduler_0 (pid=432) crashed" in poll()
+    poll = alignment_runner._server_failure(proc, log)
     with log.open("a") as out:
         out.write('VIBESIM_AUTOTUNE_FORBIDDEN {"source": "flashinfer.AutoTuner"}\n')
     assert poll().startswith("VIBESIM_AUTOTUNE_FORBIDDEN")
     proc.code = -9
+    poll = alignment_runner._server_failure(proc, log)
     assert poll() == "server process exited with code -9"
 
 

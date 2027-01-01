@@ -599,8 +599,12 @@ def test_sglang_profile_requires_an_explicit_prebuilt_runtime(tmp_path):
 
     with pytest.raises(ValueError, match="explicit python_runtime"):
         load_profile_config(paths["profile"])
-    resumed = load_profile_config(paths["profile"], require_python_runtime=False)
+    resumed = load_profile_config(paths["profile"], new_capture=False)
     assert resumed.engine == "sglang"
+    # Nor need the capture machine's own paths exist where a capture is finished.
+    elsewhere = {**raw, "fork_python": "/capture/python", "driver_compat_lib_dir": "/capture/lib"}
+    paths["profile"].write_text(yaml.safe_dump(elsewhere))
+    assert load_profile_config(paths["profile"], new_capture=False).fork_python
     assert resumed.python_runtime is None
 
     raw["python_runtime"] = _python_runtime_document()
@@ -1057,6 +1061,16 @@ def test_an_idle_wait_says_when_the_server_cannot_tell(monkeypatch, driver):
         monkeypatch.setattr(driver, "_get", lambda *_a, _status=status, **_k: (_status, None))
         assert driver.wait_for_idle("http://x", wait, server) is verdict
     assert driver.wait_for_idle("http://x", IdleWaitConfig(enabled=False), server) is None
+
+
+def test_sglang_is_idle_only_when_every_dp_rank_says_so(monkeypatch):
+    rank = {"num_running_reqs": 0, "num_waiting_reqs": 0}
+    wait = IdleWaitConfig(timeout=0.05, poll_interval=0.01)
+    server = ServerConfig(model_path="model", dp_size=2)
+    for loads, idle in (([], False), ([rank], False), ([rank, rank], True)):
+        body = json.dumps({"loads": loads}).encode()
+        monkeypatch.setattr(sglang_server, "_get", lambda *_a, _body=body, **_k: (200, _body))
+        assert sglang_server.wait_for_idle("http://x", wait, server) is idle
 
 
 def test_sglang_server_argv_refuses_the_vllm_api_server_count():
