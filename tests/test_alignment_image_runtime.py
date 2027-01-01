@@ -99,7 +99,7 @@ def test_container_config_uses_fixed_paths(tmp_path):
     assert document["server"]["model_path"] == snapshot
     assert json.loads(document["server"]["extra_args"][1]) == {"model": snapshot}
     assert document["workload"]["frontend"]["path"] == "/work/0/trace.csv"
-    assert document["workload"]["text_file"] == "/work/text_corpus"
+    assert document["workload"]["text_file"] == "/work/0/text_corpus"
     assert document["workload"]["tokenizer"] == snapshot
     # The whole repo directory (its blobs/ too), read-only; outputs writable.
     entries = mounts.entries
@@ -186,6 +186,17 @@ def test_two_passes_of_one_container_share_mounts_but_not_directories(tmp_path):
     # Both replay the one trace file, mounted once.
     traces = {item["workload"]["frontend"]["path"] for item in documents}
     assert len(traces) == 1 and traces <= set(mounts.entries.values())
+
+    # Another pass's own corpus does not land on the first one's.
+    other = yaml.safe_load(config.read_text())
+    corpus = tmp_path / "other" / "enwik8"
+    corpus.parent.mkdir()
+    corpus.write_text("other text")
+    other["workload"]["text_file"] = str(corpus)
+    config.write_text(yaml.safe_dump(other))
+    third, _, _ = image_runtime.container_config(config, tmp_path / "c", mounts=mounts, index=2)
+    assert third["workload"]["text_file"] == mounts.entries[str(corpus)] == "/work/2/text_corpus"
+    assert documents[0]["workload"]["text_file"] == "/work/0/text_corpus"
 
 
 def test_prewarm_block_is_validated(tmp_path):

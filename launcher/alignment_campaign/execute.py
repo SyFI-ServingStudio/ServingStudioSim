@@ -60,9 +60,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from alignment.profiler.server_session import (
-    CAPTURE_RECORD_NAME,
     group_by_server,
     is_captured,
+    read_capture_record,
 )
 
 from ..alignment_config import load_profile_config
@@ -665,16 +665,25 @@ async def _run_one(
         return PhaseResult(plan=plan, returncode=1)
 
 
-def _capture_record(plan: PhasePlan) -> bytes | None:
-    path = plan.directory / plan.phase / CAPTURE_RECORD_NAME
-    return path.read_bytes() if path.is_file() else None
+def _capture_record(plan: PhasePlan) -> dict | None:
+    """The record of the pass's complete capture, if it has one."""
+    record = read_capture_record(plan.directory / plan.phase)
+    return record if record is not None and record["complete"] else None
+
+
+#: `alignment profile` exits with it when a pass is lost and the others are sound.
+_SOME_PASSES_LOST = 1
 
 
 async def _run_session(
     session: ServerSession, scheduler, leases: LauncherLeases
 ) -> list[PhaseResult]:
-    """Capture one server's passes. Each succeeds or fails on its own evidence:
-    the process exits nonzero when any of them failed."""
+    """Capture one server's passes.
+
+    Each succeeds or fails on its own evidence as long as the process accounts for
+    what it did: it exits 0, or 1 with some pass lost. Any other end (killed, left
+    descendants, failed with every pass captured) fails them all.
+    """
     spec = ProcessSpec(
         argv=session.command, cwd=REPO_ROOT, name="alignment_campaign_capture"
     )
@@ -688,7 +697,6 @@ async def _run_session(
     for plan in plans:
         journals[plan].begin_attempts([plan.phase])
     record(StageState.WAITING_RESOURCE, resources=["simulation-slot", "run-directory-lease"])
-    before = {plan: _capture_record(plan) for plan in plans}
     result: ProcessResult | None = None
     try:
         async with scheduler.simulation_slot(), AsyncExitStack() as held:
@@ -696,7 +704,12 @@ async def _run_session(
             for directory in sorted({plan.directory for plan in plans}):
                 await held.enter_async_context(leases.run_directory(directory))
             record(StageState.RUNNING)
+            # Both reads under the lease, so what changed is this process's work.
+            before = {plan: _capture_record(plan) for plan in plans}
             result = await _PROCESS_SUPERVISOR.run(spec)
+            captured = {
+                plan for plan in plans if _capture_record(plan) not in (None, before[plan])
+            }
             record(StageState.EXITED, result=result)
     except asyncio.CancelledError:
         record(StageState.CANCELLED, result=result)
@@ -704,9 +717,18 @@ async def _run_session(
     except OSError as error:
         record(StageState.FAILED, result=result, error=f"{type(error).__name__}: {error}")
         return [PhaseResult(plan=plan, returncode=1) for plan in plans]
-    captured = {
-        plan for plan in plans if _capture_record(plan) not in (None, before[plan])
-    }
+    accounted = result.succeeded or (
+        result.exit_code == _SOME_PASSES_LOST
+        and len(captured) < len(plans)
+        and replace(result, exit_code=0).succeeded
+    )
+    if not accounted:
+        record(
+            StageState.FAILED,
+            result=result,
+            error="process failed or left process-group descendants",
+        )
+        return [PhaseResult(plan=plan, returncode=result.exit_code or 1) for plan in plans]
     record(StageState.SUCCEEDED, [plan for plan in plans if plan in captured], result=result)
     record(
         StageState.FAILED,

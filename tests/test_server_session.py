@@ -18,7 +18,7 @@ from alignment import runner as alignment_runner
 from alignment.load_generator import runner as load_runner
 from alignment.load_generator.config import IndependentFrontendConfig, LoadGeneratorConfig
 from alignment.profiler import server_session, vllm_server
-from alignment.profiler.config import NsysConfig, ProfileConfig, ServerConfig
+from alignment.profiler.config import IdleWaitConfig, NsysConfig, ProfileConfig, ServerConfig
 
 
 def _pass(root, name, kind="workload_metrics", *, server=None, **changes):
@@ -117,6 +117,7 @@ class _Engine:
         self.code = None
         self.refuse_reset = False
         self.replay = lambda cfg, stop: "complete"
+        self.idle = lambda idle: True
         self._active = False
         self._reports = 0
         driver = vllm_server
@@ -147,7 +148,7 @@ class _Engine:
         patch(driver, "write_launch_metadata", lambda path, *_: path.write_text("{}"))
         patch(driver, "wait_for_ready", lambda *_: self.write("ready"))
         patch(driver, "verify_server_started", lambda *_: None)
-        patch(driver, "wait_for_idle", lambda *_: True)
+        patch(driver, "wait_for_idle", lambda _url, idle, _server: self.idle(idle))
         patch(driver, "speculative_decode_enabled", lambda _: False)
         patch(driver, "set_cuda_profile", self._profile)
         patch(driver, "reset_prefix_cache", lambda _: self._reset())
@@ -269,10 +270,14 @@ def test_a_failed_pass_costs_only_itself_while_the_server_lives(tmp_path, engine
         alignment_runner.capture_profiles(cfgs)
     assert [server_session.is_captured(tmp_path / cfg.name) for cfg in cfgs] == [True, False, True]
     assert (tmp_path / "one" / "session" / "server.log").is_file()  # kept to look into
+    # Nor can the older files in its directory be finished in its place.
+    with pytest.raises(RuntimeError, match="did not complete"):
+        alignment_runner.finalize_profile(cfgs[1])
 
 
-def test_a_failed_nsys_pass_leaves_its_report_to_no_other(tmp_path, engine):
-    cfgs = [_pass(tmp_path, name, "nsys") for name in ("one", "two")]
+def test_no_window_opens_while_an_earlier_one_owes_its_report(tmp_path, engine):
+    cfgs = [_pass(tmp_path, "timed")]
+    cfgs += [_pass(tmp_path, name, "nsys") for name in ("one", "two")]
 
     def replay(name, _stop):
         if name == "one":
@@ -280,10 +285,38 @@ def test_a_failed_nsys_pass_leaves_its_report_to_no_other(tmp_path, engine):
         return "complete"
 
     engine.replay = replay
-    with pytest.raises(alignment_runner.CaptureError, match="one: RuntimeError: bad trace"):
+    with pytest.raises(alignment_runner.CaptureError, match="two: not run .*report of one"):
         alignment_runner.capture_profiles(cfgs)
-    assert not list((tmp_path / "one").glob("nsys/*"))
-    assert (tmp_path / "two" / "nsys" / "two.qdstrm").read_text() == "two"
+    assert engine.events.count("open") == 1
+    assert [server_session.is_captured(tmp_path / cfg.name) for cfg in cfgs] == [True, False, False]
+
+
+@pytest.mark.parametrize("idle", [False, None], ids=["busy", "cannot_tell"])
+def test_a_server_not_seen_to_drain_runs_no_further_pass(tmp_path, engine, idle):
+    cfgs = [_pass(tmp_path, name) for name in ("one", "two")]
+    engine.idle = lambda _: idle if "one" in engine.events else True
+    with pytest.raises(alignment_runner.CaptureError, match="two: not run"):
+        alignment_runner.capture_profiles(cfgs)
+    # Every request of a complete replay was answered, so only a busy server spoils it.
+    assert server_session.is_captured(tmp_path / "one") is (idle is None)
+    assert "two" not in engine.events
+
+
+def test_a_last_pass_is_captured_only_drained_and_alive_by_its_own_idle_wait(tmp_path, engine):
+    waits = []
+    engine.idle = lambda idle: waits.append(idle.timeout) or True
+    slow = dataclasses.replace(_pass(tmp_path, "slow"), idle=IdleWaitConfig(timeout=7.0))
+    alignment_runner.capture_profiles([_pass(tmp_path, "one"), slow])
+    assert waits[-2:] == [7.0, 7.0]
+
+    def dies(_name, _stop):
+        engine.code = -9
+        return "complete"
+
+    engine.replay = dies
+    with pytest.raises(alignment_runner.CaptureError, match="failed after the replay: .*code -9"):
+        alignment_runner.capture_profiles([_pass(tmp_path, "last")])
+    assert not server_session.is_captured(tmp_path / "last")
 
 
 def test_a_dead_server_ends_the_session(tmp_path, engine):
@@ -352,8 +385,8 @@ def test_a_numbered_excerpt_counts_from_the_first_measured_iteration(tmp_path):
     nsys = NsysConfig(analyze_iteration_start=0, analyze_iteration_end=239)
     cfg = _pass(tmp_path, "x", "nsys", nsys=nsys)
     window = alignment_runner._analysis_window
-    assert window(cfg, metrics, {0: 0, 1: 1}, measured_from_mark=True) == (512, 751)
-    assert window(cfg, metrics, {4: 1, 5: 0}, measured_from_mark=True) == (7, 246)
-    assert window(cfg, metrics, {}, measured_from_mark=False) == (0, 239)
+    assert window(cfg, metrics, {0: 0, 1: 1}, measured_from_mark=True) == (512, 751, 0)
+    assert window(cfg, metrics, {4: 1, 5: 0}, measured_from_mark=True) == (7, 246, 1)
+    assert window(cfg, metrics, {}, measured_from_mark=False) == (0, 239, None)
     whole = _pass(tmp_path, "x", "nsys")
-    assert window(whole, metrics, {}, measured_from_mark=True) == (None, None)
+    assert window(whole, metrics, {}, measured_from_mark=True) == (None, None, None)

@@ -1049,6 +1049,16 @@ def test_vllm_idle_needs_consecutive_zero_reads_across_api_processes(monkeypatch
     assert len(calls) == 4 + 16
 
 
+@pytest.mark.parametrize("driver", [vllm_server, sglang_server], ids=["vllm", "sglang"])
+def test_an_idle_wait_says_when_the_server_cannot_tell(monkeypatch, driver):
+    wait = IdleWaitConfig(timeout=0.05, poll_interval=0.01)
+    server = ServerConfig(model_path="model", api_server_count=1)
+    for status, verdict in ((404, None), (None, False), (503, False)):
+        monkeypatch.setattr(driver, "_get", lambda *_a, _status=status, **_k: (_status, None))
+        assert driver.wait_for_idle("http://x", wait, server) is verdict
+    assert driver.wait_for_idle("http://x", IdleWaitConfig(enabled=False), server) is None
+
+
 def test_sglang_server_argv_refuses_the_vllm_api_server_count():
     with pytest.raises(ValueError, match="no SGLang equivalent"):
         sglang_server.build_server_argv(
@@ -2380,7 +2390,10 @@ def test_profile_resume_flag_reaches_the_runner(tmp_path, monkeypatch):
         lambda config: resumed.append(config.name) or {"parsed_nsys": "parsed.json"},
     )
 
-    assert alignment_launcher.main(["profile", str(paths["profile"]), "--resume"]) == 0
+    argv = ["profile", str(paths["profile"]), "--resume"]
+    assert alignment_launcher.main([*argv, "--dry-run"]) == 0
+    assert resumed == []
+    assert alignment_launcher.main(argv) == 0
     assert len(resumed) == 1
 
 

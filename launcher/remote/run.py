@@ -1146,7 +1146,7 @@ def _alignment_campaign(session: Session, argv: list[str]) -> int:
         raise RemoteRunError("--dry-run stays local; drop --remote")
     pack = _resolve_pack(args.pack)
     assert pack is not None
-    cases = _selected_cases(pack, args.case)
+    cases = _selected_cases(pack, args.case, args.alignment_phase)
     if args.capture_only:
         # The finish needs the paths of the machine that captured.
         raise RemoteRunError("--capture-only is local; a remote job also finishes its captures")

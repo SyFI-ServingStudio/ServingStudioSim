@@ -84,9 +84,17 @@ def prepare_replay(config: LoadGeneratorConfig, log_dir: Path) -> PreparedReplay
         trace_path=trace_path,
         text_file=text_file,
         tokenizer=config.tokenizer,
-        log_path=log_dir / "load_generator" / "replay.jsonl",
-        summary_path=log_dir / "load_generator" / "summary.json",
+        log_path=replay_log_path(log_dir),
+        summary_path=replay_summary_path(log_dir),
     )
+
+
+def replay_log_path(log_dir: Path) -> Path:
+    return log_dir / "load_generator" / "replay.jsonl"
+
+
+def replay_summary_path(log_dir: Path) -> Path:
+    return log_dir / "load_generator" / "summary.json"
 
 
 def run_replay(

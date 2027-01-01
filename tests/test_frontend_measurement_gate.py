@@ -72,10 +72,7 @@ def test_warmup_duplicate_ids_are_excluded_on_finalize_and_resume(tmp_path, monk
         name="warm", log_dir=str(tmp_path), gpu="B200", profile_kind="workload_metrics",
         workload=config, server=ServerConfig(model_path="model"),
     )
-    prepared = runner.PreparedReplay(
-        tmp_path / "trace.csv", tmp_path / "corpus.txt", "tokenizer",
-        tmp_path / "replay.jsonl", tmp_path / "summary.json",
-    )
+    # Neither the trace nor the text corpus exists where the capture is finished.
     record = {
         "schema_version": 1, "engine_request_id": "cmpl-vibesim_7-0",
         "engine_core_ttft_ms": 12.5, "engine_queue_wait_ms": 3.0,
@@ -88,7 +85,6 @@ def test_warmup_duplicate_ids_are_excluded_on_finalize_and_resume(tmp_path, monk
     source.write_text(line + line)
     summary = engine_dir / "warm_drive_summary.json"
     summary.write_text(json.dumps({"measurement_log_offset": len(line.encode())}))
-    monkeypatch.setattr(runner, "prepare_replay", lambda *_: prepared)
     monkeypatch.setattr(alignment_runner, "_successful_replay_request_ids", lambda _: {"vibesim_7"})
     for _ in range(2):
         assert alignment_runner.finalize_profile(cfg)["request_timing_count"] == 1

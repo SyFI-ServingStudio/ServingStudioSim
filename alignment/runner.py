@@ -274,6 +274,14 @@ def _num_routed_experts(cfg: ProfileConfig) -> int:
     )
 
 
+def _corpus_checkpoint(cfg: ProfileConfig) -> dict[str, int]:
+    """What packing a token corpus takes from the checkpoint."""
+    return {
+        "num_experts": _num_routed_experts(cfg),
+        "num_target_layers": _num_target_layers(cfg),
+    }
+
+
 def _prepared_routes_dir(cfg: ProfileConfig, log_dir: Path) -> Path | None:
     """An empty directory for this replay's routes, or None for a pass with none.
 
@@ -370,6 +378,8 @@ class _Pass:
     cfg: ProfileConfig
     log_dir: Path
     prepared_replay: load_generator.PreparedReplay
+    # What the finish needs of the checkpoint, which its machine may not have.
+    checkpoint: dict[str, int]
 
     @property
     def engine_dir(self) -> Path:
@@ -504,7 +514,7 @@ def capture_profiles(cfgs: Sequence[ProfileConfig]) -> None:
     reset the prefix cache, replay the workload and, for an nsys pass, record its
     window. `finalize_profile` turns the evidence into results later, on CPU.
 
-    A pass is captured once its `capture.json` exists. One that fails does not
+    A pass is captured once its `capture.json` says complete. One that fails does not
     cost the others while the server is still sound; all failures are raised
     together at the end (`CaptureError`).
     """
@@ -526,7 +536,12 @@ def capture_profiles(cfgs: Sequence[ProfileConfig]) -> None:
     for cfg in server_session.session_order(cfgs):
         log_dir = _resolved_log_dir(cfg)
         log_dir.mkdir(parents=True, exist_ok=True)
-        item = _Pass(cfg, log_dir, load_generator.prepare_replay(cfg.workload, log_dir))
+        item = _Pass(
+            cfg,
+            log_dir,
+            load_generator.prepare_replay(cfg.workload, log_dir),
+            _corpus_checkpoint(cfg) if cfg.profile_kind == "token_corpus" else {},
+        )
         item.engine_dir.mkdir(parents=True, exist_ok=True)
         passes.append(item)
     if len({item.log_dir for item in passes}) != len(passes):
@@ -557,11 +572,13 @@ class _Session:
         # Otherwise nsys writes the lone pass's report itself, as the server exits.
         self.raw_reports: Path | None = None
         self.whole_at_exit = server_session.needs_own_server(self.lead)
+        # A window was opened and its raw report is not in a pass's hands yet.
+        self.report_due = False
 
     def run(self) -> None:
         # What follows overwrites the records an earlier capture is read with.
         for item in self.passes:
-            server_session.discard_results(item.log_dir)
+            server_session.begin_capture(item.log_dir)
         shutil.rmtree(self.dir, ignore_errors=True)
         self.dir.mkdir(parents=True)
         cfgs = [item.cfg for item in self.passes]
@@ -610,9 +627,9 @@ class _Session:
         failures: list[str] = []
         with self.log.open("w") as log_fh:
             proc = _spawn_server(full_argv, env, log_fh)
-            if self.peers is not None:
-                self.peers.launch(peer_launch)
             try:
+                if self.peers is not None:
+                    self.peers.launch(peer_launch)
                 failures = self._capture_all(proc)
             except BaseException as error:
                 self._raise_if_autotuned(error)
@@ -722,17 +739,27 @@ class _Session:
                 self._raise_if_autotuned(error)
                 failures.append(f"  {item.cfg.name}: {type(error).__name__}: {error}")
                 print(f"[profile] pass failed: {failures[-1].strip()}", file=sys.stderr, flush=True)
-                rest = self.passes[position + 1 :]
-                reason = failure()
-                if reason is None and rest and not self._drained():
-                    reason = "the server did not drain"
-                if rest and reason is not None:
-                    failures += [f"  {other.cfg.name}: not run ({reason})" for other in rest]
-                    break
+            rest = self.passes[position + 1 :]
+            if rest and (reason := self._unfit_for_next(item, failure)) is not None:
+                failures += [f"  {other.cfg.name}: not run ({reason})" for other in rest]
+                break
         return failures
 
-    def _drained(self) -> bool:
-        return self.driver.wait_for_idle(self.base_url, self.lead.idle, self.server)
+    def _unfit_for_next(self, item: _Pass, server_failure) -> str | None:
+        """Why no further pass may run on this server after `item`, or None."""
+        if (reason := server_failure()) is not None:
+            return reason
+        if self.report_due:
+            # nsys names its reports itself, so a late one would be taken for the
+            # next window's.
+            return f"the nsys report of {item.cfg.name} is unaccounted for"
+        idle = self._idle(item)
+        if idle is None:
+            return "the server cannot tell whether it drained"
+        return None if idle else "the server did not drain"
+
+    def _idle(self, item: _Pass) -> bool | None:
+        return self.driver.wait_for_idle(self.base_url, item.cfg.idle, self.server)
 
     def _capture_pass(self, item: _Pass, position: int, server_failure) -> None:
         cfg = item.cfg
@@ -747,7 +774,8 @@ class _Session:
         peer_marks: dict[int, int] = {}
 
         def measurement_ready() -> None:
-            if not self._drained():
+            # The warm-up's requests have completed, so a server that cannot tell is idle.
+            if self._idle(item) is False:
                 raise RuntimeError("server did not drain before measurement")
             refused = self.driver.prefix_reset_failure(_read_span(self.log, start))
             if refused is not None:
@@ -756,6 +784,7 @@ class _Session:
             if self.peers is not None:
                 peer_marks.update(self.peers.mark())
             if window is not None:
+                self.report_due = self.raw_reports is not None
                 window.open()
             if speculative:
                 boundary["counters"] = self.driver.fetch_spec_decode_metrics(self.base_url)
@@ -789,11 +818,13 @@ class _Session:
                 }
             if window is not None:
                 window.finish()
-            drive_summary["reached_idle"] = self._drained()
-            last = position == len(self.passes) - 1
-            if not drive_summary["reached_idle"] and (speculative or not last):
+            idle = self._idle(item)
+            if idle is False:
                 raise RuntimeError("the server did not drain after the replay")
-            if speculative and drive_summary["replay_outcome"] == "complete":
+            complete = drive_summary["replay_outcome"] == "complete"
+            # Null only for a replay cut short on a server that cannot tell.
+            drive_summary["reached_idle"] = True if idle or complete else None
+            if speculative and complete:
                 drive_summary["spec_decode_metrics_before"] = boundary["counters"]
                 drive_summary["spec_decode_metrics_after"] = (
                     self.driver.fetch_spec_decode_metrics(self.base_url)
@@ -806,6 +837,9 @@ class _Session:
             self._take_raw_report(
                 known_reports, item.nsys_dir / (cfg.name + nsys_capture.RAW_REPORT_SUFFIX)
             )
+            self.report_due = False
+        if (reason := server_failure()) is not None:
+            raise RuntimeError(f"server failed after the replay: {reason}")
         drive_summary["measurement_log_offset"] = server_session.write_pass_log(
             self.log,
             item.server_log,
@@ -825,6 +859,7 @@ class _Session:
             {
                 "name": item.cfg.name,
                 "profile_kind": item.cfg.profile_kind,
+                "checkpoint": item.checkpoint,
                 # What ran on this server before this pass, in order.
                 "session": {
                     "position": position,
@@ -1091,8 +1126,9 @@ def _analysis_window(
     dp_rank_by_device: dict[int, int],
     *,
     measured_from_mark: bool,
-) -> tuple[int | None, int | None]:
-    """The configured excerpt in the engine's own iteration numbers.
+) -> tuple[int | None, int | None, int | None]:
+    """The configured excerpt in the engine's own iteration numbers, and the DP
+    rank it was counted from (None when it needed no shift).
 
     The config counts from the first measured iteration. The engine counts from
     its start, over warm-up and every earlier pass on the server, so the excerpt
@@ -1101,7 +1137,7 @@ def _analysis_window(
     """
     bounds = (cfg.nsys.analyze_iteration_start, cfg.nsys.analyze_iteration_end)
     if bounds == (None, None) or not measured_from_mark:
-        return bounds
+        return *bounds, None
     rank = dp_rank_by_device[min(dp_rank_by_device)] if dp_rank_by_device else 0
     with metrics_jsonl.open() as rows:
         measured = [
@@ -1113,22 +1149,30 @@ def _analysis_window(
         raise ValueError(f"no measured iteration of DP rank {rank} to count the excerpt from")
     first = min(measured)
     start, end = (None if bound is None else bound + first for bound in bounds)
-    return start, end
+    return start, end, rank
 
 
 def finalize_profile(cfg: ProfileConfig) -> dict:
     """Turn a capture's raw evidence into normalized artifacts and the result manifest.
 
-    Reads only files the capture wrote, so it needs no GPU and no engine, may run
-    on another machine than the capture, and may run again. The capture is the
-    expensive, non-reproducible part; a failure here never costs another one.
+    Reads only files the capture wrote, so it needs no GPU, engine, trace or
+    checkpoint, may run on another machine than the capture, and may run again. The
+    capture is the expensive, non-reproducible part; a failure here never costs
+    another one.
+
+    A capture older than `capture.json` is taken as complete, and its token corpus
+    still reads the checkpoint.
     """
     log_dir = _resolved_log_dir(cfg)
+    record = server_session.read_capture_record(log_dir)
+    if record is not None and not record["complete"]:
+        raise RuntimeError(f"the last capture in {log_dir} did not complete; capture it again")
     engine_dir = log_dir / cfg.engine
     server_log = engine_dir / f"{cfg.name}_server.log"
     if not server_log.is_file():
         raise FileNotFoundError(f"nothing captured: no server log at {server_log}")
-    prepared_replay = load_generator.prepare_replay(cfg.workload, log_dir)
+    replay_log = load_generator.replay_log_path(log_dir)
+    replay_summary = load_generator.replay_summary_path(log_dir)
     drive_summary_path = engine_dir / f"{cfg.name}_drive_summary.json"
     if drive_summary_path.is_file():
         drive_summary = json.loads(drive_summary_path.read_text())
@@ -1136,11 +1180,11 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
         # A capture from before the summary was persisted: rebuilt from the config
         # and the replay. `reached_idle` observed the live server and is left out.
         drive_summary = {
-            "source_trace": str(prepared_replay.trace_path.resolve()),
+            "source_trace": str((REPO_ROOT / cfg.workload.frontend.path).resolve()),
             "frontend_type": cfg.workload.frontend.type,
             "backend_type": cfg.workload.backend.type,
-            "log_path": str(prepared_replay.log_path),
-            "summary_path": str(prepared_replay.summary_path),
+            "log_path": str(replay_log),
+            "summary_path": str(replay_summary),
         }
     drive_summary = image_runtime.on_host(drive_summary, log_dir)
     capture = image_runtime.capture_runtime(log_dir)
@@ -1199,12 +1243,11 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
         if cfg.profile_kind == "token_corpus":
             # Packed from the routes the replay persisted, and range-checked
             # against the checkpoint's own expert count.
-            _check_routes_cover_replay(prepared_replay.summary_path, log_dir / ROUTED_EXPERTS_DIR)
+            _check_routes_cover_replay(replay_summary, log_dir / ROUTED_EXPERTS_DIR)
             manifest = token_corpus.pack_token_corpus(
                 log_dir / ROUTED_EXPERTS_DIR,
                 log_dir / TOKEN_CORPUS_DIR,
-                num_experts=_num_routed_experts(cfg),
-                num_target_layers=_num_target_layers(cfg),
+                **(record["checkpoint"] if record is not None else _corpus_checkpoint(cfg)),
             )
             corpus_artifacts = {
                 "token_corpus_manifest": str(log_dir / TOKEN_CORPUS_DIR / "manifest.json"),
@@ -1224,7 +1267,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
             "server_tp_size": cfg.server.tp_size,
             "server_dp_size": cfg.server.dp_size,
             "cuda_visible_devices": cfg.cuda_visible_devices,
-            "replay_result": str(prepared_replay.log_path.resolve()),
+            "replay_result": str(replay_log.resolve()),
             "drive_summary": drive_summary,
             **capture,
         }
@@ -1247,7 +1290,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
         n_request_timings = record_extraction.extract_request_timings_jsonl(
             measurement_log,
             request_timings_jsonl,
-            expected_request_ids=_successful_replay_request_ids(prepared_replay.log_path),
+            expected_request_ids=_successful_replay_request_ids(replay_log),
             records=records,
         )
         result = {
@@ -1258,7 +1301,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
             "metrics_jsonl": str(metrics_jsonl),
             "request_timings_jsonl": str(request_timings_jsonl),
             "request_timing_count": n_request_timings,
-            "replay_result": str(prepared_replay.log_path.resolve()),
+            "replay_result": str(replay_log.resolve()),
             "server_log": str(server_log),
             "gpu": cfg.gpu,
             "server_tp_size": cfg.server.tp_size,
@@ -1304,7 +1347,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
     # device knowledge to complete the join. Prefer the direct statement.
     dp_rank_by_device = record_extraction.extract_dp_rank_by_device(server_log, records=records)
     worker_ranks = driver.extract_worker_device_ranks(server_log)
-    window_start, window_end = _analysis_window(
+    window_start, window_end, counted_from = _analysis_window(
         cfg, metrics_jsonl, dp_rank_by_device, measured_from_mark=offset is not None
     )
     parsed = parse_trace(
@@ -1318,6 +1361,12 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
         replica_ranks=cfg.replica_ranks,
         dp_rank_by_device=dp_rank_by_device,
     )
+    parsed_ranks = parsed["dp_rank_by_device"]
+    if counted_from is not None and parsed_ranks[min(parsed_ranks)] != counted_from:
+        raise RuntimeError(
+            f"the excerpt was counted from DP rank {counted_from}, but the lowest device runs "
+            f"rank {parsed_ranks[min(parsed_ranks)]}"
+        )
     if len(parsed["device_ids"]) != cfg.gpu_count:
         raise RuntimeError(
             "normalized NSYS device population does not match server parallelism: "

@@ -493,28 +493,30 @@ def verify_server_started(server_log: Path, cfg: ServerConfig) -> None:
 _IDLE_ZERO_READS_PER_API_SERVER = 4
 
 
-def wait_for_idle(base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None) -> bool:
+def wait_for_idle(
+    base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None
+) -> bool | None:
     """Poll /load until in-flight requests drain to zero (server_load == 0).
 
-    Stock vLLM (no `--enable-server-load-tracking`) has no /load endpoint; there
-    the caller has already awaited request completion, so a 404 just returns True.
+    False when they did not within the timeout, or the server stopped answering.
+    None when this server cannot tell: the wait is off, or vLLM runs without
+    `--enable-server-load-tracking` and has no /load. That is enough after a
+    replay whose every request completed, and never after one cut short.
     With several API processes /load is per process, so idle requires a run of
     consecutive zero reads; the check is probabilistic, and it backs up the
     caller's own completion wait rather than replacing it.
     """
     if not idle.enabled:
-        return True
+        return None
     servers = 1 if cfg is None else api_server_count(cfg)
     zero_reads_needed = 1 if servers == 1 else servers * _IDLE_ZERO_READS_PER_API_SERVER
     deadline = time.time() + idle.timeout
-    saw_endpoint = False
     zero_reads = 0
     while time.time() < deadline:
         status, body = _get(f"{base_url}/load")
         if status == 404:
-            return True  # endpoint absent → rely on completed requests
+            return None
         if status == 200 and body is not None:
-            saw_endpoint = True
             try:
                 load = json.loads(body).get("server_load", -1)
             except json.JSONDecodeError:
@@ -525,4 +527,4 @@ def wait_for_idle(base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None 
             if zero_reads:
                 continue  # poll the next process now; the wait is for load, not time
         time.sleep(idle.poll_interval)
-    return not saw_endpoint
+    return False

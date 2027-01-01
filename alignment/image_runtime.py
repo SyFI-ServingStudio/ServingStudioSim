@@ -244,13 +244,13 @@ def container_config(
     trace = Path(cfg.workload.frontend.path)
     workload["frontend"]["path"] = _work_file(trace, f"{index}/trace{trace.suffix}", mounts)
     corpus = Path(cfg.workload.text_file)
-    workload["text_file"] = _work_file(corpus, f"text_corpus{corpus.suffix}", mounts)
+    workload["text_file"] = _work_file(corpus, f"{index}/text_corpus{corpus.suffix}", mounts)
     tokenizer = Path(cfg.workload.tokenizer)
     if tokenizer.is_absolute():
         workload["tokenizer"] = (
             _model_mount(tokenizer, mounts)
             if tokenizer.is_dir()
-            else _work_file(tokenizer, f"tokenizer-{tokenizer.name}", mounts)
+            else _work_file(tokenizer, f"{index}/tokenizer-{tokenizer.name}", mounts)
         )
 
     devices = [token.strip() for token in cfg.cuda_visible_devices.split(",") if token.strip()]
@@ -446,7 +446,7 @@ def capture_in_image(
     )
 
     from . import warm_caches as warm
-    from .profiler.server_session import discard_results
+    from .profiler.server_session import begin_capture
     from .runner import session_dir
 
     cfgs = [load_profile_config(path) for path in config_paths]
@@ -492,7 +492,7 @@ def capture_in_image(
         print(f"[profile] warm caches: {manifest}", flush=True)
 
     for index, (document, log_dir) in enumerate(zip(documents, log_dirs, strict=True)):
-        discard_results(log_dir)
+        begin_capture(log_dir)
         container_config_path = log_dir / CONTAINER_CONFIG_NAME
         container_config_path.write_text(yaml.safe_dump(document, sort_keys=False))
         mounts.add(container_config_path, WORK / str(index) / "profile.yaml")

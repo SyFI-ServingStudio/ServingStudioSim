@@ -358,27 +358,28 @@ def verify_server_started(server_log: Path, cfg: ServerConfig) -> None:
     """SGLang has one HTTP frontend; nothing to confirm."""
 
 
-def wait_for_idle(base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None) -> bool:
-    """Poll /v1/loads until every DP rank reports no running or waiting request."""
+def wait_for_idle(
+    base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None
+) -> bool | None:
+    """Poll /v1/loads until every DP rank reports no running or waiting request.
+
+    False and None mean what they do in `vllm_server.wait_for_idle`.
+    """
     if not idle.enabled:
-        return True
+        return None
     deadline = time.time() + idle.timeout
-    saw_endpoint = False
     while time.time() < deadline:
         status, body = _get(f"{base_url}/v1/loads?include=core")
         if status == 404:
-            return True  # endpoint absent → rely on completed requests
+            return None
         if status == 200 and body is not None:
             try:
                 loads = json.loads(body)["loads"]
             except (json.JSONDecodeError, KeyError, TypeError):
                 loads = None
-            if loads is not None:
-                saw_endpoint = True
-                if all(
-                    load["num_running_reqs"] == 0 and load["num_waiting_reqs"] == 0
-                    for load in loads
-                ):
-                    return True
+            if loads is not None and all(
+                load["num_running_reqs"] == 0 and load["num_waiting_reqs"] == 0 for load in loads
+            ):
+                return True
         time.sleep(idle.poll_interval)
-    return not saw_endpoint
+    return False

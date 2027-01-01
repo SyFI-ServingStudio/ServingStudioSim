@@ -34,9 +34,10 @@ from typing import Any
 
 from .config import ROUTING_PROFILE_KINDS, NsysConfig, ProfileConfig
 
-#: Written into a pass's `log_dir` last, once its raw evidence is all there: the
-#: GPU work of the pass is done, and `finalize_profile` can turn it into results
-#: on any machine that reads the directory.
+#: A pass's capture state in its `log_dir`. Written incomplete when a capture
+#: starts and complete last, once the raw evidence is all there: the GPU work of
+#: the pass is done, and `finalize_profile` can turn it into results on any
+#: machine that reads the directory. A capture older than the record has none.
 CAPTURE_RECORD_NAME = "capture.json"
 
 # What of `NsysConfig` is per pass rather than part of the `nsys profile` launch.
@@ -144,21 +145,32 @@ def write_pass_log(
     return startup_end + mark - start
 
 
-def discard_results(log_dir: Path) -> None:
-    """Drop what an earlier capture in this directory would be mistaken for."""
-    for name in (CAPTURE_RECORD_NAME, "profile_result.json", ".complete"):
+def begin_capture(log_dir: Path) -> None:
+    """Start over in this directory: what an earlier capture left no longer counts,
+    even if this one never gets to replace it."""
+    _write_record(log_dir, {"complete": False, "started_at": time.time()})
+    for name in ("profile_result.json", ".complete"):
         (log_dir / name).unlink(missing_ok=True)
     shutil.rmtree(log_dir / "nsys", ignore_errors=True)
 
 
 def write_capture_record(log_dir: Path, record: dict[str, Any]) -> None:
-    record = {"captured_at": time.time(), **record}
+    _write_record(log_dir, {"complete": True, "captured_at": time.time(), **record})
+
+
+def _write_record(log_dir: Path, record: dict[str, Any]) -> None:
     path = log_dir / CAPTURE_RECORD_NAME
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps({"schema_version": 1, **record}, indent=2) + "\n")
     temporary.replace(path)
 
 
+def read_capture_record(log_dir: Path) -> dict[str, Any] | None:
+    path = Path(log_dir) / CAPTURE_RECORD_NAME
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
 def is_captured(log_dir: Path) -> bool:
     """Whether the pass's raw evidence is all there (its results may not be)."""
-    return (Path(log_dir) / CAPTURE_RECORD_NAME).is_file()
+    record = read_capture_record(log_dir)
+    return record is not None and record["complete"]

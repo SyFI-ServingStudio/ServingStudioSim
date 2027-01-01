@@ -531,6 +531,7 @@ def _run_sim(args: argparse.Namespace) -> int:
 
 def _run_profile(args: argparse.Namespace) -> int:
     from alignment.image_runtime import (
+        CONTAINER_RUN_NAME,
         Mounts,
         capture_in_image,
         capture_unhosted,
@@ -572,6 +573,9 @@ def _run_profile(args: argparse.Namespace) -> int:
         )
     if args.resume:
         for path, config in zip(args.configs, configs, strict=True):
+            if args.dry_run:
+                print(f"[alignment] profile validated: {path} (log_dir={config.log_dir})")
+                continue
             print(f"[alignment] resuming: {path}")
             _finalize(config)
         return 0
@@ -603,6 +607,9 @@ def _run_profile(args: argparse.Namespace) -> int:
         for path, config in zip(args.configs, configs, strict=True):
             write_artifact_kind(Path(config.log_dir).parent, ArtifactKind.ALIGNMENT_BUNDLE)
             _snapshot_config(path, Path(config.log_dir), "profile")
+            if args.runtime != "image":
+                # An image capture's path map does not hold for this one.
+                (Path(config.log_dir) / CONTAINER_RUN_NAME).unlink(missing_ok=True)
     print(
         f"[alignment] capturing {len(configs)} pass(es) on one server"
         f"{' in image' if args.runtime == 'image' else ''}: "

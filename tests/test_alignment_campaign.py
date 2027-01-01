@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 
 from alignment.labeling import load_rules, subsumptions
+from alignment.profiler import server_session
 from launcher.alignment_campaign import check as check_module
 from launcher.alignment_campaign import compare as compare_module
 from launcher.alignment_campaign import execute, label
@@ -1571,9 +1572,12 @@ def test_only_captures_take_the_image_runtime_and_a_finish_runs_on_the_host(pack
         (resumed,) = execute.plan_phase(pack, tmp_path, phase, cases=[case], resume=True)
         assert resumed.state == "captured"
         assert resumed.command[-1] == "--resume"
-        record = tmp_path / case.slug / phase / "capture.json"
-        record.parent.mkdir()
-        record.write_text("{}")
+        log_dir = tmp_path / case.slug / phase
+        log_dir.mkdir()
+        server_session.begin_capture(log_dir)
+        (unfinished,) = execute.plan_phase(pack, tmp_path, phase, cases=[case])
+        assert unfinished.state == "ready"
+        server_session.write_capture_record(log_dir, {})
         (captured,) = execute.plan_phase(pack, tmp_path, phase, cases=[case])
         assert captured == resumed
         (again,) = execute.plan_phase(pack, tmp_path, phase, cases=[case], refresh=True)
@@ -1630,7 +1634,7 @@ def test_captures_finish_after_the_last_one_and_a_lost_pass_fails_alone(
                     continue
                 log_dir = path.parent / path.stem
                 log_dir.mkdir(exist_ok=True)
-                (log_dir / "capture.json").write_text("{}")
+                server_session.write_capture_record(log_dir, {})
         return ProcessResult(
             argv=tuple(spec.argv), pid=1, process_group_id=1, exit_code=code, elapsed_seconds=1.0
         )
@@ -1652,6 +1656,39 @@ def test_captures_finish_after_the_last_one_and_a_lost_pass_fails_alone(
     plans = execute.plan_phases(pack, tmp_path, phases, cases=cases)
     (retry,) = execute.capture_sessions(pack, plans)
     assert [plan.case_slug for plan in retry.plans] == [cases[1].slug]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"exit_code": -9},
+        {"exit_code": 2},
+        {"exit_code": 1},  # "some pass was lost", yet none was
+        {"exit_code": 0, "leaked_descendants": True},
+        {"exit_code": 0, "termination_reason": "timeout"},
+    ],
+)
+def test_a_capture_process_that_ends_unaccounted_for_fails_every_pass(
+    tmp_path, monkeypatch, outcome
+):
+    pack, cases, phases = _two_case_campaign(tmp_path)
+    monkeypatch.setattr(execute, "load_profile_config", _load_without_engine)
+    ran = []
+
+    async def run_process(spec):
+        ran.append(spec)
+        for path in (Path(item) for item in spec.argv if item.endswith(".yaml")):
+            log_dir = path.parent / path.stem
+            log_dir.mkdir(exist_ok=True)
+            server_session.write_capture_record(log_dir, {})
+        return ProcessResult(
+            argv=tuple(spec.argv), pid=1, process_group_id=1, elapsed_seconds=1.0, **outcome
+        )
+
+    monkeypatch.setattr(execute._PROCESS_SUPERVISOR, "run", run_process)
+    report = execute.run_phases(pack, tmp_path, phases, cases=cases)
+    assert len(report.failures) == 4 and all(item.returncode for item in report.failures)
+    assert len(ran) == 1  # nothing is finished
 
 
 def test_only_profile_passes_share_an_invocation(tmp_path):

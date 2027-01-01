@@ -323,15 +323,18 @@ last. Before each one the server must be idle and its prefix cache reset, and an
 engine that refuses the reset fails the pass. Each pass keeps its own server log (the
 start-up lines and its own span) and its own result files, so everything after
 the capture reads it as if it had had the server to itself. A pass that fails
-costs only itself while the server lives; the command then exits 1 and
+costs only itself while the server lives, is seen to drain, and owes no nsys
+report; otherwise the passes after it do not run. The command then exits 1 and
 `session/server.log` in the first pass's directory holds the whole log.
 
 A capture has two steps. The first needs the GPUs and ends when the server is
-gone; a pass whose raw evidence is complete has a `capture.json`. The second
+gone; a pass whose raw evidence is complete has a `capture.json` that says so, and
+one whose capture did not finish cannot be finished from older files. The second
 (`--resume`) extracts the records, converts nsys's raw `.qdstrm` into the
 `.nsys-rep`, exports and parses it, and writes
 `profile_result.json`, on a CPU. `alignment profile` runs both; with
-`--capture-only` it stops after the first, so that a GPU job can end there.
+`--capture-only` it stops after the first, so that a GPU job can end there. A
+multi-node capture still exports and merges its nodes' reports in the first step.
 
 `server.dp_size` is explicit. The visible device population is
 `server.tp_size * server.dp_size`; with expert parallel enabled, the EP group is
@@ -631,7 +634,7 @@ with `--network none` a wheel the image lacks is refused, not installed.
 | Container path | Mount | Holds |
 | --- | --- | --- |
 | `/models/` | ro | the Hugging Face hub directory of each checkpoint the config names (`server.model_path`, `workload.tokenizer`, paths inside `server.extra_args`), whole: a repo's `blobs/` may link on into a shared store beside it (`<hub>/blobs/xx/<sha>`). Every file must resolve inside it through relative links, or the pass is refused before launch |
-| `/work/<k>/profile.yaml`, `/work/<k>/trace.csv`, `/work/text_corpus` | ro, one file each | pass k of the server in container paths, its trace, the text corpus; a file two passes read is mounted once |
+| `/work/<k>/profile.yaml`, `/work/<k>/trace.csv`, `/work/<k>/text_corpus` | ro, one file each | pass k of the server in container paths, its trace, its text corpus; a file two passes read is mounted once |
 | `/out/<k>` | rw | pass k's `log_dir` |
 | `/cache` | rw | `HOME=/cache/home`: FlashInfer, Triton, Inductor, vLLM, DeepGEMM caches and the warm-caches manifests, one directory per engine, official base and GPU architecture (`VIBESIM_PROFILE_CACHE_DIR`, default `~/.cache/vibesim-profiler`; `reference_engines/README.md#persistent-caches`) |
 
