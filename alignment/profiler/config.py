@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from ..credentials import is_credential_name
 from ..load_generator.config import LoadGeneratorConfig
@@ -42,6 +43,13 @@ class PythonPackageArtifact:
     index_url: str
     local_version: str | None = None
     required_files: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if "@" in urlsplit(str(self.index_url)).netloc:
+            raise ValueError(
+                f"invalid profile config: index_url of {self.name} must not hold a login; "
+                "it is saved with the capture"
+            )
 
 
 @dataclass(frozen=True)

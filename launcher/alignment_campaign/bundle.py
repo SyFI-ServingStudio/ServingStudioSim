@@ -207,21 +207,17 @@ def find_blocked(path: Path, pattern: re.Pattern[bytes]) -> str | None:
             tail = chunk[-overlap:]
 
 
-def _unpublishable_report(path: Path) -> str | None:
-    """Why the nsys report `path` must not be published, or None (also for any other file)."""
-    if path.name.endswith((RAW_REPORT_SUFFIX, ".partial.nsys-rep")):
-        return "is an unfinished nsys report; run `alignment profile --resume` on the pass"
-    if path.suffix != ".nsys-rep":
-        return None
-    record = _read_json(privacy_record(path))
-    reasons = record.get("private")
+def _sealed_sha256(report: Path) -> str:
+    """The checksum of the one nsys report that `report` may be to be published."""
+    record = _read_json(privacy_record(report))
+    reasons, sha256 = record.get("private"), record.get("report_sha256")
+    if not isinstance(reasons, list) or not isinstance(sha256, str) and not reasons:
+        raise BundleError(
+            "no record that it was captured without this machine's data; capture it again"
+        )
     if reasons:
-        return f"must stay private: {'; '.join(map(str, reasons))}"
-    if reasons is None or "report_sha256" not in record:
-        return "has no record that it was captured without this machine's data; capture it again"
-    if record["report_sha256"] != _sha256(path):
-        return f"is not the report that {privacy_record(path).name} describes"
-    return None
+        raise BundleError(f"must stay private: {'; '.join(map(str, reasons))}")
+    return sha256
 
 
 def _gpu_uuids(pass_dir: Path) -> list[str]:
@@ -501,8 +497,15 @@ def bundle(
                 sources.append((trace, Path(pass_name + TRACE_SUFFIX)))
             for source, relative in sources:
                 target = dest / slug / relative
-                if (reason := _unpublishable_report(source)) is not None:
-                    raise BundleError(f"{slug}/{relative} {reason}")
+                if source.name.endswith((RAW_REPORT_SUFFIX, ".partial.nsys-rep")):
+                    raise BundleError(
+                        f"{slug}/{relative}: unfinished nsys report; run `alignment profile "
+                        "--resume` on the pass"
+                    )
+                try:
+                    sealed = _sealed_sha256(source) if source.suffix == ".nsys-rep" else None
+                except BundleError as error:
+                    raise BundleError(f"{slug}/{relative}: {error}") from None
                 _write_scrubbed(source, target, scrubber)
                 hit = find_blocked(target, pattern)
                 if hit is not None:
@@ -511,6 +514,11 @@ def bundle(
                         "the capture writes it (a binary cannot be scrubbed)"
                     )
                 record = {"sha256": _sha256(target), "size": target.stat().st_size}
+                if sealed not in (None, record["sha256"]):  # of the copy: that is what goes out
+                    raise BundleError(
+                        f"{slug}/{relative}: not the report that "
+                        f"{privacy_record(source).name} describes"
+                    )
                 if relative.name == pass_name + TRACE_SUFFIX:
                     entry["trace"] = record
                 else:

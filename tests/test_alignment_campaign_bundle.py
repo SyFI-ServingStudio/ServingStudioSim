@@ -254,8 +254,12 @@ def test_bundle_refuses_a_report_that_is_not_recorded_as_publishable(campaign, t
     record.write_text('{"private": []}')  # the capture never finished
     with pytest.raises(bundle_module.BundleError, match="no record"):
         _bundle(campaign, tmp_path / "bundle")
+    for private in ("false", '""', "{}"):
+        record.write_text(f'{{"private": {private}, "report_sha256": "0"}}')
+        with pytest.raises(bundle_module.BundleError, match="no record"):
+            _bundle(campaign, tmp_path / "bundle")
     record.write_text('{"private": [], "report_sha256": "0"}')
-    with pytest.raises(bundle_module.BundleError, match="is not the report"):
+    with pytest.raises(bundle_module.BundleError, match="not the report that blob.privacy"):
         _bundle(campaign, tmp_path / "bundle")
     record.unlink()
     _publishable(capture / "blob.nsys-rep")
@@ -266,6 +270,19 @@ def test_bundle_refuses_a_report_that_is_not_recorded_as_publishable(campaign, t
         (capture / name).unlink()
     assert not (tmp_path / "bundle").exists()
     _bundle(campaign, tmp_path / "bundle")
+
+
+def test_bundle_checks_the_copy_of_a_report_not_its_source(campaign, tmp_path, monkeypatch):
+    write = bundle_module._write_scrubbed
+
+    def changed_meanwhile(source, target, scrubber):
+        if source.name == "blob.nsys-rep":
+            source.write_bytes(b"synced from elsewhere")
+        write(source, target, scrubber)
+
+    monkeypatch.setattr(bundle_module, "_write_scrubbed", changed_meanwhile)
+    with pytest.raises(bundle_module.BundleError, match="not the report that blob.privacy"):
+        _bundle(campaign, tmp_path / "bundle")
 
 
 def test_bundle_replaces_the_name_of_the_machine_that_captured(campaign, tmp_path):
@@ -290,6 +307,7 @@ _FAKE = "x1" * 20
         ("server.json", json.dumps({"client_secret": "a!c"}), "client_secret"),
         ("launch.json", json.dumps({"argv": ["serve", "--api-key", "abc"]}, indent=2), "api-key"),
         ("server.log", "serve --api-key=abc --port 1", "api-key"),
+        ("profile.yaml", "index_url: https://me:abc@example.invalid/simple", "http..."),
         ("note.txt", f"header ghp_{_FAKE}", "ghp_"),
     ],
 )

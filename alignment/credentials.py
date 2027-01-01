@@ -51,7 +51,7 @@ _KNOWN_FORMAT = re.compile(
     rb"(?:hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{30,}"
     rb"|github_pat_\w{30,}|sk-[A-Za-z0-9_-]{30,}|rpa_[A-Z0-9]{30,}|pplx-[A-Za-z0-9]{30,}"
     rb"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9-]{20,}"
-    rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    rb"|https?://[^\s/@?#\"'\x00-\x1f]{1,200}@|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 #: No value, or a reference to one.
 _PLACEHOLDER = re.compile(rb"(?i:null|none|true|false)\b|\$|<|\{|\*\*\*|--")

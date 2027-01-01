@@ -441,8 +441,10 @@ agent of yours, with the API keys they export. So:
 Beside each report, `<case>.privacy.json` lists what speaks against publishing it:
 captured or converted under a host's own name or path, or in a container where a
 process holds a credential (a RunPod pod's `RUNPOD_API_KEY`). Each node writes its
-own, and the finish step adds the finished report's sha256. Such a report is fine for
-local use; its directory is made readable only by you, and `alignment-campaign
+own, and the finish step adds the finished report's sha256. Until then (between
+`--capture-only` and the first `--resume`) never copy a pass directory over an older
+one: the finish step would vouch for whatever report it finds. Such a private report
+is fine for local use; its directory is made readable only by you, and `alignment-campaign
 bundle` refuses it, as it does a report that no such file describes.
 Never run a bare `nsys profile` on a host for a report you mean to share.
 

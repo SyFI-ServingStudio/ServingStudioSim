@@ -668,6 +668,12 @@ def test_server_arguments_refuse_credentials(arguments):
         ServerConfig(model_path="model", extra_args=["--port", "1", *arguments])
 
 
+def test_a_package_index_refuses_a_login():
+    with pytest.raises(ValueError, match="index_url of torch") as error:
+        PythonPackageArtifact("torch", "2", "https://me:hidden@example.invalid/simple")
+    assert "hidden" not in str(error.value)
+
+
 def test_python_runtime_environment_refuses_credentials(tmp_path):
     paths = _phase_configs(tmp_path)
     raw = yaml.safe_load(paths["profile"].read_text())
