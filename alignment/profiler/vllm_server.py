@@ -313,6 +313,10 @@ def send_prewarm(base_url: str, model: str, prewarm, dp_size: int) -> list[dict]
     return results
 
 
+# `/metrics` counts accepted drafts per position (`fetch_spec_decode_metrics`).
+SPEC_DECODE_COUNTERS = True
+
+
 def speculative_decode_enabled(cfg: ServerConfig) -> bool:
     return any(arg.split("=", 1)[0] == "--speculative-config" for arg in cfg.extra_args)
 

@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from alignment import runner
-from alignment.profiler import record_extraction, vllm_server
+from alignment.profiler import record_extraction, sglang_server, vllm_server
 from alignment.profiler.config import ProfileConfig
-from alignment.profiler.spec_decode import replay_delta
+from alignment.profiler.spec_decode import from_progress, replay_delta
 
 
 class Config(SimpleNamespace):
@@ -78,6 +78,70 @@ def test_missing_or_reset_counters_fail_closed():
     after = vllm_server._parse_spec_decode_metrics(exposition(0, 0, 0, [0] * 5))
     with pytest.raises(ValueError, match="decreased"):
         replay_delta(before, after)
+
+
+def write_progress(path, steps):
+    """One metrics row per step; a request is (accepted, finished before the step)."""
+    path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "decode_request_progress": [
+                        {
+                            "drafted_tokens": 3,
+                            "accepted_draft_tokens": accepted,
+                            "request_finished_before": finished,
+                        }
+                        for accepted, finished in step
+                    ]
+                }
+            )
+            + "\n"
+            for step in steps
+        )
+    )
+    return path
+
+
+def test_step_records_give_the_same_counts_as_the_counters(tmp_path):
+    # A prefill step, then verifies accepting 3, 0, 1 and 1; the finished request's is not counted.
+    path = write_progress(
+        tmp_path / "metrics.jsonl",
+        [[], [(3, False), (0, False)], [(1, False), (1, False), (0, True)]],
+    )
+    result = from_progress(path)
+    zero = {"num_drafts": 0, "num_draft_tokens": 0, "num_accepted_tokens": 0}
+    counters = replay_delta(
+        {**zero, "accepted_per_position": {"0": 0, "1": 0, "2": 0}},
+        {
+            "num_drafts": 4,
+            "num_draft_tokens": 12,
+            "num_accepted_tokens": 5,
+            "accepted_per_position": {"0": 3, "1": 1, "2": 1},
+        },
+    )
+    own = {"counter_scope", "before", "after"}
+    assert {k: v for k, v in result.items() if k not in own} == {
+        k: v for k, v in counters.items() if k not in own
+    }
+
+
+def test_step_records_without_a_verify_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match="no verify step"):
+        from_progress(write_progress(tmp_path / "metrics.jsonl", [[], [(0, True)]]))
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "enabled"),
+    [
+        (["--speculative-algorithm", "DFLY"], True),
+        (["--speculative-algorithm=DFLY"], True),
+        (["--mem-fraction-static", "0.9"], False),
+    ],
+)
+def test_sglang_speculation_is_read_from_its_launch_flag(extra_args, enabled):
+    cfg = SimpleNamespace(extra_args=extra_args)
+    assert sglang_server.speculative_decode_enabled(cfg) is enabled
 
 
 def expert_rows():

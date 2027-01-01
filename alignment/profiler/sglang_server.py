@@ -270,9 +270,13 @@ def write_launch_metadata(
     Path(path).write_text(json.dumps(metadata, indent=2))
 
 
+# SGLang's Prometheus counters do not say how many drafts each position accepted.
+# The instrumentation's own step records do, so acceptance is read from those.
+SPEC_DECODE_COUNTERS = False
+
+
 def speculative_decode_enabled(cfg: ServerConfig) -> bool:
-    # No speculative alignment capture contract is implemented for this driver.
-    return False
+    return any(arg.split("=", 1)[0] == "--speculative-algorithm" for arg in cfg.extra_args)
 
 
 def _get(url: str, timeout: float = 5.0):
