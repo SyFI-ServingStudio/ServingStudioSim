@@ -1,0 +1,8 @@
+{
+ "schema_version": 2,
+ "rule_files": [
+  "draft_rules.json",
+  "../label_rules/rules.json"
+ ],
+ "note": "Written by label_rules/gen_rules.py."
+}

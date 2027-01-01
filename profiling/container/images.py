@@ -179,6 +179,8 @@ IMAGES = {
             inputs=("pyproject.toml", "uv.lock", ".python-version"),
         ),
         _engine_image("vllm", ("vllm_env",), "/usr/bin/python3"),
+        # A vLLM nightly, for models no release serves yet.
+        _engine_image("vllm-nightly", ("vllm_nightly_env",), "/usr/bin/python3"),
         _engine_image(
             "sglang",
             ("sglang_env",),

@@ -68,6 +68,10 @@ _BASE_HEADER = {
         "vLLM reference engine: the upstream commit patches/ apply to and its official image.\n"
         "Read by reference_engines (README.md); change it with `just ref bump-base vllm`."
     ),
+    "vllm-nightly": (
+        "vLLM nightly reference engine: the upstream commit patches/ apply to and its official image.\n"
+        "Read by reference_engines (README.md); change it with `just ref bump-base vllm-nightly`."
+    ),
     "sglang": (
         "SGLang reference engine: the upstream commit patches/ apply to and its official image.\n"
         "Read by reference_engines (README.md); change it with `just ref bump-base sglang`."
@@ -434,8 +438,8 @@ def warm_caches(engine: str, config: Path, startup_timeout: float | None = None)
     from launcher.alignment_config import load_profile_config
 
     cfg = load_profile_config(config)
-    if cfg.engine != engine:
-        raise RefError(f"{config} runs {cfg.engine}, not {engine}")
+    if cfg.image_engine != engine:
+        raise RefError(f"{config} runs {cfg.image_engine}, not {engine}")
     return run_profile_in_image(config, warm_caches=True, startup_timeout=startup_timeout)
 
 

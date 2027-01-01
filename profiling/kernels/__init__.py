@@ -15,7 +15,9 @@ from profiling.kernels import (
     all_reduce,  # noqa: F401
     all_reduce_fusion,  # noqa: F401
     all_reduce_residual_rms_norm,  # noqa: F401
+    attention_state_merge,  # noqa: F401
     batched_gemm,  # noqa: F401
+    batched_gemm_group_fp8_quant,  # noqa: F401
     batched_gemm_static_fp8_quant,  # noqa: F401
     bf16_fused_moe,  # noqa: F401
     biased_token_select,  # noqa: F401
@@ -44,6 +46,7 @@ from profiling.kernels import (
     dsa_indexer_q_rope_quant,  # noqa: F401
     dsa_indexer_q_rope_quant_weight_fold,  # noqa: F401
     dsa_mqa_logits_prefill,  # noqa: F401
+    dsa_mqa_topk_prefill,  # noqa: F401
     dsa_paged_mqa_logits_decode,  # noqa: F401
     dsa_persistent_topk_decode,  # noqa: F401
     dsa_pooled_index_cache_update,  # noqa: F401
@@ -131,6 +134,8 @@ from profiling.kernels import (
     mhc_sum_post,  # noqa: F401
     mhc_terminal_head,  # noqa: F401
     mla_cache_append,  # noqa: F401
+    mla_norm_rope_cache_write,  # noqa: F401
+    mla_query_rope_fp8_quant,  # noqa: F401
     mla_rope_quantize_fp8,  # noqa: F401
     moe_align_block_size,  # noqa: F401
     moe_alltoall,  # noqa: F401
@@ -142,6 +147,8 @@ from profiling.kernels import (
     moe_finalize_fuse_shared,  # noqa: F401
     moe_finalize_routing,  # noqa: F401
     moe_fused_topk,  # noqa: F401
+    moe_grouped_topk,  # noqa: F401
+    moe_nvfp4_input_staging,  # noqa: F401
     moe_sink_gate_select,  # noqa: F401
     moe_sum,  # noqa: F401
     moe_topk_softplus_sqrt,  # noqa: F401

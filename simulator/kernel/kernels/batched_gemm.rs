@@ -40,6 +40,9 @@ const O_PROJ_PREFILL: &str = "sglang_grouped_o_proj_prefill";
 const O_PROJ_PREFILL_ROWS: [u32; 5] = [1, 128, 512, 1024, 2048];
 /// From here prefill runs a kernel that is not measured.
 const O_PROJ_PREFILL_END: u64 = 4096;
+/// vLLM multiplies up to two rows with a GEMV per head (`Fp8Gemv.MAX_TOKENS`) and more with `torch_bmm_head_weights`.
+const HEAD_GEMV: &str = "vllm_cutedsl_head_gemv";
+const HEAD_GEMV_ROWS: [u32; 2] = [1, 2];
 
 pub struct BatchedGemmSpec;
 
@@ -69,6 +72,7 @@ impl KernelSpec for BatchedGemmSpec {
         let rows = match backend {
             O_PROJ_VERIFY => Axis::values(O_PROJ_VERIFY_ROWS),
             O_PROJ_PREFILL => Axis::values(O_PROJ_PREFILL_ROWS),
+            HEAD_GEMV => Axis::values(HEAD_GEMV_ROWS),
             _ => return None,
         };
         let grid = SweepGrid::new(vec![rows]);
@@ -84,13 +88,17 @@ impl KernelSpec for BatchedGemmSpec {
                 spec.uint("num_batches") * spec.uint("m") * spec.uint("n") <= INDEX_32BIT_ELEMENTS
             }
             O_PROJ_PREFILL => spec.uint("m") < O_PROJ_PREFILL_END,
+            HEAD_GEMV => spec.uint("m") <= u64::from(HEAD_GEMV_ROWS[1]),
             _ => true,
         }
     }
 
     fn backend_limit(_config: &Self::Config, backend: &'static str) -> Option<String> {
-        (backend == O_PROJ_PREFILL)
-            .then(|| format!("prefill of {O_PROJ_PREFILL_END} rows or more runs another kernel, which is not measured"))
+        match backend {
+            O_PROJ_PREFILL => Some(format!("prefill of {O_PROJ_PREFILL_END} rows or more runs another kernel, which is not measured")),
+            HEAD_GEMV => Some(format!("{HEAD_GEMV} takes at most {} rows", HEAD_GEMV_ROWS[1])),
+            _ => None,
+        }
     }
 
     fn enumerate(

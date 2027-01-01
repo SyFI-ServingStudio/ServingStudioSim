@@ -13,12 +13,16 @@ import sys
 
 from profiling.container.runner_names import missing_names
 from profiling.db.registry import iter_kernel_profiler_specs
+from profiling.exec.env import ENV_REGISTRY
 
 
 def main(envs: list[str]) -> int:
     if not envs:
         print("usage: python -m profiling.container.selfcheck ENV [ENV ...]", file=sys.stderr)
         return 2
+    if unknown := [env for env in envs if env not in ENV_REGISTRY]:
+        print(f"unknown profile envs: {' '.join(unknown)}", file=sys.stderr)
+        return 1
     loaded = 0
     broken = 0
     for spec in iter_kernel_profiler_specs():

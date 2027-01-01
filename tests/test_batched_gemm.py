@@ -65,6 +65,8 @@ def test_kind_table_backend_and_runner_ref_contract():
         "deepgemm_mxfp8_einsum_grouped_o_proj_fp8_out",
         "sglang_grouped_o_proj_verify",
         "sglang_grouped_o_proj_prefill",
+        "torch_bmm_head_weights",
+        "vllm_cutedsl_head_gemv",
     ]
     assert spec.kernel_kind == KIND
     assert spec.table_name == KIND
@@ -386,3 +388,15 @@ def test_no_rope_unpadded_layout_has_no_rope_split_and_no_head_padding():
         runner._validate_layout_args(
             "torch_mla_q_absorb_no_rope", (256, 512), 16, 3, 512, 192, "bf16"
         )
+
+
+@pytest.mark.parametrize("backend", ["torch_bmm_head_weights", "vllm_cutedsl_head_gemv"])
+def test_head_weight_backends_run_in_the_nightly_image(backend):
+    from profiling.runners.exceptions import ProfilerNotImplemented
+
+    spec = find_kernel_profiler_spec(KIND, backend)
+    assert spec.subprocess_env == "vllm_nightly_env"
+    runner = spec.runner_ref.load()
+    for args in ((64, 0, 256, 512, "bf16"), (64, 1, 256, 512, "fp16")):
+        with pytest.raises(ProfilerNotImplemented):
+            runner(*args)

@@ -296,6 +296,8 @@ _FLOPS_BUCKET = {
     # engram n-gram value projection are neither attention nor FFN.
     "mhc": "mhc",
     "engram": "engram",
+    # GLM-5.4's per-cycle gate on the residual stream.
+    "loop_gate": "loop_gate",
 }
 _PARAM_BUCKET = {
     "attn_proj": "attn",
@@ -306,6 +308,7 @@ _PARAM_BUCKET = {
     "residual_mix": "residual_mix",
     "mhc": "mhc",
     "engram": "engram",
+    "loop_gate": "loop_gate",
 }
 
 
@@ -606,10 +609,12 @@ class LayerStack:
     means that many separate layers. Set it to zero for a stack that is another
     pass over weights an earlier stack already counted: the recurrent draft steps
     re-enter the one MTP layer, so they re-read it (they are serially dependent,
-    so no implementation can fuse the reads) without adding parameters.
+    so no implementation can fuse the reads) without adding parameters. GLM-5.4's
+    later loop cycle is the same: another pass over the loop span's weights.
 
-    ``layers`` names the checkpoint decoder layers (0-based) the ``count`` instances
-    are. A model that declares it on every main-body stack can be split across
+    ``layers`` names the decoder layers (0-based) the ``count`` instances are: the
+    checkpoint's, or for a model that runs some of them more than once, the positions
+    in execution order. A model that declares it on every main-body stack can be split across
     pipeline stages (:meth:`Model.pipeline_stage_share`); one that does not, cannot.
     """
 
@@ -717,6 +722,10 @@ class Model:
     #: higher precision than ``master_dtype`` (e.g. Ergo keeps ``embed_tokens`` in FP32
     #: while its master dtype is BF16). ``None`` uses ``weight_dtype_bytes``.
     embedding_dtype_bytes: float | None = None
+    #: Matmuls over every token that run between decoder layers, in none of them
+    #: (GLM-5.4's loop gates). Each is one row for the whole forward: ``activated_mult``
+    #: and ``total_count`` count its instances.
+    between_layer_matmuls: list[MatmulGroup] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Builders pass the config's own spelling ("bfloat16"); segments and the
@@ -726,11 +735,11 @@ class Model:
         if any(stack.layers for stack in body):
             declared = [layer for stack in body for layer in stack.layers]
             if any(len(stack.layers) != stack.count for stack in body) or sorted(declared) != list(
-                range(self.num_layers)
+                range(self.executed_layers)
             ):
                 raise ValueError(
                     f"{self.name}: main-body stack layers must partition "
-                    f"0..{self.num_layers}, one per instance"
+                    f"0..{self.executed_layers}, one per instance"
                 )
 
     def pipeline_stage_share(self, segment: Segment, layers: tuple[int, int]) -> float:
@@ -744,9 +753,14 @@ class Model:
         layer without naming its stack cannot be placed and is refused.
         """
         start, end = layers
-        if not 0 <= start < end <= self.num_layers:
+        if not 0 <= start < end <= self.executed_layers:
             raise ValueError(f"{self.name}: no pipeline stage runs layers {start}..{end}")
         if segment.stack is None:
+            if any(segment.name == group.name for group in self.between_layer_matmuls):
+                raise ValueError(
+                    f"{self.name}: row {segment.name!r} runs between layers it does not name; "
+                    "it cannot be placed on a pipeline stage"
+                )
             if segment.count != 1:
                 raise ValueError(
                     f"{self.name}: row {segment.name!r} repeats {segment.count} times "
@@ -754,7 +768,7 @@ class Model:
                 )
             if segment.name == EMBEDDING_SEGMENT:
                 return 1.0 if start == 0 else 0.0
-            return 1.0 if end == self.num_layers else 0.0
+            return 1.0 if end == self.executed_layers else 0.0
         stacks = [
             stack for stack in self.layers if stack.tag == segment.stack and stack.stage is None
         ]
@@ -773,6 +787,12 @@ class Model:
         layers past the body (an MTP proposer's), and a stack that re-enters one
         of them contributes no layer of its own."""
         return sum(stack.distinct_instances for stack in self.layers if stack.stage is None)
+
+    @property
+    def executed_layers(self) -> int:
+        """Decoder layers one forward runs. More than :attr:`num_layers` when it
+        runs some of them again (GLM-5.4's loop)."""
+        return sum(stack.count for stack in self.layers if stack.stage is None)
 
     def weight_bytes_per_instance(self, group: MatmulGroup) -> float:
         """HBM bytes for ONE instance of ``group``'s matrix, at its stored precision.
@@ -1045,6 +1065,23 @@ class Model:
                             compute_dtype=semantic.compute_dtype or self.master_dtype,
                         )
                     )
+
+        for group in self.between_layer_matmuls:
+            segments.append(
+                Segment(
+                    name=group.name,
+                    bucket=_FLOPS_BUCKET[group.bucket],
+                    byte_kind="weights",
+                    flops=2.0 * group.matmul_rows(wl) * group.activated_params,
+                    bytes=group.total_count * self.weight_bytes_per_instance(group),
+                    count=1,
+                    compute_dtype=self.matmul_compute_dtype(group),
+                )
+            )
+            activated_params += group.activated_params
+            total_params += group.total_params
+            param_key = _PARAM_BUCKET[group.bucket]
+            breakdown[param_key] = breakdown.get(param_key, 0) + group.total_params
 
         # Normalization activations can stay on-chip across a globally fused path,
         # but learned scale vectors are compulsory model weights. They intentionally

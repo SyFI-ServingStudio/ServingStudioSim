@@ -74,6 +74,8 @@ pub enum CheckpointFormat {
     Fp8,
     /// `quant_method: mxfp4`.
     Mxfp4,
+    /// `quant_method: mxfp8`, with the routed experts in `moe_quant_algo: NVFP4`.
+    Mxfp8Nvfp4Experts,
     /// ModelOpt with one format for every quantized module, `quant_algo: NVFP4`.
     Nvfp4,
     /// ModelOpt with a format per module, `quant_algo: MIXED_PRECISION`.
@@ -90,6 +92,7 @@ impl CheckpointFormat {
         Ok(match (field("quant_method"), field("quant_algo")) {
             (Some("fp8"), _) => Self::Fp8,
             (Some("mxfp4"), _) => Self::Mxfp4,
+            (Some("mxfp8"), _) if field("moe_quant_algo") == Some("NVFP4") => Self::Mxfp8Nvfp4Experts,
             (Some("modelopt"), Some("NVFP4")) => Self::Nvfp4,
             (Some("modelopt" | "modelopt_mixed"), Some("MIXED_PRECISION")) => Self::ModelOptMixed,
             (method, algo) => bail!("{}: no arch prices quant_method {method:?} with quant_algo {algo:?}", path.display()),
@@ -201,6 +204,7 @@ mod tests {
             ("llama3_8b", Unquantized),
             ("glm52_fp8", Fp8),
             ("ergo_mxfp4", Mxfp4),
+            ("glm54_nvfp4", Mxfp8Nvfp4Experts),
             ("glm52_nvfp4", Nvfp4),
             ("kimi_k31_pro_nvfp4", ModelOptMixed),
         ];

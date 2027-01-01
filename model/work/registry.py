@@ -19,6 +19,7 @@ from .models import (
     ergo,
     glm52,
     glm53_flash,
+    glm54,
     inkling,
     llama3,
     mimo_v2,
@@ -39,6 +40,8 @@ REGISTRY: dict[str, Callable[[dict], Model]] = {
     "GlmMoeDsaForCausalLM": glm52.build,
     # GLM-5.3-Flash: KDA/DSA hybrid over an mHC residual; text decoder only.
     "Glm5NextForConditionalGeneration": glm53_flash.build,
+    # GLM-5.4: GLM-5.2's layers with a middle span that runs twice; text decoder only.
+    "GlmLoopForConditionalGeneration": glm54.build,
     "DeepseekV41ForCausalLM": deepseek_v41.build,
     # Inkling (Small and large): relative-position SWA/global attention, short
     # convolutions, sink-expert MoE; text decoder only.

@@ -42,8 +42,9 @@ def test_non_isolated_env_forwards_inherited_path_verbatim():
 
 def test_only_the_envs_with_their_own_torch_are_isolated():
     # vllm_env (the fork's .venv), flashinfer_kda_env, msa2_env, deepinfer_env (the
-    # DeepInfer image's /opt/deepinfer-venv) and vllm_deepgemm_e1f418c2_env carry their
-    # own Torch build; the project Torch on an inherited PYTHONPATH would shadow it.
+    # DeepInfer image's /opt/deepinfer-venv), vllm_deepgemm_e1f418c2_env and
+    # vllm_nightly_env (the nightly image's Python) carry their own Torch build; the
+    # project Torch on an inherited PYTHONPATH would shadow it.
     isolated = {
         name
         for name, env in ENV_REGISTRY.items()
@@ -56,5 +57,6 @@ def test_only_the_envs_with_their_own_torch_are_isolated():
         "deepinfer_env",
         "vllm_deepgemm_e1f418c2_env",
         "vllm_neuron_env",
+        "vllm_nightly_env",
         "vllm_rocm_env",
     }

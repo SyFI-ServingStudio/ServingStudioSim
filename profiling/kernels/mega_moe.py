@@ -278,6 +278,37 @@ register(
 )
 
 
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="deepgemm_nvfp4_mxfp8_shared_sm100",
+        supports=BackendSupport(
+            compute=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.mega_moe_nvfp4_deepgemm",
+            function_name="profile_mega_moe_nvfp4_mxfp8_shared_batch",
+        ),
+        table_name=KIND,
+        args_schema=MegaMoeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="vllm_nightly_env",
+        gpu_count_fn=lambda spec: int(spec["ep_size"]),
+        list_native=True,
+        doc=BackendDoc(
+            summary=(
+                "DeepGEMM 2.9.4's nvfp4_mega_moe as vLLM's nightly (c314ea5e) calls it: NVFP4 "
+                "routed experts, an MXFP8 shared expert fused, no SwiGLU clamp. Every GPU takes "
+                "its block size from the group's mean token count, not from its own."
+            ),
+            url="https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/mega/__init__.py",
+        ),
+    )
+)
+
+
 # The NVFP4 Mega MoE backends. Each runs in the SGLang image or in an
 # image derived from the deepinfer image: the base env registers, every chunk
 # selects the derived env (batch_env), which resolves through

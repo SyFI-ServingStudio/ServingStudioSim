@@ -1,0 +1,21 @@
+# vLLM GLM-5.4 NVFP4 on B200, DP8 attention (one GPU per rank) with EP8 experts, chunked prefill at 2048 tokens.
+# Worker: the captured server of the alignment pack glm54_nvfp4_b200_dp8_ep8.
+# attn_gpu_memory_gb is that server's KV pool, vLLM's "Extended KV cache to N blocks (80.13 GiB)" per GPU.
+deployment: unified
+pools:
+  main:
+    groups:
+      - replicas: ${replicas}
+        arch:
+          preset: glm54_vllm_nvfp4_dp_attn_ep_moe
+          max_model_len: ${max_model_len}
+        worker:
+          type: chunked_prefill
+          max_batch_tokens: 2048
+          max_num_seqs: 64
+          batch_policy: mix
+          dp_placement: vllm-least-loaded
+          attn_gpu_memory_gb: 86.0389
+sweep:
+  replicas: [1, 2]
+  max_model_len: [8192, 65536, 131072]

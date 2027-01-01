@@ -67,6 +67,7 @@ def _validate_args(
     cache_layout: str,
     *,
     backend: str = _BACKEND,
+    expected_cache: tuple[DType, str] = (DType.FP8_E4M3, _TRTLLM_FP8_CACHE_LAYOUT),
 ) -> _Shape:
     if not isinstance(query_context_pairs, tuple) or not query_context_pairs:
         raise ValueError("query_context_pairs must be a nonempty tuple")
@@ -136,10 +137,10 @@ def _validate_args(
     )
     expected_storage_identity = (
         DType.FP8_E4M3,
-        DType.FP8_E4M3,
+        expected_cache[0],
         "int32",
         DType.BF16,
-        _TRTLLM_FP8_CACHE_LAYOUT,
+        expected_cache[1],
     )
     if storage_identity != expected_storage_identity:
         raise ProfilerNotImplemented(
@@ -243,6 +244,10 @@ def moved_bytes(*, backend: str, **args: Any) -> int:
 
     if backend == "vllm_flashmla_upconvert_bf16":
         return flashmla.moved_bytes(**args)
+    if backend == "vllm_nvfp4_gather_flash_attention":
+        from profiling.runners.attention import dsa_sparse_mla_prefill_nvfp4 as nvfp4
+
+        return nvfp4.moved_bytes(**args)
     import torch
 
     shape = _validate_args(**args)

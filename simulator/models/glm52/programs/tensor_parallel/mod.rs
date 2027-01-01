@@ -391,7 +391,7 @@ fn build_program(name: String, model: &Glm52ModelCfg, parallel: &Glm52VllmNvfp4D
                 Draft::Mtp(MtpDraft { first, recurrent, draft_tokens })
             }
             Proposer::Dflash2(dflash2) => {
-                let draft = Dflash2Draft::new(&GLM53_DFLASH2, target.tensor_parallel.group, dflash2.draft_tokens, dflash2.sliding_window, &dflash2.chain);
+                let draft = Dflash2Draft::new(&GLM53_DFLASH2, target.tensor_parallel.group, dflash2.draft_tokens, dflash2.sliding_window, DType::Fp8E4m3, &dflash2.chain);
                 // vLLM allocates the draft's layers as full attention from the same pool; the window only limits what a query reads.
                 layout = layout.clone().with_part(KvCachePart::per_token("dflash2_draft", draft.kv_bytes_per_token(), KvPrecision::of(draft.kv_dtype()))
                     .held_by(ModelRole::Draft).sharded(rank_count));

@@ -421,6 +421,8 @@ arch_types! {
     glm53_flash_vllm_nvfp4_pp_kda_dsa_moe
     glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2
     glm53_vllm_nvfp4_dsa_moe_dflash2
+    glm54_vllm_nvfp4_dp_attn_ep_moe
+    glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2
     inkling_vllm_nvfp4_rel_attn_moe
     kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark
     llama3_dense

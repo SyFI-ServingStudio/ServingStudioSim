@@ -434,6 +434,11 @@ class _Cfg:
     log_dir: str = "/tmp/x"
     profile_kind: str = "workload_metrics"
     captures_expert_load: bool = False
+    engine_build: str = ""
+
+    @property
+    def image_engine(self) -> str:
+        return self.engine_build or self.engine
 
 
 def _cfg(tmp_path: Path, **server) -> _Cfg:
@@ -444,6 +449,14 @@ def _cfg(tmp_path: Path, **server) -> _Cfg:
         ServerConfig(model_path=str(model), tp_size=4, **server),
         python_runtime=PythonRuntimeConfig(packages=[], environment={"A": "1"}),
     )
+
+
+def test_only_another_build_of_the_engine_changes_the_warmed_deployment(tmp_path) -> None:
+    key = warm_caches.deployment_key(_cfg(tmp_path))
+    assert "engine_build" not in key
+    nightly = _cfg(tmp_path)
+    nightly.engine_build = "vllm-nightly"
+    assert warm_caches.deployment_key(nightly) == key | {"engine_build": "vllm-nightly"}
 
 
 def test_capture_preflight_admits_the_warmed_deployment_only(tmp_path) -> None:

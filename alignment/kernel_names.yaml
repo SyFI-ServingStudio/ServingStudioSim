@@ -21,10 +21,15 @@ single_gemm:
   sglang_tiny_or_linear: ['^(?!.*splitKreduce).*(tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
   sglang_triton_block32_fp8: ['per_token_group_quant_8bit', '_w8a8_block_fp8_matmul|sm120_fp8_gemv_kernel']
 gemm_fp32_output:
+  vllm_gate_linear: ['LLBf16(Dotprod|SplitK)|^(?!.*splitKreduce).*(nvjet_sm\d+_t|cublasLt::)', '? splitKreduce']
+  deepgemm_cublaslt: [gemm, '? splitKreduce']
   torch_cublas: [gemm, '? splitKreduce']
   sglang_linear_bf16_fp32: [gemm, '? splitKreduce']
   sglang_router_auto: ['^(?!.*splitKreduce).*(tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
 batched_gemm:
+  torch_mla_q_absorb: [gemm, '? splitKreduce']
+  torch_bmm_head_weights: [gemm, '? splitKreduce']
+  vllm_cutedsl_head_gemv: ['uv_quant_?HeadKernel|HeadKernel']
   deepgemm_mxfp8_einsum_grouped_o_proj: ['sm100_fp8_fp4_gemm_1d1d']
   torch_mla_q_absorb_no_rope: [gemm]
   torch_mla_v_up_unpadded: [gemm]
@@ -81,16 +86,20 @@ dsa_pooled_index_cache_update:
 dsa_mqa_logits_prefill:
   deepgemm_fp8: ['cp_gather_indexer_k_quant_cache', 'sm100_mqa_logits']
 dsa_topk_prefill:
+  flashinfer_gvr2: ['topk_decodeGvrMainKernel|topk_decodeGvrRegClusKernel']
   vllm_cuda: ['topKPerRowPrefill']
 dsa_paged_mqa_logits_decode:
   deepgemm_fp8: ['sm100_paged_mqa_logits']
 dsa_persistent_topk_decode:
+  flashinfer_gvr2: ['topk_decodeGvrRegClusKernel|topk_decodeGvrMainKernel']
   vllm_cuda: ['persistent_topk_kernel']
 mla_cache_append:
   vllm_cuda: ['concat_and_cache_mla']
 dsa_sparse_index_remap:
-  vllm_triton: ['^kernel$']
+  vllm_triton: ['^kernel$|^sparse_mla_index_remap_kernel$']
 dsa_sparse_mla_attention:
+  flashinfer_prims_ts_nvfp4: ['prims_tsvariantsmla_decodekernel.*MlaDec', '? parallel_gmem_reduction_kernel.*mla_decode']
+  vllm_sparse_decode_nvfp4: ['opssparse_decode_Kernel']
   flashinfer_trtllm_fp8: ['^fmha.*SparseP1']
 nvfp4_fused_moe:
   flashinfer_trtllm_fp8_block_sm100:
@@ -171,3 +180,23 @@ biased_token_select:
   sglang_cast: ['softcap_inplace_logits_kernel']
 speculative_rejection_sample:
   sglang_greedy: ['_medium_argmax_partial_kernel', '_medium_argmax_final_kernel', '_static_accept_tail_kernel|_fused_correct_drafts_and_bonus_kernel', '? _finalize_accept_lens_kernel', '? _build_out_tokens_kernel']
+mla_norm_rope_cache_write:
+  vllm_triton: ['^_norm_rope_kernel$']
+residual_rms_norm:
+  vllm_cuda: ['fused_add_rms_norm_kernel']
+dsa_sparse_mla_prefill:
+  vllm_nvfp4_gather_flash_attention: ['_gather_nvfp4_to_e4m3_kernel', '_remap_nvfp4_flat_topk_kernel', 'fwd_mla_1cta', '? _zero_empty_rows_kernel']
+mla_query_rope_fp8_quant:
+  vllm_cutedsl: ['fused_q_cutedslFusedQKernel']
+batched_gemm_group_fp8_quant:
+  vllm_cutedsl: ['UVQuantGemm']
+moe_grouped_topk:
+  vllm_cuda: ['single_group_topk']
+moe_nvfp4_input_staging:
+  vllm_triton: ['_prepare_megamoe_nvfp4_inputs_kernel']
+mega_moe:
+  deepgemm_nvfp4_mxfp8_shared_sm100: ['sm100_nvfp4_mega_moe_impl']
+attention_state_merge:
+  vllm_triton: ['_merge_banks_kernel']
+silu_and_mul:
+  vllm_cuda: ['act_and_mul_kernel']

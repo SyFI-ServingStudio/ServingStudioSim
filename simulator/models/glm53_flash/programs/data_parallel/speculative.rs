@@ -297,7 +297,7 @@ pub fn build(model_name: String, model: &Glm53FlashModelCfg, parallel: &Glm53Fla
         }
         let network = Glm53FlashDflash2 {
             target: Glm53FlashDpEp::new(model, parallel, demand, constants, &path),
-            draft: Dflash2Draft::new(checkpoint, CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink }, draft_tokens, checkpoint.sliding_window, &deployment.draft_chain),
+            draft: Dflash2Draft::new(checkpoint, CommunicationGroup { rank_count: 1, fabric: Fabric::Nvlink }, draft_tokens, checkpoint.sliding_window, DType::Fp8E4m3, &deployment.draft_chain),
             commit_groups: match deployment.kda_verify {
                 KdaSpecVerify::Recoverssm => kda_cache_group_layers(model.kda_layers.len() as u32, model.num_dsa_layers()),
                 KdaSpecVerify::RecurrentPerPosition => Vec::new(),

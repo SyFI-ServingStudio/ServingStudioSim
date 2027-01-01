@@ -86,11 +86,13 @@ impl MlaAttentionBlock {
                 prefill_budget: Some(VllmPrefillBudget::new(1, u64::from(VLLM_INDEXER_MAX_LOGITS_MB) << 20, max_model_len)),
             },
             sparse: SparseLatentAttention {
+                cache_dtype: DType::Fp8E4m3,
                 latent_dim: kv_lora.clone(),
                 rope_dim: rope.clone(),
                 selected_k: model.index_topk,
                 softmax_scale_denominator: f64::from(nope.get() + rope.get()).sqrt().round() as u32,
                 max_model_len,
+                prefill_index_distribution: op::RECENT_CONTIGUOUS,
             },
             heads,
             q_lora,

@@ -4,6 +4,7 @@ mod deepseek_v4;
 mod deepseek_v41;
 mod glm52;
 mod glm53_flash;
+mod glm54;
 mod inkling;
 mod mimo_v2;
 mod minimax_m4;

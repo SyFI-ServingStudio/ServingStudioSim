@@ -1,0 +1,7 @@
+{
+ "schema_version": 2,
+ "rule_files": [
+  "rules.json"
+ ],
+ "note": "Written by label_rules/gen_rules.py."
+}

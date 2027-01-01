@@ -317,6 +317,9 @@ class ProfileConfig:
     # emit the identical alignment records, so this selects the launch driver
     # and the log dialect, not the analysis that follows.
     engine: str = "vllm"
+    # Which build of that engine: a directory of reference_engines/ whose image
+    # runs the capture (`vllm-nightly`). Empty: the engine's own.
+    engine_build: str = ""
     fork_python: str = ""  # abs path to the instrumented-fork venv python
     # Directory holding a forward-compatible `libcuda.so.1` (an unpacked
     # `cuda-compat-<major>-<minor>` package), prepended to the child's library
@@ -337,6 +340,12 @@ class ProfileConfig:
 
     # --- workload: req-frontend consumes the same source trace as the simulator ---
     workload: LoadGeneratorConfig = None  # type: ignore[assignment]
+
+    @property
+    def image_engine(self) -> str:
+        """The reference engine whose image runs this capture."""
+
+        return self.engine_build or self.engine
 
     @property
     def replica_ranks(self) -> int:

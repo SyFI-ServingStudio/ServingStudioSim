@@ -122,6 +122,15 @@ fn glm53_dflash2_calls_have_locations() {
     }
 }
 
+/// Covers both halves of the loop: a later cycle's rows are on calls the first one does not make.
+#[test]
+fn glm54_calls_have_locations() {
+    for ep_size in [4, 8] {
+        assert_covers("glm54", "glm54_vllm_nvfp4_dp_attn_ep_moe", B200, "glm54_nvfp4.json", &["dflash2_", "draft_tap."], json!({"ep_size": ep_size}));
+        assert_covers("glm54", "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2", B200, "glm54_nvfp4.json", &[], json!({"ep_size": ep_size}));
+    }
+}
+
 fn assert_glm53_flash_tensor_parallel(precision: &str, model_config: &str, fp8: bool) {
     let tag = format!("glm53_flash_vllm_{precision}_kda_dsa_moe");
     for (tp_size, expert_parallel) in [(4, true), (8, true), (4, false), (8, false)] {

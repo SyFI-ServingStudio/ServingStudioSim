@@ -63,6 +63,8 @@ All run on one GPU.
 | `glm53_vllm_nvfp4_dsa_moe_dflash2` | the same with one DFlash2 draft pass in place of MTP | as above, the draft sharded over the same ranks | `speculative` |
 | `glm52_vllm_nvfp4_dp_attn_dsa_moe` | NVFP4, for GLM-5.2 and GLM-5.3 | `ep_size` (4 or 8) GPUs in one NVLink node, each its own attention-DP rank | `whole_prompt`, `chunked_prefill` |
 | `glm53_vllm_nvfp4_dp_attn_ep_moe_dflash2` | the DP program with one DFlash2 proposer per attention rank | as above | `speculative` |
+| `glm54_vllm_nvfp4_dp_attn_ep_moe` | GLM-5.4 NVFP4 (looped layers, NVFP4 latent KV), MegaMoE, without MTP | as above | `whole_prompt`, `chunked_prefill` |
+| `glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2` | the GLM-5.4 program with one DFlash2 proposer per attention rank | as above | `speculative` |
 | `glm52_vllm_nvfp4_pp_dsa_moe` | NVFP4, for GLM-5.2 and GLM-5.3 | `pp_size` one-GPU stages, vLLM's layer split | `pp` |
 | `glm52_sglang_nvfp4_tp_dsa_moe` | NVFP4 at SGLang's kernel boundaries | pure TP; every rank owns all experts | `whole_prompt`, `chunked_prefill` |
 
