@@ -1,5 +1,5 @@
-//! Standalone delayed hyper-connection combine: vLLM's `hc_combine` Triton op,
-//! one program per (token, 512-feature tile).
+//! Standalone hyper-connection combine, a block's gated add into every stream: vLLM's
+//! `hc_combine` and SGLang's `fused_hy4_ihc_post` Triton ops.
 //!
 //! `hc_combine_norm` shares the config and the grid.
 

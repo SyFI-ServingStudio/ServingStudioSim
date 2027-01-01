@@ -49,7 +49,8 @@ DOC = KernelDoc(
         "and its first call, at 8192 tokens or at the row's token count when larger, "
         "picks the launch config the row then uses, as vLLM's profile run at "
         "max_num_batched_tokens does. Every launch of the compiled block is counted. "
-        "vllm_cuda and sglang_cuda: the CUDA op is one launch into a preallocated output. "
+        "vllm_cuda, sglang_cuda and sglang_cuda_fast_math: the CUDA op is one launch into "
+        "a preallocated output. "
         "vllm_triton: one Triton launch that allocates its output."
     ),
     caveats=("GB/s counts the two input halves and the output once each.",),
@@ -128,6 +129,32 @@ register(
         subprocess_env="sglang_env",
         doc=BackendDoc(
             summary="SGLang's silu_and_mul, the activation of its gated MLPs.",
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/activation.py",
+        ),
+    )
+)
+
+# The same function in a later SGLang, whose kernel is compiled with fast-math activations
+# (``act_and_mul_kernel<..., kFastMath = true>``).
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_cuda_fast_math",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            min_compute_capability=(8, 0),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.elementwise.silu_and_mul_cuda",
+            function_name="profile_silu_and_mul_sglang_cuda",
+        ),
+        table_name=KIND,
+        args_schema=SiluAndMulArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary="SGLang's silu_and_mul, from a later SGLang that compiles SiLU with fast math.",
             url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/activation.py",
         ),
     )
