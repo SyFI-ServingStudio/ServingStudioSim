@@ -9,7 +9,7 @@ keys and no histogram at all.
 Ground truth must be measured on exactly the histograms the Rust cache was
 built from. Rather than re-implement corpus / popularity sampling in Python,
 this caller runs the `#[ignore]` Rust test
-`kernel::kernels::nvfp4_fused_moe::tests::dump_enumerate_payloads`, which calls
+`kernels::nvfp4_fused_moe::tests::dump_enumerate_payloads`, which calls
 the real `Nvfp4FusedMoeSpec::enumerate` on a one-axis grid of the probe token
 counts and prints each payload. Those payloads, minus `backend`, are the
 perf_api specs. The Rust cache side is the ordinary `kernel-query eval`.
@@ -34,7 +34,7 @@ from pathlib import Path
 import cache_fidelity as cf  # the generic core (sibling file)
 
 KIND = "nvfp4_fused_moe"
-_DUMP_TEST = "kernel::kernels::nvfp4_fused_moe::tests::dump_enumerate_payloads"
+_DUMP_TEST = "kernels::nvfp4_fused_moe::tests::dump_enumerate_payloads"
 
 
 def rust_payloads(config_path: Path, tokens: list[int]) -> list[dict]:
@@ -43,7 +43,7 @@ def rust_payloads(config_path: Path, tokens: list[int]) -> list[dict]:
     env["NVFP4_MOE_DUMP_CONFIG"] = str(config_path.resolve())
     env["NVFP4_MOE_DUMP_TOKENS"] = ",".join(str(t) for t in tokens)
     proc = subprocess.run(
-        ["cargo", "test", "--release", "-p", "engine", "--lib", _DUMP_TEST,
+        ["cargo", "test", "--release", "-p", "kernel", "--lib", _DUMP_TEST,
          "--", "--ignored", "--nocapture", "--exact"],
         capture_output=True, text=True, env=env, cwd=cf._REPO,
     )

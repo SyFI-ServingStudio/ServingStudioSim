@@ -19,6 +19,9 @@
 //! logits, no bias, `n_group = topk_group = 0`). `routing_method` is a plain
 //! profiler key, so a new method needs no Rust change.
 //!
+//! `flashinfer_trtllm_sm100_sglang` is SGLang's form of that monolithic call: `deepseek_v3` only, SwiGLU inputs clamped, and a default
+//! tactic above the 1024 tokens that SGLang tunes before it serves.
+//!
 //! `flashinfer_trtllm_routed_sm100` is vLLM's modular call under data plus
 //! expert parallelism (`trtllm_fp4_block_scale_routed_moe`): the top-k IDs and
 //! fp32 weights arrive precomputed, so the routing fields stay in the key but do
@@ -121,7 +124,7 @@ pub struct Nvfp4FusedMoeKernelInput {
 pub fn selects_experts_itself(backends: &[&str]) -> Option<bool> {
     let given_ids = |backend: &&str| match *backend {
         "flashinfer_trtllm_routed_sm100" | "flashinfer_trtllm_routed_sm100_fork" | "flashinfer_trtllm_sm100_mxfp4" | "flashinfer_cutlass_sm120_mxfp4" | "cutedsl_routed_fused_fc1_fc2_sm100" => true,
-        "flashinfer_trtllm_sm100" | "flashinfer_trtllm_sm100_deferred_finalize" | "flashinfer_trtllm_fp8_block_sm100" | "flashinfer_trtllm_sm100_mxfp4_bf16" => false,
+        "flashinfer_trtllm_sm100" | "flashinfer_trtllm_sm100_sglang" | "flashinfer_trtllm_sm100_deferred_finalize" | "flashinfer_trtllm_fp8_block_sm100" | "flashinfer_trtllm_sm100_mxfp4_bf16" => false,
         other => panic!("nvfp4_fused_moe backend {other}: say here whether it selects the experts itself"),
     };
     let count = backends.iter().filter(|backend| given_ids(backend)).count();
@@ -351,7 +354,7 @@ mod tests {
 
     #[test]
     fn the_backend_says_who_selects_the_experts() {
-        assert_eq!(selects_experts_itself(&["flashinfer_trtllm_sm100"]), Some(true));
+        assert_eq!(selects_experts_itself(&["flashinfer_trtllm_sm100", "flashinfer_trtllm_sm100_sglang"]), Some(true));
         assert_eq!(selects_experts_itself(&["cutedsl_routed_fused_fc1_fc2_sm100", "flashinfer_trtllm_routed_sm100"]), Some(false));
         assert_eq!(selects_experts_itself(&["flashinfer_trtllm_sm100", "flashinfer_trtllm_routed_sm100"]), None);
     }

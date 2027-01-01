@@ -91,7 +91,8 @@ class Nvfp4FusedMoeArgs(KernelArgs):
             " over BF16 logits with no bias and no groups (n_group = topk_group = 0)."
             " precomputed_dsv4: finished top-k ids and weights."
             " The vLLM NVFP4 backends take minimax2, deepseek_v3 or renormalize_naive,"
-            " the SGLang backend minimax2, the FP8 block-scale backend deepseek_v3 or"
+            " flashinfer_trtllm_sm100_deferred_finalize minimax2, flashinfer_trtllm_sm100_sglang"
+            " deepseek_v3, the FP8 block-scale backend deepseek_v3 or"
             " renormalize_naive, the MXFP4/BF16 backend deepseek_v3, the"
             " MXFP4 backend precomputed_dsv4."
         )
@@ -132,8 +133,9 @@ DOC = KernelDoc(
         "gate-up projection, SwiGLU "
         "and the down projection. per_expert_batches gives the tokens routed to"
         " every expert across all GPUs, and the first num_local_experts are "
-        "this GPU's. The vLLM backend also combines the expert outputs; the "
-        "SGLang backend leaves the combine to a later kernel, "
+        "this GPU's. The vLLM backends and "
+        "flashinfer_trtllm_sm100_sglang also combine the expert outputs; "
+        "flashinfer_trtllm_sm100_deferred_finalize leaves the combine to a later kernel, "
         "moe_finalize_fuse_shared. The FP8 block-scale, MXFP4 and MXFP4/BF16 "
         "backends also combine. The routed backend takes top-k IDs and weights chosen before the "
         "call, as vLLM does under data plus expert parallelism, so routing_method, "
@@ -148,7 +150,7 @@ DOC = KernelDoc(
         "active_experts = count(per_expert_batches[:num_local_experts] > 0)",
         "TFLOPS = 2·local_rows·(hidden_size·2·intermediate_size "
         "+ intermediate_size·hidden_size) / time",
-        "output_rows = num_tokens for vLLM; local_rows for SGLang",
+        "output_rows = num_tokens; local_rows for flashinfer_trtllm_sm100_deferred_finalize",
         "routing_bytes = b·(num_tokens·num_experts + num_experts); "
         "b = 2 for minimax2 (BF16 logits and bias), 4 for deepseek_v3 (FP32); "
         "renormalize_naive: routing_bytes = 2·num_tokens·num_experts (BF16 logits, no bias)",
@@ -179,12 +181,16 @@ DOC = KernelDoc(
     method=(
         f"{CUPTI_METHOD} "
         f"{MOE_GRAPH_METHOD} "
-        "The vLLM backends autotune the call first, as vLLM does; the SGLang "
-        "backend does not, because SGLang tunes a different signature."
+        "The vLLM backends autotune the call first, as vLLM does. "
+        "flashinfer_trtllm_sm100_deferred_finalize does not, because SGLang tunes a "
+        "different signature there. flashinfer_trtllm_sm100_sglang tunes the token buckets "
+        "up to 1024, as SGLang's start-up forward of 128 requests x 8 speculative rows "
+        "does, and runs FlashInfer's default tactic above."
     ),
     caveats=(
         "The backends end at different points, so their times cover "
-        "different work: the vLLM backends include the combine, SGLang does not.",
+        "different work: flashinfer_trtllm_sm100_deferred_finalize leaves out the combine, "
+        "the others include it.",
         "deepseek_v3 routing is accepted only ungrouped (n_group = topk_group = 1), "
         "where forced logits can realize any per-expert histogram; FlashInfer then runs "
         "the same routing kernel as minimax2, with the routed scale and FP32 inputs.",
@@ -208,10 +214,14 @@ DOC = KernelDoc(
         "gated_activation selects SwiGLU (absent) or SiTU-GLU for the vLLM NVFP4 "
         "backends; SiTU rows pass the SiTU constants but keep the SwiGLU rows' "
         "scale scalars, which change values, not kernels or timing.",
-        "The NVFP4 backends pass no SwiGLU clamp (gemm1_clamp_limit is None); vLLM "
-        "passes the model's swiglu_limit when it has one. FP8 block-scale "
+        "flashinfer_trtllm_sm100_sglang clamps the SwiGLU inputs at 10. The other NVFP4 "
+        "backends pass no clamp (gemm1_clamp_limit is None); vLLM passes the model's "
+        "swiglu_limit when it has one. FP8 block-scale "
         "deepseek_v3 rows were measured with SwiGLU clamp 10, renormalize_naive rows "
         "without; the clamp is not a key axis.",
+        "flashinfer_trtllm_sm100_sglang spreads the counts over the local experts at random. "
+        "The other backends give them to the experts in the order listed; listed busiest "
+        "first, they run up to 7% slower.",
         "renormalize_naive routing takes n_group = topk_group = 0 and no correction "
         "bias, and does not apply the routed scale.",
         "GB/s counts logical traffic for the local rows and the experts that "
@@ -499,6 +509,34 @@ register(
                 "SM120."
             ),
             url="https://github.com/sgl-project/sglang",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_trtllm_sm100_sglang",
+        # Same SM10x TRT-LLM-gen cubins as flashinfer_trtllm_sm100.
+        supports=BackendSupport(
+            compute=frozenset({DType.NVFP4_E2M1}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.moe.nvfp4_fused_moe_sglang",
+            function_name="profile_nvfp4_fused_moe_sglang_sm100",
+        ),
+        table_name=KIND,
+        args_schema=Nvfp4FusedMoeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer trtllm_fp4_block_scale_moe through SGLang, from router logits to "
+                "the combined output, with the SwiGLU inputs clamped."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/moe/moe_runner/flashinfer_trtllm.py",
         ),
     )
 )
