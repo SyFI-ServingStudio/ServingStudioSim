@@ -54,6 +54,9 @@ def test_cuda_profiler_api_nsys_prefix_targets_spawned_worker(tmp_path):
     assert "--cuda-flush-interval=10000" in prefix
     assert "--capture-range=cudaProfilerApi" in prefix
     assert "--capture-range-end=stop" in prefix
+    # One window more than it gets, so nsys never converts a raw report itself.
+    several = nsys_capture.build_nsys_prefix(executable, NsysConfig(), tmp_path, windows=3)
+    assert "--capture-range-end=repeat:4" in several
 
 
 @pytest.mark.parametrize(
@@ -1877,3 +1880,21 @@ def test_forward_ordinal_ranks_may_start_at_different_forwards(tmp_path):
     assert record_extraction.extract_metrics_jsonl(
         server_log, tmp_path / "m.jsonl", dp_size=2
     ) == 5
+
+
+def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path):
+    root = tmp_path / "nsight"
+    for name, body in (
+        ("target-linux-x64/nsys", "#!/bin/sh\n"),
+        ("host-linux-x64/QdstrmImporter", '#!/bin/sh\ncp "$2" "$4"\n'),
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True)
+        path.write_text(body)
+        path.chmod(0o755)
+    executable = nsys_capture.ResolvedNsysExecutable(root / "target-linux-x64/nsys", "1", True)
+    raw = tmp_path / "case.a.qdstrm"
+    raw.write_text("events")
+    report = nsys_capture.import_report(executable, raw)
+    assert (report.name, report.read_text()) == ("case.a.nsys-rep", "events")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["case.a.nsys-rep", "nsight"]

@@ -109,10 +109,10 @@ class AnalyzePhaseConfig:
         return selected
 
 
-def load_profile_config(path: Path, *, require_python_runtime: bool = True) -> ProfileConfig:
+def load_profile_config(path: Path, *, new_capture: bool = True) -> ProfileConfig:
     """Load the profile-only schema and normalize its filesystem inputs.
 
-    ``require_python_runtime=False`` exists only for ``profile --resume``:
+    ``new_capture=False`` exists only for ``profile --resume``:
     post-processing an existing capture must not require or mutate the engine
     interpreter that originally produced it.
     """
@@ -203,7 +203,7 @@ def load_profile_config(path: Path, *, require_python_runtime: bool = True) -> P
             f"invalid profile config: engine_build {config.engine_build!r} is not an image "
             f"of engine {config.engine!r} (images: {sorted(ENGINE_IMAGES)})"
         )
-    if require_python_runtime and config.engine == "sglang" and config.python_runtime is None:
+    if new_capture and config.engine == "sglang" and config.python_runtime is None:
         raise ValueError(
             "invalid profile config: engine sglang requires an explicit "
             "python_runtime prebuilt-artifact contract"
@@ -329,11 +329,11 @@ def load_profile_config(path: Path, *, require_python_runtime: bool = True) -> P
         )
     if len(set(visible_devices)) != len(visible_devices):
         raise ValueError("invalid profile config: cuda_visible_devices contains duplicates")
-    if config.fork_python and not Path(config.fork_python).is_file():
+    if new_capture and config.fork_python and not Path(config.fork_python).is_file():
         raise ValueError(
             f"invalid profile config: fork_python does not exist: {config.fork_python}"
         )
-    if config.driver_compat_lib_dir:
+    if new_capture and config.driver_compat_lib_dir:
         compat_library = Path(config.driver_compat_lib_dir) / "libcuda.so.1"
         if not compat_library.is_file():
             raise ValueError(

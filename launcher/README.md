@@ -1070,14 +1070,14 @@ architecture as `image_cache_key` keys it locally.
   measure the work list `python -m launcher PRESET --export-missing WORK.json`
   wrote (the specs a cache build would measure, found without a GPU), split
   per profiler image, one job each; the rows merge into this profile.db.
-- `alignment-campaign run --phase <profile pass> --remote NAME`: the cases are
+- `alignment-campaign run --phase <profile pass> [--phase <another>] --remote NAME`: the cases are
   rendered here, with a host profile that names the remote's model and corpus
   paths and device role `"0"` (the container sees only its GPUs,
   `presets/alignment/hosts/example.yaml`). The ready cases are sent, and one
-  job captures them in turn on the image's capture interpreter, with the
+  job captures them, sharing servers, and finishes them on the image's capture interpreter, with the
   image's own engine and nsys whatever the profile names. With no host-side
   runner around it, the capture owns its autotune policy
-  (`alignment/image_runtime.py` `run_profile_unhosted`): without
+  (`alignment/image_runtime.py` `capture_unhosted`): without
   `--allow-autotune` it needs a warm-caches manifest in `/cache`, and when there
   is none for the deployment a warm-up pass runs first in the same job (under
   `<phase>.warm-caches`), so the capture itself never tunes. Each case's phase
@@ -1191,6 +1191,7 @@ tolerances and a recorded golden.
 It adds no stage and no evidence: it invokes the four commands above unchanged.
 The batch axis is deliberately **one phase across N cases**, so `run` requires
 `--phase` and offers no `--all` — the inspection point between phases stays.
+Several profile passes may be named at once; they then share servers.
 
 See `launcher/alignment_campaign/README.md` for the pack schema and the verbs.
 

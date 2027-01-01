@@ -392,19 +392,10 @@ def test_alignment_sim_rejects_removed_calibration_flag(tmp_path):
 def test_profile_config_is_profile_only_and_config_relative(tmp_path, monkeypatch):
     paths = _phase_configs(tmp_path)
     profiled = []
-    resumed = []
-    monkeypatch.setattr(
-        alignment_launcher,
-        "run_profile",
-        lambda config, *, resume=False: (
-            profiled.append(config)
-            or resumed.append(resume)
-            or {"parsed_nsys": str(tmp_path / "profile_run" / "parsed.json")}
-        ),
-    )
+    monkeypatch.setattr(alignment_launcher, "capture_profiles", profiled.extend)
 
-    assert alignment_launcher.main(["profile", str(paths["profile"]), "--runtime", "host"]) == 0
-    assert resumed == [False]
+    argv = ["profile", str(paths["profile"]), "--runtime", "host", "--capture-only"]
+    assert alignment_launcher.main(argv) == 0
     config = profiled[0]
     assert not hasattr(config, "analysis")
     assert not hasattr(config, "output_dirs")
@@ -608,8 +599,12 @@ def test_sglang_profile_requires_an_explicit_prebuilt_runtime(tmp_path):
 
     with pytest.raises(ValueError, match="explicit python_runtime"):
         load_profile_config(paths["profile"])
-    resumed = load_profile_config(paths["profile"], require_python_runtime=False)
+    resumed = load_profile_config(paths["profile"], new_capture=False)
     assert resumed.engine == "sglang"
+    # Nor need the capture machine's own paths exist where a capture is finished.
+    elsewhere = {**raw, "fork_python": "/capture/python", "driver_compat_lib_dir": "/capture/lib"}
+    paths["profile"].write_text(yaml.safe_dump(elsewhere))
+    assert load_profile_config(paths["profile"], new_capture=False).fork_python
     assert resumed.python_runtime is None
 
     raw["python_runtime"] = _python_runtime_document()
@@ -634,7 +629,7 @@ def test_direct_sglang_profile_fails_before_replay_without_python_runtime(tmp_pa
     )
 
     with pytest.raises(ValueError, match="explicit python_runtime"):
-        alignment_runner.run_profile(config)
+        alignment_runner.capture_profiles([config])
 
 
 def test_python_runtime_cannot_override_launcher_owned_environment(tmp_path):
@@ -994,41 +989,6 @@ def test_runtime_artifacts_refuse_duplicate_installed_distributions(tmp_path, mo
         )
 
 
-def test_nsys_preflight_is_scoped_to_new_captures():
-    calls = []
-
-    class Driver:
-        @staticmethod
-        def validate_nsys_capture_environment(fork_python, *, env, cwd):
-            calls.append((fork_python, env, cwd))
-
-    for profile_kind, resume in (
-        ("workload_metrics", False),
-        ("expert_popularity", False),
-        ("token_corpus", False),
-        ("nsys", True),
-    ):
-        alignment_runner._preflight_capture_environment(
-            Driver,
-            None if resume else "fork-python",
-            {},
-            profile_kind=profile_kind,
-            resume=resume,
-        )
-    assert calls == []
-
-    alignment_runner._preflight_capture_environment(
-        Driver,
-        "fork-python",
-        {"sentinel": "server-env"},
-        profile_kind="nsys",
-        resume=False,
-    )
-    assert calls == [
-        ("fork-python", {"sentinel": "server-env"}, alignment_runner.REPO_ROOT)
-    ]
-
-
 def test_profile_server_argv_enables_prompt_token_details_once():
     server_config = vllm_server.ServerConfig(
         model_path="model",
@@ -1091,6 +1051,26 @@ def test_vllm_idle_needs_consecutive_zero_reads_across_api_processes(monkeypatch
     idle = IdleWaitConfig(timeout=60.0, poll_interval=0.0)
     assert vllm_server.wait_for_idle("http://x", idle, ServerConfig(model_path="model"))
     assert len(calls) == 4 + 16
+
+
+@pytest.mark.parametrize("driver", [vllm_server, sglang_server], ids=["vllm", "sglang"])
+def test_an_idle_wait_says_when_the_server_cannot_tell(monkeypatch, driver):
+    wait = IdleWaitConfig(timeout=0.05, poll_interval=0.01)
+    server = ServerConfig(model_path="model", api_server_count=1)
+    for status, verdict in ((404, None), (None, False), (503, False)):
+        monkeypatch.setattr(driver, "_get", lambda *_a, _status=status, **_k: (_status, None))
+        assert driver.wait_for_idle("http://x", wait, server) is verdict
+    assert driver.wait_for_idle("http://x", IdleWaitConfig(enabled=False), server) is None
+
+
+def test_sglang_is_idle_only_when_every_dp_rank_says_so(monkeypatch):
+    rank = {"num_running_reqs": 0, "num_waiting_reqs": 0}
+    wait = IdleWaitConfig(timeout=0.05, poll_interval=0.01)
+    server = ServerConfig(model_path="model", dp_size=2)
+    for loads, idle in (([], False), ([rank], False), ([rank, rank], True)):
+        body = json.dumps({"loads": loads}).encode()
+        monkeypatch.setattr(sglang_server, "_get", lambda *_a, _body=body, **_k: (200, _body))
+        assert sglang_server.wait_for_idle("http://x", wait, server) is idle
 
 
 def test_sglang_server_argv_refuses_the_vllm_api_server_count():
@@ -2420,14 +2400,15 @@ def test_profile_resume_flag_reaches_the_runner(tmp_path, monkeypatch):
     resumed = []
     monkeypatch.setattr(
         alignment_launcher,
-        "run_profile",
-        lambda config, *, resume=False: (
-            resumed.append(resume) or {"parsed_nsys": str(tmp_path / "profile_run" / "parsed.json")}
-        ),
+        "finalize_profile",
+        lambda config: resumed.append(config.name) or {"parsed_nsys": "parsed.json"},
     )
 
-    assert alignment_launcher.main(["profile", str(paths["profile"]), "--resume"]) == 0
-    assert resumed == [True]
+    argv = ["profile", str(paths["profile"]), "--resume"]
+    assert alignment_launcher.main([*argv, "--dry-run"]) == 0
+    assert resumed == []
+    assert alignment_launcher.main(argv) == 0
+    assert len(resumed) == 1
 
 
 @pytest.mark.parametrize(
@@ -2528,12 +2509,12 @@ def test_warm_caches_from_the_host_is_the_images_warm_pass(tmp_path, monkeypatch
     calls = []
     monkeypatch.setattr(
         image_runtime,
-        "run_profile_in_image",
-        lambda config, **kwargs: calls.append(kwargs) or 0,
+        "capture_in_image",
+        lambda configs, **kwargs: calls.append(kwargs) or 0,
     )
     monkeypatch.setattr(
         alignment_launcher,
-        "run_profile",
+        "capture_profiles",
         lambda *args, **kwargs: pytest.fail("the host must not profile on --warm-caches"),
     )
 
@@ -2554,11 +2535,11 @@ def test_an_explicit_host_warm_up_logs_beside_the_capture(tmp_path, monkeypatch)
     warmed = []
     monkeypatch.setattr(
         alignment_launcher,
-        "run_profile",
-        lambda config, *, warm_only=False, **_: warmed.append((config.log_dir, warm_only)) or {},
+        "warm_engine",
+        lambda config: warmed.append(config.log_dir) or {},
     )
 
     argv = ["profile", str(paths["profile"]), "--runtime", "host", "--warm-caches"]
     assert alignment_launcher.main(argv) == 0
-    (log_dir, warm_only), = warmed
-    assert warm_only and log_dir.endswith(".warm-caches")
+    (log_dir,) = warmed
+    assert log_dir.endswith(".warm-caches")

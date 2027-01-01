@@ -75,12 +75,12 @@ def test_a_gpu_name_is_never_detected_from_cuda(no_gpu):
 
 
 def test_an_alignment_capture_is_refused_before_any_setup(no_gpu):
-    from alignment.runner import run_profile
+    from alignment.runner import capture_profiles
 
     config = SimpleNamespace(profile_kind="nsys", engine="vllm")
 
     with pytest.raises(GpuDisabledError, match="alignment nsys capture"):
-        run_profile(config)
+        capture_profiles([config])
 
 
 @pytest.mark.parametrize("flag", [True, False])

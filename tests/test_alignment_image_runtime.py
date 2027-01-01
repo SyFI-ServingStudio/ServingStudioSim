@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -87,24 +88,24 @@ def test_engine_image_serves_l1_and_captures_from_its_pinned_base(engine, tmp_pa
 def test_container_config_uses_fixed_paths(tmp_path):
     config = _config(tmp_path)
     log_dir = tmp_path / "profile_nsys"
-    document, mounts, info = image_runtime.container_config(config, log_dir)
+    document, mounts, host_devices = image_runtime.container_config(config, log_dir)
 
     snapshot = "/models/models--org--model/snapshots/abc"
-    assert document["log_dir"] == "/out"
+    assert document["log_dir"] == "/out/0"
     assert document["cuda_visible_devices"] == "0,1"
-    assert info["host_devices"] == ["2", "3"]
+    assert host_devices == ["2", "3"]
     assert document["fork_python"] == str(image_runtime.ENGINE_IMAGES["vllm"].fork_python)
     assert document["nsys"]["executable"] == str(image_runtime.NSYS)
     assert document["server"]["model_path"] == snapshot
     assert json.loads(document["server"]["extra_args"][1]) == {"model": snapshot}
-    assert document["workload"]["frontend"]["path"] == "/work/trace.csv"
-    assert document["workload"]["text_file"] == "/work/text_corpus"
+    assert document["workload"]["frontend"]["path"] == "/work/0/trace.csv"
+    assert document["workload"]["text_file"] == "/work/0/text_corpus"
     assert document["workload"]["tokenizer"] == snapshot
     # The whole repo directory (its blobs/ too), read-only; outputs writable.
     entries = mounts.entries
     assert entries[str(tmp_path / "hub")] == "/models"
-    assert entries[str(log_dir)] == "/out" and mounts.writable == {str(log_dir)}
-    assert f"{log_dir}:/out:rw" in mounts.args()
+    assert entries[str(log_dir)] == "/out/0" and mounts.writable == {str(log_dir)}
+    assert f"{log_dir}:/out/0:rw" in mounts.args()
 
 
 def test_model_mount_follows_relative_links_into_a_shared_blob_store(tmp_path):
@@ -161,26 +162,41 @@ def test_overlay_keeps_the_images_own_submodules():
         assert not any(target == path or path.startswith(target + "/") for target in targets)
 
 
-def test_rebind_maps_container_paths_back_and_keeps_the_original(tmp_path):
-    log_dir = tmp_path / "out"
-    log_dir.mkdir()
-    result = {
-        "log_dir": "/out",
-        "parsed_nsys": "/out/parsed.json",
-        "drive_summary": {"source_trace": "/work/trace.csv", "other": "/outside"},
-        "cuda_visible_devices": "0,1",
+def test_an_image_captures_paths_are_read_as_host_paths(tmp_path):
+    summary = {"source_trace": "/work/0/trace.csv", "log_path": "/out/0/x", "other": "/outside"}
+    assert image_runtime.on_host(summary, tmp_path) == summary  # a host capture
+    assert image_runtime.capture_runtime(tmp_path) == {}
+    paths = {"/out/0": str(tmp_path), "/work/0/trace.csv": "/data/trace.csv"}
+    (tmp_path / "container_run.json").write_text(json.dumps({"paths": paths}))
+    assert image_runtime.on_host(summary, tmp_path) == {
+        "source_trace": "/data/trace.csv", "log_path": f"{tmp_path}/x", "other": "/outside",
     }
-    (log_dir / "profile_result.json").write_text(json.dumps(result))
-    paths = {"/out": str(log_dir), "/work/trace.csv": str(tmp_path / "trace.csv")}
-    rebound = image_runtime.rebind_result(log_dir, paths, ["2", "3"])
-    assert rebound["log_dir"] == str(log_dir)
-    assert rebound["parsed_nsys"] == f"{log_dir}/parsed.json"
-    assert rebound["drive_summary"] == {
-        "source_trace": str(tmp_path / "trace.csv"),
-        "other": "/outside",
-    }
-    assert rebound["cuda_visible_devices"] == "2,3"
-    assert json.loads((log_dir / "profile_result.container.json").read_text()) == result
+    runtime = image_runtime.capture_runtime(tmp_path)["capture_runtime"]
+    assert runtime["kind"] == image_runtime.IN_IMAGE
+
+
+def test_two_passes_of_one_container_share_mounts_but_not_directories(tmp_path):
+    config = _config(tmp_path)
+    mounts = image_runtime.Mounts()
+    documents = [
+        image_runtime.container_config(config, tmp_path / name, mounts=mounts, index=index)[0]
+        for index, name in enumerate(("a", "b"))
+    ]
+    assert [item["log_dir"] for item in documents] == ["/out/0", "/out/1"]
+    # Both replay the one trace file, mounted once.
+    traces = {item["workload"]["frontend"]["path"] for item in documents}
+    assert len(traces) == 1 and traces <= set(mounts.entries.values())
+
+    # Another pass's own corpus does not land on the first one's.
+    other = yaml.safe_load(config.read_text())
+    corpus = tmp_path / "other" / "enwik8"
+    corpus.parent.mkdir()
+    corpus.write_text("other text")
+    other["workload"]["text_file"] = str(corpus)
+    config.write_text(yaml.safe_dump(other))
+    third, _, _ = image_runtime.container_config(config, tmp_path / "c", mounts=mounts, index=2)
+    assert third["workload"]["text_file"] == mounts.entries[str(corpus)] == "/work/2/text_corpus"
+    assert documents[0]["workload"]["text_file"] == "/work/0/text_corpus"
 
 
 def test_prewarm_block_is_validated(tmp_path):
@@ -222,10 +238,14 @@ def test_capture_runs_the_capture_interpreter_explicitly(tmp_path):
         cache_dir=tmp_path,
         name="capture",
         rootless=True,
+        passes=2,
     )
     assert argv[argv.index("--entrypoint") + 1] == "/opt/vibesim-capture/.venv/bin/python"
     image = argv.index("vibesim-profiler-vllm:test")
-    assert argv[image + 1 :] == ["-m", "launcher", "alignment", "profile", "/work/profile.yaml"]
+    assert argv[image + 1 :] == [
+        "-m", "launcher", "alignment", "profile",
+        "/work/0/profile.yaml", "/work/1/profile.yaml", "--capture-only",
+    ]
 
 
 def _with_server(path: Path, engine: str, devices: str, **server) -> Path:
@@ -257,7 +277,7 @@ def test_the_gpu_count_is_tp_dp_and_pp(tmp_path, engine, server, gpus):
 
     devices = ",".join(str(index) for index in range(gpus))
     cfg = load_profile_config(
-        _with_server(_config(tmp_path), engine, devices, **server), require_python_runtime=False
+        _with_server(_config(tmp_path), engine, devices, **server), new_capture=False
     )
     assert cfg.gpu_count == gpus
     assert cfg.replica_ranks == gpus // cfg.server.dp_size
@@ -272,7 +292,7 @@ def test_the_gpu_count_is_tp_dp_and_pp(tmp_path, engine, server, gpus):
     with pytest.raises(ValueError, match=f"={gpus} devices"):
         load_profile_config(
             _with_server(_config(tmp_path / "x"), engine, fewer, **server),
-            require_python_runtime=False,
+            new_capture=False,
         )
 
 
@@ -283,7 +303,7 @@ def test_an_expert_group_spans_one_pipeline_stage_including_prefill_cp(tmp_path)
         tp_size=2, expert_parallel_size=4, expert_count_reduction_group_size=4,
         extra_args=["-pcp", "2"],
     )
-    assert load_profile_config(path, require_python_runtime=False).expert_parallel_world == 4
+    assert load_profile_config(path, new_capture=False).expert_parallel_world == 4
     # ... while PP stages do not share one: tp2 pp2 does not.
     path = _with_server(
         _config(tmp_path / "pp"), "vllm", "0,1,2,3",
@@ -291,14 +311,14 @@ def test_an_expert_group_spans_one_pipeline_stage_including_prefill_cp(tmp_path)
         extra_args=["-pp", "2"],
     )
     with pytest.raises(ValueError, match="expert group can span"):
-        load_profile_config(path, require_python_runtime=False)
+        load_profile_config(path, new_capture=False)
     # SGLang's expert group lies inside one TP group: tp4 dp2 cannot hold ep8.
     path = _with_server(
         _config(tmp_path / "sgl"), "sglang", ",".join(map(str, range(8))),
         tp_size=4, dp_size=2, expert_parallel_size=8, expert_count_reduction_group_size=4,
     )
     with pytest.raises(ValueError, match="expert group can span"):
-        load_profile_config(path, require_python_runtime=False)
+        load_profile_config(path, new_capture=False)
 
 
 def test_sglangs_deprecated_dp_attention_spelling_is_refused_with_the_new_one(tmp_path):
@@ -307,11 +327,11 @@ def test_sglangs_deprecated_dp_attention_spelling_is_refused_with_the_new_one(tm
         tp_size=4, dp_size=4, extra_args=["--enable-dp-attention"],
     )
     with pytest.raises(ValueError, match="--attn-dp-size 4"):
-        load_profile_config(path, require_python_runtime=False)
+        load_profile_config(path, new_capture=False)
 
 
 def _unhosted(tmp_path: Path, monkeypatch, *, manifest_present: bool):
-    """`run_profile_unhosted` with the engine runs recorded instead of started."""
+    """`capture_unhosted` with the engine runs recorded instead of started."""
 
     from alignment import runner as alignment_runner
     from alignment import warm_caches
@@ -339,16 +359,18 @@ def _unhosted(tmp_path: Path, monkeypatch, *, manifest_present: bool):
     monkeypatch.setenv(image_runtime.RUNTIME_ENV, image_runtime.IN_IMAGE)
     runs = []
 
-    def run_profile(cfg, *, resume=False, warm_only=False):
-        import os
-
-        runs.append((cfg, warm_only, os.environ.get(POLICY_ENV)))
-        if warm_only:
-            (cache / "triton" / "k.bin").parent.mkdir(parents=True, exist_ok=True)
-            (cache / "triton" / "k.bin").write_text("tuned")
+    def warm_engine(cfg):
+        runs.append((cfg, True, os.environ.get(POLICY_ENV)))
+        (cache / "triton" / "k.bin").parent.mkdir(parents=True, exist_ok=True)
+        (cache / "triton" / "k.bin").write_text("tuned")
         return {}
 
-    monkeypatch.setattr(alignment_runner, "run_profile", run_profile)
+    def capture_profiles(cfgs):
+        (cfg,) = cfgs
+        runs.append((cfg, False, os.environ.get(POLICY_ENV)))
+
+    monkeypatch.setattr(alignment_runner, "warm_engine", warm_engine)
+    monkeypatch.setattr(alignment_runner, "capture_profiles", capture_profiles)
     config = _config(tmp_path)
     if manifest_present:
         cfg = load_profile_config(config)
@@ -361,7 +383,7 @@ def _unhosted(tmp_path: Path, monkeypatch, *, manifest_present: bool):
 
 def test_an_unhosted_capture_warms_first_then_captures_without_tuning(tmp_path, monkeypatch):
     config, runs = _unhosted(tmp_path, monkeypatch, manifest_present=False)
-    image_runtime.run_profile_unhosted(config)
+    image_runtime.capture_unhosted([config])
     (warm, warm_only, warm_policy), (capture, capture_only, capture_policy) = runs
     assert (warm_only, warm_policy) == (True, "allow")
     assert warm.log_dir.endswith("profile_nsys.warm-caches")
@@ -376,13 +398,13 @@ def test_an_unhosted_capture_warms_first_then_captures_without_tuning(tmp_path, 
 
 def test_an_unhosted_capture_with_warm_caches_goes_straight_to_the_capture(tmp_path, monkeypatch):
     config, runs = _unhosted(tmp_path, monkeypatch, manifest_present=True)
-    image_runtime.run_profile_unhosted(config)
+    image_runtime.capture_unhosted([config])
     assert [(warm_only, policy) for _, warm_only, policy in runs] == [(False, "forbid")]
 
 
 def test_an_unhosted_capture_may_tune_when_told(tmp_path, monkeypatch):
     config, runs = _unhosted(tmp_path, monkeypatch, manifest_present=False)
-    image_runtime.run_profile_unhosted(config, allow_autotune=True)
+    image_runtime.capture_unhosted([config], allow_autotune=True)
     assert [(warm_only, policy) for _, warm_only, policy in runs] == [(False, "allow")]
 
 
@@ -390,7 +412,7 @@ def test_an_unhosted_capture_refuses_another_engines_image(tmp_path, monkeypatch
     config, _ = _unhosted(tmp_path, monkeypatch, manifest_present=False)
     monkeypatch.setattr(image_runtime, "_own_manifest", lambda: {"image": "sglang"})
     with pytest.raises(image_runtime.ImageRunError, match="needs the vllm image"):
-        image_runtime.run_profile_unhosted(config)
+        image_runtime.capture_unhosted([config])
 
 
 def test_a_config_rendered_elsewhere_loads_in_the_image(tmp_path, monkeypatch):

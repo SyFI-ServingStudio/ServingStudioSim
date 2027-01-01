@@ -84,9 +84,17 @@ def prepare_replay(config: LoadGeneratorConfig, log_dir: Path) -> PreparedReplay
         trace_path=trace_path,
         text_file=text_file,
         tokenizer=config.tokenizer,
-        log_path=log_dir / "load_generator" / "replay.jsonl",
-        summary_path=log_dir / "load_generator" / "summary.json",
+        log_path=replay_log_path(log_dir),
+        summary_path=replay_summary_path(log_dir),
     )
+
+
+def replay_log_path(log_dir: Path) -> Path:
+    return log_dir / "load_generator" / "replay.jsonl"
+
+
+def replay_summary_path(log_dir: Path) -> Path:
+    return log_dir / "load_generator" / "summary.json"
 
 
 def run_replay(
@@ -98,6 +106,7 @@ def run_replay(
     measurement_ready: Callable[[], None] | None = None,
     routed_experts_dir: Path | None = None,
     server_failure: Callable[[], str | None] | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
     """Replay the shared trace through its explicitly selected wire backend.
 
@@ -108,6 +117,11 @@ def run_replay(
     `server_failure`, polled every second while the replay runs, returns why the
     server can no longer answer (or None). A dead engine leaves its requests
     open until the stream idle timeout; this stops the replay at once instead.
+
+    `stop`, once set, ends the replay early: the caller has what it came for
+    (a bounded kernel window). The requests still running are dropped with
+    their connections and `replay_outcome` says `stopped`; no request-level
+    result of such a replay is complete.
     """
     prepared.log_path.parent.mkdir(parents=True, exist_ok=True)
     protocol_base_url = (
@@ -161,19 +175,20 @@ def run_replay(
         argv.extend(["--routed-experts-dir", str(routed_experts_dir)])
     argv.extend(config.extra_args)
 
-    if measurement_ready is None and server_failure is None:
+    watch = _Watch(server_failure, stop)
+    if measurement_ready is None and server_failure is None and stop is None:
         subprocess.run(argv, cwd=REPO_ROOT, check=True)
+        returncode = 0
     elif measurement_ready is None:
-        with subprocess.Popen(argv, cwd=REPO_ROOT) as proc:
-            with _watch_server(proc, server_failure) as failure:
-                returncode = proc.wait()
-            _raise_server_failure(failure)
-            if returncode:
-                raise subprocess.CalledProcessError(returncode, argv)
+        with subprocess.Popen(argv, cwd=REPO_ROOT) as proc, watch.over(proc):
+            returncode = proc.wait()
+        watch.raise_failure()
+        if returncode and not watch.stopped:
+            raise subprocess.CalledProcessError(returncode, argv)
     else:
         with subprocess.Popen(
             argv, cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        ) as proc, _watch_server(proc, server_failure) as failure:
+        ) as proc, watch.over(proc):
             released = False
             try:
                 for line in proc.stdout:
@@ -187,17 +202,19 @@ def run_replay(
                     else:
                         print(line, end="", flush=True)
                 returncode = proc.wait()
-                _raise_server_failure(failure)
-                if returncode:
+                watch.raise_failure()
+                if returncode and not watch.stopped:
                     raise subprocess.CalledProcessError(returncode, argv)
                 if not released:
                     raise RuntimeError("frontend exited without a measurement boundary")
             except BaseException as error:
                 proc.kill()
                 proc.wait()
-                if failure and not isinstance(error, ServerFailedDuringReplay):
-                    raise ServerFailedDuringReplay(failure[0]) from error
+                if watch.failure and not isinstance(error, ServerFailedDuringReplay):
+                    raise ServerFailedDuringReplay(watch.failure) from error
                 raise
+    if returncode == 0:
+        watch.stopped = False  # it had finished when the stop reached it
     return {
         "source_trace": str(prepared.trace_path.resolve()),
         "frontend_type": config.frontend.type,
@@ -205,6 +222,7 @@ def run_replay(
         "log_path": str(prepared.log_path),
         "summary_path": str(prepared.summary_path),
         "warmup": config.warmup,
+        "replay_outcome": "stopped" if watch.stopped else "complete",
         "routed_experts_dir": str(routed_experts_dir) if routed_experts_dir else None,
     }
 
@@ -213,49 +231,59 @@ class ServerFailedDuringReplay(RuntimeError):
     """The serving engine died or stopped while the replay was running."""
 
 
-@contextlib.contextmanager
-def _watch_server(
-    proc: subprocess.Popen, server_failure: Callable[[], str | None] | None
-) -> Iterator[list[str]]:
-    """Kill the replay as soon as `server_failure` reports; yield what it said."""
+class _Watch:
+    """Kills a running replay when the server fails or the caller asks to stop."""
 
-    failure: list[str] = []
-    if server_failure is None:
-        yield failure
-        return
-    stop = threading.Event()
+    def __init__(
+        self, server_failure: Callable[[], str | None] | None, stop: threading.Event | None
+    ) -> None:
+        self._server_failure = server_failure
+        self._stop = stop
+        self.failure: str | None = None
+        self.stopped = False
 
-    def watch() -> None:
+    @contextlib.contextmanager
+    def over(self, proc: subprocess.Popen) -> Iterator[None]:
+        ended = threading.Event()
+        thread = threading.Thread(
+            target=self._watch, args=(proc, ended), name="replay-watch", daemon=True
+        )
+        thread.start()
+        try:
+            yield
+        finally:
+            ended.set()
+            thread.join()
+
+    def raise_failure(self) -> None:
+        if self.failure is not None:
+            raise ServerFailedDuringReplay(f"server failed during replay: {self.failure}")
+
+    def _watch(self, proc: subprocess.Popen, ended: threading.Event) -> None:
         warned = False
-        while not stop.wait(1.0):
-            try:
-                reason = server_failure()
-            except Exception as exc:  # noqa: BLE001 - a broken check must not end the watch
-                # Not a server failure: the replay goes on, still watched (the
-                # check may be reading a log that is mid-rotation, say).
-                if not warned:
-                    print(
-                        f"[replay] server check failed, still watching: "
-                        f"{type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    warned = True
-                continue
+        while not ended.wait(1.0):
+            reason = None
+            if self._server_failure is not None:
+                try:
+                    reason = self._server_failure()
+                except Exception as exc:  # noqa: BLE001 - a broken check must not end the watch
+                    # Not a server failure: the replay goes on, still watched (the
+                    # check may be reading a log that is mid-rotation, say).
+                    if not warned:
+                        print(
+                            f"[replay] server check failed, still watching: "
+                            f"{type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        warned = True
             if reason:
-                failure.append(reason)
+                self.failure = reason
                 proc.kill()
                 return
-
-    thread = threading.Thread(target=watch, name="replay-server-watch", daemon=True)
-    thread.start()
-    try:
-        yield failure
-    finally:
-        stop.set()
-        thread.join()
-
-
-def _raise_server_failure(failure: list[str]) -> None:
-    if failure:
-        raise ServerFailedDuringReplay(f"server failed during replay: {failure[0]}")
+            if self._stop is not None and self._stop.is_set():
+                # Unless it ended by itself in the meantime: then it is complete.
+                if proc.poll() is None:
+                    self.stopped = True
+                    proc.kill()
+                return

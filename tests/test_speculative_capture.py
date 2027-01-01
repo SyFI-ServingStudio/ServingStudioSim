@@ -128,14 +128,17 @@ def test_popularity_separates_roles_and_preserves_reduction_group(tmp_path):
 
 @pytest.mark.parametrize("drafter_has_experts", [True, False], ids=["mtp", "ngram"])
 def test_finalize_speculative_popularity_produces_both_routing_artifacts(
-    tmp_path, drafter_has_experts
+    tmp_path, monkeypatch, drafter_has_experts
 ):
-    source = tmp_path / "server.log"
+    engine_dir = tmp_path / "vllm"
+    engine_dir.mkdir()
+    source = engine_dir / "spec5_server.log"
     # An n-gram drafter runs no MoE, so only the target logs expert load.
     rows = [row for row in expert_rows() if drafter_has_experts or row["model_role"] == "target"]
     source.write_text("\n".join("VibeSimAlignmentExpertLoad " + json.dumps(row) for row in rows))
     cfg = Config(
         name="spec5",
+        log_dir=str(tmp_path),
         workload=SimpleNamespace(warmup=False),
         engine="vllm",
         profile_kind="expert_popularity",
@@ -158,22 +161,19 @@ def test_finalize_speculative_popularity_produces_both_routing_artifacts(
         "spec_decode_metrics_before": counters,
         "spec_decode_metrics_after": counters,
     }
-    result = runner._finalize_profile(
-        cfg,
-        log_dir=tmp_path,
-        engine_dir=tmp_path,
-        server_log=source,
-        out_rep=tmp_path / "unused",
-        prepared_replay=SimpleNamespace(log_path=tmp_path / "replay"),
-        drive_summary=summary,
-        nsys_executable=None,
+    (engine_dir / "spec5_drive_summary.json").write_text(json.dumps(summary))
+    monkeypatch.setattr(
+        runner.load_generator,
+        "prepare_replay",
+        lambda *_: SimpleNamespace(log_path=tmp_path / "replay"),
     )
+    result = runner.finalize_profile(cfg)
     target = json.loads(Path(result["expert_popularity_json"]).read_text())
     assert target["model_role"] == "target"
     assert Path(result["spec_decode_metrics_json"]).is_file()
     if not drafter_has_experts:
         assert "draft_expert_popularity_json" not in result
-        assert not (tmp_path / "spec5_draft_expert_load.jsonl").exists()
+        assert not (engine_dir / "spec5_draft_expert_load.jsonl").exists()
         return
     draft = json.loads(Path(result["draft_expert_popularity_json"]).read_text())
     assert draft["model_role"] == "draft"

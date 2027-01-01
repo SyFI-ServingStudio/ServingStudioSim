@@ -397,6 +397,33 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
         raise RuntimeError(f"vLLM /{action} failed: {exc}") from exc
 
 
+# `BlockPool.reset_prefix_cache`: each engine core says whether it did. It refuses
+# while any block is still held, and the HTTP route answers 200 either way.
+_PREFIX_RESET_RE = re.compile(
+    r"^(\([^)]*\))?.*?(Successfully reset|Failed to reset) prefix cache.*$", re.MULTILINE
+)
+
+
+def reset_prefix_cache(base_url: str) -> None:
+    """Empty the prefix cache of a drained server (needs `VLLM_SERVER_DEV_MODE=1`)."""
+    request = urllib.request.Request(f"{base_url}/reset_prefix_cache", data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=120.0) as response:
+            if response.status != 200:
+                raise RuntimeError(f"vLLM /reset_prefix_cache returned HTTP {response.status}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"vLLM /reset_prefix_cache failed: {exc}") from exc
+
+
+def prefix_reset_failure(log_text: str) -> str | None:
+    """The refusal of an engine core whose last reset in `log_text` was refused."""
+    last: dict[str | None, re.Match] = {}
+    for match in _PREFIX_RESET_RE.finditer(log_text):
+        last[match.group(1)] = match
+    refused = [match for match in last.values() if match.group(2).startswith("Failed")]
+    return refused[0].group(0).strip() if refused else None
+
+
 def wait_for_ready(base_url: str, process: subprocess.Popen, timeout: float) -> None:
     """Block until a health endpoint returns 200, or the server process exits."""
     deadline = time.time() + timeout
@@ -466,28 +493,30 @@ def verify_server_started(server_log: Path, cfg: ServerConfig) -> None:
 _IDLE_ZERO_READS_PER_API_SERVER = 4
 
 
-def wait_for_idle(base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None) -> bool:
+def wait_for_idle(
+    base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None
+) -> bool | None:
     """Poll /load until in-flight requests drain to zero (server_load == 0).
 
-    Stock vLLM (no `--enable-server-load-tracking`) has no /load endpoint; there
-    the caller has already awaited request completion, so a 404 just returns True.
+    False when they did not within the timeout, or the server stopped answering.
+    None when this server cannot tell: the wait is off, or vLLM runs without
+    `--enable-server-load-tracking` and has no /load. That is enough after a
+    replay whose every request completed, and never after one cut short.
     With several API processes /load is per process, so idle requires a run of
     consecutive zero reads; the check is probabilistic, and it backs up the
     caller's own completion wait rather than replacing it.
     """
     if not idle.enabled:
-        return True
+        return None
     servers = 1 if cfg is None else api_server_count(cfg)
     zero_reads_needed = 1 if servers == 1 else servers * _IDLE_ZERO_READS_PER_API_SERVER
     deadline = time.time() + idle.timeout
-    saw_endpoint = False
     zero_reads = 0
     while time.time() < deadline:
         status, body = _get(f"{base_url}/load")
         if status == 404:
-            return True  # endpoint absent → rely on completed requests
+            return None
         if status == 200 and body is not None:
-            saw_endpoint = True
             try:
                 load = json.loads(body).get("server_load", -1)
             except json.JSONDecodeError:
@@ -498,4 +527,4 @@ def wait_for_idle(base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None 
             if zero_reads:
                 continue  # poll the next process now; the wait is for load, not time
         time.sleep(idle.poll_interval)
-    return not saw_endpoint
+    return False

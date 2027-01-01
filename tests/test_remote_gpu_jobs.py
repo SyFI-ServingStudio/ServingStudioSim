@@ -377,6 +377,24 @@ def test_a_campaigns_analysis_phase_is_refused_remotely(tmp_path):
         )
 
 
+def test_a_remote_campaign_selects_the_cases_of_its_alignment_phase(tmp_path, monkeypatch):
+    from launcher.alignment_campaign import cli
+    from launcher.remote.run import Session, _alignment_campaign
+
+    asked = []
+
+    def select(_pack, names, alignment_phase=None):
+        asked.append((names, alignment_phase))
+        raise LookupError
+
+    monkeypatch.setattr(cli, "_selected_cases", select)
+    pack = sorted(cli.PACK_ROOT.glob("*/campaign.yaml"))[0].parent
+    argv = ["run", "--pack", pack.name, "--out-root", "logs/x", "--phase", "profile_nsys"]
+    with pytest.raises(LookupError):
+        _alignment_campaign(Session(_remote(tmp_path)), [*argv, "--alignment-phase", "1"])
+    assert asked == [(None, 1)]
+
+
 def test_a_job_waits_for_free_gpu_memory_before_its_container_starts(tmp_path):
     from launcher.remote.config import GpuWait
 

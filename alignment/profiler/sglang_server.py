@@ -310,6 +310,22 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
         raise RuntimeError(f"SGLang /{action} failed: {exc}") from exc
 
 
+def reset_prefix_cache(base_url: str) -> None:
+    """Empty the radix cache of a drained server; SGLang answers 400 when it is not."""
+    request = urllib.request.Request(f"{base_url}/flush_cache", data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=120.0) as response:
+            if response.status != 200:
+                raise RuntimeError(f"SGLang /flush_cache returned HTTP {response.status}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"SGLang /flush_cache failed: {exc}") from exc
+
+
+def prefix_reset_failure(_log_text: str) -> str | None:
+    """Always None: `/flush_cache` reports a refusal itself."""
+    return None
+
+
 def wait_for_ready(base_url: str, process: subprocess.Popen, timeout: float) -> None:
     """Block until a health endpoint returns 200, or the server process exits."""
     deadline = time.time() + timeout
@@ -342,27 +358,30 @@ def verify_server_started(server_log: Path, cfg: ServerConfig) -> None:
     """SGLang has one HTTP frontend; nothing to confirm."""
 
 
-def wait_for_idle(base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None) -> bool:
-    """Poll /v1/loads until every DP rank reports no running or waiting request."""
+def wait_for_idle(
+    base_url: str, idle: IdleWaitConfig, cfg: ServerConfig | None = None
+) -> bool | None:
+    """Poll /v1/loads until every DP rank reports no running or waiting request.
+
+    False and None mean what they do in `vllm_server.wait_for_idle`.
+    """
     if not idle.enabled:
-        return True
+        return None
     deadline = time.time() + idle.timeout
-    saw_endpoint = False
     while time.time() < deadline:
         status, body = _get(f"{base_url}/v1/loads?include=core")
         if status == 404:
-            return True  # endpoint absent → rely on completed requests
+            return None
         if status == 200 and body is not None:
             try:
                 loads = json.loads(body)["loads"]
             except (json.JSONDecodeError, KeyError, TypeError):
                 loads = None
-            if loads is not None:
-                saw_endpoint = True
-                if all(
-                    load["num_running_reqs"] == 0 and load["num_waiting_reqs"] == 0
-                    for load in loads
-                ):
-                    return True
+            # A rank without a snapshot yet is missing from the list, not idle.
+            ranks = 1 if cfg is None else cfg.dp_size
+            if loads is not None and len(loads) >= ranks and all(
+                load["num_running_reqs"] == 0 and load["num_waiting_reqs"] == 0 for load in loads
+            ):
+                return True
         time.sleep(idle.poll_interval)
-    return not saw_endpoint
+    return False
