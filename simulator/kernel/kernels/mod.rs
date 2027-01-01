@@ -138,6 +138,7 @@ pub mod mhc_terminal_head;
 pub mod mla_cache_append;
 pub mod mla_norm_rope_cache_write;
 pub mod mla_query_rope_fp8_quant;
+pub mod mla_rope_cache_write_query_concat;
 pub mod mla_rope_quantize_fp8;
 pub mod moe_align_block_size;
 pub mod moe_alltoall;
@@ -231,6 +232,7 @@ pub use moe_grouped_topk::{MoeGroupedTopkKernel, MoeGroupedTopkKernelConfig, Moe
 pub use attention_state_merge::{AttentionStateMergeKernel, AttentionStateMergeKernelConfig, AttentionStateMergeKernelInput, AttentionStateMergeSpec};
 pub use batched_gemm_group_fp8_quant::{BatchedGemmGroupFp8QuantKernel, BatchedGemmGroupFp8QuantKernelConfig, BatchedGemmGroupFp8QuantKernelInput, BatchedGemmGroupFp8QuantSpec};
 pub use mla_norm_rope_cache_write::{MlaNormRopeCacheWriteKernel, MlaNormRopeCacheWriteKernelConfig, MlaNormRopeCacheWriteKernelInput, MlaNormRopeCacheWriteSpec};
+pub use mla_rope_cache_write_query_concat::{MlaRopeCacheWriteQueryConcatKernel, MlaRopeCacheWriteQueryConcatKernelConfig, MlaRopeCacheWriteQueryConcatKernelInput, MlaRopeCacheWriteQueryConcatSpec};
 pub use mla_query_rope_fp8_quant::{MlaQueryRopeFp8QuantKernel, MlaQueryRopeFp8QuantKernelConfig, MlaQueryRopeFp8QuantKernelInput, MlaQueryRopeFp8QuantSpec};
 pub use moe_nvfp4_input_staging::{MoeNvfp4InputStagingKernel, MoeNvfp4InputStagingKernelConfig, MoeNvfp4InputStagingKernelInput, MoeNvfp4InputStagingSpec};
 pub use flash_attention_train_forward::{FlashAttentionTrainForwardKernel, FlashAttentionTrainForwardKernelConfig, FlashAttentionTrainForwardKernelInput, FlashAttentionTrainForwardSpec};

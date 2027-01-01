@@ -136,6 +136,7 @@ from profiling.kernels import (
     mla_cache_append,  # noqa: F401
     mla_norm_rope_cache_write,  # noqa: F401
     mla_query_rope_fp8_quant,  # noqa: F401
+    mla_rope_cache_write_query_concat,  # noqa: F401
     mla_rope_quantize_fp8,  # noqa: F401
     moe_align_block_size,  # noqa: F401
     moe_alltoall,  # noqa: F401

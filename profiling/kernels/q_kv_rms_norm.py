@@ -74,4 +74,29 @@ register(
     )
 )
 
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_jit",
+        # `mla_fused_prep_ready`: SM10 and later.
+        supports=BackendSupport(compute=frozenset({DType.BF16}), min_compute_capability=(10, 0)),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.mla_prep_sglang",
+            function_name="profile_q_kv_rms_norm_sglang_jit",
+        ),
+        table_name=KIND,
+        args_schema=QKvRmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's fused_mla_qka_rmsnorm CUDA launch, for a 1024-wide query and a 512-wide "
+                "KV latent."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/mla_fused_prep.py",
+        ),
+    )
+)
+
 __all__ = ["QKvRmsNormArgs", "KIND"]

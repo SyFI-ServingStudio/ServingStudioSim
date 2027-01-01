@@ -75,14 +75,15 @@ DOC = KernelDoc(
         "Selected positions and tensor values are constructed, not taken from "
         "an indexer or a serving KV cache.",
         "TFLOPS counts only valid slots; masked selected_k slots take time but do "
-        "no attention work.",
+        "no attention work, except in sglang_flashmla_bf16, which is given each query's count.",
         "rope_dim is 64 (the cache holds latent and rope keys) or 0 (a rope-free "
         "latent), each with its own cache_layout: torch and vllm_flashmla_bf16 "
         "use token_major_mqa_bf16_latent_rope / token_major_mqa_bf16_latent, "
         "flashinfer_trtllm_fp8 hnd_paged_mqa_fp8_latent_rope / "
-        "hnd_paged_mqa_fp8_latent. vllm_flashmla_bf16 needs selected_k to be a multiple of "
-        "FlashMLA's top-k tile: 128 on SM90, and 64 at 64 heads or 128 otherwise "
-        "on SM10x.",
+        "hnd_paged_mqa_fp8_latent, and sglang_flashmla_bf16 only "
+        "token_major_mqa_bf16_latent_rope. Both FlashMLA backends need selected_k to be a "
+        "multiple of FlashMLA's top-k tile: 128 on SM90, and 64 for a query of 64 heads or "
+        "128 otherwise on SM10x.",
         "A cache token that several queries select is counted once in GB/s: after "
         "its first read it stays in L2.",
         "GB/s includes 8 bytes per query head for the max-logit and log-sum-exp"
@@ -171,6 +172,36 @@ register(
         doc=BackendDoc(
             summary=("vLLM's flash_mla_sparse_fwd on BF16 selected KV tokens."),
             url="https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/ops/flashmla.py",
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_flashmla_bf16",
+        # The small-heads kernel exists for SM10x only (`_small_heads_prefill_enabled`).
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            kv=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_sparse_mla_attention_sglang",
+            function_name="profile_dsa_sparse_mla_attention_sglang_flashmla_bf16",
+        ),
+        table_name=KIND,
+        args_schema=DsaSparseMlaAttentionArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's FlashMLA sparse forward over a BF16 cache with a learnable sink logit per"
+                " head. Up to 32 heads use its small-heads kernel on a query padded to 64 heads,"
+                " more are padded to 128. Slots past a query's valid count are not scanned."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/flash_mla_interface.py",
         ),
     )
 )

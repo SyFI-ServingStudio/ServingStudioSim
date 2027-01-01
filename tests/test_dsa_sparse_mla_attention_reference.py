@@ -169,6 +169,18 @@ def test_signed_non_tied_values_match_independent_manual_oracle() -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=torch.finfo(torch.bfloat16).eps)
 
 
+def test_sink_takes_softmax_mass_and_adds_no_value() -> None:
+    q, cache = torch.zeros(2, 2, _SCORE_DIM).bfloat16(), torch.ones(3, 1, _SCORE_DIM).bfloat16()
+    indices = torch.tensor([[[0, 1, 2]], [[0, -1, -1]]], dtype=torch.int32)
+    # Zero scores: k valid slots and a sink logit of log(s) give k / (k + s).
+    sink = torch.tensor([1.0, 3.0]).log()
+    output = dsa_sparse_mla_attention_reference(
+        q, cache, indices, softmax_scale=_SCALE, attn_sink=sink
+    )
+    want = torch.tensor([[3 / 4, 3 / 6], [1 / 2, 1 / 4]]).bfloat16()
+    torch.testing.assert_close(output, want[..., None].expand(-1, -1, _VALUE_DIM))
+
+
 def test_output_contract_input_identity_immutability_and_no_aliasing() -> None:
     q, cache, indices = _base_case()
     snapshots = tuple(tensor.clone() for tensor in (q, cache, indices))

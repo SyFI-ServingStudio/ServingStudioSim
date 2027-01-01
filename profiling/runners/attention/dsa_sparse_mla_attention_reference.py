@@ -23,6 +23,7 @@ def dsa_sparse_mla_attention_reference(
     selected_indices: torch.Tensor,
     *,
     softmax_scale: float,
+    attn_sink: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return BF16 selected MLA attention in a fresh ``[Q, H, 512]`` tensor.
 
@@ -32,6 +33,7 @@ def dsa_sparse_mla_attention_reference(
     the first 512 cache dimensions as values. Every negative index and every
     index outside the cache is masked. Duplicate valid indices deliberately
     retain repeated softmax mass, and rows with no valid index return zeros.
+    ``attn_sink`` ``[H]`` adds one logit per head to every softmax, with a zero value.
 
     This is the mathematical/valid-output boundary derived from installed
     Transformers 5.13 ``glm_moe_dsa`` attention and vLLM v0.23.0 commit
@@ -77,7 +79,11 @@ def dsa_sparse_mla_attention_reference(
         # then explicitly zero every invalid probability after softmax.
         has_valid = valid.any(dim=-1)
         scores.masked_fill_(~has_valid[:, None, None], 0.0)
+        if attn_sink is not None:
+            sink = attn_sink.view(1, -1, 1).expand(scores.shape[0], -1, 1)
+            scores = torch.cat([scores, sink], dim=-1)
         probabilities = torch.softmax(scores, dim=-1, dtype=torch.float32)
+        probabilities = probabilities[..., : gathered.shape[1]]
         probabilities.masked_fill_(~valid.unsqueeze(1), 0.0)
 
         chunk_output = torch.einsum(
