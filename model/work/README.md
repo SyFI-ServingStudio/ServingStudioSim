@@ -173,6 +173,11 @@ attention/qsa.py           Qwen4Exp QSA: pooled-indexer top-k sparse GQA
 mixers/gated_hc.py         gated low-rank hyper-connection residual streams (Qwen4Exp)
 mixers/ngram_embedding.py  hashed n-gram embedding + dilated conv history (Qwen4Exp)
 models/qwen4_exp.py        GDN/QSA stacks + n-gram layer + gated HC + NVFP4 MoE + staged MTP
+attention/hy41_mla.py      Hy4.1-flash gated MLA: pooled-index, window and DFly block keys
+mixers/ihc.py              four gated residual streams, one linear gate each (Hy4.1-flash)
+mixers/engram.py           hashed n-gram rows added to those streams (Hy4.1-flash)
+models/hy41_flash.py       IndexPool/window stacks + Engram layers + latent NVFP4 MoE
+models/dfly.py             staged DFly proposer (fusion, block layers, logit correction)
 ```
 
 - **New attention (MLA/SWA/SSM)** → one new `attention/*.py`; every FFN combination is free.
@@ -308,6 +313,20 @@ FP8 128-block experts and shares the target's embedding and `lm_head`. Parameter
 reconcile exactly with the safetensors header (176,943,899,520 body,
 2,607,150,848 MTP). `location_maps/qwen4_exp.json` maps every draft depth;
 `draft_tokens = 1` runs no recurrent MTP pass, so its rows are left out.
+
+Hy4.1-flash (`HYV4FlashForConditionalGeneration`, text decoder only) has 12 pooled-index
+sparse and 30 window-512 layers, all gated MLA over a 576-wide BF16 latent
+(`attention/hy41_mla.py`). The index pools every 4 tokens' keys; a query at context `k`
+scores the `(k - 1) // 4` groups before its own and attends `min(k, 2045 + (k - 1) mod 4)`
+keys: the top 511 of them and its own group, which takes one of the 512 slots as MSA2's
+page does. The residual is four streams (`mixers/ihc.py`): per sublayer one FP32 gate
+matmul and `2·S·hidden` FLOPs for each weighted sum and each post; the head that collapses
+them runs at the sampled positions. Layers 1, 11, 21 and 31 first add an Engram
+(`mixers/engram.py`), 16 rows of 96 per token from a table of the layer's own size. The
+512 routed experts (top-16, NVFP4) work on a 1536-wide latent between two BF16
+projections (`MoE.routed_hidden`), beside one BF16 shared expert. Every layer needs exact
+per-request geometry. Parameters reconcile with the safetensors headers
+(218,938,402,893 body, 852,112,039 DFly). No location map exists yet.
 
 MiniMax-M4 (`MiniMaxM4ForCausalLM`, from the released definition; no checkpoint) is
 one first dense layer, three more dense layers and 64 MoE layers, all on MSA2
@@ -485,6 +504,25 @@ The label counts more than an engine may run, so R7 can fall below 1 in such a s
   the last 128 rows of each request's prompt chunk; the label counts every row there.
 - SGLang drafts in decode steps only; the label also counts a draft for each request of a
   prefill step.
+
+### DFly proposer
+
+Hy4.1-flash's checkpoint carries it (`model.dfly_layers.*`, `models/dfly.py`; source:
+SGLang's `HYV4FlashDFly`). It runs at the start of the verify forward, so only for the
+`R` requests that verify. With `k = draft_tokens`, one stage `dfly_draft` holds:
+
+- `dfly_fusion`, over `R` rows: `eh_proj` (`2·hidden -> hidden`) of the anchor's embedding
+  and the target's last hidden state.
+- `dfly_draft`, over `R · k` rows: five gated-MLA + SwiGLU layers and the target's
+  `lm_head` (FLOPs only). Every row attends the keys the target's index selected for the
+  last committed token, plus the block up to itself. It reads the target's own cache and
+  writes nothing that outlives the forward.
+- `dfly_correction`, `k` serial steps of `R` rows: a SwiGLU on the hidden state and the
+  previous draft's embedding, then rank 128 to a full-vocabulary bias. Weights are read
+  once.
+
+A step without a verify keeps these rows at zero work, so one location map fits every
+step. The `confidence_head` never runs and is not counted.
 
 Request-side admission/completion telemetry separately records completed rounds,
 emitted outputs, resident KV, and pending work. Conservation uses those facts,
