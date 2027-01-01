@@ -10,6 +10,9 @@ import torch
 from profiling.db.registry import find_kernel_profiler_spec
 from profiling.db.table import Table
 from profiling.runners.attention import dsa_pooled_index_sglang as runners
+from profiling.runners.attention.dsa_persistent_topk_decode_flashinfer_radix import (
+    profile_dsa_persistent_topk_decode_flashinfer_radix,
+)
 from profiling.runners.attention.dsa_pooled_index_sglang_reference import (
     dequantized_keys,
     pool_keys,
@@ -30,6 +33,8 @@ _LOGITS = {"num_heads": 16, "head_dim": 128, "pool_size": 4, "dtype": "fp8_e4m3"
         ("dsa_pooled_index_cache_write", "sglang_triton"),
         ("dsa_indexer_q_rope_quant", "sglang_triton"),
         ("dsa_pooled_topk_page_table", "sglang_triton"),
+        ("dsa_persistent_topk_decode", "flashinfer_radix"),
+        ("logits_topk", "flashinfer_unsorted"),
     ],
 )
 def test_each_backend_runs_in_the_image_that_has_its_kernel(kind: str, backend: str) -> None:
@@ -105,3 +110,19 @@ def test_shapes_the_kernels_are_not_compiled_for_are_refused() -> None:
             input_dtype="bf16",
             cache_dtype="fp8_e4m3",
         )
+
+
+def test_the_radix_top_k_takes_a_k_that_vllm_does_not() -> None:
+    args = {
+        "batch_size": 1,
+        "context_len": 64,
+        "next_n": 8,
+        "max_model_len": 1024,
+        "logits_row_stride": 1024,
+        "logits_dtype": "bf16",
+        "index_dtype": "int32",
+        "context_mode": "uniform_random",
+    }
+    # 511 passes the check of top_k and the call stops at the dtype.
+    with pytest.raises((ValueError, ProfilerNotImplemented), match="dtype"):
+        profile_dsa_persistent_topk_decode_flashinfer_radix(top_k=511, **args)

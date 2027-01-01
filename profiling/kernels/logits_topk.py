@@ -152,4 +152,29 @@ register(
     )
 )
 
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_unsorted",
+        supports=BackendSupport(compute=frozenset({DType.BF16, DType.FP16, DType.FP32})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.sampling.logits_topk",
+            function_name="profile_logits_topk_flashinfer_unsorted",
+        ),
+        table_name=KIND,
+        args_schema=LogitsTopkArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer 0.7.8 top_k with its defaults, unsorted and not deterministic, as "
+                "SGLang's pooled-key indexer calls it in prefill: on SM10x one launch of "
+                "fast_topk_clusters_exact."
+            ),
+        ),
+    )
+)
+
 __all__ = ["KIND", "LogitsTopkArgs"]

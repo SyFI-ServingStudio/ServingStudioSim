@@ -43,8 +43,8 @@ _RAGGED_CONTEXT_MODE = re.compile(rf"ragged_random_({RAGGED_SHAPE})")
 SCORE_SETS = 32
 _SCORE_SET_BYTES = 48 * 1024**3
 # The callable's K instantiations (vLLM csrc/libtorch_stable/topk.cu dispatch);
-# an indexer over 4-token key pools selects 2048 / 4. Every backend, the fork's and
-# the Torch reference's included, shares this bound and the workspace below.
+# an indexer over 4-token key pools selects 2048 / 4. Every backend but flashinfer_radix,
+# the fork's included, shares this bound; all share the workspace below.
 VLLM_TOP_K = frozenset({512, 1024, 2048})
 # vLLM's RADIX_TOPK_WORKSPACE_SIZE (model_executor/layers/sparse_attn_indexer.py).
 WORKSPACE_BYTES = 1024 * 1024
@@ -92,6 +92,8 @@ def validate_args(
     logits_dtype: DType | str,
     index_dtype: str,
     context_mode: str,
+    *,
+    vllm_top_k: bool = True,
 ) -> tuple[int, int, int, int, int, int, DType, str, str]:
     batch_size = int(batch_size)
     context_len = int(context_len)
@@ -127,7 +129,8 @@ def validate_args(
         raise ValueError(
             f"context_len must be <= max_model_len, got {context_len} and {max_model_len}"
         )
-    require_vllm_top_k("dsa_persistent_topk_decode", top_k)
+    if vllm_top_k:
+        require_vllm_top_k("dsa_persistent_topk_decode", top_k)
     if logits_row_stride <= 0 or logits_row_stride < max_model_len:
         raise ValueError(
             "logits_row_stride must be positive and >= max_model_len, "

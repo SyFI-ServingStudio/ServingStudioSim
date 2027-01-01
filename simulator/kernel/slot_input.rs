@@ -58,6 +58,7 @@ use crate::kernels::DsaPooledLogitsDecodeRequests;
 use crate::kernels::DsaPooledLogitsPageTableKernelInput;
 use crate::kernels::DsaPooledLogitsPrefillKernelInput;
 use crate::kernels::DsaPooledTopkPageTableKernelInput;
+use crate::kernels::LogitsTopkByWidthKernelInput;
 use crate::kernels::SparseMlaNormRopeCastPrefillKernelInput;
 use crate::kernels::EmbeddingRowGatherKernelInput;
 use crate::kernels::EngramLookupKernelInput;
@@ -281,6 +282,7 @@ log_inputs! {
     OfficialMoeLayers => OfficialMoeLayersLog,
     OfficialVerifyHead => OfficialVerifyHeadKernelInput,
     LogitsTopk => LogitsTopkKernelInput,
+    LogitsTopkByWidth => LogitsTopkByWidthKernelInput,
     MoeAlignBlockSize => MoeAlignBlockSizeKernelInput,
     MoeEpCollective => MoeEpCollectiveKernelInput,
     Mxfp4MarlinMoeGemm => Mxfp4MarlinMoeGemmKernelInput,

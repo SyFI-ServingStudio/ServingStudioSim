@@ -10,7 +10,11 @@ from profiling.db.args import DType
 from profiling.db.batch import coerce_args
 from profiling.db.registry import MetricFamily, find_kernel_profiler_spec, known_backends
 from profiling.kernels.logits_topk import KIND, LogitsTopkArgs
-from profiling.runners.sampling.logits_topk import _validate_args
+from profiling.runners.exceptions import ProfilerNotImplemented
+from profiling.runners.sampling.logits_topk import (
+    _validate_args,
+    profile_logits_topk_flashinfer_unsorted,
+)
 
 
 def test_backends_share_one_args_schema_and_table() -> None:
@@ -25,8 +29,13 @@ def test_backends_share_one_args_schema_and_table() -> None:
         LogitsTopkArgs, {"num_rows": "8", "num_columns": "38720", "top_k": "16", "dtype": "bf16"}
     )
     assert args == LogitsTopkArgs(8, 38720, 16, DType.BF16)
-    assert sorted(known_backends(KIND)) == ["flashinfer", "torch", "triton_threshold"]
-    for backend in ("flashinfer", "torch", "triton_threshold"):
+    assert sorted(known_backends(KIND)) == [
+        "flashinfer",
+        "flashinfer_unsorted",
+        "torch",
+        "triton_threshold",
+    ]
+    for backend in ("flashinfer", "flashinfer_unsorted", "torch", "triton_threshold"):
         spec = find_kernel_profiler_spec(KIND, backend)
         assert spec.args_schema is LogitsTopkArgs
         assert spec.table_name == KIND
@@ -48,6 +57,11 @@ def test_invalid_shapes_are_rejected_before_any_cuda_work(
 ) -> None:
     with pytest.raises(ValueError):
         _validate_args(num_rows, num_columns, top_k, dtype)
+
+
+def test_the_cluster_select_refuses_a_width_it_would_fault_on() -> None:
+    with pytest.raises(ProfilerNotImplemented, match="128 columns"):
+        profile_logits_topk_flashinfer_unsorted(8, 8191, 511, "fp32")
 
 
 @pytest.mark.gpu

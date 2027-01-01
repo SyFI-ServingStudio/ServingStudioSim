@@ -127,6 +127,7 @@ pub mod layered_kv_norm_rope_cache_write;
 pub mod kv_compress_store;
 pub mod kv_index_cat;
 pub mod logits_topk;
+pub mod logits_topk_by_width;
 pub mod mega_gate;
 pub mod mega_mhc;
 pub mod mega_moe;
@@ -632,6 +633,10 @@ pub use kv_index_cat::{
 };
 pub use logits_topk::{
     LogitsTopkKernel, LogitsTopkKernelConfig, LogitsTopkKernelInput, LogitsTopkSpec,
+};
+pub use logits_topk_by_width::{
+    LogitsTopkByWidthKernel, LogitsTopkByWidthKernelConfig,
+    LogitsTopkByWidthKernelInput, LogitsTopkByWidthSpec,
 };
 pub use mega_gate::{MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaGateSpec};
 pub use mega_mhc::{MegaMhcKernel, MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec};
