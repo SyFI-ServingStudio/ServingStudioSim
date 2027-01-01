@@ -51,7 +51,7 @@ _KNOWN_FORMAT = re.compile(
     rb"(?:hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{30,}"
     rb"|github_pat_\w{30,}|sk-[A-Za-z0-9_-]{30,}|rpa_[A-Z0-9]{30,}|pplx-[A-Za-z0-9]{30,}"
     rb"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9-]{20,}"
-    rb"|https?://[^\s/@?#\"'\x00-\x1f]{1,200}@|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    rb"|(?P<login>://[^\s/@?#\"'\x00-\x1f\x7f-\xff]{1,4000}@)|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 #: No value, or a reference to one.
 _PLACEHOLDER = re.compile(rb"(?i:null|none|true|false)\b|\$|<|\{|\*\*\*|--")
@@ -68,6 +68,8 @@ def is_credential_name(name: str) -> bool:
 def find_credential(data: bytes) -> str | None:
     """What credential `data` holds in plain text, without its value, or None."""
     for match in _KNOWN_FORMAT.finditer(data):
+        if match["login"] is not None:
+            return "a URL with a login"
         if not re.match(rb"[A-Za-z0-9_-]", data[max(0, match.start() - 1) : match.start()]):
             return match.group(0)[:4].decode() + "..."
     for pattern, text in ((_VARIABLE, data), (_CONFIG_KEY, data.lower()), (_OPTION, data)):

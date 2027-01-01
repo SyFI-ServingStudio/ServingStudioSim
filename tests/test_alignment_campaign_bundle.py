@@ -307,7 +307,8 @@ _FAKE = "x1" * 20
         ("server.json", json.dumps({"client_secret": "a!c"}), "client_secret"),
         ("launch.json", json.dumps({"argv": ["serve", "--api-key", "abc"]}, indent=2), "api-key"),
         ("server.log", "serve --api-key=abc --port 1", "api-key"),
-        ("profile.yaml", "index_url: https://me:abc@example.invalid/simple", "http..."),
+        ("profile.yaml", "index_url: https://me:abc@example.invalid/simple", "a URL with a login"),
+        ("profile.yaml", f"index_url: HTTPS://{_FAKE * 30}@example.invalid/", "a URL with a login"),
         ("note.txt", f"header ghp_{_FAKE}", "ghp_"),
     ],
 )
