@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -48,7 +51,7 @@ def test_cuda_profiler_api_nsys_prefix_targets_spawned_worker(tmp_path):
         tmp_path / "profile",
     )
 
-    assert prefix[0] == str(executable.path)
+    assert prefix[: prefix.index("profile")] == [str(executable.path)]
     assert "--trace-fork-before-exec=true" in prefix
     assert "--cuda-event-trace=false" in prefix
     assert "--cuda-flush-interval=10000" in prefix
@@ -1882,7 +1885,10 @@ def test_forward_ordinal_ranks_may_start_at_different_forwards(tmp_path):
     ) == 5
 
 
-def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path):
+def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path, monkeypatch):
+    # As in an engine image, whose host name and output path are neutral already.
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "OUT", tmp_path)
     root = tmp_path / "nsight"
     for name, body in (
         ("target-linux-x64/nsys", "#!/bin/sh\n"),
@@ -1898,3 +1904,110 @@ def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path):
     report = nsys_capture.import_report(executable, raw)
     assert (report.name, report.read_text()) == ("case.a.nsys-rep", "events")
     assert sorted(path.name for path in tmp_path.iterdir()) == ["case.a.nsys-rep", "nsight"]
+
+
+def _unshares(*flags: str) -> bool:
+    return (
+        shutil.which("unshare") is not None
+        and subprocess.run(["unshare", *flags, "true"], capture_output=True).returncode == 0
+    )
+
+
+@pytest.mark.skipif(not _unshares("-rum"), reason="this host forbids unprivileged user namespaces")
+def test_on_a_host_the_importer_sees_a_neutral_path_and_host_name(tmp_path, monkeypatch):
+    monkeypatch.delenv("VIBESIM_CAPTURE_RUNTIME", raising=False)
+    importer = tmp_path / "nsight/host-linux-x64/QdstrmImporter"
+    importer.parent.mkdir(parents=True)
+    importer.write_text('#!/bin/sh\necho "$2 $(hostname) $(pwd)" > "$4"\n')
+    importer.chmod(0o755)
+    executable = nsys_capture.ResolvedNsysExecutable(
+        tmp_path / "nsight/target-linux-x64/nsys", "1", True
+    )
+    raw = tmp_path / "a case.qdstrm"
+    raw.write_text("events")
+    report = nsys_capture.import_report(executable, raw)
+    assert report.read_text() == "/mnt/a case.qdstrm capture /\n"
+    assert not raw.exists()
+
+
+@pytest.mark.skipif(
+    not _unshares("-cpf", "--mount-proc"), reason="this host forbids unprivileged user namespaces"
+)
+def test_on_a_host_nsys_sees_no_process_but_its_own(monkeypatch):
+    """nsys copies the environment of every process it can read into the report."""
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: True)
+    listing = [*nsys_capture.private_processes(), "sh", "-c", "echo /proc/[0-9]*; id -u; exit 7"]
+    seen = subprocess.run(listing, capture_output=True, text=True)
+    processes, uid = seen.stdout.split("\n")[:2]
+    assert processes.split() == ["/proc/1", "/proc/2"]
+    assert (int(uid), seen.returncode) == (os.getuid(), 7)
+
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    assert nsys_capture.private_processes() == []
+
+
+@pytest.mark.parametrize("unshare", ["forbidden", "missing"])
+def test_a_host_without_user_namespaces_still_converts(tmp_path, monkeypatch, unshare):
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: True)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: [])
+    if unshare == "missing":
+        monkeypatch.setattr(nsys_capture.shutil, "which", lambda _name: None)
+    else:
+        refused = subprocess.CompletedProcess([], 1)
+        monkeypatch.setattr(nsys_capture.subprocess, "run", lambda *_a, **_k: refused)
+    raw = tmp_path / "nsys" / "a.qdstrm"
+    assert nsys_capture.start_capture([raw]) == nsys_capture.private_processes() != []
+    argv = nsys_capture.import_argv(Path("/importer"), raw, raw.with_suffix(".rep"))
+    assert argv == ["/importer", "-i", str(raw), "-o", str(raw.with_suffix(".rep")), "-f"]
+    assert json.loads((tmp_path / "nsys/a.privacy.json").read_text())["private"] == [
+        "captured under this host's name",
+        "converted under this machine's name and path",
+    ]
+    assert raw.parent.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("seen", [[], ["RUNPOD_API_KEY"]])
+def test_a_container_report_is_private_only_if_a_credential_was_readable(
+    tmp_path, monkeypatch, seen
+):
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: seen)
+    assert nsys_capture.start_capture([tmp_path / "a.nsys-rep"]) == []
+    reasons = json.loads((tmp_path / "a.privacy.json").read_text())["private"]
+    assert len(reasons) == len(seen)
+    assert all("RUNPOD_API_KEY" in reason for reason in reasons)
+
+
+def test_a_report_converted_under_a_path_of_its_own_is_private(tmp_path, monkeypatch):
+    """A container may mount the run where the host has it."""
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: [])
+    record = tmp_path / "a.privacy.json"
+    nsys_capture.start_capture([tmp_path / "a.nsys-rep"], converted_in=tmp_path)
+    assert json.loads(record.read_text())["private"] == ["converted under this machine's path"]
+    monkeypatch.setattr(nsys_capture, "OUT", tmp_path)
+    nsys_capture.start_capture([tmp_path / "a.nsys-rep"], converted_in=tmp_path)
+    assert json.loads(record.read_text())["private"] == []
+
+
+def test_a_proc_of_other_processes_counts_as_the_hosts(monkeypatch):
+    monkeypatch.setattr(nsys_capture.os, "readlink", lambda _path: str(os.getpid() + 1))
+    assert nsys_capture.shares_host("pid")
+
+
+def test_a_record_is_sealed_to_the_first_finished_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: [])
+    report, old = tmp_path / "a.nsys-rep", tmp_path / "old.nsys-rep"
+    old.write_bytes(b"captured before there were records")
+    nsys_capture.start_capture([report])
+    record = tmp_path / "a.privacy.json"
+    assert "report_sha256" not in json.loads(record.read_text())
+    report.write_bytes(b"events")
+    nsys_capture.seal_reports(tmp_path)
+    sealed = record.read_text()
+    assert json.loads(sealed)["report_sha256"] == hashlib.sha256(b"events").hexdigest()
+    report.write_bytes(b"other events")
+    nsys_capture.seal_reports(tmp_path)
+    assert record.read_text() == sealed
+    assert not (tmp_path / "old.privacy.json").exists()

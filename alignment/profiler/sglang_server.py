@@ -51,6 +51,7 @@ from alignment.image_runtime import in_image
 from reference_engines import source_dir
 
 from .config import IdleWaitConfig, ProfileConfig, ServerConfig
+from .engine_env import engine_environment
 
 # The materialized source tree's package root (`just ref materialize sglang`).
 SGLANG_SOURCE_ROOT = source_dir("sglang") / "python"
@@ -177,8 +178,8 @@ def build_server_env(
     `libcuda.so.1` is the one the child resolves. In an engine image SGLang runs
     as the official image installed it (its checkout, patched in place).
     """
-    env = dict(os.environ)
-    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"):
+    env = engine_environment()
+    for key in ("PYTHONPATH", "PYTHONHOME"):
         env.pop(key, None)
 
     if not in_image():

@@ -144,6 +144,7 @@ class _Engine:
             "resolve_nsys_executable",
             lambda _: SimpleNamespace(provenance=lambda: {}),
         )
+        patch(alignment_runner.nsys_capture, "start_capture", lambda *_a, **_k: [])
         patch(alignment_runner.nsys_capture, "build_nsys_prefix", self._nsys_prefix)
         patch(driver, "build_server_argv", lambda *_: ["serve"])
         patch(driver, "build_server_env", lambda *_a, **_k: {})

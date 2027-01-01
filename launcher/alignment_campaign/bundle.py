@@ -34,8 +34,15 @@ host name of at least `MIN_BARE_TOKEN` characters anywhere (also inside a
 longer word such as `/raid/<user>_data`, which the replacement leaves); any
 hit refuses the bundle. A hit in a binary is a leak to fix where
 the capture writes it (as `container_cache_path` did for the autotune preflight
-variable). The search sees only plain text, so in a compressed `.nsys-rep`
-section it is a backstop, not a proof.
+variable). Every file is also searched for credentials (`alignment/credentials.py`): an API
+key, token or password variable with a value, or a value in a known token
+format. A hit refuses the bundle and is named without its value.
+
+Both searches see only plain text, and only this machine's names, so for a
+`.nsys-rep` they are a backstop. What decides is the record the capture left
+beside it (`nsys_capture.start_capture`): a report is bundled only if that exists, is of
+this very file and holds nothing against it. A raw or half-converted report is
+refused.
 
 GPU UUIDs are replaced in text but not refused: nsys stores each device's bare
 UUID in the `.nsys-rep`, and blocking it would refuse every capture. A
@@ -66,6 +73,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 import yaml
+
+from alignment.credentials import find_credential
+from alignment.profiler.nsys_capture import RAW_REPORT_SUFFIX, privacy_record
 
 from .execute import _artifacts_for as execute_artifacts
 from .execute import phase_complete
@@ -177,8 +187,9 @@ def _name_blocked(name: str) -> bytes | None:
 
 
 def find_blocked(path: Path, pattern: re.Pattern[bytes]) -> str | None:
-    """The first blocklisted string in `path`, or None. Reads in chunks with an
-    overlap, so a token across a chunk boundary is still found."""
+    """What must not be published in `path`, or None: a blocklisted string, or a
+    credential, described without its value. Reads in chunks with an overlap,
+    so a token across a chunk boundary is still found."""
     overlap = 4096
     tail = b""
     with open(path, "rb") as handle:
@@ -186,10 +197,27 @@ def find_blocked(path: Path, pattern: re.Pattern[bytes]) -> str | None:
             chunk = handle.read(_CHUNK)
             if not chunk:
                 return None
-            match = pattern.search(tail + chunk)
+            data = tail + chunk
+            match = pattern.search(data)
             if match:
-                return match.group(0).decode(errors="replace")
+                return repr(match.group(0).decode(errors="replace"))
+            credential = find_credential(data)
+            if credential is not None:
+                return f"a credential ({credential})"
             tail = chunk[-overlap:]
+
+
+def _sealed_sha256(report: Path) -> str:
+    """The checksum of the one nsys report that `report` may be to be published."""
+    record = _read_json(privacy_record(report))
+    reasons, sha256 = record.get("private"), record.get("report_sha256")
+    if not isinstance(reasons, list) or not isinstance(sha256, str) and not reasons:
+        raise BundleError(
+            "no record that it was captured without this machine's data; capture it again"
+        )
+    if reasons:
+        raise BundleError(f"must stay private: {'; '.join(map(str, reasons))}")
+    return sha256
 
 
 def _gpu_uuids(pass_dir: Path) -> list[str]:
@@ -257,6 +285,10 @@ def pass_scrubber(base: Scrubber, host: HostProfile, pass_dir: Path, case_dir: P
     for container, source in _mounts(pass_dir).items():
         scrubber.add_path(source, "${mount:%s}" % container,
                           block=not _shared(_absolute(source), host))
+    captured_on = _read_json(pass_dir / "capture_facts.json").get("hostname")
+    if isinstance(captured_on, str) and len(captured_on) >= MIN_BARE_TOKEN:
+        # Another machine than this one, or a container, whose name nsys keeps too.
+        scrubber.paths.append((captured_on, "${hostname}"))
     for index, uuid in enumerate(_gpu_uuids(pass_dir)):
         # Replaced, not refused (see the module doc). Bare form too: some
         # records drop the `GPU-` prefix.
@@ -465,14 +497,28 @@ def bundle(
                 sources.append((trace, Path(pass_name + TRACE_SUFFIX)))
             for source, relative in sources:
                 target = dest / slug / relative
+                if source.name.endswith((RAW_REPORT_SUFFIX, ".partial.nsys-rep")):
+                    raise BundleError(
+                        f"{slug}/{relative}: unfinished nsys report; run `alignment profile "
+                        "--resume` on the pass"
+                    )
+                try:
+                    sealed = _sealed_sha256(source) if source.suffix == ".nsys-rep" else None
+                except BundleError as error:
+                    raise BundleError(f"{slug}/{relative}: {error}") from None
                 _write_scrubbed(source, target, scrubber)
                 hit = find_blocked(target, pattern)
                 if hit is not None:
                     raise BundleError(
-                        f"{slug}/{relative} still contains {hit!r} after scrubbing; fix where "
+                        f"{slug}/{relative} still contains {hit} after scrubbing; fix where "
                         "the capture writes it (a binary cannot be scrubbed)"
                     )
                 record = {"sha256": _sha256(target), "size": target.stat().st_size}
+                if sealed not in (None, record["sha256"]):  # of the copy: that is what goes out
+                    raise BundleError(
+                        f"{slug}/{relative}: not the report that "
+                        f"{privacy_record(source).name} describes"
+                    )
                 if relative.name == pass_name + TRACE_SUFFIX:
                     entry["trace"] = record
                 else:

@@ -32,6 +32,7 @@ from alignment.image_runtime import in_image
 from reference_engines import source_dir
 
 from .config import IdleWaitConfig, ProfileConfig, ServerConfig
+from .engine_env import engine_environment
 
 # The materialized source tree (`just ref materialize vllm`) a host venv installs.
 VLLM_SOURCE_ROOT = source_dir("vllm")
@@ -166,18 +167,10 @@ def build_server_env(
     image the engine runs as the official image installed it (patched in
     place), so only the inherited markers are dropped.
     """
-    env = dict(os.environ)
-    # The profiler owns an unauthenticated loopback server and its paired load
-    # generator. An unrelated shell-level VLLM_API_KEY would otherwise make
-    # every replay preflight fail with HTTP 401; auth is not part of this local
-    # measurement boundary.
-    for key in (
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "VIRTUAL_ENV",
-        "UV_PROJECT_ENVIRONMENT",
-        "VLLM_API_KEY",
-    ):
+    # Also drops a shell-level VLLM_API_KEY, which would make every replay
+    # preflight fail with HTTP 401: the server is unauthenticated on loopback.
+    env = engine_environment()
+    for key in ("PYTHONPATH", "PYTHONHOME"):
         env.pop(key, None)
 
     env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices

@@ -226,3 +226,17 @@ def test_a_held_allocation_takes_queued_jobs_instead_of_sbatch(tmp_path):
     assert "squeue -h -j 4242" in status and "/w/allocations/4242/j1.running" in status
     launch.cancel(transport, submitted)
     assert transport.commands[-1].endswith("touch /w/allocations/4242/j1.cancel")
+
+
+def test_a_peer_isolates_nsys_by_what_it_sees_itself(tmp_path, monkeypatch):
+    """The head may be in a container of its own while a peer shares its host."""
+    monkeypatch.setattr(multinode, "start_capture", lambda reports, converted_in: [
+        "env", f"ISOLATED={reports[0].name}",
+    ])  # fmt: skip
+    log = tmp_path / "log"
+    (tmp_path / "launch.json").write_text(json.dumps({"1": {
+        "argv": ["sh", "-c", "echo $ISOLATED"], "env": {}, "unset": [], "cwd": "/",
+        "log": str(log), "nsys_report": str(tmp_path / "x_node1.nsys-rep"),
+    }}))  # fmt: skip
+    multinode._serve_one(multinode.Topology(tmp_path, 1, 2, "head"), tmp_path)
+    assert log.read_text() == "x_node1.nsys-rep\n"
