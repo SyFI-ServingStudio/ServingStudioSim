@@ -394,3 +394,36 @@ def test_a_numbered_excerpt_counts_from_the_first_measured_iteration(tmp_path):
     assert window(cfg, metrics, {}, measured_from_mark=False) == (0, 239, None)
     whole = _pass(tmp_path, "x", "nsys")
     assert window(whole, metrics, {}, measured_from_mark=True) == (None, None, None)
+
+
+def test_sglang_control_requests_carry_the_key_their_server_was_given(tmp_path):
+    """SGLang answers 403 on /start_profile without an admin key on both sides."""
+    import http.server
+    import threading
+
+    from alignment.profiler import sglang_server
+
+    env = sglang_server.build_server_env(str(tmp_path / "venv/bin/python"), "0")
+    accepted = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            ok = self.headers.get("Authorization") == f"Bearer {env['SGLANG_ADMIN_API_KEY']}"
+            accepted.append((self.path, ok))
+            self.send_response(200 if ok else 403)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        sglang_server.reset_prefix_cache(url)
+        sglang_server.set_cuda_profile(url, active=True)
+        sglang_server.set_cuda_profile(url, active=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert accepted == [("/flush_cache", True), ("/start_profile", True), ("/stop_profile", True)]

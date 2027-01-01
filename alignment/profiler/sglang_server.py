@@ -62,6 +62,13 @@ HEALTH_ENDPOINTS = ("/health", "/v1/models")
 # the CUDA profiler is selected on /start_profile instead of by a launch flag.
 CUDA_PROFILER_SERVER_ARGS: tuple[str, ...] = ()
 
+# SGLang serves /start_profile and /stop_profile only to a caller with the admin
+# key, and to nobody when the server has none. The server listens on this host for
+# one capture, so the key is a fixed word rather than a secret. Builds from before
+# the rule ignore both the variable and the header.
+ADMIN_KEY = "vibesim-capture"
+ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_KEY}"}
+
 # Nothing: a capture measures the server as it actually runs. Overlap
 # scheduling in particular must stay on -- it is what puts scheduler CPU work
 # underneath GPU work, so a capture without it cannot show a launch gap or a
@@ -192,6 +199,7 @@ def build_server_env(
     # NVTX gate rather than a private one, so the scheduler gate has to be on for
     # an NSYS capture to carry iteration-named spans.
     env["SGLANG_ENABLE_NVTX_SCHEDULER"] = "1"
+    env["SGLANG_ADMIN_API_KEY"] = ADMIN_KEY
 
     library_paths: list[str] = []
     if driver_compat_lib_dir:
@@ -305,7 +313,7 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
         f"{base_url}/{action}",
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **ADMIN_HEADERS},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -317,7 +325,9 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
 
 def reset_prefix_cache(base_url: str) -> None:
     """Empty the radix cache of a drained server; SGLang answers 400 when it is not."""
-    request = urllib.request.Request(f"{base_url}/flush_cache", data=b"", method="POST")
+    request = urllib.request.Request(
+        f"{base_url}/flush_cache", data=b"", method="POST", headers=ADMIN_HEADERS
+    )
     try:
         with urllib.request.urlopen(request, timeout=120.0) as response:
             if response.status != 200:
