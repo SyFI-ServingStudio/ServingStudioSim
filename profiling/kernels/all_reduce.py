@@ -2,8 +2,8 @@
 
 All Python-side per-kernel knowledge for ``all_reduce`` lives here: the wire
 string ``KIND``, the ``AllReduceArgs`` schema, and the ``register(...)`` calls
-that wire the ``nccl``, ``nvshmem``, ``vllm_communicator`` and ``sglang_nccl`` backends
-into ``profiling.db.registry``.
+that wire the ``nccl``, ``nvshmem``, ``vllm_communicator``, ``sglang_communicator``,
+``sglang_communicator_eager`` and ``sglang_nccl`` backends into ``profiling.db.registry``.
 
 Wire string: ``"all_reduce"`` — matches Rust ``KernelSpec::KIND`` in
 ``simulator/kernel/kernels/all_reduce.rs`` and the Python facade stem used
