@@ -1,0 +1,9 @@
+# SGLang reference engine for Tencent Hy4.1-flash: the upstream commit patches/ apply to and its official image.
+# Read by reference_engines (README.md); change it with `just ref bump-base sglang-hy41`.
+upstream_repo: https://github.com/sgl-project/sglang.git
+upstream_commit: c7bde1f2294428890fe4497dc9bfeca314f0bf8e
+image: docker.io/lmsysorg/sglang:hy4.1-flash
+platforms:
+  linux/amd64:
+    note: 'The Hy4.1-flash day-0 image (SGLang 0.0.0.dev1+gc7bde1f22). Its python/sglang is c7bde1f2 with the day-0 changes of sgl-project/sglang#61121 in an earlier form (82 source files differ from c7bde1f2), not exactly a public commit. The patches apply to both.'
+    digest: sha256:754f80e74201957403b4b881efd2dc4946f9406c20d35220e39d9e9c949ee936

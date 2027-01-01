@@ -136,6 +136,7 @@ _VLLM_FORK_TORCH_LIB = (
 _SGLANG_PYTHON_ROOT = _SGLANG_CHECKOUT / "python"
 _SGLANG_PYTHON = _SGLANG_PYTHON_ROOT / ".venv-sglang" / "bin" / "python"
 _SGLANG_ERGO_PYTHON_ROOT = _PROJECT_ROOT / "reference_engines" / "sglang-ergo" / "src" / "python"
+_SGLANG_HY41_PYTHON_ROOT = _PROJECT_ROOT / "reference_engines" / "sglang-hy41" / "src" / "python"
 
 
 def _profile_env_python(name: str) -> Path:
@@ -194,6 +195,13 @@ ENV_REGISTRY: dict[str, ProfileEnv] = {
         "sglang_ergo_env",
         _SGLANG_ERGO_PYTHON_ROOT / ".venv-sglang" / "bin" / "python",
         additional_python_paths=(_SGLANG_ERGO_PYTHON_ROOT,),
+    ),
+    # SGLang's image for Hy4.1-flash (reference_engines/sglang-hy41). In its image the
+    # interpreter is the image's own.
+    "sglang_hy41_env": ProfileEnv(
+        "sglang_hy41_env",
+        _SGLANG_HY41_PYTHON_ROOT / ".venv-sglang" / "bin" / "python",
+        additional_python_paths=(_SGLANG_HY41_PYTHON_ROOT,),
     ),
     # Dao-AILab causal-conv1d's prebuilt wheel, installed with `--no-deps
     # --target` into one directory and imported on the project interpreter.

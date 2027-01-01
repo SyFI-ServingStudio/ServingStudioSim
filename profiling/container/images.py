@@ -195,6 +195,13 @@ IMAGES = {
             "/opt/sglang/bin/python",
             inputs=("reference_engines/complete_flashinfer_aot.py",),
         ),
+        # SGLang's image for Hy4.1-flash, the first with its Engram, IndexPool and iHC kernels.
+        _engine_image(
+            "sglang-hy41",
+            ("sglang_hy41_env",),
+            "/opt/sglang/bin/python",
+            inputs=("reference_engines/complete_flashinfer_aot.py",),
+        ),
         Image(
             "deepinfer",
             "reference_engines/deepinfer/Dockerfile",

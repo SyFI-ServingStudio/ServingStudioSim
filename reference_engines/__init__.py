@@ -1,6 +1,7 @@
 """The serving engines alignment captures and L1 kernels run: an official base plus our patches.
 
-Each engine is a directory beside this file (`vllm/`, `vllm-nightly/`, `sglang/`, `sglang-ergo/`, `deepinfer/`):
+Each engine is a directory beside this file (`vllm/`, `vllm-nightly/`, `sglang/`, `sglang-ergo/`,
+`sglang-hy41/`, `deepinfer/`):
 
 - `BASE.yaml`: the upstream commit the patches apply to and the official image
   built from it, pinned by one digest per platform (`read_base`).
@@ -29,7 +30,7 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parent
-ENGINES = ("vllm", "vllm-nightly", "sglang", "sglang-ergo", "deepinfer")
+ENGINES = ("vllm", "vllm-nightly", "sglang", "sglang-ergo", "sglang-hy41", "deepinfer")
 
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -267,6 +268,7 @@ _INSTALLED = {
     "vllm-nightly": ("vllm/",),
     "sglang": ("python/sglang/",),
     "sglang-ergo": ("python/sglang/",),
+    "sglang-hy41": ("python/sglang/",),
     "deepinfer": ("",),
 }
 _NOT_RUN = re.compile(r"(^|/)(tests?|docs)/|\.md$")

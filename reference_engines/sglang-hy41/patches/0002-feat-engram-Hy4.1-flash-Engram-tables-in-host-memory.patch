@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ServingStudio <reference-engines@servingstudio.invalid>
+Date: Fri, 1 Jan 2027 00:00:00 +0000
+Subject: [PATCH] feat(engram): Hy4.1-flash Engram tables in host memory
+
+The Python part of sgl-project/sglang#61207, which is open upstream:
+`--engram-config '{"placement": "cpu"}'` keeps each rank's table shard in
+registered host memory, so the model fits one B200. Without the flag the tables
+stay on the GPU as before. Drop this patch when the base contains it.
+---
+ python/sglang/srt/arg_groups/fields/exec_.py  |  4 +-
+ .../sglang/srt/arg_groups/hy4_flash_hook.py   | 33 ++++++++++
+ python/sglang/srt/arg_groups/model_hook.py    |  7 +++
+ python/sglang/srt/models/hunyuan_v4_flash.py  | 61 +++++++++++++++++--
+ 4 files changed, 98 insertions(+), 7 deletions(-)
+ create mode 100644 python/sglang/srt/arg_groups/hy4_flash_hook.py
+
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index 1c0a41b..e7bcd80 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -1364,3 +1364,3 @@ class ExecOffload(msgspec.Struct):
+         Arg(
+-            help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
++            help="Where the Engram tables of DeepSeek-V4.1 and Hy4-flash live, as JSON: "
+             "'placement' gpu|cpu (device memory or host memory; on NPU, "
+@@ -1377,2 +1377,4 @@ class ExecOffload(msgspec.Struct):
+             "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
++            "Hy4-flash accepts only 'placement' (gpu, or cpu on CUDA: each TP "
++            "rank keeps its table shard in registered host memory). "
+             "See docs/advanced_features/engram.",
+diff --git a/python/sglang/srt/arg_groups/hy4_flash_hook.py b/python/sglang/srt/arg_groups/hy4_flash_hook.py
+new file mode 100644
+index 0000000..1588217
+--- /dev/null
++++ b/python/sglang/srt/arg_groups/hy4_flash_hook.py
+@@ -0,0 +1,33 @@
++from __future__ import annotations
++
++import logging
++from typing import TYPE_CHECKING
++
++from sglang.srt.arg_groups.engram_config import EngramConfig, EngramPlacement
++from sglang.srt.arg_groups.model_override_base import resolving_view
++from sglang.srt.arg_groups.overrides import declare_resolution
++from sglang.srt.runtime_context import get_platform
++
++if TYPE_CHECKING:
++    from sglang.srt.server_args import ServerArgs
++
++logger = logging.getLogger(__name__)
++
++
++def resolve_hy4_flash_engram_config(server_args: ServerArgs) -> None:
++    """Validate --engram-config for Hy4-flash and declare it. The tables are
++    sharded by hash head over the TP group, so only 'placement' applies."""
++    raw = resolving_view(server_args).engram_config
++    if raw is None:
++        return
++    if not isinstance(raw, dict) or raw.keys() - {"placement"}:
++        raise ValueError(
++            "--engram-config: Hy4-flash supports only 'placement' (gpu or cpu)."
++        )
++    config = EngramConfig.from_dict(raw)
++    if config.placement == EngramPlacement.CPU and not get_platform().is_cuda:
++        raise ValueError("--engram-config: Hy4-flash placement 'cpu' requires CUDA.")
++    declare_resolution(
++        server_args, "resolve_hy4_flash_engram_config", engram_config=config
++    )
++    logger.info("Hy4-flash Engram tables: %s", config)
+diff --git a/python/sglang/srt/arg_groups/model_hook.py b/python/sglang/srt/arg_groups/model_hook.py
+index a79c7e3..8f7c15b 100644
+--- a/python/sglang/srt/arg_groups/model_hook.py
++++ b/python/sglang/srt/arg_groups/model_hook.py
+@@ -325,2 +325,9 @@ def handle_model_specific_adjustments(server_args: Any):
+ 
++    if model_arch == "HYV4FlashForConditionalGeneration":
++        from sglang.srt.arg_groups.hy4_flash_hook import (
++            resolve_hy4_flash_engram_config,
++        )
++
++        resolve_hy4_flash_engram_config(server_args)
++
+     if model_arch in [
+diff --git a/python/sglang/srt/models/hunyuan_v4_flash.py b/python/sglang/srt/models/hunyuan_v4_flash.py
+index 0b604ae..5feddf0 100644
+--- a/python/sglang/srt/models/hunyuan_v4_flash.py
++++ b/python/sglang/srt/models/hunyuan_v4_flash.py
+@@ -43,2 +43,3 @@ from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import (
+ )
++from sglang.srt.arg_groups.engram_config import EngramPlacement, EngramReplication
+ from sglang.srt.configs.hy_v4_flash import (
+@@ -54,3 +55,3 @@ from sglang.srt.layers import deep_gemm_wrapper
+ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+-from sglang.srt.layers.engram import EngramHasher
++from sglang.srt.layers.engram import EngramHasher, _HostTable
+ from sglang.srt.layers.layer_boundary import get_attn_tp_context
+@@ -112,2 +113,3 @@ from sglang.srt.runtime_context import (
+ from sglang.srt.utils import BumpAllocator
++from sglang.srt.utils.device import tensor_from_pointer
+ 
+@@ -1156,3 +1158,3 @@ class FlashEngramHasher(EngramHasher):
+ class FlashEngramEmbedding(nn.Module):
+-    def __init__(self, sizes, dim: int, fp8: bool):
++    def __init__(self, sizes, dim: int, fp8: bool, *, name: str):
+         super().__init__()
+@@ -1173,2 +1175,10 @@ class FlashEngramEmbedding(nn.Module):
+         )
++        from sglang.srt.runtime_context import get_exec
++
++        config = get_exec().offload.engram_config
++        self.host_placement = (
++            config is not None and config.placement == EngramPlacement.CPU
++        )
++        self.name = name
++        self._host_tables: dict[str, _HostTable] = {}
+ 
+@@ -1178,6 +1188,40 @@ class FlashEngramEmbedding(nn.Module):
+         param = getattr(self, leaf)
+-        param.data = torch.empty(
+-            (self.rows, *value.shape[1:]), dtype=value.dtype, device=param.device
++        rows = value[self.vocab_start : self.vocab_end]
++        if self.host_placement:
++            param.data = self._load_to_host(leaf, param, rows)
++            return
++        param.data = torch.empty(rows.shape, dtype=value.dtype, device=param.device)
++        param.data.copy_(rows)
++
++    def _load_to_host(
++        self, leaf: str, param: nn.Parameter, rows: torch.Tensor
++    ) -> torch.Tensor:
++        nbytes = rows.numel() * rows.element_size()
++        table = self._host_tables.get(leaf)
++        if table is None:
++            table = _HostTable(
++                EngramReplication.NONE,
++                nbytes,
++                f"sglang_hy4_engram_{self.name}_{leaf}",
++                get_parallel().tp_group,
++            )
++            self._host_tables[leaf] = table
++        # CUDA graphs keep the mapped address, so a reload must fit the mapping.
++        elif param.shape != rows.shape or param.dtype != rows.dtype:
++            raise ValueError(
++                f"Engram {self.name}.{leaf}: a reload cannot change the table layout"
++            )
++        table.bytes.view(rows.dtype).view(rows.shape).copy_(rows)
++        table.dirty = True
++        return tensor_from_pointer(
++            table.device_ptr,
++            nbytes,
++            shape=tuple(rows.shape),
++            dtype=rows.dtype,
++            device_id=torch.cuda.current_device(),
+         )
+-        param.data.copy_(value[self.vocab_start : self.vocab_end])
++
++    def finish_load(self) -> None:
++        for leaf, table in self._host_tables.items():
++            table.finish_load(f"{self.name}.{leaf}")
+ 
+@@ -1205,3 +1249,6 @@ class FlashEngram(nn.Module):
+         self.multi_head_embedding = FlashEngramEmbedding(
+-            sizes, self.head_dim, config.engram_fp8_embedding
++            sizes,
++            self.head_dim,
++            config.engram_fp8_embedding,
++            name=f"layer{layer_number}",
+         )
+@@ -2123,2 +2170,4 @@ class HYV4FlashForConditionalGeneration(
+                 module.refresh_derived_weights()
++            if isinstance(module, FlashEngramEmbedding):
++                module.finish_load()
+         if self.visual is not None:
