@@ -16,7 +16,7 @@ stay on the GPU as before. Drop this patch when the base contains it.
  create mode 100644 python/sglang/srt/arg_groups/hy4_flash_hook.py
 
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
-index 1c0a41b..e7bcd80 100644
+index 1c0a41b462bcf96c16f7a4b21010fdb69c1176fb..e7bcd802c8370f906905f94ddc230f2538a1f0b2 100644
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
 +++ b/python/sglang/srt/arg_groups/fields/exec_.py
 @@ -1364,3 +1364,3 @@ class ExecOffload(msgspec.Struct):
@@ -31,7 +31,7 @@ index 1c0a41b..e7bcd80 100644
              "See docs/advanced_features/engram.",
 diff --git a/python/sglang/srt/arg_groups/hy4_flash_hook.py b/python/sglang/srt/arg_groups/hy4_flash_hook.py
 new file mode 100644
-index 0000000..1588217
+index 0000000000000000000000000000000000000000..158821749ff829990bbeee066031656d1bf9c2fa
 --- /dev/null
 +++ b/python/sglang/srt/arg_groups/hy4_flash_hook.py
 @@ -0,0 +1,33 @@
@@ -69,7 +69,7 @@ index 0000000..1588217
 +    )
 +    logger.info("Hy4-flash Engram tables: %s", config)
 diff --git a/python/sglang/srt/arg_groups/model_hook.py b/python/sglang/srt/arg_groups/model_hook.py
-index a79c7e3..8f7c15b 100644
+index a79c7e326eda19b55c489833ee19de9fd6bd74cd..8f7c15b8bc8314b43a11939412e77ed52ec42111 100644
 --- a/python/sglang/srt/arg_groups/model_hook.py
 +++ b/python/sglang/srt/arg_groups/model_hook.py
 @@ -325,2 +325,9 @@ def handle_model_specific_adjustments(server_args: Any):
@@ -83,7 +83,7 @@ index a79c7e3..8f7c15b 100644
 +
      if model_arch in [
 diff --git a/python/sglang/srt/models/hunyuan_v4_flash.py b/python/sglang/srt/models/hunyuan_v4_flash.py
-index 0b604ae..5feddf0 100644
+index 0b604aee8be173b47f972462b7d6e605de70d357..5feddf0a749b5ed3390514aad5dbc3c62c50cc8c 100644
 --- a/python/sglang/srt/models/hunyuan_v4_flash.py
 +++ b/python/sglang/srt/models/hunyuan_v4_flash.py
 @@ -43,2 +43,3 @@ from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import (

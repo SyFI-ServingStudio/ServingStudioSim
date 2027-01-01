@@ -497,8 +497,8 @@ def test_a_popularity_pass_requires_explicit_engine_neutral_topology(tmp_path, e
         load_profile_config(paths["profile"])
 
     # The same config is a valid corpus capture on vLLM: the topology is what a
-    # marginal is reduced over, and a corpus records logical ids instead. On
-    # SGLang there is no per-token route to return at all.
+    # marginal is reduced over, and a corpus records logical ids instead. Of the
+    # SGLang engines only sglang-hy41 returns per-token routes in this format.
     raw["profile_kind"] = "token_corpus"
     paths["profile"].write_text(yaml.safe_dump(raw))
     if engine == "vllm":
@@ -506,6 +506,8 @@ def test_a_popularity_pass_requires_explicit_engine_neutral_topology(tmp_path, e
     else:
         with pytest.raises(ValueError, match="token_corpus requires engine vllm"):
             load_profile_config(paths["profile"])
+        paths["profile"].write_text(yaml.safe_dump(raw | {"engine_build": "sglang-hy41"}))
+        assert load_profile_config(paths["profile"]).image_engine == "sglang-hy41"
 
     raw["profile_kind"] = "expert_popularity"
     raw["server"]["expert_count_reduction_group_size"] = 2

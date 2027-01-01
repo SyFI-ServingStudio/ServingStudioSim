@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ServingStudio <reference-engines@servingstudio.invalid>
 Date: Fri, 1 Jan 2027 00:00:00 +0000
-Subject: [PATCH] feat(alignment): VibeSim alignment records on the Hy4.1-flash
- image's SGLang (c7bde1f2)
+Subject: [PATCH] feat(alignment): VibeSim alignment records on the
+ Hy4.1-flash image's SGLang (c7bde1f2)
 
 Ports the alignment instrumentation of reference_engines/sglang-ergo onto
 lmsysorg/sglang@sha256:754f80e7 (SGLang 0.0.0.dev1+gc7bde1f22). This SGLang can stream a verify
@@ -10,16 +10,16 @@ step's tokens before it settles the step, so the step's per-request progress is 
 whichever of the two runs first, while output_ids still excludes the step's tokens.
 ---
  python/sglang/srt/entrypoints/http_server.py  |  11 +
- .../sglang/srt/entrypoints/openai/protocol.py |   1 +
- .../entrypoints/openai/serving_completions.py |   8 +-
+ .../sglang/srt/entrypoints/openai/protocol.py |   7 +
+ .../entrypoints/openai/serving_completions.py |  26 +-
  python/sglang/srt/environ.py                  |  12 +
  python/sglang/srt/eplb/eplb_manager.py        |  31 +
  python/sglang/srt/managers/schedule_batch.py  |   9 +
  python/sglang/srt/managers/scheduler.py       |  69 ++
  .../batch_result_processor.py                 |  88 ++
  .../sglang/srt/managers/tokenizer_manager.py  |  73 +-
- .../srt/observability/vibesim_alignment.py    | 892 ++++++++++++++++++
- 10 files changed, 1187 insertions(+), 7 deletions(-)
+ .../srt/observability/vibesim_alignment.py    | 913 ++++++++++++++++++
+ 10 files changed, 1230 insertions(+), 9 deletions(-)
  create mode 100644 python/sglang/srt/observability/vibesim_alignment.py
 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
@@ -45,31 +45,68 @@ index 13c5cfef991e5c26793c7b2455631505dd4b87ba..fc228cfbd1e69222bbc794d01d43df38
              if get_serving().enable_ssl_refresh:
                  logger.warning(
 diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
-index ce28d8126bcf3b19aceec520ae190a98324c768e..ad065bbed7d7cd4fd8f463a47ea663865b283637 100644
+index ce28d8126bcf3b19aceec520ae190a98324c768e..3f1d5d6c1042d811a543a8743771bbf151c442a8 100644
 --- a/python/sglang/srt/entrypoints/openai/protocol.py
 +++ b/python/sglang/srt/entrypoints/openai/protocol.py
-@@ -377,6 +377,7 @@ class CompletionRequest(PDRoutingFields):
+@@ -377,6 +377,10 @@ class CompletionRequest(PDRoutingFields):
      routed_experts_start_len: int = 0
      return_cached_tokens_details: bool = False
      return_spec_tokens_details: bool = False
 +    return_prompt_token_ids: bool = False
++    # vLLM's form of return_routed_experts + routed_experts_start_len, unstreamed only:
++    # the choice carries the routes as a base64 `.npy` [token, layer, slot].
++    routed_experts_prompt_start: Optional[int] = None
      return_token_ids: bool = False
  
      # Extra parameters for SRT backend only and will be ignored by OpenAI models.
+@@ -491,6 +495,7 @@ class CompletionResponseChoice(BaseModel):
+     hidden_states: Optional[object] = None
+     token_ids: Optional[List[int]] = None
+     prompt_token_ids: Optional[List[int]] = None
++    routed_experts: Optional[str] = None
+ 
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+@@ -501,6 +506,8 @@ class CompletionResponseChoice(BaseModel):
+             data.pop("token_ids", None)
+         if self.prompt_token_ids is None:
+             data.pop("prompt_token_ids", None)
++        if self.routed_experts is None:
++            data.pop("routed_experts", None)
+         return data
+ 
+ 
 diff --git a/python/sglang/srt/entrypoints/openai/serving_completions.py b/python/sglang/srt/entrypoints/openai/serving_completions.py
-index bc3087d942b7b93e078ba588465b02e7aead85a1..ebd6c7dbd8e241ac7af40d8c70c368aea9d0dbd6 100644
+index bc3087d942b7b93e078ba588465b02e7aead85a1..70f080ee54795578aa51620ef27d5496b14b5990 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_completions.py
 +++ b/python/sglang/srt/entrypoints/openai/serving_completions.py
-@@ -131,7 +131,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+@@ -33,6 +33,7 @@ from sglang.srt.entrypoints.openai.utils import (
+     to_openai_style_logprobs,
+ )
+ from sglang.srt.managers.io_struct import GenerateReqInput
++from sglang.srt.observability import vibesim_alignment
+ from sglang.srt.parser.code_completion_parser import (
+     generate_completion_prompt_from_request,
+ )
+@@ -129,9 +130,14 @@ class OpenAIServingCompletion(OpenAIServingBase):
+             routed_dp_rank=effective_routed_dp_rank,
+             disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
              return_hidden_states=request.return_hidden_states,
-             return_routed_experts=request.return_routed_experts,
-             routed_experts_start_len=request.routed_experts_start_len,
+-            return_routed_experts=request.return_routed_experts,
+-            routed_experts_start_len=request.routed_experts_start_len,
 -            return_prompt_token_ids=request.return_token_ids,
++            return_routed_experts=request.return_routed_experts
++            or request.routed_experts_prompt_start is not None,
++            routed_experts_start_len=(
++                request.routed_experts_start_len
++                if request.routed_experts_prompt_start is None
++                else request.routed_experts_prompt_start
++            ),
 +            return_prompt_token_ids=request.return_prompt_token_ids,
              rid=request.rid,
              session_id=request.session_id,
              extra_key=request.extra_key,
-@@ -344,8 +344,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
+@@ -344,8 +350,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
                          n_prev_token_ids[index] = len(output_ids)
                      else:
                          chunk_token_ids = output_ids
@@ -80,12 +117,20 @@ index bc3087d942b7b93e078ba588465b02e7aead85a1..ebd6c7dbd8e241ac7af40d8c70c368ae
  
                  # Generate delta
                  if get_serving().incremental_streaming_output:
-@@ -625,7 +625,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
+@@ -625,7 +631,15 @@ class OpenAIServingCompletion(OpenAIServingBase):
                  ),
                  prompt_token_ids=(
                      ret_item.get("prompt_token_ids")
 -                    if request.return_token_ids
 +                    if request.return_prompt_token_ids
++                    else None
++                ),
++                routed_experts=(
++                    vibesim_alignment.routed_experts_npy(
++                        ret_item["meta_info"].get("routed_experts"),
++                        self.tokenizer_manager.model_config.hf_text_config,
++                    )
++                    if request.routed_experts_prompt_start is not None
                      else None
                  ),
              )
@@ -642,10 +687,10 @@ index 7655119c79ece2c39b1166639f2a179d303d01a8..07619f1877023bff5f1c3ba007b8818e
          meta_info: Dict[str, Any],
 diff --git a/python/sglang/srt/observability/vibesim_alignment.py b/python/sglang/srt/observability/vibesim_alignment.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3a999d6791a9820f7d67cfd4f04e6c800792bd7
+index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c7f87bfeb
 --- /dev/null
 +++ b/python/sglang/srt/observability/vibesim_alignment.py
-@@ -0,0 +1,892 @@
+@@ -0,0 +1,913 @@
 +# Copyright 2023-2024 SGLang Team
 +# Licensed under the Apache License, Version 2.0 (the "License");
 +# you may not use this file except in compliance with the License.
@@ -1538,3 +1583,24 @@ index 0000000000000000000000000000000000000000..c3a999d6791a9820f7d67cfd4f04e6c8
 +        )
 +        row.update(provenance)
 +        _append_jsonl(trace_path, row)
++
++
++def routed_experts_npy(encoded: Optional[str], text_config: Any) -> Optional[str]:
++    """SGLang's returned routes (base64 of raw int32) as a base64 `.npy` file.
++
++    The load generator writes the file as it comes, so the array names its own
++    shape: `[token, model layer, slot]`, zero in the layers that do not route.
++    """
++    if encoded is None:
++        return None
++    import base64
++    import io
++
++    import numpy as np
++
++    rows = np.frombuffer(base64.b64decode(encoded), dtype=np.int32).reshape(
++        -1, text_config.num_hidden_layers, text_config.num_experts_per_tok
++    )
++    buffer = io.BytesIO()
++    np.save(buffer, rows, allow_pickle=False)
++    return base64.b64encode(buffer.getvalue()).decode("ascii")
