@@ -6,8 +6,8 @@
 //! priced from several of those points: every request holds the same number of programs, so
 //! all advance together until the shortest is done, and the rest go on as a smaller batch
 //! ([`KernelSpec::price`]). Against the launches of a served verify step on B200 (2,870 steps,
-//! 1 to 14 requests of 8 rows, 364 to 131,061 tokens) the median error is -5% to +9% at each
-//! batch size; the mean prefix alone is 31% low at 8 requests and the longest 84% high.
+//! 1 to 14 requests of 8 rows, 364 to 131,061 tokens) the median error is -6% to +9% at each
+//! batch size; at 8 and 9 requests the mean prefix alone is 31% low and the longest 84% high.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
