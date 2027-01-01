@@ -89,8 +89,9 @@ impl Deployment {
 
     /// One block of drafts per request. Returns the last slot's tokens.
     pub fn propose(&self, draft: &Draft, embedding: Tensor, lm_head: Tensor) -> Tensor {
-        helpers("draft.inputs", "token ids, positions, cache slots and attention lengths of the draft's and the target's rows", 17);
+        helpers("draft.inputs", "token ids, positions, cache slots and attention lengths of the draft's and the target's rows", 13);
         let tables = self.draft_token_tables();
+        helpers("draft.block", "fills each request's block with its last token and the mask token", 5);
         let ids = token_ids(Pass::Draft);
         let block = self.embed("draft.embedding", ids, embedding);
         let mut hidden = self.fuse_target_hidden(&draft.fusion, block);
@@ -101,6 +102,7 @@ impl Deployment {
         let output = self.norm("draft.head.norm", hidden, draft.norm);
         let output = op::elementwise("draft.head.slots_first", &[output], vec![self.hidden()], DType::Bf16);
         let logits = linear("draft.head.lm_head", output, lm_head);
+        helpers("draft.correction.first_token", "which of the committed tokens are in this GPU's part of the vocabulary", 1);
         let mut token = dsl::view_with_rows(ids, REQUESTS, "draft.committed_token");
         for slot in 0..self.engine.draft_tokens {
             token = self.correct_slot(slot, &draft.correction, output, logits, token, embedding);

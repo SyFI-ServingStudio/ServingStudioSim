@@ -380,7 +380,9 @@ impl Deployment {
             head_weights
         } else {
             let head_weights = op::elementwise(&name("weights_to_fp32"), &[head_weights], vec![index.heads.clone()], DType::Fp32);
-            let key = op::rms_norm(&name("key_norm"), key, weights.key_norm, self.constants.rms_norm_eps);
+            // PyTorch's own RMSNorm of 128 values, which has no row: by the bytes it moves.
+            let bytes = index.head_dim.clone() * key.dtype().size_bytes();
+            let key = op::elementwise_with_bytes(&name("key_norm"), &[key, weights.key_norm], ROWS, bytes.clone(), bytes, index.head_dim.clone(), key.dtype());
             helpers(&name("key_members"), "finds the pools the rows complete and gathers their keys and positions, older ones from the ring", 43);
             op::write_pooled_keys(&name("key_write"), key, &index);
             helpers(&name("key_ring"), "keeps the keys of incomplete pools and finds each row's pool count", 21);
@@ -396,8 +398,9 @@ impl Deployment {
             op::pooled_key_topk_prefill(&name("topk"), logits, &index)
         };
         let tokens = op::expand_selected_pools(&name("expand"), selected, if verify { PoolRows::Verify } else { PoolRows::Prefill }, &index);
-        if attention.saves_selection {
-            helpers(&name("save_for_draft"), "keeps the last committed row's tokens for the draft's next block", if verify { 1 } else { 5 });
+        if attention.saves_selection && !verify {
+            // In a verification this is one memory copy of a few hundred KB, which no kernel runs.
+            helpers(&name("save_for_draft"), "keeps the last committed row's tokens for the draft's next block", 5);
         }
         tokens
     }

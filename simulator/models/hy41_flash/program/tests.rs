@@ -159,8 +159,7 @@ fn a_prefill_launches_what_the_capture_did() {
         ("nvfp4_fused_moe", 41),
         ("nvfp4_quant", 41),
         ("q_kv_rms_norm", 42),
-        // The index keys' beside those of a verification.
-        ("rms_norm", 5 + 1 + 12),
+        ("rms_norm", 5 + 1),
         ("rope_rotate", 42),
         ("silu_and_mul", 42),
         ("single_gemm", 42 * 4 + 12 * 2 + 2 + 41 * 4 + 4),

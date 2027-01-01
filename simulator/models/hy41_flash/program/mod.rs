@@ -203,8 +203,9 @@ impl Program {
         let wide = op::elementwise(&name("to_fp32"), &[streams], vec![width.clone()], DType::Fp32);
         let squares = op::elementwise(&name("square"), &[wide], vec![width.clone()], DType::Fp32);
         op::row_reduction(&name("mean_square"), squares, Dim::lit(1), DType::Fp32);
+        helpers(&name("inverse_norm"), "one over the root of the mean", 2);
         let gates = op::gemm_fp32_output(&name("gates"), wide, self.head.gates);
-        helpers(&name("gate_scale"), "scales the gates by the streams' inverse norm and takes their sigmoid", 7);
+        helpers(&name("gate_scale"), "scales the gates by the streams' inverse norm and takes their sigmoid", 5);
         let bytes = width.clone() * DType::Fp32.size_bytes();
         let weighted = op::elementwise_with_bytes(&name("weigh"), &[wide, gates], ROWS, bytes.clone(), bytes, width, DType::Fp32);
         let mixed = op::elementwise(&name("sum"), &[weighted], vec![hidden.clone()], DType::Fp32);
@@ -248,6 +249,10 @@ impl Deployment {
             .call("verify.head.best_of_gpus", &["triton"])
             .call("prefill.head.argmax", &["triton"])
             .call("prefill.attn.query_concat", &["triton"]);
+        if self.engine.tp_size > 1 {
+            // SGLang's own all-reduce only adds; a maximum and an all-gather go through NCCL.
+            defaults = defaults.call("verify.head.best_all_reduce", &["nccl"]).call("prefill.head.all_gather", &["nccl"]);
+        }
         for slot in 0..self.engine.draft_tokens {
             defaults = defaults
                 .call(&format!("draft.correction.step{slot}.best_of_shard"), &["triton"])
