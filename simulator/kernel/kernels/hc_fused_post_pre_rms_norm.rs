@@ -56,10 +56,10 @@ impl KernelSpec for HcFusedPostPreRmsNormSpec {
     const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
 
     /// `sglang_auto` changes kernels after 45 rows (B200, one wave of clusters), at 64 and at 128; both sides are measured.
-    /// From 128 it runs 64 rows a block, and the fourth block, from 193, still shows.
+    /// From 128 it runs 64 rows a block, and the fourth block still shows: from 193 rows, and from 208 of the multiples of 16.
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         let row_bytes = 2 * (config.hc_mult + 1) * config.hidden_size.get() * config.hidden_dtype.size_bytes();
-        let mut rows = Axis::sorted([Axis::pow2(0, 4), Axis::values([24, 45, 46, 63, 96, 127, 192]), Axis::token_axis()]);
+        let mut rows = Axis::sorted([Axis::pow2(0, 4), Axis::values([24, 45, 46, 63, 96, 127, 192, 208]), Axis::token_axis()]);
         rows.retain(|rows| rows * f64::from(row_bytes) <= MAX_PROFILE_ALLOCATION_BYTES);
         SweepGrid::new(vec![rows, vec![0.0, 1.0]])
     }
