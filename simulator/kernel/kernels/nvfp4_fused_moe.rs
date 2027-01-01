@@ -147,6 +147,7 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
                 Axis::token_axis(),
             ])),
             Axis::values(config.extra_token_points.iter().copied()),
+            tile_switches(config),
         ])])
     }
 
@@ -250,6 +251,15 @@ impl KernelSpec for Nvfp4FusedMoeSpec {
             }
         })
     }
+}
+
+/// The token counts at which a call SGLang did not tune takes the next wider GEMM tile. FlashInfer's default goes by the rows per
+/// local expert; passing 192 of them makes the call 27% slower (B200, 512 experts, top-16: 608 us at 6144 tokens, 775 at 6145).
+fn tile_switches(config: &Nvfp4FusedMoeKernelConfig) -> Vec<f64> {
+    if !config.backends.contains(&"flashinfer_trtllm_sm100_sglang") {
+        return Vec::new();
+    }
+    Axis::values([64, 128, 192, 256].map(|rows| rows * config.num_local_experts.get() / config.top_k + 1))
 }
 
 /// Most tokens vLLM passes an MXFP4 backend in one call; it runs a longer step as
@@ -388,6 +398,19 @@ mod tests {
         };
         assert!(drawn("cutedsl_routed_fused_fc1_fc2_sm100", 4_096) && !drawn("cutedsl_routed_fused_fc1_fc2_sm100", 262_144));
         assert!(drawn("flashinfer_trtllm_routed_sm100", 262_144));
+    }
+
+    #[test]
+    fn the_grid_holds_both_sides_of_a_default_tile_switch() {
+        let mut sglang = config();
+        sglang.backends = vec!["flashinfer_trtllm_sm100_sglang"];
+        (sglang.num_experts, sglang.num_local_experts, sglang.top_k) = (512.into(), 512.into(), 16);
+        let grid = Nvfp4FusedMoeSpec::sweep_grid(&sglang);
+        for tokens in [2048.0, 2049.0, 4096.0, 4097.0, 6144.0, 6145.0, 8192.0, 8193.0] {
+            assert!(grid.axes()[0].contains(&tokens), "{tokens}");
+        }
+        sglang.backends = vec!["flashinfer_trtllm_sm100"];
+        assert!(!Nvfp4FusedMoeSpec::sweep_grid(&sglang).axes()[0].contains(&6145.0));
     }
 
     #[test]
