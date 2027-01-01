@@ -76,12 +76,13 @@ impl Deployment {
         op::all_reduce(&format!("{name}_all_reduce"), op::embedding_row_gather(name, token_ids, &table), self.group())
     }
 
-    /// The best token of each row [rows, 1]: every GPU's best of its part of the vocabulary with its logit, then the best of those. `exchanged`
-    /// sends them with an all-reduce; without it the last launch reads the other GPU's memory.
-    pub fn best_token(&self, name: &dyn Fn(&str) -> String, logits: Tensor, exchanged: bool) -> Tensor {
+    /// The best token of each row [rows, 1]: every GPU's best of its part of the vocabulary with its logit, then the best of those, which
+    /// the last launch reads from the other GPU's memory (`speculative/sharded_verify.py`). Outside a graph (`eager`) an all-reduce first
+    /// lines the GPUs up. Above 64 rows SGLang gathers the keys with its own all-gather instead, a few us that are not told apart here.
+    pub fn best_token(&self, name: &dyn Fn(&str) -> String, logits: Tensor, eager: bool) -> Tensor {
         let mut best = op::row_reduction(&name("best_of_shard"), logits, Dim::lit(2 * self.engine.tp_size), DType::Fp32);
-        if exchanged {
-            best = op::all_reduce(&name("best_all_reduce"), best, self.group());
+        if eager {
+            best = op::all_reduce(&name("rendezvous"), best, self.group());
         }
         op::elementwise(&name("best_of_gpus"), &[best], vec![Dim::lit(1)], DType::Fp32)
     }
@@ -250,8 +251,8 @@ impl Deployment {
             .call("prefill.head.argmax", &["triton"])
             .call("prefill.attn.query_concat", &["triton"]);
         if self.engine.tp_size > 1 {
-            // SGLang's own all-reduce only adds; a maximum and an all-gather go through NCCL.
-            defaults = defaults.call("verify.head.best_all_reduce", &["nccl"]).call("prefill.head.all_gather", &["nccl"]);
+            // These two go through NCCL and not SGLang's own all-reduce.
+            defaults = defaults.call("verify.head.rendezvous", &["nccl"]).call("prefill.head.all_gather", &["nccl"]);
         }
         for slot in 0..self.engine.draft_tokens {
             defaults = defaults
