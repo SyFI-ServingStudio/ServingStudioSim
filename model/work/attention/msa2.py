@@ -7,9 +7,9 @@ from .base import AttentionSemantic
 from .pooled_topk import (
     PhaseWork,
     PooledTopkGeometry,
+    own_group_prefix_sum,
     pooled_prefix_sum,
     selected_keys,
-    selected_prefix_sum,
 )
 
 
@@ -52,13 +52,10 @@ class MSA2(PooledTopkGeometry):
         # first token is causal. Shift to zero-based positions so the open
         # page has 1 + (position % page) visible tokens, also on boundaries.
         older = (self.pages - 1) * self.page
-
-        def selected_sum(n):
-            return n + selected_prefix_sum(n - 1, older, self.page)
-
         return (
             pooled_prefix_sum(last, self.pool) - pooled_prefix_sum(cached, self.pool),
-            selected_sum(last) - selected_sum(cached),
+            own_group_prefix_sum(last, self.pages, self.page)
+            - own_group_prefix_sum(cached, self.pages, self.page),
             cached // self.pool,
             selected_keys(cached, older, self.page),
             last // self.pool - cached // self.pool,

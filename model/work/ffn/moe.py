@@ -5,7 +5,8 @@ Each token flows through ``top_k`` of ``num_experts`` routed experts (``activate
 experts a step reads is a run fact, so their weight bytes come from the simulator's
 routed MoE leaves, not from here (``Segment.routed``). An always-on shared expert
 (Qwen2-MoE / DeepSeek style; ``shared_intermediate > 0``) adds two dense groups every
-token.
+token. With ``routed_hidden`` the routed experts read and write a narrower latent: one
+down and one up projection run around them for every token (Hy4.1-flash).
 """
 
 from __future__ import annotations
@@ -40,6 +41,8 @@ class MoE:
     # True = 3-matrix gated FFN (SwiGLU: gate_up = 2*I, down = I);
     # False = 2-matrix non-gated FFN (e.g. Ergo ReLU²: up = I, down = I).
     gated: bool = True
+    # Width the routed experts read and write; 0 = ``hidden``, no latent projections.
+    routed_hidden: int = 0
 
     def _module(self, path: str) -> str:
         return f"{self.module_prefix}.{path}" if self.module_prefix else path
@@ -48,6 +51,7 @@ class MoE:
         if self.shared_gate and self.shared_intermediate <= 0:
             raise ValueError("shared_gate requires shared_intermediate > 0")
         up_mult = 2 if self.gated else 1
+        routed_hidden = self.routed_hidden or self.hidden
         expert_up_name = "expert_gate_up" if self.gated else "expert_up"
         expert_up_mod = "mlp.experts.gate_up_proj" if self.gated else "mlp.experts.up_proj"
         groups = [
@@ -63,7 +67,7 @@ class MoE:
             MatmulGroup(
                 expert_up_name,
                 n=up_mult * self.moe_intermediate,
-                k=self.hidden,
+                k=routed_hidden,
                 activated_mult=self.top_k,
                 total_count=self.num_experts,
                 bucket="expert",
@@ -72,7 +76,7 @@ class MoE:
             ),
             MatmulGroup(
                 "expert_down",
-                n=self.hidden,
+                n=routed_hidden,
                 k=self.moe_intermediate,
                 activated_mult=self.top_k,
                 total_count=self.num_experts,
@@ -81,6 +85,20 @@ class MoE:
                 module=self._module("mlp.experts.down_proj"),
             ),
         ]
+        if self.routed_hidden:
+            groups.extend(
+                MatmulGroup(
+                    f"latent_{side}",
+                    n=n,
+                    k=k,
+                    bucket="expert",
+                    module=self._module(f"mlp.{module}"),
+                )
+                for side, n, k, module in (
+                    ("down", self.routed_hidden, self.hidden, "routed_expert_down_proj"),
+                    ("up", self.hidden, self.routed_hidden, "routed_expert_up_proj"),
+                )
+            )
         if self.shared_intermediate > 0:
             shared_up_name = "shared_gate_up" if self.gated else "shared_up"
             shared_up_mod = (

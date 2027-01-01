@@ -20,6 +20,7 @@ from .models import (
     glm52,
     glm53_flash,
     glm54,
+    hy41_flash,
     inkling,
     llama3,
     mimo_v2,
@@ -43,6 +44,9 @@ REGISTRY: dict[str, Callable[[dict], Model]] = {
     # GLM-5.4: GLM-5.2's layers with a middle span that runs twice; text decoder only.
     "GlmLoopForConditionalGeneration": glm54.build,
     "DeepseekV41ForCausalLM": deepseek_v41.build,
+    # Hy4.1-flash: gated MLA (pooled-index sparse / sliding window) over a gated
+    # four-stream residual, Engram, latent MoE, DFly draft as a stage; text decoder only.
+    "HYV4FlashForConditionalGeneration": hy41_flash.build,
     # Inkling (Small and large): relative-position SWA/global attention, short
     # convolutions, sink-expert MoE; text decoder only.
     "InklingForConditionalGeneration": inkling.build,

@@ -150,13 +150,20 @@ class Workload:
     # stage's own rows and attention geometry, because a draft pass forwards a
     # different number of rows than the body it drafts for. A stage with no entry
     # here did not run: its stacks contribute no segments, no parameters, and no
-    # bytes, which is what keeps a non-speculative label byte-identical.
+    # bytes, which is what keeps a non-speculative label byte-identical. A stage with
+    # zero ``matmul_tokens`` did not run in this forward either (DFly drafts only for
+    # requests that verify): it keeps its rows, at zero work, so that a deployment's row
+    # set does not depend on the batch.
     stages: dict[str, Workload] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         value = self.prefill_stateful_requests
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError("prefill_stateful_requests must be a non-negative integer")
+
+    def reads_weights(self, stage: str | None) -> bool:
+        """Does this forward run ``stage``'s layers? The main body always does."""
+        return stage is None or self.stages[stage].matmul_tokens > 0
 
     @property
     def num_attention_steps(self) -> int:
@@ -947,6 +954,7 @@ class Model:
             stack_wl = wl if stack.stage is None else wl.stages.get(stack.stage)
             if stack_wl is None:
                 continue
+            reads = wl.reads_weights(stack.stage)
             prefix = f"{stack.tag}." if stack.tag else ""
             mixer_groups = stack.mixer.matmul_groups() if stack.mixer is not None else []
             for group in (
@@ -965,7 +973,7 @@ class Model:
                         flops=2.0 * rows * group.activated_mult * group.n * group.k,
                         bytes=(
                             0.0
-                            if routed
+                            if routed or not reads
                             else group.total_count * self.weight_bytes_per_instance(group)
                         ),
                         count=stack.count,
@@ -991,7 +999,11 @@ class Model:
                                 bucket="embedding",
                                 byte_kind="weights",
                                 flops=0.0,
-                                bytes=weight.read_bytes(stack_wl, self.weight_dtype_bytes),
+                                bytes=(
+                                    weight.read_bytes(stack_wl, self.weight_dtype_bytes)
+                                    if reads
+                                    else 0.0
+                                ),
                                 count=stack.count,
                                 stack=stack.tag,
                                 compute_dtype=self.master_dtype,
@@ -1098,7 +1110,11 @@ class Model:
                     bucket="embedding",
                     byte_kind="weights",
                     flops=0.0,
-                    bytes=norm_weight.read_bytes(wl, self.weight_dtype_bytes),
+                    bytes=(
+                        norm_weight.read_bytes(wl, self.weight_dtype_bytes)
+                        if wl.reads_weights(norm_weight.stage)
+                        else 0.0
+                    ),
                     count=norm_weight.count,
                     compute_dtype=self.master_dtype,
                     stack=norm_weight.stack,
@@ -1182,8 +1198,9 @@ class Model:
         # `shared_head`, tied to `lm_head`) and F_min's read-once convention
         # already charged that matrix above. A stage with its own untied head
         # would need its own weight row — none exists today.
+        # An idle stage (no rows) keeps this row too, at zero work.
         for stage_name, stage_wl in sorted(wl.stages.items()):
-            if stage_wl.head_positions <= 0:
+            if stage_wl.head_positions <= 0 and stage_wl.matmul_tokens > 0:
                 continue
             segments.append(
                 Segment(
