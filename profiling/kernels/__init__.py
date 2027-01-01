@@ -102,6 +102,7 @@ from profiling.kernels import (
     hc_combine,  # noqa: F401
     hc_combine_norm,  # noqa: F401
     hc_down_silu,  # noqa: F401
+    hc_fused_post_pre_rms_norm,  # noqa: F401
     hc_up_gate_mix,  # noqa: F401
     host_row_cache_admit,  # noqa: F401
     host_row_cache_copy,  # noqa: F401

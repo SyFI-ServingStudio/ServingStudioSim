@@ -108,6 +108,7 @@ pub mod hadamard_fp8_quant_weight_scale;
 pub mod hc_combine;
 pub mod hc_combine_norm;
 pub mod hc_down_silu;
+pub mod hc_fused_post_pre_rms_norm;
 pub mod hc_up_gate_mix;
 pub mod host_row_cache_admit;
 pub mod host_row_cache_copy;
@@ -563,6 +564,9 @@ pub use hc_combine::{HcCombineKernel, HcCombineKernelConfig, HcCombineSpec};
 pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
 pub use hc_down_silu::{
     HcDownSiluKernel, HcDownSiluSpec, HcLowRankKernelConfig, HcLowRankKernelInput,
+};
+pub use hc_fused_post_pre_rms_norm::{
+    HcFusedPostPreRmsNormKernel, HcFusedPostPreRmsNormKernelConfig, HcFusedPostPreRmsNormKernelInput, HcFusedPostPreRmsNormSpec,
 };
 pub use hc_up_gate_mix::{HcUpGateMixKernel, HcUpGateMixSpec};
 pub use host_row_cache_admit::{
