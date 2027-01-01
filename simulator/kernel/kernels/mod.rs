@@ -60,7 +60,10 @@ pub mod dsa_mqa_topk_prefill;
 pub mod dsa_paged_mqa_logits_decode;
 pub mod dsa_persistent_topk_decode;
 pub mod dsa_pooled_index_cache_update;
+pub mod dsa_pooled_index_cache_write;
+pub mod dsa_pooled_logits_decode;
 pub mod dsa_pooled_logits_page_table;
+pub mod dsa_pooled_logits_prefill;
 pub mod dsa_pooled_topk_page_table;
 pub mod dsa_sparse_index_remap;
 pub mod dsa_sparse_mla_attention;
@@ -367,9 +370,21 @@ pub use dsa_pooled_index_cache_update::{
     DsaPooledIndexCacheUpdateKernel, DsaPooledIndexCacheUpdateKernelConfig,
     DsaPooledIndexCacheUpdateKernelInput, DsaPooledIndexCacheUpdateSpec,
 };
+pub use dsa_pooled_index_cache_write::{
+    DsaPooledIndexCacheWriteKernel, DsaPooledIndexCacheWriteKernelConfig,
+    DsaPooledIndexCacheWriteKernelInput, DsaPooledIndexCacheWriteSpec,
+};
+pub use dsa_pooled_logits_decode::{
+    DsaPooledLogitsDecodeKernel, DsaPooledLogitsDecodeKernelConfig,
+    DsaPooledLogitsDecodeRequests, DsaPooledLogitsDecodeSpec,
+};
 pub use dsa_pooled_logits_page_table::{
     DsaPooledLogitsPageTableKernel, DsaPooledLogitsPageTableKernelConfig,
     DsaPooledLogitsPageTableKernelInput, DsaPooledLogitsPageTableSpec,
+};
+pub use dsa_pooled_logits_prefill::{
+    DsaPooledLogitsPrefillKernel, DsaPooledLogitsPrefillKernelConfig,
+    DsaPooledLogitsPrefillKernelInput, DsaPooledLogitsPrefillSpec,
 };
 pub use dsa_pooled_topk_page_table::{
     DsaPooledTopkPageTableKernel, DsaPooledTopkPageTableKernelConfig,

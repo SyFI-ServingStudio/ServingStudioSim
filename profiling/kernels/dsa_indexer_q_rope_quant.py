@@ -23,7 +23,7 @@ class DsaIndexerQRopeQuantArgs(KernelArgs):
     num_tokens: int = arg(unit="tokens", doc="Indexer query tokens in the batch.")
     num_heads: int = arg(unit="heads", doc="Indexer query heads per token.")
     head_dim: int = arg(unit="elements", doc="Elements in each indexer query head.")
-    rope_dim: int = arg(unit="elements", doc="Leading query dimensions rotated by RoPE.")
+    rope_dim: int = arg(unit="elements", doc="Query dimensions rotated by RoPE.")
     # Both fields select compile-time CUDA instantiations.
     rope_layout: str = arg(doc="Placement of RoPE dimensions within each query head.")
     hadamard: bool = arg(doc="Whether the query path applies a Hadamard transform.")
@@ -39,9 +39,10 @@ DOC = KernelDoc(
         "The first step of the DSA indexer on SGLang: before the indexer "
         "scores cached keys, each query head has RoPE applied to its first "
         "rope_dim elements and is quantized to FP8, and the per-head weights "
-        "are written as FP32, all in one call. The weights are read as a "
+        "are written as FP32, all in one call. sglang_triton rotates the last rope_dim elements, "
+        "then applies a Hadamard transform. The weights are read as a "
         "strided slice of the key-and-weight projection output, as in serving. "
-        "Positions are random rows of a 131,072-row RoPE table."
+        "For sglang_cuda, positions are random rows of a 131,072-row RoPE table."
     ),
     category="Attention",
     subcategory="DSA",
@@ -59,8 +60,11 @@ DOC = KernelDoc(
         "included."
     ),
     caveats=(
-        "The runner takes only 128-element heads with 64 RoPE elements first "
-        "and no Hadamard transform.",
+        "sglang_cuda takes only 128-element heads with 64 RoPE elements first "
+        "and no Hadamard transform; sglang_triton the same sizes with rope_layout rope_last and "
+        "the transform.",
+        "sglang_triton computes sin and cos itself, on a slow path from position 105,616 on. Its "
+        "positions stay below; past it a call of 8,192 tokens takes 1.6 times as long.",
         "GB/s counts logical input and output bytes, including the FP8 queries "
         "and FP32 weights, not physical memory transactions.",
     ),
@@ -93,6 +97,32 @@ register(
                 "and FP32 weights in one call."
             ),
             url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/dsa/indexer_q.py",
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton",
+        # Triton lowers the fp8 conversion on SM89+.
+        supports=BackendSupport(compute=frozenset({DType.BF16}), min_compute_capability=(8, 9)),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_pooled_index_sglang",
+            function_name="profile_dsa_indexer_q_rope_quant_sglang_triton",
+        ),
+        table_name=KIND,
+        args_schema=DsaIndexerQRopeQuantArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's indexpool_query: RoPE on the last 64 elements, a 128-point Hadamard "
+                "transform, FP8 with a power-of-two scale folded into the head weight; one "
+                "Triton program per token and head."
+            ),
         ),
     )
 )
