@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ServingStudio <reference-engines@servingstudio.invalid>
 Date: Fri, 1 Jan 2027 00:00:00 +0000
-Subject: [PATCH] feat(alignment): VibeSim alignment records on the
- Hy4.1-flash image's SGLang (c7bde1f2)
+Subject: [PATCH] feat(alignment): VibeSim alignment records on the Hy4.1-flash
+ image's SGLang (c7bde1f2)
 
 Ports the alignment instrumentation of reference_engines/sglang-ergo onto
 lmsysorg/sglang@sha256:754f80e7 (SGLang 0.0.0.dev1+gc7bde1f22). This SGLang can stream a verify
@@ -14,12 +14,13 @@ whichever of the two runs first, while output_ids still excludes the step's toke
  .../entrypoints/openai/serving_completions.py |  26 +-
  python/sglang/srt/environ.py                  |  12 +
  python/sglang/srt/eplb/eplb_manager.py        |  31 +
+ python/sglang/srt/layers/moe/topk.py          |   7 +-
  python/sglang/srt/managers/schedule_batch.py  |   9 +
  python/sglang/srt/managers/scheduler.py       |  69 ++
  .../batch_result_processor.py                 |  88 ++
  .../sglang/srt/managers/tokenizer_manager.py  |  73 +-
  .../srt/observability/vibesim_alignment.py    | 913 ++++++++++++++++++
- 10 files changed, 1230 insertions(+), 9 deletions(-)
+ 11 files changed, 1236 insertions(+), 10 deletions(-)
  create mode 100644 python/sglang/srt/observability/vibesim_alignment.py
 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
@@ -220,6 +221,24 @@ index f23251ba5ac80b9d809450d3c7d39f03b8e363c4..be0b622367e9650c9db3c1aebb1b83b3
      def _elastic_global_rank(self) -> int:
          return get_parallel().tp_rank + get_parallel().ep_join_rank_offset
  
+diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
+index 858c2c20db1da2d0cde49c183771ca1e7cb13691..53f6a1c1514491b69aea91d700b6d8da89674b8a 100644
+--- a/python/sglang/srt/layers/moe/topk.py
++++ b/python/sglang/srt/layers/moe/topk.py
+@@ -864,7 +864,12 @@ class TopK(BaseFusedOp):
+         )
+         if self.topk_config.output_format is not None:
+             return
+-        if get_moe_a2a_backend().is_megamoe():
++        # Routing inside the expert kernel never reaches the routed-experts capture.
++        returns_routes = (
++            get_exec().features.enable_return_routed_experts
++            and self.topk_config.allow_routed_experts_capture
++        )
++        if get_moe_a2a_backend().is_megamoe() or returns_routes:
+             output_format = TopKOutputFormat.STANDARD
+         elif runner_backend is not None and (
+             runner_backend.is_flashinfer_trtllm()
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
 index 419b5e0017d9c54ab03001b7a47d7b8957a8170b..150d6f89b9ae46e889e026e23f29ee96b4b75285 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
