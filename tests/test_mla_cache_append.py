@@ -62,7 +62,7 @@ def test_kind_table_backend_runner_and_support_contract():
     spec = find_kernel_profiler_spec(KIND, _TORCH_BACKEND)
 
     assert KIND == "mla_cache_append"
-    assert known_backends(KIND) == [_TORCH_BACKEND, _VLLM_BACKEND, _SGLANG_BACKEND]
+    assert known_backends(KIND) == [_TORCH_BACKEND, _VLLM_BACKEND, _SGLANG_BACKEND, "sglang_jit"]
     assert spec.kernel_kind == KIND
     assert spec.table_name == KIND
     assert spec.args_schema is MlaCacheAppendArgs

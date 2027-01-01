@@ -78,6 +78,7 @@ use crate::kernels::NcclReduceKernelInput;
 use crate::kernels::RowScatterGatherKernelInput;
 use crate::kernels::MegaMoeRelu2PostnormKernelInput;
 use crate::kernels::MoeSinkGateSelectKernelInput;
+use crate::kernels::MlaRopeCacheWriteQueryConcatKernelInput;
 use crate::kernels::QPadKvRopeMxfp8InsertKernelInput;
 use crate::kernels::SconvQkvrPrepKernelInput;
 use crate::kernels::SigmoidGatedRmsNormKernelInput;
@@ -293,6 +294,7 @@ log_inputs! {
     MoeGroupedTopk => MoeGroupedTopkKernelInput,
     BatchedGemmGroupFp8Quant => BatchedGemmGroupFp8QuantKernelInput,
     MlaNormRopeCacheWrite => MlaNormRopeCacheWriteKernelInput,
+    MlaRopeCacheWriteQueryConcat => MlaRopeCacheWriteQueryConcatKernelInput,
     MlaQueryRopeFp8Quant => MlaQueryRopeFp8QuantKernelInput,
     MoeNvfp4InputStaging => MoeNvfp4InputStagingKernelInput,
     HadamardFp8Quant => HadamardFp8QuantKernelInput,
