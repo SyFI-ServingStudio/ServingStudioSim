@@ -60,7 +60,10 @@ pub mod dsa_mqa_topk_prefill;
 pub mod dsa_paged_mqa_logits_decode;
 pub mod dsa_persistent_topk_decode;
 pub mod dsa_pooled_index_cache_update;
+pub mod dsa_pooled_index_cache_write;
+pub mod dsa_pooled_logits_decode;
 pub mod dsa_pooled_logits_page_table;
+pub mod dsa_pooled_logits_prefill;
 pub mod dsa_pooled_topk_page_table;
 pub mod dsa_sparse_index_remap;
 pub mod dsa_sparse_mla_attention;
@@ -125,6 +128,7 @@ pub mod layered_kv_norm_rope_cache_write;
 pub mod kv_compress_store;
 pub mod kv_index_cat;
 pub mod logits_topk;
+pub mod logits_topk_by_width;
 pub mod mega_gate;
 pub mod mega_mhc;
 pub mod mega_moe;
@@ -368,9 +372,21 @@ pub use dsa_pooled_index_cache_update::{
     DsaPooledIndexCacheUpdateKernel, DsaPooledIndexCacheUpdateKernelConfig,
     DsaPooledIndexCacheUpdateKernelInput, DsaPooledIndexCacheUpdateSpec,
 };
+pub use dsa_pooled_index_cache_write::{
+    DsaPooledIndexCacheWriteKernel, DsaPooledIndexCacheWriteKernelConfig,
+    DsaPooledIndexCacheWriteKernelInput, DsaPooledIndexCacheWriteSpec,
+};
+pub use dsa_pooled_logits_decode::{
+    DsaPooledLogitsDecodeKernel, DsaPooledLogitsDecodeKernelConfig,
+    DsaPooledLogitsDecodeRequests, DsaPooledLogitsDecodeSpec,
+};
 pub use dsa_pooled_logits_page_table::{
     DsaPooledLogitsPageTableKernel, DsaPooledLogitsPageTableKernelConfig,
     DsaPooledLogitsPageTableKernelInput, DsaPooledLogitsPageTableSpec,
+};
+pub use dsa_pooled_logits_prefill::{
+    DsaPooledLogitsPrefillKernel, DsaPooledLogitsPrefillKernelConfig,
+    DsaPooledLogitsPrefillKernelInput, DsaPooledLogitsPrefillSpec,
 };
 pub use dsa_pooled_topk_page_table::{
     DsaPooledTopkPageTableKernel, DsaPooledTopkPageTableKernelConfig,
@@ -621,6 +637,10 @@ pub use kv_index_cat::{
 };
 pub use logits_topk::{
     LogitsTopkKernel, LogitsTopkKernelConfig, LogitsTopkKernelInput, LogitsTopkSpec,
+};
+pub use logits_topk_by_width::{
+    LogitsTopkByWidthKernel, LogitsTopkByWidthKernelConfig,
+    LogitsTopkByWidthKernelInput, LogitsTopkByWidthSpec,
 };
 pub use mega_gate::{MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaGateSpec};
 pub use mega_mhc::{MegaMhcKernel, MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec};

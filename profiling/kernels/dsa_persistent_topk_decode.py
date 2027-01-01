@@ -303,3 +303,32 @@ register(
         ),
     )
 )
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_radix",
+        # FilteredTopK needs 128 KiB of shared memory per SM (FlashInfer topk.py
+        # `can_implement_filtered_topk`), which SM12x cannot give.
+        supports=BackendSupport(
+            compute=frozenset({DType.FP32}),
+            sm_targets=frozenset({"sm_90a", "sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_persistent_topk_decode_flashinfer_radix",
+            function_name="profile_dsa_persistent_topk_decode_flashinfer_radix",
+        ),
+        table_name=KIND,
+        args_schema=DsaPersistentTopkDecodeArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer's radix_topk_ragged_transform with the graph-safe filtered kernel, "
+                "as SGLang's pooled-key indexer calls it: one block per row."
+            ),
+        ),
+    )
+)

@@ -105,4 +105,35 @@ register(
     )
 )
 
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton",
+        # As above, for the tl.float8e4nv cache store.
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            kv=frozenset({DType.FP8_E4M3}),
+            min_compute_capability=(8, 9),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_pooled_index_sglang",
+            function_name="profile_dsa_pooled_index_cache_update_sglang_triton",
+        ),
+        table_name=KIND,
+        args_schema=DsaPooledIndexCacheUpdateArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's indexpool_verify_update: one Triton program per request and touched "
+                "pool. It takes raw keys alone: it normalizes them for the ring, computes "
+                "values and gate scores from them by two learned projections, and "
+                "RMS-normalizes and rotates (RoPE) the pooled key before the Hadamard transform."
+            ),
+        ),
+    )
+)
+
 __all__ = ["DsaPooledIndexCacheUpdateArgs", "KIND"]

@@ -68,8 +68,9 @@ DOC = KernelDoc(
     default_metric="memory_bandwidth_gbps",
     method=f"{CUPTI_METHOD} One launch. The page table is checked bit-exact before timing.",
     caveats=(
-        "The vendored kernel is compiled for top_k 512, kpool 4, page_table_width 2176 and "
-        "64-token blocks; the runner refuses other shapes.",
+        "The vendored kernel (cuda_row_scan_compact) is compiled for top_k 512, kpool 4, "
+        "page_table_width 2176 and 64-token blocks; its runner refuses other shapes.",
+        "sglang_triton writes no valid count; its pool ids are a random sorted subset.",
         "GB/s counts pool ids, one block-table entry per pool and tail token, and the output row, "
         "not physical transactions.",
     ),
@@ -99,6 +100,30 @@ register(
                 "row's pool ids, gathers one block-table entry per pool and per tail token, places "
                 "the valid slots by one block-wide scan and fills the rest with -1. Bit-exact to "
                 "the fork's six-launch chain."
+            ),
+        ),
+    )
+)
+
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_triton",
+        supports=BackendSupport(compute=None),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.dsa_pooled_index_sglang",
+            function_name="profile_dsa_pooled_topk_page_table_sglang_triton",
+        ),
+        table_name=KIND,
+        args_schema=DsaPooledTopkPageTableArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's indexpool_expand: one Triton program per row packs the slots of its "
+                "pools, then its trailing partial pool. It writes no valid count."
             ),
         ),
     )

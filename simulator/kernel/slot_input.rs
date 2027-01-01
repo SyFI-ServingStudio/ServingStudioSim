@@ -53,8 +53,12 @@ use crate::kernels::{BatchedGemmGroupFp8QuantKernelInput, MlaNormRopeCacheWriteK
 use crate::kernels::CompressedSparseMlaRopeCastKernelInput;
 use crate::kernels::DsaFp32SplitStateUpdateKernelInput;
 use crate::kernels::DsaPooledIndexCacheUpdateKernelInput;
+use crate::kernels::DsaPooledIndexCacheWriteKernelInput;
+use crate::kernels::DsaPooledLogitsDecodeRequests;
 use crate::kernels::DsaPooledLogitsPageTableKernelInput;
+use crate::kernels::DsaPooledLogitsPrefillKernelInput;
 use crate::kernels::DsaPooledTopkPageTableKernelInput;
+use crate::kernels::LogitsTopkByWidthKernelInput;
 use crate::kernels::SparseMlaNormRopeCastPrefillKernelInput;
 use crate::kernels::EmbeddingRowGatherKernelInput;
 use crate::kernels::EngramLookupKernelInput;
@@ -278,6 +282,7 @@ log_inputs! {
     OfficialMoeLayers => OfficialMoeLayersLog,
     OfficialVerifyHead => OfficialVerifyHeadKernelInput,
     LogitsTopk => LogitsTopkKernelInput,
+    LogitsTopkByWidth => LogitsTopkByWidthKernelInput,
     MoeAlignBlockSize => MoeAlignBlockSizeKernelInput,
     MoeEpCollective => MoeEpCollectiveKernelInput,
     Mxfp4MarlinMoeGemm => Mxfp4MarlinMoeGemmKernelInput,
@@ -345,6 +350,9 @@ log_inputs! {
     DsaPersistentTopkDecode => DsaPersistentTopkDecodeRequests,
     SparseIndexerTopk => DsaPersistentTopkDecodeKernelInput,
     DsaPooledIndexCacheUpdate => DsaPooledIndexCacheUpdateKernelInput,
+    DsaPooledIndexCacheWrite => DsaPooledIndexCacheWriteKernelInput,
+    DsaPooledLogitsDecode => DsaPooledLogitsDecodeRequests,
+    DsaPooledLogitsPrefill => DsaPooledLogitsPrefillKernelInput,
     DsaPooledTopkPageTable => DsaPooledTopkPageTableKernelInput,
     DsaPooledLogitsPageTable => DsaPooledLogitsPageTableKernelInput,
     DsaSparseIndexRemap => DsaSparseIndexRemapKernelInput,
