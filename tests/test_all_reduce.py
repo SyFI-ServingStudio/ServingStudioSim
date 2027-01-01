@@ -126,6 +126,18 @@ def test_sglangs_all_reduce_is_timed_only_where_its_graphs_take_the_same_kernel(
         assert time_ms == 0.25
 
 
+def test_sglangs_eager_all_reduce_has_a_time_at_every_size(monkeypatch):
+    """Outside graphs the timer runs what SGLang runs, so it asks neither size table."""
+    from profiling.db.registry import find_kernel_profiler_spec
+    from profiling.runners.comm import sglang_communicator as runner
+
+    spec = find_kernel_profiler_spec(KIND, "sglang_communicator_eager")
+    assert spec.subprocess_env == "sglang_hy41_env"
+    assert spec.runner_ref.load() is runner.profile_all_reduce_outside_graphs_batch
+    monkeypatch.setattr(runner, "collective_time_ms", lambda torch, call: 0.25)
+    assert runner._time(None, None, None, 1 << 24) == 0.25
+
+
 def test_sglang_nccl_runs_in_the_sglang_image():
     # A rented pod runs one image; a default_env row would be refused there.
     from profiling.db.registry import find_kernel_profiler_spec

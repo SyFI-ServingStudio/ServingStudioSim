@@ -67,6 +67,8 @@ def test_kind_table_backend_and_runner_ref_contract():
         "sglang_grouped_o_proj_prefill",
         "torch_bmm_head_weights",
         "vllm_cutedsl_head_gemv",
+        "sglang_mla_q_absorb",
+        "sglang_mla_v_up",
     ]
     assert spec.kernel_kind == KIND
     assert spec.table_name == KIND
