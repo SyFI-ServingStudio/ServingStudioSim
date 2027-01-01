@@ -34,12 +34,14 @@ host name of at least `MIN_BARE_TOKEN` characters anywhere (also inside a
 longer word such as `/raid/<user>_data`, which the replacement leaves); any
 hit refuses the bundle. A hit in a binary is a leak to fix where
 the capture writes it (as `container_cache_path` did for the autotune preflight
-variable). Every file is also searched for credentials (`CREDENTIAL`): an API
+variable). Every file is also searched for credentials (`alignment/credentials.py`): an API
 key, token or password variable with a value, or a value in a known token
-format. A hit refuses the bundle and is named without its value. Both searches
-see only plain text, so in a compressed `.nsys-rep` section they are a
-backstop, not a proof; the capture keeps credentials out in the first place
-(`nsys_capture.private_processes`, `alignment/profiler/engine_env.py`).
+format. A hit refuses the bundle and is named without its value.
+
+Both searches see only plain text, and only this machine's names, so for a
+`.nsys-rep` they are a backstop. What decides is the record the capture left
+beside it (`nsys_capture.record_capture`): a report is bundled only if that
+exists and holds nothing against it. A raw or half-converted report is refused.
 
 GPU UUIDs are replaced in text but not refused: nsys stores each device's bare
 UUID in the `.nsys-rep`, and blocking it would refuse every capture. A
@@ -71,6 +73,9 @@ from typing import Any, Iterable
 
 import yaml
 
+from alignment.credentials import find_credential
+from alignment.profiler.nsys_capture import RAW_REPORT_SUFFIX, privacy_record
+
 from .execute import _artifacts_for as execute_artifacts
 from .execute import phase_complete
 from .pack import REPO_ROOT, Case, HostProfile, Pack, PackError
@@ -91,16 +96,6 @@ MIN_BARE_TOKEN = 5
 #: Written last when placing a pass, so an interrupted copy never looks complete.
 COMPLETE_MARKER = ".complete"
 _CHUNK = 64 << 20
-#: A credential in plain text: a variable with a value (`NAME=value`, JSON or
-#: YAML, or the protobuf string pair nsys stores), or a known token format.
-CREDENTIAL = re.compile(
-    rb"(?P<variable>(?:API_?KEY|ACCESS_KEY|PRIVATE_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)"
-    rb"(?:_[A-Z0-9_]+)?)(?:=|\x12[\x08-\xff]\x01?|[\"']?: ?[\"']?)[A-Za-z0-9+/_.-]{8,}"
-    rb"|(?<![A-Za-z0-9_-])(?:hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}"
-    rb"|sk-[A-Za-z0-9_-]{30,}|rpa_[A-Z0-9]{30,}|pplx-[A-Za-z0-9]{30,}"
-    rb"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9-]{20,})"
-    rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-)
 _REVISION = re.compile(r"[0-9a-f]{40}|refs/pr/\d+")
 
 
@@ -205,14 +200,22 @@ def find_blocked(path: Path, pattern: re.Pattern[bytes]) -> str | None:
             match = pattern.search(data)
             if match:
                 return repr(match.group(0).decode(errors="replace"))
-            match = CREDENTIAL.search(data)
-            if match:
-                if match["variable"] is None:
-                    return f"a credential ({match.group(0)[:4].decode()}...)"
-                before = data[max(0, match.start() - 64) : match.start()]
-                name = re.search(rb"[A-Z0-9_]*$", before).group(0) + match["variable"]
-                return f"a credential ({name.decode()})"
+            credential = find_credential(data)
+            if credential is not None:
+                return f"a credential ({credential})"
             tail = chunk[-overlap:]
+
+
+def _unpublishable_report(path: Path) -> str | None:
+    """Why the nsys report `path` must not be published, or None (also for any other file)."""
+    if path.name.endswith((RAW_REPORT_SUFFIX, ".partial.nsys-rep")):
+        return "is an unfinished nsys report; run `alignment profile --resume` on the pass"
+    if path.suffix != ".nsys-rep":
+        return None
+    reasons = _read_json(privacy_record(path)).get("private")
+    if not isinstance(reasons, list):
+        return "has no record that it was captured without this machine's data; capture it again"
+    return f"must stay private: {'; '.join(map(str, reasons))}" if reasons else None
 
 
 def _gpu_uuids(pass_dir: Path) -> list[str]:
@@ -280,6 +283,10 @@ def pass_scrubber(base: Scrubber, host: HostProfile, pass_dir: Path, case_dir: P
     for container, source in _mounts(pass_dir).items():
         scrubber.add_path(source, "${mount:%s}" % container,
                           block=not _shared(_absolute(source), host))
+    captured_on = _read_json(pass_dir / "capture_facts.json").get("hostname")
+    if isinstance(captured_on, str) and len(captured_on) >= MIN_BARE_TOKEN:
+        # Another machine than this one, or a container, whose name nsys keeps too.
+        scrubber.paths.append((captured_on, "${hostname}"))
     for index, uuid in enumerate(_gpu_uuids(pass_dir)):
         # Replaced, not refused (see the module doc). Bare form too: some
         # records drop the `GPU-` prefix.
@@ -488,6 +495,8 @@ def bundle(
                 sources.append((trace, Path(pass_name + TRACE_SUFFIX)))
             for source, relative in sources:
                 target = dest / slug / relative
+                if (reason := _unpublishable_report(source)) is not None:
+                    raise BundleError(f"{slug}/{relative} {reason}")
                 _write_scrubbed(source, target, scrubber)
                 hit = find_blocked(target, pattern)
                 if hit is not None:

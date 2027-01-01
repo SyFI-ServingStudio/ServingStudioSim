@@ -662,6 +662,17 @@ def test_python_runtime_cannot_override_launcher_owned_environment(tmp_path):
         load_profile_config(paths["profile"])
 
 
+def test_python_runtime_environment_refuses_credentials(tmp_path):
+    paths = _phase_configs(tmp_path)
+    raw = yaml.safe_load(paths["profile"].read_text())
+    raw["python_runtime"] = _python_runtime_document()
+    raw["python_runtime"]["environment"] |= {"HF_TOKEN": "x", "VLLM_API_KEY": "y"}
+    paths["profile"].write_text(yaml.safe_dump(raw))
+
+    with pytest.raises(ValueError, match=r"credentials: \['HF_TOKEN', 'VLLM_API_KEY'\]"):
+        load_profile_config(paths["profile"])
+
+
 def test_python_runtime_required_files_must_be_exact_wheel_paths(tmp_path):
     paths = _phase_configs(tmp_path)
     raw = yaml.safe_load(paths["profile"].read_text())

@@ -22,13 +22,15 @@ instrument that child before its `exec` rather than only tracing the API server.
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from alignment.image_runtime import in_image
+from alignment.credentials import readable_credentials
 
 from .config import NsysConfig
 
@@ -85,17 +87,30 @@ def resolve_nsys_executable(configured_path: str | None) -> ResolvedNsysExecutab
     )
 
 
+#: Inode of the kernel's first namespace of each kind (`include/linux/proc_ns.h`).
+_HOST_NAMESPACES = {"uts": 0xEFFFFFFE, "pid": 0xEFFFFFFC}
+
+
+def shares_host(kind: str) -> bool:
+    """Whether this process sees the host's own processes (`pid`) or host name (`uts`).
+
+    True on a host, and in a container started without a namespace of its own
+    (enroot), whatever started it.
+    """
+    return os.stat(f"/proc/self/ns/{kind}").st_ino == _HOST_NAMESPACES[kind]
+
+
 def private_processes() -> list[str]:
-    """The argv prefix that shows nsys no process but its own.
+    """The argv prefix that shows nsys no process of the host's but its own.
 
     nsys copies the environment of every process it can read under `/proc` into
     the report: on a host, all of this user's shells, editors and agents, with
-    the API keys they hold. It therefore gets a process namespace of its own. A
-    container has one. A host that forbids them cannot capture (`--runtime host`
-    only): that report would hold live keys. `sh` is the namespace's first
+    the API keys they hold. It therefore gets a process namespace of its own,
+    unless this already is a container's. Where that is forbidden the capture
+    fails: the report would hold live keys. `sh` is the namespace's first
     process because nsys does not reap the orphans which that process inherits.
     """
-    if in_image():
+    if not shares_host("pid"):
         return []
     return [
         *("unshare", "--map-current-user", "--pid", "--mount-proc", "--fork", "--kill-child"),
@@ -161,6 +176,37 @@ def build_nsys_prefix(
 
 
 RAW_REPORT_SUFFIX = ".qdstrm"
+PRIVACY_SUFFIX = ".privacy.json"
+
+
+def privacy_record(report: Path) -> Path:
+    """The record beside a report (raw or converted) of why it must stay private.
+
+    A report with a reason is published by nobody and its directory readable only
+    by this user."""
+    return report.with_suffix(PRIVACY_SUFFIX)
+
+
+def _write_privacy(report: Path, reasons: list[str]) -> None:
+    privacy_record(report).write_text(json.dumps({"private": reasons}, indent=2) + "\n")
+    if reasons:
+        report.parent.chmod(0o700)
+        print(f"[profile] {report.stem}: nsys report for local use only: {'; '.join(reasons)}")
+
+
+def record_capture(report: Path) -> None:
+    """Record, on the machine about to capture `report`, what nsys will see there.
+
+    `alignment-campaign bundle` publishes a report only if nothing was recorded
+    against it. Searching the report afterwards is no substitute: parts of it are
+    compressed, and another machine does not know this one's name.
+    """
+    reasons = []
+    if shares_host("uts"):
+        reasons.append("captured under this host's name")
+    if not shares_host("pid") and (names := readable_credentials()):
+        reasons.append(f"nsys could read {', '.join(names)} of a process in this container")
+    _write_privacy(report, reasons)
 
 
 def importer_of(executable: ResolvedNsysExecutable) -> Path:
@@ -180,19 +226,21 @@ def import_argv(importer: Path, raw_path: Path, partial_path: Path) -> list[str]
 
     The importer records the absolute input path and the host name in the
     report. On a host it therefore runs in its own user, host-name and mount
-    namespaces. A container is already one, and may not create another. A host
-    that forbids them still converts: the report is as good for local use, and
-    `alignment-campaign bundle` refuses to publish it.
+    namespaces. A container with a host name of its own has neutral paths too,
+    and may not create another. A host that forbids them still converts: the
+    report is as good for local use, and is recorded as private.
     """
     plain = [str(importer), "-i", str(raw_path), "-o", str(partial_path), "-f"]
-    if in_image():
+    if not shares_host("uts"):
         return plain
     namespaces = ["unshare", "--map-root-user", "--uts", "--mount"]
-    if subprocess.run([*namespaces, "hostname", "capture"], capture_output=True).returncode:
-        print(
-            "[profile] this host forbids unprivileged user namespaces, so the nsys report "
-            "will name the host and its path: fine for local use, not publishable"
-        )
+    if (
+        shutil.which("unshare") is None
+        or subprocess.run([*namespaces, "hostname", "capture"], capture_output=True).returncode
+    ):
+        record = privacy_record(raw_path)
+        known = json.loads(record.read_text())["private"] if record.is_file() else []
+        _write_privacy(raw_path, [*known, "converted under this host's name and path"])
         return plain
     return [
         *namespaces,

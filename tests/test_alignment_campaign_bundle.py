@@ -110,6 +110,8 @@ def _write_capture(case_dir: Path, pass_name: str, *, host, home: Path) -> Path:
     (capture / "trace.sqlite").write_bytes(b"regenerable")
     # nsys keeps each device's bare UUID; that is published, not refused.
     (capture / "blob.nsys-rep").write_bytes(b"\x00" + UUIDS[0][4:].encode() + b"\x01measured\x02")
+    for name in ("blob", "trace"):
+        (capture / f"{name}.privacy.json").write_text('{"private": []}')
     mark_complete(capture)
     return capture
 
@@ -205,6 +207,7 @@ def test_bundle_follows_a_symlinked_subdirectory(campaign, tmp_path):
     real = tmp_path / "elsewhere"
     real.mkdir()
     (real / "trace.nsys-rep").write_bytes(b"\x00kernels\x00")
+    (real / "trace.privacy.json").write_text('{"private": []}')
     (out_root / case.slug / pass_name / "nsys").symlink_to(real)
     report = _bundle(campaign, tmp_path / "bundle")
     assert (report.dest / case.slug / pass_name / "nsys" / "trace.nsys-rep").is_file()
@@ -230,6 +233,35 @@ def test_bundle_refuses_a_binary_that_names_the_user_or_a_host_path(campaign, tm
     assert not (tmp_path / "bundle").exists()
 
 
+def test_bundle_refuses_a_report_that_is_not_recorded_as_publishable(campaign, tmp_path):
+    """Nothing in these reports would be found by searching them on this machine."""
+    _, _, out_root, case, pass_name = campaign
+    capture = out_root / case.slug / pass_name
+    record = capture / "blob.privacy.json"
+
+    record.write_text('{"private": ["converted under this host\'s name and path"]}')
+    with pytest.raises(bundle_module.BundleError, match="must stay private: converted under"):
+        _bundle(campaign, tmp_path / "bundle")
+    record.unlink()
+    with pytest.raises(bundle_module.BundleError, match="no record"):
+        _bundle(campaign, tmp_path / "bundle")
+    record.write_text('{"private": []}')
+    for name in ("blob.qdstrm", "blob.partial.nsys-rep"):
+        (capture / name).write_bytes(b"events")
+        with pytest.raises(bundle_module.BundleError, match="unfinished nsys report"):
+            _bundle(campaign, tmp_path / "bundle")
+        (capture / name).unlink()
+    assert not (tmp_path / "bundle").exists()
+    _bundle(campaign, tmp_path / "bundle")
+
+
+def test_bundle_replaces_the_name_of_the_machine_that_captured(campaign, tmp_path):
+    _, _, out_root, case, pass_name = campaign
+    (out_root / case.slug / pass_name / "note.txt").write_text("ran on container-id\n")
+    report = _bundle(campaign, tmp_path / "bundle")
+    assert "container-id" not in _all_text(report.dest)
+
+
 _FAKE = "x1" * 20
 
 
@@ -239,6 +271,8 @@ _FAKE = "x1" * 20
         ("trace.nsys-rep", f"\0RUNPOD_API_KEY={_FAKE}\0", "RUNPOD_API_KEY"),
         ("trace.nsys-rep", f"\n\x0eRUNPOD_API_KEY\x12\x28{_FAKE}", "RUNPOD_API_KEY"),
         ("env.json", json.dumps({"HF_TOKEN": _FAKE}), "HF_TOKEN"),
+        ("env.json", json.dumps({"DB_PASSWORD": "p@s!"}), "DB_PASSWORD"),
+        ("server.yaml", f"api_key: {_FAKE}", "api_key"),
         ("note.txt", f"header ghp_{_FAKE}", "ghp_"),
     ],
 )
@@ -254,6 +288,8 @@ def test_bundle_accepts_variables_that_only_look_like_credentials(campaign, tmp_
     _, _, out_root, case, pass_name = campaign
     (out_root / case.slug / pass_name / "note.txt").write_text(
         "TOKENIZERS_PARALLELISM=false HF_TOKEN= MAX_TOKENS=123456789 task-0123456789abcdef0123456789abcdef\n"
+        "NUM_TOKEN_BLOCKS=12345678901 HF_TOKEN_PATH=/cache/token HF_TOKEN=$HF_TOKEN api_key=None\n"
+        "cache_key: 0123456789abcdef\n"
     )
     _bundle(campaign, tmp_path / "bundle")
 

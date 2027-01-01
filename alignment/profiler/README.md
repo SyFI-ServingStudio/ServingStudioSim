@@ -421,23 +421,27 @@ beside the same `nsys`. The rows are identical to a report nsys wrote itself.
 The importer records its input path and the host name in the report, so on a host
 it runs in its own user, mount and host-name namespaces (`unshare`), where they
 read `/mnt/<case>.qdstrm` and `capture`. Where unprivileged user namespaces are
-forbidden (Ubuntu 24.04 by default), it converts without them and says so: that
-report works locally, but `alignment-campaign bundle` refuses it.
+forbidden (Ubuntu 24.04 by default), it converts without them: that report works
+locally but is recorded as private.
 
 nsys also copies the environment of **every process it can read under `/proc`**
 into the report, not only the server's. On a host that is every shell, editor and
 agent of yours, with the API keys they export. So:
 
-- a host capture (`--runtime host`) runs nsys in a process namespace of its own,
-  and fails where that is forbidden; an image capture, the default, is in its
-  container's and needs nothing from the host;
+- where nsys would see the host's processes (`--runtime host`, or a container that
+  shares them, such as enroot's), it runs in a process namespace of its own, and
+  the capture fails where that is forbidden; an image capture, the default, is in
+  its container's and needs nothing from the host;
 - the server is started with only the variables that an engine, its libraries or
   its compilers read, and never a credential such as `HF_TOKEN`
   (`alignment/profiler/engine_env.py`). Put any other variable a capture needs in
-  the config's `python_runtime.environment`.
+  the config's `python_runtime.environment`, which refuses a credential.
 
-A container that shares the host's processes (enroot, some pods) still exposes
-them to nsys. `alignment-campaign bundle` refuses a report with a credential in it.
+Beside each report, `<case>.privacy.json` lists what speaks against publishing it:
+captured or converted under a host's own name, or in a container where a process
+holds a credential (a RunPod pod's `RUNPOD_API_KEY`). Such a report is fine for
+local use; its directory is made readable only by you, and `alignment-campaign
+bundle` refuses it, as it does a report without that file.
 Never run a bare `nsys profile` on a host for a report you mean to share.
 
 NSYS exports the CUPTI runtime and kernel tables without lookup indexes. Before

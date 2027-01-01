@@ -8,6 +8,7 @@ child in its own process group, the way nsys starts the server.
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from alignment import runner
+from alignment.profiler import nsys_capture
 
 _LAUNCHER = """
 import signal, subprocess, sys
@@ -332,3 +334,40 @@ def test_an_interrupt_after_the_sigkill_still_sweeps(tmp_path, monkeypatch) -> N
             runner._shutdown(proc, timeout=1, wrapped=False)
     assert swept == [proc.pid]
     proc.wait(timeout=30)
+
+
+@pytest.mark.skipif(
+    shutil.which("unshare") is None
+    or subprocess.run(
+        ["unshare", "-cpf", "--mount-proc", "true"], capture_output=True
+    ).returncode
+    != 0,
+    reason="this host forbids unprivileged user namespaces",
+)
+@pytest.mark.parametrize("server_exits", [True, False])
+def test_a_server_in_a_process_namespace_of_its_own_stops(
+    tmp_path, monkeypatch, server_exits
+) -> None:
+    """`nsys_capture.private_processes` puts `unshare` and `sh` above nsys."""
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: True)
+    log, started = tmp_path / "server.log", tmp_path / "server.pid"
+    server = _SERVER.format(log=str(log), on_sigint="sys.exit(0)" if server_exits else "pass")
+    proc = subprocess.Popen(
+        [*nsys_capture.private_processes(), sys.executable, "-c", _LAUNCHER, server, str(started)],
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10
+    while not (started.is_file() and started.read_text()):
+        assert time.monotonic() < deadline, "fake server never started"
+        time.sleep(0.05)
+    time.sleep(0.3)  # let the server install its handler
+    (group,) = runner._descendant_groups(proc.pid)
+
+    runner._shutdown(proc, timeout=30 if server_exits else 1)
+
+    assert proc.wait(timeout=10) == (0 if server_exits else -signal.SIGKILL)
+    assert log.read_text().split()[:1] == ["SIGINT"]
+    deadline = time.monotonic() + 10
+    while runner._groups_alive([group]):
+        assert time.monotonic() < deadline, "the server outlived its namespace"
+        time.sleep(0.05)

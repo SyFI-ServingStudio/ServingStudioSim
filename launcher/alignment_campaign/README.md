@@ -201,7 +201,10 @@ the rest. `bundle.py` is the contract.
   copies the environment of every process it can read into the report, so older
   host captures hold whatever any of that user's shells exported
   (`alignment/profiler/README.md`). Do not share those by any other route
-  either. The search cannot see into compressed parts of a report.
+  either. The search cannot see into compressed parts of a report, so a report is
+  bundled only if the record its capture left beside it
+  (`<case>.privacy.json`) lists nothing. Captures without one, and raw `.qdstrm`
+  files, are refused.
 - **Published as is.** GPU model, count and driver; the engine image; the model
   snapshot; server logs and the kernel timeline. nsys stores each GPU's bare
   UUID in the `.nsys-rep`; it cannot be scrubbed there, so it is published.

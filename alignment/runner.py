@@ -590,6 +590,10 @@ class _Session:
         prefix: list[str] = []
         if nsys_cfgs:
             self.nsys = nsys_capture.resolve_nsys_executable(nsys_cfgs[0].executable)
+            for item in self.passes:
+                if item.is_nsys:
+                    item.nsys_dir.mkdir(parents=True, exist_ok=True)
+                    nsys_capture.record_capture(item.nsys_dir / f"{item.cfg.name}.nsys-rep")
             if not self.whole_at_exit:
                 # nsys puts them in its TMPDIR; the server keeps the one it had.
                 self.raw_reports = Path(tempfile.mkdtemp(prefix="nsys-"))
@@ -704,6 +708,9 @@ class _Session:
                 "cwd": str(REPO_ROOT),
                 "log": str(item.engine_dir / f"{cfg.name}_server.node{k}.log"),
                 "wrapped": self.nsys is not None,
+                "nsys_report": str(item.nsys_dir / f"{cfg.name}_node{k}.nsys-rep")
+                if self.nsys is not None
+                else None,
             }
         self.peers = multinode.Peers(topo, f"{item.log_dir.name}-{cfg.name}-{os.getpid()}")
         return server_argv, launch

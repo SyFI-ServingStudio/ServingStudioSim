@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1887,8 +1888,8 @@ def test_forward_ordinal_ranks_may_start_at_different_forwards(tmp_path):
 
 
 def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path, monkeypatch):
-    # As in an image, whose paths and host name are neutral already.
-    monkeypatch.setenv("VIBESIM_CAPTURE_RUNTIME", "in-image")
+    # As in a container, whose paths and host name are neutral already.
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
     root = tmp_path / "nsight"
     for name, body in (
         ("target-linux-x64/nsys", "#!/bin/sh\n"),
@@ -1906,10 +1907,14 @@ def test_a_raw_report_is_converted_by_the_importer_beside_nsys(tmp_path, monkeyp
     assert sorted(path.name for path in tmp_path.iterdir()) == ["case.a.nsys-rep", "nsight"]
 
 
-@pytest.mark.skipif(
-    subprocess.run(["unshare", "-rum", "true"], capture_output=True).returncode != 0,
-    reason="this host forbids unprivileged user namespaces",
-)
+def _unshares(*flags: str) -> bool:
+    return (
+        shutil.which("unshare") is not None
+        and subprocess.run(["unshare", *flags, "true"], capture_output=True).returncode == 0
+    )
+
+
+@pytest.mark.skipif(not _unshares("-rum"), reason="this host forbids unprivileged user namespaces")
 def test_on_a_host_the_importer_sees_a_neutral_path_and_host_name(tmp_path, monkeypatch):
     monkeypatch.delenv("VIBESIM_CAPTURE_RUNTIME", raising=False)
     importer = tmp_path / "nsight/host-linux-x64/QdstrmImporter"
@@ -1927,27 +1932,49 @@ def test_on_a_host_the_importer_sees_a_neutral_path_and_host_name(tmp_path, monk
 
 
 @pytest.mark.skipif(
-    subprocess.run(["unshare", "-cpf", "--mount-proc", "true"], capture_output=True).returncode
-    != 0,
-    reason="this host forbids unprivileged user namespaces",
+    not _unshares("-cpf", "--mount-proc"), reason="this host forbids unprivileged user namespaces"
 )
 def test_on_a_host_nsys_sees_no_process_but_its_own(monkeypatch):
     """nsys copies the environment of every process it can read into the report."""
-    monkeypatch.delenv("VIBESIM_CAPTURE_RUNTIME", raising=False)
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: True)
     listing = [*nsys_capture.private_processes(), "sh", "-c", "echo /proc/[0-9]*; id -u; exit 7"]
     seen = subprocess.run(listing, capture_output=True, text=True)
     processes, uid = seen.stdout.split("\n")[:2]
     assert processes.split() == ["/proc/1", "/proc/2"]
     assert (int(uid), seen.returncode) == (os.getuid(), 7)
 
-    monkeypatch.setenv("VIBESIM_CAPTURE_RUNTIME", "in-image")
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
     assert nsys_capture.private_processes() == []
 
 
-def test_a_host_without_user_namespaces_still_converts(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("VIBESIM_CAPTURE_RUNTIME", raising=False)
-    refused = subprocess.CompletedProcess([], 1)
-    monkeypatch.setattr(nsys_capture.subprocess, "run", lambda *_a, **_k: refused)
-    argv = nsys_capture.import_argv(Path("/importer"), tmp_path / "a.qdstrm", tmp_path / "a.rep")
-    assert argv == ["/importer", "-i", f"{tmp_path}/a.qdstrm", "-o", f"{tmp_path}/a.rep", "-f"]
-    assert "not publishable" in capsys.readouterr().out
+@pytest.mark.parametrize("unshare", ["forbidden", "missing"])
+def test_a_host_without_user_namespaces_still_converts(tmp_path, monkeypatch, unshare):
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: True)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: [])
+    if unshare == "missing":
+        monkeypatch.setattr(nsys_capture.shutil, "which", lambda _name: None)
+    else:
+        refused = subprocess.CompletedProcess([], 1)
+        monkeypatch.setattr(nsys_capture.subprocess, "run", lambda *_a, **_k: refused)
+    raw = tmp_path / "nsys" / "a.qdstrm"
+    raw.parent.mkdir()
+    nsys_capture.record_capture(raw)
+    argv = nsys_capture.import_argv(Path("/importer"), raw, raw.with_suffix(".rep"))
+    assert argv == ["/importer", "-i", str(raw), "-o", str(raw.with_suffix(".rep")), "-f"]
+    assert json.loads((tmp_path / "nsys/a.privacy.json").read_text())["private"] == [
+        "captured under this host's name",
+        "converted under this host's name and path",
+    ]
+    assert raw.parent.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("seen", [[], ["RUNPOD_API_KEY"]])
+def test_a_container_report_is_private_only_if_a_credential_was_readable(
+    tmp_path, monkeypatch, seen
+):
+    monkeypatch.setattr(nsys_capture, "shares_host", lambda _kind: False)
+    monkeypatch.setattr(nsys_capture, "readable_credentials", lambda: seen)
+    nsys_capture.record_capture(tmp_path / "a.nsys-rep")
+    reasons = json.loads((tmp_path / "a.privacy.json").read_text())["private"]
+    assert len(reasons) == len(seen)
+    assert all("RUNPOD_API_KEY" in reason for reason in reasons)

@@ -6,14 +6,16 @@ process it can see: `nsys_capture.private_processes`). A shell that exports API
 keys for other tools would put them into every report, so the engine gets what
 an engine, its libraries or its compilers read, and nothing else. A variable
 that is not listed here but that a capture needs belongs in the config's
-`python_runtime.environment`, which also puts it on record.
+`python_runtime.environment`, which also puts it on record (and refuses a
+credential).
 """
 
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
+
+from alignment.credentials import is_credential_name
 
 _NAMES = frozenset(
     {
@@ -31,18 +33,20 @@ _PREFIXES = (
     "CUDA", "NVIDIA_", "NVCC_", "NCCL_", "GLOO_", "UCX_", "UCC_",
     "ROCM_", "ROCR_", "HIP_", "HSA_", "RCCL_",
     # frameworks, kernel libraries and the engines
-    "TORCH", "PYTORCH_", "TRITON_", "FLASHINFER_", "DG_", "HF_", "TRANSFORMERS_", "TOKENIZERS_",
+    "TORCH", "PYTORCH_", "TRITON_", "FLASHINFER_", "DG_",
+    "HF_", "HUGGINGFACE_", "TRANSFORMERS_", "TOKENIZERS_",
     "VLLM_", "SGLANG_", "VIBESIM_", "MOESIM_",
 )  # fmt: skip
-#: A credential, whatever its prefix (`HF_TOKEN`, `VLLM_API_KEY`). A captured
-#: server is unauthenticated on the loopback and reads local weights.
-_CREDENTIAL = re.compile(r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|KEY)(?:_|$)")
 
 
 def engine_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """`environ` (default: this process's), less what no engine reads and every credential."""
+    """`environ` (default: this process's), less what no engine reads and every credential.
+
+    A captured server needs none: it is unauthenticated on the loopback and reads
+    local weights.
+    """
     return {
         name: value
         for name, value in (os.environ if environ is None else environ).items()
-        if (name in _NAMES or name.startswith(_PREFIXES)) and not _CREDENTIAL.search(name)
+        if (name in _NAMES or name.startswith(_PREFIXES)) and not is_credential_name(name)
     }
