@@ -40,10 +40,10 @@ const ROWS_AXIS: [u32; 20] = [
 ];
 /// Time steps up past each power of two and dips at it (B200, 8192 rows: 238, 224 and 256 us
 /// at 3968, 4096 and 4224 columns), so each holds its neighbors of whole 128 columns. It
-/// drops once more between 22528 and 24576 (1024 rows: 74 to 63 us).
-const COLUMNS_AXIS: [u32; 20] = [
+/// drops once more between 22528 and 24448 (1024 rows: 74 to 65 us).
+const COLUMNS_AXIS: [u32; 22] = [
     512, 1024, 1152, 2048, 2176, 3968, 4096, 4224, 8064, 8192, 8320, 16256, 16384, 16512, 22528,
-    24576, 49152, 65536, 131072, 262144,
+    24448, 24576, 24704, 49152, 65536, 131072, 262144,
 ];
 
 pub struct LogitsTopkByWidthSpec;
