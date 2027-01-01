@@ -1,5 +1,5 @@
 //! Hyper-connection (HC) with a low-rank gate → L1 `hc_combine_norm`, `hc_combine`, `grouped_rms_norm`, `scaled_silu`,
-//! `hc_down_silu`, `hc_up_gate_mix`.
+//! `hc_down_silu`, `hc_up_gate_mix`; with a linear gate per stream, the whole boundary in one launch → L1 `hc_fused_post_pre_rms_norm`.
 //!
 //! The residual stream is [rows, stream_count·hidden], one stream per `hidden` columns. A sublayer output stays a [`PendingCombine`] until
 //! the next HC module's first kernel writes it back and also applies each stream's RMSNorm.
@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use kernel::kernels::engine::{Kernel, KernelSpec};
 use kernel::kernels::{
     GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec, HcCombineKernelConfig, HcCombineNormSpec, HcCombineSpec,
-    HcDownSiluSpec, HcLowRankKernelConfig, HcLowRankKernelInput, HcUpGateMixSpec,
+    HcDownSiluSpec, HcFusedPostPreRmsNormKernelConfig, HcFusedPostPreRmsNormKernelInput, HcFusedPostPreRmsNormSpec, HcLowRankKernelConfig, HcLowRankKernelInput, HcUpGateMixSpec,
     MhcRmsNormKernelInput, ScaledSiluKernelConfig, ScaledSiluKernelInput, ScaledSiluSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, PerfApiBridge, Probe};
@@ -65,6 +65,57 @@ pub fn hc_combine_norm(name: &str, pending: PendingCombine, streams: Tensor, wei
 pub fn hc_combine(name: &str, pending: PendingCombine, streams: Tensor, stream_count: u32) {
     let reads = pending.reads().chain([streams]).collect();
     dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineSpec>::new(name, pending, streams, stream_count)), reads, vec![], vec![streams]);
+}
+
+/// The weights of a sublayer's input: the gates [2·stream_count, stream_count·hidden], one half to mix the streams
+/// and one to write the sublayer's output back, and the RMSNorm of the mix [hidden].
+#[derive(Clone, Copy, Debug)]
+pub struct StreamGateWeights {
+    pub gates: Tensor,
+    pub input_norm: Tensor,
+}
+
+/// Mixes the streams into the next sublayer's input by gates computed from them, and normalizes it. With `pending`, the same launch first
+/// normalizes that output by `output_norm` and writes it back to the streams (in place), so no RMSNorm of it belongs beside this call.
+/// Returns (input [rows, hidden], the logits that write the next output back [rows, stream_count]).
+pub fn hc_fused_post_pre_rms_norm(name: &str, pending: Option<(PendingCombine, Tensor)>, streams: Tensor, weights: StreamGateWeights, stream_count: u32) -> (Tensor, Tensor) {
+    let info = dsl::tensor_info(streams);
+    let width = info.last_fixed_dimension().clone();
+    assert_eq!(width.get() % stream_count, 0, "{name}: stream width {} is not a multiple of the stream count {stream_count}", width.get());
+    let hidden = width / stream_count;
+    let op_description = HcFusedPostPreRmsNorm {
+        config: HcFusedPostPreRmsNormKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            hidden_size: hidden.clone(),
+            hc_mult: stream_count,
+            fused_post: pending.is_some(),
+            hidden_dtype: info.dtype,
+        },
+        row_count_source: info.row_count_source(),
+    };
+    let reads = pending.into_iter().flat_map(|(pending, norm)| pending.reads().chain([norm])).chain([streams, weights.gates, weights.input_norm]).collect();
+    let output = |part: &str, width: Dim| NewOutput { name: format!("{name}.{part}"), shape: vec![info.shape[0].clone(), Extent::Fixed(width)], dtype: info.dtype };
+    let outputs = vec![output("input", hidden), output("injection", stream_count.into())];
+    let outputs = dsl::record_op(name, Box::new(op_description), reads, outputs, if pending.is_some() { vec![streams] } else { vec![] });
+    (outputs[0], outputs[1])
+}
+
+#[derive(Clone, Debug)]
+struct HcFusedPostPreRmsNorm {
+    config: HcFusedPostPreRmsNormKernelConfig,
+    row_count_source: RowCountSource,
+}
+
+impl SingleKernelOp for HcFusedPostPreRmsNorm {
+    type Spec = HcFusedPostPreRmsNormSpec;
+
+    fn config(&self) -> &HcFusedPostPreRmsNormKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> HcFusedPostPreRmsNormKernelInput {
+        HcFusedPostPreRmsNormKernelInput { num_tokens: batch.resolve_row_count(self.row_count_source) }
+    }
 }
 
 /// Projects the normalized streams to low_rank columns and applies SiLU to them; the same launch computes the logits that write the next

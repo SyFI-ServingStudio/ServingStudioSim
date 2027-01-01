@@ -1,7 +1,7 @@
 //! RoPE for MLA, rotating the query's rope part and the rope key together:
 //! - [`mla_query_rope`]: rewrites the whole query → L1 `vllm_mla_rope` (see the L1 file);
 //! - [`mla_rope_quantize`]: after q_absorb, one launch assembles the query and quantizes query and KV → L1 `mla_rope_quantize_fp8`;
-//! - [`dsa_index_query_rope_quant`]: the DSA indexer's query, quantized right after rotation → L1 `dsa_indexer_q_rope_quant`.
+//! - [`dsa_index_query_rope_quant`] and [`dsa_index_query_rope_hadamard_quant`]: the DSA indexer's query, quantized right after rotation → L1 `dsa_indexer_q_rope_quant`.
 
 use kernel::bridge::DType;
 use kernel::kernels::{
@@ -110,6 +110,16 @@ impl SingleKernelOp for MlaRopeQuantize {
 /// query: [rows, heads·head_dim]; weights: one per head, [rows, heads]. Rotates the first rope_dim dimensions of each head, then
 /// quantizes the whole head to fp8 and multiplies the scale into the weights. Returns (query fp8, weights fp32).
 pub fn dsa_index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, rope_dim: Dim) -> (Tensor, Tensor) {
+    record_index_query_quant(name, query, weights, rope_dim, "rope_first", false)
+}
+
+/// Like [`dsa_index_query_rope_quant`], but rotates the last rope_dim dimensions of each head and applies a Hadamard transform to the head
+/// before it is quantized.
+pub fn dsa_index_query_rope_hadamard_quant(name: &str, query: Tensor, weights: Tensor, rope_dim: Dim) -> (Tensor, Tensor) {
+    record_index_query_quant(name, query, weights, rope_dim, "rope_last", true)
+}
+
+fn record_index_query_quant(name: &str, query: Tensor, weights: Tensor, rope_dim: Dim, rope_layout: &str, hadamard: bool) -> (Tensor, Tensor) {
     let (query_info, weights_info) = (dsl::tensor_info(query), dsl::tensor_info(weights));
     let heads = weights_info.last_fixed_dimension().clone();
     assert_eq!(query_info.last_fixed_dimension().get() % heads.get(), 0, "{name}: query must be heads·head_dim wide");
@@ -121,8 +131,8 @@ pub fn dsa_index_query_rope_quant(name: &str, query: Tensor, weights: Tensor, ro
             head_dim: Dim::param("index_head_dim", query_info.last_fixed_dimension().get() / heads.get()),
             num_heads: heads,
             rope_dim,
-            rope_layout: "rope_first".to_string(),
-            hadamard: false,
+            rope_layout: rope_layout.to_string(),
+            hadamard,
             input_dtype: query_info.dtype,
             q_output_dtype: query_dtype,
             weight_output_dtype: weight_dtype,

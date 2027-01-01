@@ -1,5 +1,6 @@
-//! What a decoder layer with sparse MLA and NVFP4 experts runs between its large kernels, each several steps in one launch:
+//! What a decoder layer with sparse MLA runs between its large kernels, each several steps in one launch:
 //! - [`mla_query_norm_fp8_quant`] and [`mla_latent_norm_rope_cache_write`], after the down-projections → L1 `mla_norm_rope_cache_write`;
+//! - [`mla_rope_cache_write_query_concat`], RoPE, the KV write and the assembled query of BF16 sparse attention → L1 of that name;
 //! - [`mla_query_rope_fp8_quant`], the query of sparse attention → L1 of that name;
 //! - [`batched_gemm_group_fp8_quant`], the value projection and o_proj's quantization → L1 of that name;
 //! - [`merge_key_banks`], attention over two banks of keys → L1 `attention_state_merge`;
@@ -9,7 +10,7 @@ use kernel::bridge::DType;
 use kernel::kernels::{
     AttentionStateMergeKernelConfig, AttentionStateMergeKernelInput, AttentionStateMergeSpec, BatchedGemmGroupFp8QuantKernelConfig, BatchedGemmGroupFp8QuantKernelInput,
     BatchedGemmGroupFp8QuantSpec, MlaNormRopeCacheWriteKernelConfig, MlaNormRopeCacheWriteKernelInput, MlaNormRopeCacheWriteSpec, MlaQueryRopeFp8QuantKernelConfig,
-    MlaQueryRopeFp8QuantKernelInput, MlaQueryRopeFp8QuantSpec, MoeNvfp4InputStagingKernelConfig, MoeNvfp4InputStagingKernelInput, MoeNvfp4InputStagingSpec,
+    MlaQueryRopeFp8QuantKernelInput, MlaQueryRopeFp8QuantSpec, MlaRopeCacheWriteQueryConcatKernelConfig, MlaRopeCacheWriteQueryConcatKernelInput, MlaRopeCacheWriteQueryConcatSpec, MoeNvfp4InputStagingKernelConfig, MoeNvfp4InputStagingKernelInput, MoeNvfp4InputStagingSpec,
 };
 use kernel::Dim;
 use language::batch::{IterationBatch, RowCountSource};
@@ -75,6 +76,45 @@ impl SingleKernelOp for MlaNormRopeCacheWrite {
     }
     fn input(&self, batch: &IterationBatch) -> MlaNormRopeCacheWriteKernelInput {
         MlaNormRopeCacheWriteKernelInput { num_tokens: batch.resolve_row_count(self.rows) }
+    }
+}
+
+/// Rotates the query's and the key's rope parts, writes the latent and its key to the paged cache (not a DSL tensor), and returns the query
+/// [rows, heads·(latent + rope)]. absorbed: [rows, heads·latent], query_rope: [rows, heads·rope], latent: [rows, latent],
+/// rope_key: [rows, rope].
+pub fn mla_rope_cache_write_query_concat(name: &str, absorbed: Tensor, query_rope: Tensor, latent: Tensor, rope_key: Tensor, heads: Dim) -> Tensor {
+    let info = dsl::tensor_info(absorbed);
+    let (latent_dim, rope_dim) = (latent.last_dim(), rope_key.last_dim());
+    assert_eq!((info.last_fixed_dimension().get(), query_rope.last_dim().get()), (heads.get() * latent_dim.get(), heads.get() * rope_dim.get()), "{name}: the query's width does not match the head count");
+    let description = MlaRopeCacheWriteQueryConcat {
+        config: MlaRopeCacheWriteQueryConcatKernelConfig {
+            backends: Vec::new(),
+            gpu_name: dsl::gpu_name(),
+            num_heads: heads.clone(),
+            latent_dim: latent_dim.clone(),
+            rope_dim: rope_dim.clone(),
+            dtype: info.dtype,
+        },
+        rows: info.row_count_source(),
+    };
+    let output = NewOutput { name: format!("{name}.query"), shape: vec![info.shape[0].clone(), Extent::Fixed(heads * (latent_dim + rope_dim))], dtype: info.dtype };
+    dsl::record_op(name, Box::new(description), vec![absorbed, query_rope, latent, rope_key], vec![output], vec![])[0]
+}
+
+#[derive(Clone, Debug)]
+struct MlaRopeCacheWriteQueryConcat {
+    config: MlaRopeCacheWriteQueryConcatKernelConfig,
+    rows: RowCountSource,
+}
+
+impl SingleKernelOp for MlaRopeCacheWriteQueryConcat {
+    type Spec = MlaRopeCacheWriteQueryConcatSpec;
+
+    fn config(&self) -> &MlaRopeCacheWriteQueryConcatKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> MlaRopeCacheWriteQueryConcatKernelInput {
+        MlaRopeCacheWriteQueryConcatKernelInput { num_tokens: batch.resolve_row_count(self.rows) }
     }
 }
 
