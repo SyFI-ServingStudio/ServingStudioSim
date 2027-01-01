@@ -1,4 +1,4 @@
-//! vLLM BF16-to-NVFP4 activation quantization on Blackwell.
+//! BF16-to-NVFP4 activation quantization on Blackwell, as vLLM and SGLang call it.
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::CacheKind;

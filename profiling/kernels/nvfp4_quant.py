@@ -36,12 +36,14 @@ DOC = KernelDoc(
         "Before an NVFP4 GEMM on B200, each activation row is quantized in "
         "16-element groups to packed FP4 values with one E4M3 scale per group. "
         "scale_format selects where the group scales go. linear_e4m3 writes "
-        "them row-major, as the TensorRT-LLM NVFP4 MoE GEMM reads them; both "
-        "backends support it. swizzled_e4m3, vllm_cuda only, writes them in the "
+        "them row-major, as the TensorRT-LLM NVFP4 MoE GEMM reads them; every "
+        "backend supports it. swizzled_e4m3, vllm_cuda only, writes them in the "
         "128-row by 4-group tile layout that vLLM's default B200 NVFP4 linear "
         "GEMM reads, padded with zero scales to whole tiles. vLLM's MoE path "
         "uses a global scale of 1 and its linear path the calibrated input "
-        "scale; FlashInfer, on SGLang's path, also writes a per-token FP32 scale."
+        "scale. SGLang calls FlashInfer two ways: flashinfer_cutedsl also finds and writes "
+        "a per-token FP32 scale, flashinfer_cutedsl_static_scale takes the calibrated "
+        "input scale of the checkpoint."
     ),
     category="Quantization",
     formula=(
@@ -54,10 +56,11 @@ DOC = KernelDoc(
         f"{CUPTI_METHOD} "
         "vllm_cuda counts cvt_fp16_to_fp4_sf_major for linear_e4m3 and "
         "cvt_fp16_to_fp4 (not _sf_major) for swizzled_e4m3; flashinfer_cutedsl counts "
-        "nvfp4_quantize, after one call that builds the kernel."
+        "nvfp4_quantize, after one call that builds the kernel; "
+        "flashinfer_cutedsl_static_scale counts every launch of the call."
     ),
     caveats=(
-        "The two backends scale differently, so their outputs are not interchangeable.",
+        "The backends scale differently, so their outputs are not interchangeable.",
         "GB/s counts BF16 input, packed FP4 output and the E4M3 scale tensor, "
         "including the zero-filled tile padding of swizzled_e4m3; global and "
         "per-token scales are excluded.",
@@ -121,6 +124,34 @@ register(
                 "FlashInfer nvfp4_quantize, CuTe DSL backend with per-token activation "
                 "scales, as SGLang calls it."
             ),
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="flashinfer_cutedsl_static_scale",
+        # FlashInfer's CuTe DSL fp4_quantize requires SM100+.
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            min_compute_capability=(10, 0),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.elementwise.nvfp4_quant",
+            function_name="profile_nvfp4_quant_flashinfer_cutedsl_static_scale",
+        ),
+        table_name=KIND,
+        args_schema=Nvfp4QuantArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "FlashInfer fp4_quantize, CuTe DSL backend with one static input scale, as "
+                "SGLang calls it before its TensorRT-LLM NVFP4 experts."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/fp4_utils.py",
         ),
     )
 )
