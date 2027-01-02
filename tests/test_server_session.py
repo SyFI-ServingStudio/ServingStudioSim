@@ -406,6 +406,9 @@ def _sglang_config(tmp_path, build, **server):
         engine="sglang",
         engine_build=build,
         profile_kind="nsys",
+        workload=LoadGeneratorConfig(
+            frontend=IndependentFrontendConfig(path="x.csv"), text_file="t", tokenizer="t"
+        ),
         server=ServerConfig(model_path="m", **server),
     )
 
@@ -453,14 +456,28 @@ def test_only_the_sglang_build_that_guards_its_profiler_gets_a_key(tmp_path):
     from alignment.credentials import is_credential_name
     from alignment.profiler import sglang_server
 
-    sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "sglang-hy41"))
-    assert sglang_server._admin_headers()
-    # Another server of the same process does not get the last one's key.
     assert sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "")) == []
-    assert sglang_server._admin_headers() == {}
     guarded = _sglang_config(tmp_path, "sglang-hy41", extra_args=["--config=mine.yaml"])
     with pytest.raises(ValueError, match="--config"):
         sglang_server.cuda_profiler_server_args(guarded)
     # nsys writes the server's environment into its report.
     env = sglang_server.build_server_env(str(tmp_path / "venv/bin/python"), "0")
     assert not [name for name in env if is_credential_name(name)]
+
+
+def test_a_server_does_not_get_the_key_of_the_one_before_it(tmp_path, monkeypatch):
+    """A launch without an nsys pass asks for no profiler, and still resets the prefix cache."""
+    from alignment.profiler import sglang_server
+
+    patch = monkeypatch.setattr
+    patch(alignment_runner, "_resolve_fork_python", lambda _: str(tmp_path / "venv/bin/python"))
+    patch(alignment_runner.runtime_artifacts, "prepare_python_runtime", lambda *_: None)
+    patch(sglang_server, "validate_nsys_capture_environment", lambda *_a, **_k: None)
+    guarded = _sglang_config(tmp_path, "sglang-hy41")
+    nsys = NsysConfig(capture_mode="cuda_profiler_api")
+    launch = alignment_runner._server_launch
+    assert "--config" in launch([dataclasses.replace(guarded, nsys=nsys)])[2]
+    assert sglang_server._admin_headers()
+    plain = dataclasses.replace(_sglang_config(tmp_path, ""), profile_kind="workload_metrics")
+    assert "--config" not in launch([plain, plain])[2]
+    assert sglang_server._admin_headers() == {}

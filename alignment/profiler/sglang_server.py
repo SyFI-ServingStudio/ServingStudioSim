@@ -128,7 +128,8 @@ class _AdminKey:
         self.config = self._file.name
 
 
-#: Of the server this process launched last; None when it was given none.
+#: Of the server this process launched last; None when it was given none. Every launch
+#: starts with `build_server_argv`, which drops the one before.
 _admin_key: _AdminKey | None = None
 
 
@@ -138,13 +139,12 @@ def _admin_headers() -> dict[str, str]:
 
 
 def cuda_profiler_server_args(cfg: ProfileConfig) -> list[str]:
-    """What lets a capture arm the CUDA profiler of `cfg`'s server, about to be launched.
+    """What lets a capture arm the CUDA profiler of `cfg`'s server, after `build_server_argv`.
 
     SGLang takes the profiler activity per request, so no flag selects it; some
     builds only serve that request to the holder of an admin key.
     """
     global _admin_key
-    _admin_key = None
     if cfg.image_engine not in ADMIN_KEY_BUILDS:
         return []
     if any(arg.split("=", 1)[0] == "--config" for arg in cfg.server.extra_args):
@@ -157,7 +157,9 @@ def cuda_profiler_server_args(cfg: ProfileConfig) -> list[str]:
 
 
 def build_server_argv(fork_python: str, cfg: ServerConfig) -> list[str]:
-    """The `python -m sglang.launch_server ...` argv."""
+    """The `python -m sglang.launch_server ...` argv of a new server."""
+    global _admin_key
+    _admin_key = None
     argv = [
         fork_python,
         "-m",
