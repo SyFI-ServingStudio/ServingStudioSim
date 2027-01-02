@@ -81,6 +81,12 @@ one (NVFP4 experts and dense FFN, BF16 attention).
 | `glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2` | the NVFP4 DP program verifying DFlash2 drafts, one proposer per rank | `speculative` |
 | `glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2` | a studied design, not an engine's layout: eight B200, attention DP8, KDA over TP groups of `kda_tp_gpus`, EP8, fused kernel chains | `speculative` |
 
+## Hy4.1-flash
+
+| Tag | Program | Layout | Worker |
+|---|---|---|---|
+| `hy41_flash_sglang_nvfp4_dfly` | NVFP4 target with its DFly draft, SGLang's kernels on SM100 | TP over `tp_size` GPUs with NVLink, every expert split over them; rows for two B200s | `speculative`, `batch_policy: separate-prefill-priority` |
+
 ## MiniMax-M4
 
 Sparse attention, NVFP4 experts in one MegaMoE launch, DSpark drafts. With `draft_tokens: 0` the three `_dspark` tags run the target alone on
