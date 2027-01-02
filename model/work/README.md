@@ -326,7 +326,9 @@ them runs at the sampled positions. Layers 1, 11, 21 and 31 first add an Engram
 512 routed experts (top-16, NVFP4) work on a 1536-wide latent between two BF16
 projections (`MoE.routed_hidden`), beside one BF16 shared expert. Every layer needs exact
 per-request geometry. Parameters reconcile with the safetensors headers
-(218,938,402,893 body, 852,112,039 DFly). No location map exists yet.
+(218,938,402,893 body, 852,112,039 DFly). `location_maps/hy41_flash.json` maps it. All
+residual rows are one location: the launch that prepares a sublayer also finishes the one
+before it, which may be in a layer of another stack.
 
 MiniMax-M4 (`MiniMaxM4ForCausalLM`, from the released definition; no checkpoint) is
 one first dense layer, three more dense layers and 64 MoE layers, all on MSA2
