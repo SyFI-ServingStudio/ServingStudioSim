@@ -4779,6 +4779,120 @@
     "max_num_seqs": 64
    }
   },
+  "hy41_flash_sglang_nvfp4_dfly: chunked_prefill_size=2048 max_model_len=131136": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "hy41_flash_sglang_nvfp4_dfly",
+    "max_running_requests": 128,
+    "chunked_prefill_size": 2048,
+    "model_config": "model/config/hy41_flash_nvfp4.json",
+    "tp_size": 2,
+    "draft_tokens": 7,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json",
+    "max_model_len": 131136
+   },
+   "presets": ["alignment/hy41_flash_nvfp4_b200_sglang_dfly"],
+   "worker_limits": {
+    "max_batch_tokens": 2048,
+    "max_num_seqs": 128
+   }
+  },
+  "hy41_flash_sglang_nvfp4_dfly: chunked_prefill_size=4096 max_model_len=131136": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "hy41_flash_sglang_nvfp4_dfly",
+    "max_running_requests": 128,
+    "chunked_prefill_size": 4096,
+    "model_config": "model/config/hy41_flash_nvfp4.json",
+    "tp_size": 2,
+    "draft_tokens": 7,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json",
+    "max_model_len": 131136
+   },
+   "presets": ["alignment/hy41_flash_nvfp4_b200_sglang_dfly"],
+   "worker_limits": {
+    "max_batch_tokens": 4096,
+    "max_num_seqs": 128
+   }
+  },
+  "hy41_flash_sglang_nvfp4_dfly: chunked_prefill_size=8192 max_model_len=131072": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "hy41_flash_sglang_nvfp4_dfly",
+    "tp_size": 2,
+    "max_model_len": 131072,
+    "max_running_requests": 128,
+    "chunked_prefill_size": 8192,
+    "draft_tokens": 7,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json",
+    "model_config": "model/config/hy41_flash_nvfp4.json"
+   },
+   "presets": ["public/Hy4.1-flash-NVFP4/hy41_flash_sglang_nvfp4_dfly.yaml", "public_sim/Hy4.1-flash-NVFP4/hy41_flash_sglang_nvfp4_dfly_speculative.yaml"],
+   "worker_limits": {
+    "max_batch_tokens": 8192,
+    "max_num_seqs": 128
+   }
+  },
+  "hy41_flash_sglang_nvfp4_dfly: chunked_prefill_size=8192 max_model_len=131136": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "hy41_flash_sglang_nvfp4_dfly",
+    "max_running_requests": 128,
+    "chunked_prefill_size": 8192,
+    "model_config": "model/config/hy41_flash_nvfp4.json",
+    "tp_size": 2,
+    "draft_tokens": 7,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json",
+    "max_model_len": 131136
+   },
+   "presets": ["alignment/hy41_flash_nvfp4_b200_sglang_dfly"],
+   "worker_limits": {
+    "max_batch_tokens": 8192,
+    "max_num_seqs": 128
+   }
+  },
+  "hy41_flash_sglang_nvfp4_dfly: chunked_prefill_size=8192 max_model_len=65536": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "hy41_flash_sglang_nvfp4_dfly",
+    "tp_size": 2,
+    "max_model_len": 65536,
+    "max_running_requests": 128,
+    "chunked_prefill_size": 8192,
+    "draft_tokens": 7,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json",
+    "model_config": "model/config/hy41_flash_nvfp4.json"
+   },
+   "presets": ["public/Hy4.1-flash-NVFP4/hy41_flash_sglang_nvfp4_dfly.yaml", "public_sim/Hy4.1-flash-NVFP4/hy41_flash_sglang_nvfp4_dfly_speculative.yaml"],
+   "worker_limits": {
+    "max_batch_tokens": 8192,
+    "max_num_seqs": 128
+   }
+  },
+  "hy41_flash_sglang_nvfp4_dfly: chunked_prefill_size=8192 max_model_len=8192": {
+   "gpu": "NVIDIA B200",
+   "arch": {
+    "type": "hy41_flash_sglang_nvfp4_dfly",
+    "tp_size": 2,
+    "max_model_len": 8192,
+    "max_running_requests": 128,
+    "chunked_prefill_size": 8192,
+    "draft_tokens": 7,
+    "routing": "corpus",
+    "token_corpus_file": "hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json",
+    "model_config": "model/config/hy41_flash_nvfp4.json"
+   },
+   "presets": ["public/Hy4.1-flash-NVFP4/hy41_flash_sglang_nvfp4_dfly.yaml", "public_sim/Hy4.1-flash-NVFP4/hy41_flash_sglang_nvfp4_dfly_speculative.yaml"],
+   "worker_limits": {
+    "max_batch_tokens": 8192,
+    "max_num_seqs": 128
+   }
+  },
   "inkling_vllm_nvfp4_rel_attn_moe: tp_size=8 max_model_len=1048576 token_corpus_file=inkling_nvfp4/vllm/diverse_100/20261009/manifest model_config=inkling_nvfp4": {
    "gpu": "NVIDIA B200",
    "arch": {

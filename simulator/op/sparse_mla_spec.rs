@@ -27,7 +27,7 @@ use kernel::slot_input::{DsaIndexerPrefillLog, DsaSparseMlaDecodeLog, DsaSparseM
 use kernel::kernels::{
     DsaMqaTopkPrefillKernel, DsaMqaTopkPrefillKernelConfig, DsaMqaTopkPrefillSpec,
     DsaSparseIndexRemapKernel, DsaSparseIndexRemapKernelConfig, DsaSparseIndexRemapKernelInput, DsaSparseIndexRemapSpec, ElementwiseKernel, ElementwiseKernelConfig,
-    ElementwiseKernelInput, ElementwiseSpec, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaIndexCacheAppendSpec, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, MlaCacheAppendSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, DsaTopkPrefillSpec, DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeRequests, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput, DsaSparseMlaPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput, SparseMlaShardQSpec,
+    ElementwiseKernelInput, ElementwiseSpec, DsaIndexCacheAppendKernelConfig, DsaIndexCacheAppendKernelInput, DsaIndexCacheAppendSpec, MlaCacheAppendKernelConfig, MlaCacheAppendKernelInput, MlaCacheAppendSpec, DsaMqaLogitsPrefillKernel, DsaMqaLogitsPrefillKernelConfig, DsaMqaLogitsPrefillKernelInput, DsaMqaLogitsPrefillSpec, DsaTopkPrefillKernel, DsaTopkPrefillKernelConfig, DsaTopkPrefillKernelInput, DsaTopkPrefillSpec, DsaPagedMqaLogitsDecodeKernel, DsaPagedMqaLogitsDecodeKernelConfig, DsaPagedMqaLogitsDecodeKernelInput, DsaPagedMqaLogitsDecodeSpec, DsaPersistentTopkDecodeKernel, DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeRequests, DsaPersistentTopkDecodeSpec, DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput, DsaSparseMlaPrefillSpec, DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, sglang_flashmla_rows_at_once, SparseMlaShardQKernelConfig, SparseMlaShardQKernelInput, SparseMlaShardQSpec,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
@@ -919,6 +919,101 @@ impl BuiltOp for BuiltSparseMlaSpecVerifyOp {
     }
 }
 
+/// The prefill chunks' sparse MLA in one launch of all their rows: the packed form of [`sparse_mla_causal_tail_prefill`].
+///
+/// The kernel was measured on one request's rows. Chunks of several are priced as the one chunk of as many rows that reads as many tokens,
+/// to which the time is proportional.
+pub fn sparse_mla_packed_prefill(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention) -> Tensor {
+    record_one_launch_attention(name, query, indices, heads, attention, ValidCountsPattern::CausalTail, AttentionRows::PackedPrefill)
+}
+
+/// The decode requests' sparse MLA in one launch with rows_per_request rows each. A request's last row reads its rows and at most
+/// `most_context` tokens before them. Each row has an SM to itself, so rows that all run at once take as long as the longest request, and more
+/// rows take their mean work, but never less than that request. FLOPs and bytes are always those of the mean. Output as in [`sparse_mla_prefill`].
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_mla_request_groups(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention, rows_per_request: u32, most_context: u32) -> Tensor {
+    record_one_launch_attention(name, query, indices, heads, attention, ValidCountsPattern::SpeculativeGroups { group_size: rows_per_request },
+        AttentionRows::RequestGroups { rows_per_request, most_context })
+}
+
+fn record_one_launch_attention(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention, pattern: ValidCountsPattern, rows: AttentionRows) -> Tensor {
+    let query_info = check_query(name, query, &heads, attention);
+    let output = NewOutput { name: format!("{name}.output"), shape: vec![query_info.shape[0].clone(), Extent::Fixed(heads.clone() * attention.latent_dim.clone())], dtype: DType::Bf16 };
+    let config = sparse_attention_config(&query_info, heads, attention, DType::Bf16, pattern);
+    let rows_at_once = sglang_flashmla_rows_at_once(&config).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let op_description = OneLaunchSparseMla { config, rows, rows_at_once };
+    dsl::record_op(name, Box::new(op_description), vec![query, indices], vec![output], vec![])[0]
+}
+
+/// The rows of one sparse MLA launch and the tokens they read.
+#[derive(Clone, Copy, Debug)]
+enum AttentionRows {
+    PackedPrefill,
+    RequestGroups { rows_per_request: u32, most_context: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct OneLaunchSparseMla {
+    config: DsaSparseMlaAttentionKernelConfig,
+    rows: AttentionRows,
+    /// Rows the GPU's SMs work on at a time.
+    rows_at_once: u32,
+}
+
+impl SingleKernelOp for OneLaunchSparseMla {
+    type Spec = DsaSparseMlaAttentionSpec;
+
+    fn config(&self) -> &DsaSparseMlaAttentionKernelConfig {
+        &self.config
+    }
+    fn input(&self, batch: &IterationBatch) -> DsaSparseMlaAttentionKernelInput {
+        match self.rows {
+            AttentionRows::PackedPrefill => {
+                let num_queries = batch.prefill_token_count();
+                DsaSparseMlaAttentionKernelInput { num_queries, num_cache_tokens: num_queries + equivalent_prefix(&batch.prefill_chunk_pairs, self.config.selected_k) }
+            }
+            AttentionRows::RequestGroups { rows_per_request, most_context } => {
+                let (mean, longest) = request_reads(batch, rows_per_request, most_context);
+                let num_queries = batch.decode_request_count() * rows_per_request;
+                let waves = num_queries.div_ceil(self.rows_at_once).max(1);
+                DsaSparseMlaAttentionKernelInput { num_queries, num_cache_tokens: mean.max(longest.div_ceil(waves)) }
+            }
+        }
+    }
+    fn work_input(&self, batch: &IterationBatch) -> Option<DsaSparseMlaAttentionKernelInput> {
+        let AttentionRows::RequestGroups { rows_per_request, most_context } = self.rows else { return None };
+        let (mean, _) = request_reads(batch, rows_per_request, most_context);
+        Some(DsaSparseMlaAttentionKernelInput { num_queries: batch.decode_request_count() * rows_per_request, num_cache_tokens: mean })
+    }
+    fn launches(&self, batch: &IterationBatch) -> bool {
+        self.input(batch).num_queries > 0
+    }
+}
+
+/// The tokens the last row of a decode request reads, its rows and at most `most_context` before them: the requests' mean and the longest.
+fn request_reads(batch: &IterationBatch, rows_per_request: u32, most_context: u32) -> (u32, u32) {
+    let read = || batch.decode_requests.iter().map(|request| request.kv_len.saturating_sub(rows_per_request).min(most_context) + rows_per_request);
+    let requests = u64::from(batch.decode_request_count().max(1));
+    (read().map(u64::from).sum::<u64>().div_ceil(requests) as u32, read().max().unwrap_or(0))
+}
+
+/// The prefix after which one chunk with the rows of all `chunks` reads as many tokens as they do: 0 when they read fewer than a chunk
+/// without a prefix. When every row reads `most`, their mean prefix.
+fn equivalent_prefix(chunks: &[(u32, u32)], most: u32) -> u32 {
+    let rows: u32 = chunks.iter().map(|&(_, append)| append).sum();
+    let read: u64 = chunks.iter().map(|&(prefix, append)| capped_span_total(append, prefix + append, most)).sum();
+    if read == u64::from(rows) * u64::from(most) {
+        let weighted: u64 = chunks.iter().map(|&(prefix, append)| u64::from(prefix) * u64::from(append)).sum();
+        return (weighted / u64::from(rows.max(1))) as u32;
+    }
+    let (mut below, mut above) = (0, most);
+    while above - below > 1 {
+        let middle = below + (above - below) / 2;
+        if capped_span_total(rows, middle + rows, most) <= read { below = middle } else { above = middle }
+    }
+    below
+}
+
 // ───────────────────────── Indices to cache slots ─────────────────────────
 
 /// Maps the selected per-request token indices [rows, k] to cache slots through each request's page table and counts the valid ones per
@@ -1058,5 +1153,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_chunks_are_priced_as_one_chunk_that_reads_as_much() {
+        // One chunk keeps its prefix, also past the point where every row reads the most.
+        for prefix in [0, 1, 300, 2_047, 2_048, 90_000] {
+            assert_eq!(equivalent_prefix(&[(prefix, 4_096)], 2_048), prefix);
+        }
+        // 100 rows at 1..=100 and 100 at 1001..=1100 read as 200 rows after 450 tokens.
+        assert_eq!(equivalent_prefix(&[(0, 100), (1_000, 100)], 2_048), 450);
+        assert_eq!(equivalent_prefix(&[(0, 100), (0, 100)], 2_048), 0);
+    }
+
+    #[test]
+    fn request_groups_read_a_bounded_context_and_their_own_rows() {
+        use language::batch::DecodeRequest;
+        let attention = SparseLatentAttention {
+            cache_dtype: DType::Bf16, latent_dim: 512.into(), rope_dim: 64.into(), selected_k: 2_176, softmax_scale_denominator: 16, max_model_len: 1 << 20,
+            prefill_index_distribution: RECENT_CONTIGUOUS,
+        };
+        let recording = dsl::record("NVIDIA B200", || {
+            let query = dsl::input_port("query", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(16 * 576))], DType::Bf16, false);
+            let info = dsl::tensor_info(query);
+            let op = OneLaunchSparseMla { config: sparse_attention_config(&info, 16.into(), &attention, DType::Bf16, ValidCountsPattern::SpeculativeGroups { group_size: 7 }),
+                rows: AttentionRows::RequestGroups { rows_per_request: 7, most_context: 2_048 }, rows_at_once: 148 };
+            let request = |kv_len| DecodeRequest { kv_len, query_len: 7, committed_rows: 0 };
+            let input = |short, long| {
+                let requests = [vec![request(107); short], vec![request(50_000); long]].concat();
+                let batch = IterationBatch { decode_requests: requests, ..Default::default() };
+                let (input, work) = (op.input(&batch), op.work_input(&batch).unwrap());
+                assert_eq!(input.num_queries, work.num_queries);
+                (input.num_queries, input.num_cache_tokens, work.num_cache_tokens)
+            };
+            // 14 rows run at once and the longest sets the time. 700 are five waves of the mean work; with one long request among them, a fifth of it.
+            // The work is always the mean.
+            assert_eq!(input(1, 1), (14, 2_055, 1_081));
+            assert_eq!(input(50, 50), (700, 1_081, 1_081));
+            assert_eq!(input(99, 1), (700, 411, 127));
+        });
+        drop(recording);
     }
 }

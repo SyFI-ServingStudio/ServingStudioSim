@@ -34,7 +34,7 @@ use crate::kernels::{
     GdnRecurrentDecodeKernelInput, GemmFp32OutputKernelInput, GroupedGemmKernelInput,
     InvRopeFp8QuantKernelInput, KdaChunkPrefillKernelInput, KdaRecurrentDecodeKernelInput,
     KvCacheAppendKernelInput, KvCompressStoreKernelInput, LogitsTopkKernelInput,
-    HcLowRankKernelInput, MhcRmsNormKernelInput, MlaCacheAppendKernelInput, MlaRopeQuantizeFp8KernelInput,
+    HcFusedPostPreRmsNormKernelInput, HcLowRankKernelInput, MhcRmsNormKernelInput, MlaCacheAppendKernelInput, MlaRopeQuantizeFp8KernelInput,
     MoeAlignBlockSizeKernelInput, MoeAlltoallKernelInput, MoeAlltoallPrepareKernelInput,
     MoeEpCollectiveKernelInput, MoeFinalizeFuseSharedKernelInput, MoeFinalizeRoutingKernelInput,
     MoeFusedTopkKernelInput, MoeSumKernelInput, MoeTopkSoftplusSqrtKernelInput,
@@ -53,8 +53,12 @@ use crate::kernels::{BatchedGemmGroupFp8QuantKernelInput, MlaNormRopeCacheWriteK
 use crate::kernels::CompressedSparseMlaRopeCastKernelInput;
 use crate::kernels::DsaFp32SplitStateUpdateKernelInput;
 use crate::kernels::DsaPooledIndexCacheUpdateKernelInput;
+use crate::kernels::DsaPooledIndexCacheWriteKernelInput;
+use crate::kernels::DsaPooledLogitsDecodeRequests;
 use crate::kernels::DsaPooledLogitsPageTableKernelInput;
+use crate::kernels::DsaPooledLogitsPrefillKernelInput;
 use crate::kernels::DsaPooledTopkPageTableKernelInput;
+use crate::kernels::LogitsTopkByWidthKernelInput;
 use crate::kernels::SparseMlaNormRopeCastPrefillKernelInput;
 use crate::kernels::EmbeddingRowGatherKernelInput;
 use crate::kernels::EngramLookupKernelInput;
@@ -74,6 +78,7 @@ use crate::kernels::NcclReduceKernelInput;
 use crate::kernels::RowScatterGatherKernelInput;
 use crate::kernels::MegaMoeRelu2PostnormKernelInput;
 use crate::kernels::MoeSinkGateSelectKernelInput;
+use crate::kernels::MlaRopeCacheWriteQueryConcatKernelInput;
 use crate::kernels::QPadKvRopeMxfp8InsertKernelInput;
 use crate::kernels::SconvQkvrPrepKernelInput;
 use crate::kernels::SigmoidGatedRmsNormKernelInput;
@@ -278,6 +283,7 @@ log_inputs! {
     OfficialMoeLayers => OfficialMoeLayersLog,
     OfficialVerifyHead => OfficialVerifyHeadKernelInput,
     LogitsTopk => LogitsTopkKernelInput,
+    LogitsTopkByWidth => LogitsTopkByWidthKernelInput,
     MoeAlignBlockSize => MoeAlignBlockSizeKernelInput,
     MoeEpCollective => MoeEpCollectiveKernelInput,
     Mxfp4MarlinMoeGemm => Mxfp4MarlinMoeGemmKernelInput,
@@ -288,6 +294,7 @@ log_inputs! {
     MoeGroupedTopk => MoeGroupedTopkKernelInput,
     BatchedGemmGroupFp8Quant => BatchedGemmGroupFp8QuantKernelInput,
     MlaNormRopeCacheWrite => MlaNormRopeCacheWriteKernelInput,
+    MlaRopeCacheWriteQueryConcat => MlaRopeCacheWriteQueryConcatKernelInput,
     MlaQueryRopeFp8Quant => MlaQueryRopeFp8QuantKernelInput,
     MoeNvfp4InputStaging => MoeNvfp4InputStagingKernelInput,
     HadamardFp8Quant => HadamardFp8QuantKernelInput,
@@ -326,6 +333,7 @@ log_inputs! {
     MoeFinalizeFuseShared => MoeFinalizeFuseSharedKernelInput,
     MhcRmsNorm => MhcRmsNormKernelInput,
     HcLowRank => HcLowRankKernelInput,
+    HcFusedPostPreRmsNorm => HcFusedPostPreRmsNormKernelInput,
     MoeAlltoall => MoeAlltoallKernelInput,
     MoeAlltoallPrepare => MoeAlltoallPrepareKernelInput,
     AttnPrefill => AttnPrefillLog,
@@ -344,6 +352,9 @@ log_inputs! {
     DsaPersistentTopkDecode => DsaPersistentTopkDecodeRequests,
     SparseIndexerTopk => DsaPersistentTopkDecodeKernelInput,
     DsaPooledIndexCacheUpdate => DsaPooledIndexCacheUpdateKernelInput,
+    DsaPooledIndexCacheWrite => DsaPooledIndexCacheWriteKernelInput,
+    DsaPooledLogitsDecode => DsaPooledLogitsDecodeRequests,
+    DsaPooledLogitsPrefill => DsaPooledLogitsPrefillKernelInput,
     DsaPooledTopkPageTable => DsaPooledTopkPageTableKernelInput,
     DsaPooledLogitsPageTable => DsaPooledLogitsPageTableKernelInput,
     DsaSparseIndexRemap => DsaSparseIndexRemapKernelInput,

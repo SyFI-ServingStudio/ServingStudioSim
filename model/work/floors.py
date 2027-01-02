@@ -211,6 +211,7 @@ _FP4_ARCHS = frozenset(
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe",
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
+        "hy41_flash_sglang_nvfp4_dfly",
         # Inkling NVFP4 (routed experts only; layer 2's stay BF16).
         "inkling_vllm_nvfp4_rel_attn_moe",
         # Qwen3.8-27B ModelOpt MIXED_PRECISION: NVFP4 MLPs and lm_head, FP8 attention
@@ -247,6 +248,7 @@ _SPECULATIVE_ARCHS = frozenset(
         "glm54_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_vllm_nvfp4_dp_attn_ep_moe_dflash2",
         "glm53_flash_nvfp4_dp_attn_kda_tp_fused_ep_moe_dflash2",
+        "hy41_flash_sglang_nvfp4_dfly",
         "kimi_k31_vllm_nvfp4_tp_attn_ep_moe_dspark",
         "ergo_vllm_mxfp4_tp_attn_ep_moe_dspark",
         "minimax_m4_tp_attn_ep_moe_dspark",

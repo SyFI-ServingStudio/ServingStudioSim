@@ -43,6 +43,31 @@ def test_sglang_registry_rows_reuse_existing_schemas_and_env() -> None:
         assert spec.supports.sm_targets == (frozenset({"sm_100f"}) if sm10x_only else None)
 
 
+def test_sglangs_tuned_bf16_linears_run_in_the_image_that_has_them() -> None:
+    for backend in ("sglang_bf16_dispatch", "sglang_fused_a_dispatch"):
+        spec = find_kernel_profiler_spec("single_gemm", backend)
+        assert spec.subprocess_env == "sglang_hy41_env"
+        assert spec.supports.sm_targets == frozenset({"sm_100f"})
+        assert spec.runner_ref.load() is not None
+    # Only the plain linear tunes, so only its refresh needs a stored tactic file.
+    tuned = find_kernel_profiler_spec("single_gemm", "sglang_bf16_dispatch")
+    assert tuned.tactic_label(m=8, n=64, k=128) == "single_gemm.sglang_bf16_dispatch"
+    assert spec.tactic_label is None
+
+
+def test_sglangs_mla_head_multiplies_refuse_what_they_cannot_lay_out() -> None:
+    from profiling.runners.exceptions import ProfilerNotImplemented
+
+    for half in ("q_absorb", "v_up"):
+        spec = find_kernel_profiler_spec("batched_gemm", f"sglang_mla_{half}")
+        assert spec.subprocess_env == "sglang_hy41_env"
+        profile = spec.runner_ref.load()
+        with pytest.raises(ProfilerNotImplemented, match="bf16"):
+            profile(num_batches=16, m=8, n=512, k=192, dtype="fp8_e4m3")
+        with pytest.raises(ValueError, match="num_batches"):
+            profile(num_batches=0, m=8, n=512, k=192, dtype="bf16")
+
+
 def test_moe_finalize_schema_keeps_physical_key_order() -> None:
     assert [field.name for field in fields(MoeFinalizeFuseSharedArgs)] == [
         "num_tokens",

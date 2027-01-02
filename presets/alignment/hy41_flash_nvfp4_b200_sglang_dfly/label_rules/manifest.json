@@ -1,0 +1,8 @@
+{
+ "schema_version": 2,
+ "rule_files": [
+  "rules.json"
+ ],
+ "note": "One order-independent rule set for Hy4.1-flash NVFP4 under SGLang with its DFly draft, TP2. make_rules.py derived it: alignment.kernel_order pairs each launch of one step per captured sequence with the program's call, and a rule is kept only if every position it matches belongs to its operation. Torch's small copies and index kernels serve several calls under one name, so those calls are one operation (attn.index.tensors, step.tensors, draft.tensors, head.mix.tensors). The seven correction steps of the draft are one operation per kernel.",
+ "provenance": "Capture: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_nsys, SGLang c7bde1f2 (Hy4.1-flash image) on two B200s, diverse_100."
+}

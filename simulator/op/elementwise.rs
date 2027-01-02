@@ -507,6 +507,13 @@ pub fn elementwise_with_bytes(name: &str, reads: &[Tensor], rows: RowCountSource
     dsl::record_op(name, Box::new(op_description), reads.to_vec(), vec![output], vec![])[0]
 }
 
+/// Copies each row of value to the same row of target, in place. Priced as [`elementwise`].
+pub fn store_rows(name: &str, value: Tensor, target: Tensor) {
+    let info = dsl::tensor_info(target);
+    let (op_description, _) = describe_elementwise(name, &[value], vec![info.last_fixed_dimension().clone()], info.dtype);
+    dsl::record_op(name, Box::new(op_description), vec![value], vec![], vec![target]);
+}
+
 /// Rewrites part of tensor in place: each row reads and writes row_bytes bytes.
 pub(super) fn record_in_place_elementwise(name: &str, tensor: Tensor, row_bytes: Dim) {
     let op_description = ElementwiseOp {
@@ -551,12 +558,26 @@ pub fn row_stream(name: &str, rows: RowCountSource, reads: &[Tensor], outputs: &
 
 #[cfg(test)]
 mod tests {
-    use super::byte_rate_placeholder_shape;
+    use super::*;
 
     #[test]
     fn a_high_fan_in_placeholder_streams_the_same_bytes_evenly() {
         assert_eq!(byte_rate_placeholder_shape(4096, 4), (2050, 2050));
         assert_eq!(byte_rate_placeholder_shape(8256, 4224), (8256, 4224));
         assert_eq!(byte_rate_placeholder_shape(4, 10240), (4, 10240));
+    }
+
+    #[test]
+    fn rows_stored_through_a_view_reach_the_tensor_under_it() {
+        let recording = dsl::record("NVIDIA B200", || {
+            dsl::begin_program("forward".into());
+            let port = |name: &str, rows| dsl::input_port(name, vec![Extent::BatchRows(rows), Extent::Fixed(8.into())], DType::Bf16, false);
+            let block = port("block", RowCountSource::Tokens);
+            let value = port("value", RowCountSource::Requests);
+            store_rows("store", value, dsl::view_with_rows(block, RowCountSource::Requests, "slot"));
+            dsl::end_program();
+        });
+        let written: Vec<&str> = recording.calls[0].writes.iter().map(|&write| recording.tensor_info(recording.storage_of(write)).name.as_str()).collect();
+        assert_eq!(written, ["block"]);
     }
 }

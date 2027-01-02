@@ -9,6 +9,8 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.nvfp4_reference import decode, round_to_nvfp4
+from profiling.runners.sglang_call import expect_close, generator, profile_call
 
 _GROUP_SIZE = 16
 # Row-major E4M3 group scales, read by the TensorRT-LLM NVFP4 MoE GEMM.
@@ -157,6 +159,43 @@ def profile_nvfp4_quant_flashinfer_cutedsl(
         _FLASHINFER_KERNEL_NAME,
         _logical_bytes(num_tokens, hidden_size, scale_format),
     )
+
+
+def profile_nvfp4_quant_flashinfer_cutedsl_static_scale(
+    num_tokens: int,
+    hidden_size: int,
+    group_size: int,
+    input_dtype: DType | str,
+    scale_format: str,
+) -> ComputeMetrics:
+    num_tokens, hidden_size = _validate_args(
+        num_tokens, hidden_size, group_size, input_dtype, scale_format
+    )
+    backend = "nvfp4_quant:flashinfer_cutedsl_static_scale"
+
+    def prepare(torch: Any) -> tuple[Any, float]:
+        from flashinfer import fp4_quantize
+
+        source = torch.randn(
+            (num_tokens, hidden_size),
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=generator(torch),
+        )
+        scale = _calibrated_global_scale(source)
+
+        def call() -> Any:
+            return fp4_quantize(source, scale, _GROUP_SIZE, False, False, backend="cute-dsl")
+
+        codes, scales = call()
+        got = decode(torch, codes, scales.view(torch.float8_e4m3fn).view(num_tokens, -1))
+        # As near to the input as NVFP4 comes. Code by code, the two may break ties apart.
+        exact = source.float() * scale
+        rounding = (round_to_nvfp4(torch, exact) - exact).norm() / exact.norm()
+        expect_close(backend, "the output", got, exact, tolerance=1.01 * rounding.item())
+        return call, _logical_bytes(num_tokens, hidden_size, scale_format)
+
+    return profile_call(backend, prepare)
 
 
 def _calibrated_global_scale(source: Any) -> Any:

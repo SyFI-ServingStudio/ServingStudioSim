@@ -96,6 +96,7 @@ def test_registration_support_family_environment_and_facades() -> None:
         "torch",
         "flashinfer_trtllm_fp8",
         "vllm_flashmla_bf16",
+        "sglang_flashmla_bf16",
         "flashinfer_prims_ts_nvfp4",
         "vllm_sparse_decode_nvfp4",
     ]

@@ -227,13 +227,16 @@ def load_profile_config(path: Path, *, new_capture: bool = True) -> ProfileConfi
         "expert_parallel_size": config.server.expert_parallel_size,
         "expert_count_reduction_group_size": (config.server.expert_count_reduction_group_size),
     }
-    # Recording per-token routes is a fork-specific server capability, and only
-    # the vLLM fork has it. Rejecting the combination here costs nothing; letting
-    # it through spends a scheduled job to die in the other engine's argparse.
-    if config.profile_kind == "token_corpus" and config.engine != "vllm":
+    # The load generator reads per-token routes in one response format, which the
+    # vLLM engines' and sglang-hy41's patches serve. Rejecting another engine here
+    # costs nothing; letting it through spends a scheduled job on a replay whose
+    # every request fails.
+    if config.profile_kind == "token_corpus" and not (
+        config.engine == "vllm" or config.engine_build == "sglang-hy41"
+    ):
         raise ValueError(
-            f"invalid profile config: profile_kind token_corpus requires engine vllm, "
-            f"got {config.engine!r}"
+            "invalid profile config: profile_kind token_corpus requires engine vllm, or "
+            f"sglang with engine_build sglang-hy41; got {config.image_engine!r}"
         )
     if config.profile_kind == "token_corpus" and not config.workload.backend.returns_routed_experts:
         raise ValueError(

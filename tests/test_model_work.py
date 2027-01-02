@@ -2126,9 +2126,12 @@ def test_every_public_arch_on_an_fp4_checkpoint_is_labeled_fp4():
         raw = json.loads(config.read_text())
         # Only the compute dtype matters here, so per-layer ModelOpt exclusions
         # (GLM-5.3-Flash NVFP4) need no layer resolution. Qwen3.8-Flash-Next's
-        # per-layer list (PLE table, MTP experts) only its own builder reads, so
-        # it reports the scheme that builder resolved.
-        if raw["architectures"][0] == "Qwen4ExpForConditionalGeneration":
+        # per-layer list (PLE table, MTP experts) and Hy4.1-flash's inner wildcards
+        # only their own builders read, so they report the scheme that builder resolved.
+        if raw["architectures"][0] in (
+            "Qwen4ExpForConditionalGeneration",
+            "HYV4FlashForConditionalGeneration",
+        ):
             quant = build_model(raw).quant
         else:
             quant = parse_quantization_config(raw, layer_qualified_exclusions=True)
@@ -2890,11 +2893,9 @@ def dflash2():
     return work_floors._dflash2_model(str(GLM52_NVFP4), str(GLM53_DFLASH2), D_W)
 
 
-def _dflash2_workload(prefill, decode, depth=7):
-    from model.work.speculative import aggregate_workload
-
+def _speculative_totals(prefill, decode, depth=7) -> dict:
     geometry = {"draft_tokens": depth, "max_model_len": 8192, "prefill": prefill, "decode": decode}
-    totals = {
+    return {
         "matmul_tokens": sum(q for _, q in prefill) + sum(q for _, q in decode),
         "prefill_tokens": sum(q for _, q in prefill),
         "prefill_requests": len(prefill),
@@ -2904,7 +2905,12 @@ def _dflash2_workload(prefill, decode, depth=7):
         "decode_kv": sum(kv - q for kv, q in decode),
         "speculative_geometry": {json.dumps(geometry): 1},
     }
-    return aggregate_workload(totals, "dflash2")
+
+
+def _dflash2_workload(prefill, decode, depth=7):
+    from model.work.speculative import aggregate_workload
+
+    return aggregate_workload(_speculative_totals(prefill, decode, depth), "dflash2")
 
 
 def test_dflash2_window_pairs_match_brute_force():
@@ -5307,3 +5313,315 @@ def test_the_draft_cache_has_the_dtype_its_arch_stores(arch_type, config, kv_byt
     model = work_floors._model_for_spec({"arch_type": arch_type, "config": str(config)})
     (draft_kv,) = [s.attn for s in model.layers if s.tag == "dflash2_context_kv"]
     assert draft_kv.kv_dtype_bytes == kv_bytes
+
+
+# ---------------------------------------------------------------------------
+# Hy4.1-flash (HYV4FlashForConditionalGeneration), text decoder and DFly draft: 12
+# pooled-index sparse layers (32 heads) and 30 window-512 layers (64 heads), gated MLA
+# over a 576-wide latent, four gated residual streams, Engram at layers 1/11/21/31, a
+# 512-expert top-16 MoE on a 1536-wide latent after the dense layer 0. Every number is
+# read by hand off config.json and the safetensors headers of
+# RadixArk/Hy4.1-flash-NVFP4 @ 1e84bce5.
+# ---------------------------------------------------------------------------
+
+HY_SNAPSHOT = Path(
+    "/scratch/hf/hub/models--RadixArk--Hy4.1-flash-NVFP4/snapshots/"
+    "1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9"
+)
+HY_CONFIG = Path(__file__).resolve().parents[1] / "model/config/hy41_flash_nvfp4.json"
+
+HY_H, HY_V = 3072, 120_832
+HY_W = 4 * HY_H  # four streams
+HY_TABLE = HY_V * HY_H  # embed_tokens and (untied) lm_head
+HY_DSA_LAYERS = (0, 1, *range(5, 42, 4))
+
+
+def _hy_mla(heads: int) -> int:
+    """q_a, kv_a, q_b, kv_b (W_UK 192 + W_UV 256 per head), linear_gate, o_proj."""
+    return (
+        1024 * HY_H + 576 * HY_H + heads * 256 * 1024 + heads * 448 * 512 + 2 * heads * 256 * HY_H
+    )
+
+
+# The index: query 2048x1024, token key 128x3072, head weight 16x3072 (BF16), then the
+# value and gate poolings 128x128 (FP32).
+HY_INDEX_BF16 = 2048 * 1024 + 144 * HY_H
+HY_POOLING = 2 * 128 * 128
+# One layer's two hc_fn 8x12288 (FP32).
+HY_HC = 2 * 8 * HY_W
+HY_DENSE = 3 * 13_824 * HY_H
+HY_ROUTER = 512 * HY_H
+HY_LATENT = 2 * 1536 * HY_H
+HY_EXPERT = 3 * 1536 * 1536
+HY_SHARED = 3 * 1536 * HY_H
+HY_ENGRAM = 5 * HY_H * 16 * 96  # four keys and a value from 16 rows of 96
+HY_ENGRAM_ROWS = 164_994_380 + 164_999_008 + 165_004_086 + 165_008_942
+# BF16 vectors: q_a/kv_a norms and four RMSNorms per layer, token_key_norm; the Engram's
+# lookup norm, biases, key/query norms, scales and value norm; the final norm.
+HY_VEC_BF16 = 42 * (1024 + 512 + 4 * HY_H) + 12 * 128 + 4 * (16 * 96 + 5 * HY_H + 13 * HY_H) + HY_H
+# FP32 vectors: sinks, pooled-key norm and group_ape, hc_base + hc_scale, the head's base
+# and scale, the router's selection bias.
+HY_VEC_FP32 = 12 * 32 + 30 * 64 + 12 * (128 + 4 * 128) + 42 * 2 * 10 + 5 + 41 * 512
+HY_BF16 = (
+    12 * (_hy_mla(32) + HY_INDEX_BF16)
+    + 30 * _hy_mla(64)
+    + HY_DENSE
+    + 41 * (HY_ROUTER + HY_LATENT + HY_SHARED)
+    + 4 * HY_ENGRAM
+    + HY_VEC_BF16
+)
+HY_FP32 = 12 * HY_POOLING + 42 * HY_HC + 4 * HY_W + HY_VEC_FP32
+HY_PARAMS = HY_BF16 + HY_FP32 + 41 * 512 * HY_EXPERT + HY_ENGRAM_ROWS * 96 + 2 * HY_TABLE
+# DFly: five layers (32-head MLA, SwiGLU 9216, q_a/kv_a and three RMSNorms, sinks), the
+# final norm; fusion (6144 -> 3072, two norms, three gates); correction (gate and up
+# 6144 -> 3072 each, down to rank 128, full vocabulary, two norms, seven slot scales).
+HY_DFLY_LAYER = _hy_mla(32) + 3 * 9216 * HY_H + 1024 + 512 + 3 * HY_H + 32
+HY_DFLY_FUSION = 2 * HY_H * HY_H + 5 * HY_H
+HY_DFLY_CORRECTION_MM = 6144 * 6144 + 128 * 3072 + HY_V * 128
+HY_DFLY = 5 * HY_DFLY_LAYER + HY_H + HY_DFLY_FUSION + HY_DFLY_CORRECTION_MM + 2 * HY_H + 7
+
+
+@pytest.fixture(scope="module")
+def hy():
+    return load_model(HY_CONFIG)
+
+
+def _hy_speculative(prefill, decode):
+    from model.work.speculative import aggregate_workload
+
+    return aggregate_workload(_speculative_totals(prefill, decode), "dfly")
+
+
+def test_hy41_registry_and_schedule(hy):
+    from model.work.models import hy41_flash
+    from model.work.speculative import proposer_for
+
+    assert REGISTRY["HYV4FlashForConditionalGeneration"] is hy41_flash.build
+    assert hy.num_layers == 42
+    body = {stack.tag: stack.layers for stack in hy.layers if stack.stage is None}
+    assert body == {
+        "dsa_dense": (0,),
+        "dsa_engram1": (1,),
+        "swa_engram11": (11,),
+        "dsa_engram21": (21,),
+        "swa_engram31": (31,),
+        "dsa": (5, 9, 13, 17, 25, 29, 33, 37, 41),
+        "swa": tuple(i for i in range(42) if i not in HY_DSA_LAYERS and i not in (11, 31)),
+    }
+    stages = {stack.stage for stack in hy.layers if stack.stage}
+    assert proposer_for(stages) == "dfly"
+
+
+def test_hy41_hand_derived_params(hy):
+    assert (HY_PARAMS, HY_DFLY) == (218_938_402_893, 852_112_039)
+    params = hy.label(Workload.causal_lm(decode=[4096])).params
+    assert params["total"] == HY_PARAMS
+    # 16 of 512 experts, and 16 table rows of 96 in each Engram layer.
+    idle = 41 * 496 * HY_EXPERT + (HY_ENGRAM_ROWS - 4 * 16) * 96
+    assert params["activated"]["with_embed_head"] == HY_PARAMS - idle
+    assert compute_parameter_counts(HY_CONFIG)["total"] == HY_PARAMS
+    assert hy.label(_hy_speculative([], [[4104, 8]])).params["total"] == HY_PARAMS + HY_DFLY
+
+
+@pytest.mark.skipif(not HY_SNAPSHOT.exists(), reason="Hy4.1-flash checkpoint not present")
+def test_hy41_params_and_bytes_reconcile_with_the_safetensors_headers(hy):
+    """Left out: the vision tower, the draft's never-run confidence head, the Engram token
+    map, and the experts' FP32 global scales (the blocks' FP8 scales count as bytes)."""
+    import struct
+
+    index = json.loads((HY_SNAPSHOT / "model.safetensors.index.json").read_text())
+    elements = defaultdict(int)
+    stored = defaultdict(int)
+    for shard in sorted(set(index["weight_map"].values())):
+        with open(HY_SNAPSHOT / shard, "rb") as handle:
+            header = json.loads(handle.read(struct.unpack("<Q", handle.read(8))[0]))
+        for name, tensor in header.items():
+            if name == "__metadata__" or name.startswith("vit."):
+                continue
+            if "confidence_head" in name or name.endswith("lookup_table"):
+                continue
+            count = math.prod(tensor["shape"])
+            expert = ".mlp.experts." in name
+            if expert and ("input_scale" in name or "scale_2" in name):
+                continue
+            if "dfly_layers" in name:
+                part = "draft"
+            elif expert:
+                part = "experts"
+            elif "embed_tokens" in name or "multi_head_embedding" in name:
+                part = "gathered"
+            else:
+                part = "body"
+            stored[part] += count * {"BF16": 2, "F32": 4, "F8_E4M3": 1, "U8": 1}[tensor["dtype"]]
+            if not (expert and "scale" in name):
+                elements[part] += count * (2 if tensor["dtype"] == "U8" else 1)
+    assert elements["draft"] == HY_DFLY
+    assert sum(elements.values()) - HY_DFLY == HY_PARAMS
+    assert stored["body"] == 2 * (HY_BF16 + HY_TABLE) + 4 * HY_FP32
+    assert stored["draft"] == 2 * HY_DFLY
+    experts = sum(
+        stack.count * group.total_count * hy.weight_bytes_per_instance(group)
+        for stack in hy.layers
+        for group in stack.ffn.matmul_groups()
+        if group.routed
+    )
+    assert experts == stored["experts"]
+
+
+def test_hy41_precision_follows_the_checkpoint(hy):
+    groups = {
+        f"{stack.tag}.{group.name}": group
+        for stack in hy.layers
+        for group in (
+            *stack.attn.matmul_groups(),
+            *stack.ffn.matmul_groups(),
+            *stack.extra_matmuls,
+            *(stack.mixer.matmul_groups() if stack.mixer else ()),
+        )
+    }
+    assert {name for name, g in groups.items() if hy.matmul_compute_dtype(g) == "fp4"} == {
+        name for name in groups if name.split(".")[-1] in ("expert_gate_up", "expert_down")
+    }
+    fp32 = {name.split(".", 1)[1] for name, g in groups.items() if g.storage_dtype == "fp32"}
+    assert fp32 == {
+        "ihc.attn_gates",
+        "ihc.mlp_gates",
+        "indexer.pool_value",
+        "indexer.pool_gate",
+    }
+    raw = json.loads(HY_CONFIG.read_text())
+    ignore = raw["quantization_config"]["ignore"]
+    ignore.remove("model.layers.*.mlp.shared_experts*")
+    with pytest.raises(ValueError, match="only routed experts"):
+        build_model(raw)
+
+
+def _hy_flops(tokens: int, sampled: int, scored: int, selected: int, window: int) -> dict:
+    """FLOPs from the brute-forced (query, group) and (query, key) counts of one layer."""
+    mla = 12 * (_hy_mla(32) + HY_INDEX_BF16 + HY_POOLING) + 30 * _hy_mla(64)
+    return {
+        "attn_proj": 2 * tokens * mla,
+        # 16 x 128 per scored group; per key and head 576 for Q.K and 512 for P.V.
+        "attn_internal": 12 * (4096 * scored + 2 * 32 * 1088 * selected)
+        + 30 * 2 * 64 * 1088 * window,
+        "ffn": 2 * tokens * (HY_DENSE + 41 * (HY_LATENT + 16 * HY_EXPERT + HY_SHARED)),
+        "router": 2 * tokens * 41 * HY_ROUTER,
+        "lm_head": 2 * sampled * HY_TABLE,
+        # Gates, then 42 x 2 pre contractions and as many posts; the collapsing head
+        # (4 x 12288 and one contraction) only where logits are sampled.
+        "residual_mix": tokens * (2 * 42 * HY_HC + 168 * 2 * HY_W)
+        + sampled * (2 * 4 * HY_W + 2 * HY_W),
+        "engram": tokens * 4 * (2 * HY_ENGRAM + 2 * HY_W),
+    }
+
+
+def _hy_counts(contexts) -> tuple[int, int, int]:
+    """Per layer, over queries at ``contexts`` (own key included): groups scored, keys
+    selected, keys in the window, by walking the groups."""
+    scored = selected = window = 0
+    for context in contexts:
+        position = context - 1
+        older = position // 4
+        scored += older
+        selected += min(older, 511) * 4 + position % 4 + 1
+        window += min(context, 512)
+    return scored, selected, window
+
+
+def test_hy41_flop_goldens(hy):
+    prefill = hy.label(Workload.causal_lm(prefill=[(8192, 0)]))
+    assert prefill.flops == _hy_flops(8192, 1, *_hy_counts(range(1, 8193)))
+    chunk = hy.label(Workload.causal_lm(prefill=[(1000, 1501)]))
+    assert chunk.flops == _hy_flops(1000, 1, *_hy_counts(range(1502, 2502)))
+    # At context 4096: 1023 older groups, 2044 + 4 keys, 512 in the window.
+    assert _hy_counts([4096]) == (1023, 2048, 512)
+    decode = hy.label(Workload.causal_lm(decode=[4096] * 256))
+    assert decode.flops == _hy_flops(256, 256, 256 * 1023, 256 * 2048, 256 * 512)
+
+
+def test_hy41_byte_goldens(hy):
+    weights = 2 * (HY_BF16 + HY_TABLE) + 4 * HY_FP32
+    assert weights == 13_272_595_764
+    # 256 decodes at context 4096. Per request an index layer reads 1023 entries (128
+    # FP8 + an FP32 scale) and min(4095, 2044 + 1 + 2) keys of 1152 B, appends one key
+    # and completes one group; a window layer reads 511 keys and appends one.
+    decode = hy.label(Workload.causal_lm(decode=[4096] * 256))
+    gathered = 256 * (2 * HY_H + 4 * 16 * 192)
+    assert decode.bytes["weights"] == weights + gathered
+    rows = {s.name: s.bytes_total for s in decode.segments}
+    assert rows["dsa.indexer.decode"] == 9 * 256 * 1023 * 132
+    assert rows["dsa.attn.decode"] == 9 * 256 * 2047 * 1152
+    assert rows["swa.attn.decode"] == 28 * 256 * 511 * 1152
+    assert rows["dsa.index_cache_append"] == 9 * 256 * 132
+    # A fresh prefill reads nothing; a window layer keeps its last 511 keys.
+    prefill = hy.label(Workload.causal_lm(prefill=[(8192, 0)]))
+    assert prefill.bytes["weights"] == weights + 8192 * (2 * HY_H + 4 * 16 * 192)
+    assert prefill.bytes["kv"] == 12 * (8192 * 1152 + 2048 * 132) + 30 * 511 * 1152
+
+
+def test_hy41_dfly_goldens(hy):
+    """Two requests verify after 4096 and 100 committed tokens, beside a prefill, which
+    does not draft."""
+    target = replace(_hy_speculative([[0, 64]], [[4104, 8], [108, 8]]), stages={})
+    body = hy.label(target)
+    label = hy.label(_hy_speculative([[0, 64]], [[4104, 8], [108, 8]]))
+    draft = {key: label.flops[key] - body.flops[key] for key in label.flops}
+    rows = 2 * 7
+    # The last committed token attends 2044 + 4 keys at context 4096, all 100 at 100;
+    # seven rows attend them and 1..7 keys of the block.
+    selected = 2048 + 100
+    pairs = 7 * selected + 2 * 28
+    assert draft == {
+        "attn_proj": 5 * 2 * rows * _hy_mla(32),
+        "attn_internal": 5 * 2 * 32 * 1088 * pairs,
+        "ffn": 2 * rows * (5 * 3 * 9216 * HY_H + HY_DFLY_CORRECTION_MM) + 2 * 2 * (2 * HY_H * HY_H),
+        "router": 0,
+        "lm_head": 2 * rows * HY_TABLE,
+        "residual_mix": 0,
+        "engram": 0,
+    }
+    # Weights once (the head is the target's); the selected keys, no write.
+    assert label.bytes["weights"] - body.bytes["weights"] == 2 * HY_DFLY
+    assert label.bytes["kv"] - body.bytes["kv"] == 5 * 1152 * selected
+
+
+def test_hy41_prefill_only_step_keeps_the_draft_rows_at_zero(hy):
+    """A location map needs one row set for every step of a deployment."""
+    idle = hy.label(_hy_speculative([[0, 64]], []))
+    busy = hy.label(_hy_speculative([[0, 64]], [[4104, 8]]))
+    assert [s.name for s in idle.segments] == [s.name for s in busy.segments]
+    body = hy.label(replace(_hy_speculative([[0, 64]], []), stages={}))
+    assert (idle.flops, idle.bytes) == (body.flops, body.bytes)
+    assert all(
+        s.flops_total == s.bytes_total == 0 for s in idle.segments if s.name.startswith("dfly")
+    )
+
+
+def test_hy41_split_steps_do_the_attention_of_one(hy):
+    """Cutting a prompt into chunks changes no attention FLOP and no index write."""
+    whole = hy.label(Workload.causal_lm(prefill=[(5003, 0)]))
+    cuts = [(1, 0), (510, 1), (1539, 511), (2953, 2050)]
+    parts = [hy.label(Workload.causal_lm(prefill=[cut])) for cut in cuts]
+
+    def rows(label, suffix, kind):
+        return sum(getattr(s, kind) for s in label.segments if s.name.endswith(suffix))
+
+    assert whole.flops["attn_internal"] == sum(part.flops["attn_internal"] for part in parts)
+    assert rows(whole, "index_cache_append", "bytes_total") == sum(
+        rows(part, "index_cache_append", "bytes_total") for part in parts
+    )
+
+
+def test_hy41_refuses_configs_it_does_not_model(hy):
+    for scope, key, value, match in (
+        ("text_config", "engram_fp8_embedding", True, "iHC residual and BF16 Engram"),
+        ("text_config", "gated_mla", False, "gated MLA"),
+        ("text_config", "compressed_indexer_group_topk", 256, "IndexPool"),
+        (None, "dfly_has_own_lm_head", True, "DFly"),
+    ):
+        raw = json.loads(HY_CONFIG.read_text())
+        target = raw[scope] if scope else raw
+        assert key in target
+        target[key] = value
+        with pytest.raises(ValueError, match=match):
+            build_model(raw)

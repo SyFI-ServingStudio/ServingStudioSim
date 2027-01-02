@@ -73,6 +73,7 @@ mod residual_norm;
 mod residual_stream_map;
 mod rope_rotate;
 mod paired_norm;
+mod pooled_key_index;
 mod recurrent_state_copy;
 mod speculative_sampling;
 mod rms_norm;
@@ -125,7 +126,9 @@ pub use gdn::{
 pub use paired_norm::paired_rms_norm;
 pub use recurrent_state_copy::{recurrent_state_copy, RecurrentStateBytes};
 pub use speculative_sampling::speculative_rejection_sample;
-pub use hyper_connection::{grouped_rms_norm, hc_combine, hc_combine_norm, hc_down_silu, hc_up_gate_mix, scaled_silu, GatedAddend, PendingCombine, SublayerOutput};
+pub use hyper_connection::{
+    grouped_rms_norm, hc_combine, hc_combine_norm, hc_down_silu, hc_fused_post_pre_rms_norm, hc_up_gate_mix, scaled_silu, GatedAddend, PendingCombine, StreamGateWeights, SublayerOutput,
+};
 pub use ngram_embedding::{embedding_row_gather, ple_gate, ple_ngram_ids, ple_short_conv, PleShortConvRequests, RowGatherTable};
 pub use sparse_gqa::{sparse_attention_prepare, sparse_gqa_attention, sparse_gqa_indexer, PreparedSparseAttention, SparseGqaDecode, SparseGqaIndexer};
 pub use grouped_gemm::{fp8_block_quant, fp8_blockscale_grouped_gemm, grouped_gemm, moe_finalize_routing, vllm_fused_moe, ExpertLoad, FusedMoeLaunch};
@@ -142,15 +145,18 @@ pub use mhc::{
 };
 pub use mhc_carried_mixes::{mhc_combine_rms_norm, mhc_mix_stats_sinkhorn, mhc_post_combine_rms_norm, MhcCarriedMixes, MhcMixWeights};
 pub use mla_fused_launches::{
-    batched_gemm_group_fp8_quant, merge_key_banks, mla_latent_norm_rope_cache_write, mla_query_norm_fp8_quant, mla_query_rope_fp8_quant, moe_nvfp4_input_staging,
+    batched_gemm_group_fp8_quant, merge_key_banks, mla_latent_norm_rope_cache_write, mla_query_norm_fp8_quant, mla_query_rope_fp8_quant, mla_rope_cache_write_query_concat, moe_nvfp4_input_staging,
     IndexKey, IndexQuery,
 };
-pub use mla_rope::{dsa_index_query_rope_quant, mla_query_rope, mla_rope_quantize, QuantizedMla};
+pub use mla_rope::{dsa_index_query_rope_hadamard_quant, dsa_index_query_rope_quant, mla_query_rope, mla_rope_quantize, QuantizedMla};
 pub use moe_finalize_shared::moe_finalize_fuse_shared;
 pub use moe::{bf16_fused_moe, fused_moe, ExpertRouting, ExpertWeights, MoeOutputs};
 pub use moe_ep::{sigmoid_topk_select, gathered_fused_moe, grouped_topk_select, moe_ep_all_gather, moe_ep_quantized_all_gather, moe_ep_reduce_scatter, ExpertParallelGroup};
 pub use moe_p2p::{moe_p2p_combine, moe_p2p_dispatch, PointToPointExchange};
 pub use moe_select::{moe_align_block_size, moe_sink_gate_select, ExpertBlockRows};
+pub use pooled_key_index::{
+    expand_selected_pools, pooled_key_logits_prefill, pooled_key_logits_verify, pooled_key_topk_prefill, pooled_key_topk_verify, update_pooled_keys, write_pooled_keys, PooledKeyIndex, PoolRows,
+};
 pub use paged_sparse_mla::{paged_sparse_mla, CompressedKeys, PagedLatentAttention};
 pub use paged_attention::{DecodeWindow, fused_fp8_qkv_kv_cache, paged_batch_decode, paged_batch_prefill, qk_rms_norm_rope_gate};
 pub use quant::{attach_expert_weight_scale, attach_packed_weight_scale, fp8_quant_with_scale_layout, fp8_per_token_group_quant, gated_static_fp8_quant, hadamard_fp8_quant, nvfp4_quant, static_fp8_quant, transpose_block_scale};
@@ -171,7 +177,7 @@ pub use tensor_parallel::{
 };
 pub use elementwise::{
     add, copy_layout, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
-    elementwise_with_bytes, embedding, embedding_backward, embedding_backward_new_gradient, embedding_with_token_ids, rope_backward, row_reduction, row_stream, swiglu, StateCopy,
+    elementwise_with_bytes, embedding, embedding_backward, embedding_backward_new_gradient, embedding_with_token_ids, rope_backward, row_reduction, row_stream, store_rows, swiglu, StateCopy,
 };
 pub use flash_attention_train::{flash_attention_train_backward, flash_attention_train_forward};
 pub use optimizer::{multi_tensor_adam, multi_tensor_l2norm};
@@ -185,7 +191,7 @@ pub use rms_norm::{per_head_rms_norm, rms_norm, rms_norm_backward, rms_norm_back
 pub use sparse_mla_spec::{
     RECENT_CONTIGUOUS, UNIQUE_SCATTERED,
     causal_tail_mqa_logits, causal_tail_mqa_logits_with, causal_tail_topk, causal_tail_topk_with, dsa_index_cache_append, gather_prefill_index_keys, mla_cache_append,
-    sparse_index_remap, sparse_mla_prefill, sparse_mla_shard_exchange, sparse_mla_spec_verify, sparse_mla_causal_tail_prefill, sparse_mla_spec_verify_with, sparse_mla_window_prefill, fused_index_topk_prefill,
+    sparse_index_remap, sparse_mla_prefill, sparse_mla_shard_exchange, sparse_mla_spec_verify, sparse_mla_causal_tail_prefill, sparse_mla_packed_prefill, sparse_mla_request_groups, sparse_mla_spec_verify_with, sparse_mla_window_prefill, fused_index_topk_prefill,
     paged_index_logits_decode, paged_index_topk_decode, DecodeIndexing, LaunchLog, PagedIndexCache, SparseDecodeContext, SparseLatentAttention, TokenIndexer,
 };
 pub use speculative_draft::{dspark_markov_steps, sliding_window_block_attention, BlockQueryKv};

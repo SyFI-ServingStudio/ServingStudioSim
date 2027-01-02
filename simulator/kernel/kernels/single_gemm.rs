@@ -99,6 +99,24 @@ fn fp8_tensor_m_axis() -> Vec<u32> {
     m
 }
 
+/// `m` axis of SGLang's BF16 linear inside a CUDA graph (`sglang_bf16_dispatch`, and
+/// `sglang_fused_a_dispatch`, which is the same layer above 16 rows).
+///
+/// Up to 16 rows FlashInfer's kernel is tuned at 1, 2, 4, 8 and 16 and a runtime `m` takes the
+/// next bucket's, so both ends of every bucket are measured. Above, `use_cutedsl_bf16_gemm`
+/// (sglang/kernels/ops/gemm/cutedsl_bf16_gemm.py) hands the shape from SGLang's own kernel to
+/// cuBLAS after 24, 40, 48, 64, 72, 128 or 512 rows, as `n` and `k` decide, and in that range may
+/// take only an `m` that does not fill its last 16-row tile: the axis steps by 8 up to 128 and
+/// has the first `m` past every limit.
+fn sglang_bf16_m_axis() -> Vec<f64> {
+    Axis::sorted([
+        Axis::values([1, 2, 3, 4, 5, 8, 9, 16, 17]),
+        Axis::arithmetic(24, 128, 8),
+        Axis::values([25, 41, 49, 65, 73, 129, 513]),
+        Axis::token_axis(),
+    ])
+}
+
 impl KernelSpec for SingleGemmSpec {
     type Config = SingleGemmKernelConfig;
     type Input = SingleGemmKernelInput;
@@ -112,14 +130,15 @@ impl KernelSpec for SingleGemmSpec {
         SweepGrid::new(vec![Axis::chain([Axis::pow2(0, 4), Axis::token_axis()])])
     }
 
-    /// The backends tuned per token bucket are measured around their buckets.
+    /// The backends that change kernels at known rows are measured on both sides of them.
     fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
         let axis = match backend {
-            "flashinfer_mxfp8" | "flashinfer_mxfp8_prequantized" => hybrid_bucket_m_axis(),
-            "flashinfer_fp8_tensor" => fp8_tensor_m_axis(),
+            "flashinfer_mxfp8" | "flashinfer_mxfp8_prequantized" => Axis::values(hybrid_bucket_m_axis()),
+            "flashinfer_fp8_tensor" => Axis::values(fp8_tensor_m_axis()),
+            "sglang_bf16_dispatch" | "sglang_fused_a_dispatch" => sglang_bf16_m_axis(),
             _ => return None,
         };
-        let grid = SweepGrid::new(vec![Axis::values(axis)]);
+        let grid = SweepGrid::new(vec![axis]);
         let infeasible = Self::infeasible_mask(config, &grid);
         let rows = Self::enumerate(config, &grid, backend);
         Some(BackendGrid::new(grid, &["m"], Self::cache_kind(backend), infeasible, rows))
@@ -391,6 +410,18 @@ mod tests {
         }
         let tensor = axis(&cfg, "flashinfer_fp8_tensor");
         assert!(tensor.windows(2).all(|w| w[0] >= 8192.0 || w[1] - w[0] <= 64.0));
+    }
+
+    #[test]
+    fn sglangs_bf16_linear_is_measured_on_both_sides_of_every_switch() {
+        let cfg = SingleGemmKernelConfig { backends: vec!["sglang_bf16_dispatch"], dtype: DType::Bf16, ..mxfp8_cfg() };
+        for backend in ["sglang_bf16_dispatch", "sglang_fused_a_dispatch"] {
+            let axis = axis(&cfg, backend);
+            for last in [1, 2, 4, 8, 16, 24, 40, 48, 64, 72, 128, 512] {
+                assert!(axis.contains(&f64::from(last)) && axis.contains(&f64::from(last + 1)), "{backend}: {last}");
+            }
+            assert!(axis.windows(2).all(|w| w[0] < w[1]), "axis must be strictly increasing");
+        }
     }
 
     /// A backend's rows are the same whichever candidates stand beside it. They

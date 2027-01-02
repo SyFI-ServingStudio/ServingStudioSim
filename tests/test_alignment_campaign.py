@@ -70,7 +70,7 @@ HOST_ROOT = PACK_ROOT / "hosts"
 
 #: Draft counters of a pack whose depth differs from the synthetic pass's five
 #: positions, copied unchanged from that pack's own captured workload pass
-#: (`spec_decode_metrics.json`, replay Prometheus delta over diverse_100).
+#: (`spec_decode_metrics.json`, over diverse_100).
 CAPTURED_SPEC_METRICS = {
     "glm54_nvfp4_b200_dp8_ep8": {
         "schema_version": 1,
@@ -117,6 +117,15 @@ CAPTURED_SPEC_METRICS = {
             "5": 10404,
             "6": 9863,
             "7": 9353,
+        },
+    },
+    "hy41_flash_nvfp4_b200_sglang_dfly": {
+        "schema_version": 1,
+        "num_drafts": 22733,
+        "draft_tokens": 159131,
+        "accepted_tokens": 112700,
+        "accepted_tokens_per_position": {
+            "0": 20111, "1": 18540, "2": 17190, "3": 15975, "4": 14921, "5": 13634, "6": 12329,
         },
     },
     "kimi_k31_pro_nvfp4_b200x2_tp8dp2_ep16": {

@@ -183,6 +183,14 @@ fn glm53_flash_nvfp4_pipeline_calls_have_locations() {
 }
 
 #[test]
+fn hy41_flash_calls_have_locations() {
+    for tp_size in [1, 2] {
+        assert_covers("hy41_flash", "hy41_flash_sglang_nvfp4_dfly", B200, "hy41_flash_nvfp4.json", &[],
+            json!({"fp8": false, "tp_size": tp_size, "draft_tokens": 7, "max_running_requests": 128, "chunked_prefill_size": 8192}));
+    }
+}
+
+#[test]
 fn inkling_calls_have_locations() {
     for (model_config, tp_size) in [("inkling_small_nvfp4.json", 4), ("inkling_nvfp4.json", 8)] {
         assert_covers("inkling", "inkling_vllm_nvfp4_rel_attn_moe", B200, model_config, &[], json!({"tp_size": tp_size}));

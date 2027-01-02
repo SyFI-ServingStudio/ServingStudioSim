@@ -83,5 +83,9 @@ def flashinfer_cutedsl_bf16(**_args: Any) -> str:
     return "single_gemm.flashinfer_cutedsl_bf16"
 
 
+def sglang_bf16_dispatch(**_args: Any) -> str:
+    return "single_gemm.sglang_bf16_dispatch"
+
+
 def flashinfer_mxfp8(**_args: Any) -> str:
     return "single_gemm.flashinfer_mxfp8"

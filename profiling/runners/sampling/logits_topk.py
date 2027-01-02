@@ -24,6 +24,7 @@ from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
+from profiling.runners.sglang_call import profile_call
 
 _SEED = 0
 
@@ -195,3 +196,35 @@ def profile_logits_topk_flashinfer(
         raise OOMError("flashinfer logits_topk ran out of CUDA memory") from exc
     except (RuntimeError, AssertionError) as exc:
         raise KernelLaunchFailed(str(exc)) from exc
+
+
+def profile_logits_topk_flashinfer_unsorted(
+    num_rows: int,
+    num_columns: int,
+    top_k: int,
+    dtype: DType | str,
+) -> ComputeMetrics:
+    """``flashinfer.top_k(scores, k)``, as SGLang's pooled-key indexer calls it in prefill
+    (``_topk``, ``srt/models/hunyuan_v4_flash.py``)."""
+    args = _validate_args(num_rows, num_columns, top_k, dtype)
+    # The indexer pads its scores to whole 128 columns. The kernel reads outside alignment at
+    # other widths: 8191 columns fault, and the fault takes the whole batch of specs down.
+    if args.num_columns % 128:
+        raise ProfilerNotImplemented(
+            f"logits_topk:flashinfer_unsorted takes whole 128 columns, not {args.num_columns}"
+        )
+
+    def prepare(torch: Any) -> tuple[Any, float]:
+        from flashinfer import top_k as flashinfer_top_k
+
+        scores = _build_scores(torch, args)
+
+        def kernel() -> Any:
+            return flashinfer_top_k(scores, args.top_k)
+
+        _, indices = kernel()
+        picked = scores.gather(1, indices).sort(dim=-1, descending=True).values
+        _check_against_torch(torch, scores, args.top_k, picked, indices)
+        return kernel, _logical_bytes(args)
+
+    return profile_call("logits_topk:flashinfer_unsorted", prepare)

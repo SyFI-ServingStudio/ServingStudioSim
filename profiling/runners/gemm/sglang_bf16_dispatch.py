@@ -8,26 +8,40 @@
 - ``single_gemm:sglang_tiny_or_linear``: the sparse indexer's BF16 projections
   (python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py, DeepseekV41Indexer.forward_wk and
   head_weights_raw), ``tiny_gemm_bf16`` up to ``_tiny_gemm_max_m(n, k)`` rows, else ``F.linear``.
+- ``single_gemm:sglang_bf16_dispatch``: a BF16 linear layer as a CUDA graph captures it
+  (python/sglang/srt/layers/quantization/unquant.py, ``_bf16_gemm_dispatch_impl``): FlashInfer's
+  ``mm_bf16`` tuned per row bucket up to 16 rows, then SGLang's CuTe DSL kernel where its table
+  takes the shape, else ``F.linear``.
+- ``single_gemm:sglang_fused_a_dispatch``: MLA's fused query and KV down projection
+  (``linear_with_fused_a_gemm``), ``dsv3_fused_a_gemm`` up to 16 rows, else the same layer.
 
-Both thresholds come from SGLang's helpers, so the runner cannot disagree with the pinned checkout.
+Every threshold comes from SGLang, so the runner cannot disagree with the pinned checkout.
+
+SGLang tunes ``mm_bf16`` once per deployment, at startup, and every later start reads the stored
+choices. The runner does the same with ``autotune_cached``: the first spec of a weight shape tunes
+all its buckets on 16 rows, as SGLang's startup does, and later processes read the file.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import partial
+from functools import cache, partial
 from typing import Any
 
 from profiling.db.args import DType
 from profiling.profilers.copies import COUNT_COPIES
 from profiling.profilers.energy import Energy
 from profiling.profilers.timer import Timer
+from profiling.runners import tactic_labels
+from profiling.runners.autotune_cache import autotune_cached
 from profiling.runners.exceptions import KernelLaunchFailed, OOMError, ProfilerNotImplemented
 from profiling.runners.metrics import ComputeMetrics
 
 _ROUTER = "gemm_fp32_output:sglang_router_auto"
 _LINEAR = "gemm_fp32_output:sglang_linear_bf16_fp32"
 _TINY_OR_LINEAR = "single_gemm:sglang_tiny_or_linear"
+_DISPATCH = "single_gemm:sglang_bf16_dispatch"
+_FUSED_A = "single_gemm:sglang_fused_a_dispatch"
 _CHECK_ROWS = 256
 # How far a BF16 output may be from the FP32 product, as shares of the product's RMS: all values
 # together, and any one of them. On SM120 the error of F.linear at k=5120 is like that of a sum
@@ -66,6 +80,58 @@ def _tiny_or_linear_call(hidden: Any, weight: Any) -> Callable[[], Any]:
     if hidden.shape[0] <= _tiny_gemm_max_m(*weight.shape):
         return partial(tiny_gemm_bf16, hidden, weight)
     return partial(functional.linear, hidden, weight)
+
+
+@cache
+def _configure_sglang() -> None:
+    """What a server does before it builds the model: its defaults, and the BF16 backend."""
+    from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+    from sglang.srt.runtime_context import get_context
+
+    get_context().override_server_args().install()
+    initialize_bf16_gemm_config()
+
+
+def _linear_layer(weight: Any) -> Any:
+    import torch
+    from sglang.srt.layers.linear import ReplicatedLinear
+
+    _configure_sglang()
+    n, k = weight.shape
+    with torch.device("meta"):
+        layer = ReplicatedLinear(k, n, bias=False, params_dtype=weight.dtype)
+    layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+    return layer
+
+
+def _as_captured(call: Callable[[], Any]) -> Any:
+    """SGLang takes the tuned kernels only while it captures a graph. The timer runs eagerly."""
+    from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
+
+    with model_capture_mode():
+        return call()
+
+
+def _dispatch_call(hidden: Any, weight: Any) -> Callable[[], Any]:
+    import torch
+    from flashinfer.autotuner import autotune
+    from sglang.srt.layers.quantization.unquant import _BF16_LOW_M_AUTOTUNE_MAX_M
+
+    layer = _linear_layer(weight)
+    if hidden.shape[0] <= _BF16_LOW_M_AUTOTUNE_MAX_M:
+        rows = torch.randn(
+            (_BF16_LOW_M_AUTOTUNE_MAX_M, weight.shape[1]), dtype=hidden.dtype, device=hidden.device
+        )
+        with autotune_cached(autotune, tactic_labels.sglang_bf16_dispatch()):
+            layer(rows)
+    return partial(_as_captured, lambda: layer(hidden)[0])
+
+
+def _fused_a_call(hidden: Any, weight: Any) -> Callable[[], Any]:
+    from sglang.kernels.ops.gemm.fused_a_gemm import linear_with_fused_a_gemm
+
+    layer = _linear_layer(weight)
+    return partial(_as_captured, lambda: linear_with_fused_a_gemm(layer, hidden))
 
 
 def _check_output(actual: Any, dtype: Any, hidden: Any, weight: Any) -> None:
@@ -162,8 +228,22 @@ def profile_single_gemm_sglang_tiny_or_linear(
     return _profile(_TINY_OR_LINEAR, _tiny_or_linear_call, m, n, k, dtype, DType.BF16)
 
 
+def profile_single_gemm_sglang_bf16_dispatch(
+    m: int, n: int, k: int, dtype: DType | str
+) -> ComputeMetrics:
+    return _profile(_DISPATCH, _dispatch_call, m, n, k, dtype, DType.BF16)
+
+
+def profile_single_gemm_sglang_fused_a_dispatch(
+    m: int, n: int, k: int, dtype: DType | str
+) -> ComputeMetrics:
+    return _profile(_FUSED_A, _fused_a_call, m, n, k, dtype, DType.BF16)
+
+
 __all__ = [
     "profile_gemm_fp32_output_sglang_linear",
     "profile_gemm_fp32_output_sglang_router",
+    "profile_single_gemm_sglang_bf16_dispatch",
+    "profile_single_gemm_sglang_fused_a_dispatch",
     "profile_single_gemm_sglang_tiny_or_linear",
 ]

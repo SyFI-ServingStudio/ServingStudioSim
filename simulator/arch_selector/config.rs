@@ -30,7 +30,7 @@ pub use model_shared::spec::{ModelSpec, RoutingKind};
 use model_shared::spec::ArchParams;
 
 use crate::models::{
-    deepseek_v4, deepseek_v41, ergo, glm52, glm53_flash, glm54, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen35, qwen36_local, qwen3_moe,
+    deepseek_v4, deepseek_v41, ergo, glm52, glm53_flash, glm54, hy41_flash, inkling, kimi_k31, llama3, mimo_v2, minimax_m4, qwen35, qwen36_local, qwen3_moe,
     qwen4_exp,
 };
 
@@ -109,6 +109,7 @@ pub enum IterArchSel {
     Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(glm53_flash::archs::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2),
     Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(glm53_flash::archs::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2),
     Glm52SglangNvfp4TpDsaMoe(glm52::archs::Glm52SglangNvfp4TpDsaMoe),
+    Hy41FlashSglangNvfp4Dfly(hy41_flash::archs::Hy41FlashSglangNvfp4Dfly),
     InklingVllmNvfp4RelAttnMoe(inkling::archs::InklingVllmNvfp4RelAttnMoe),
     MimoV2VllmFp8SwaMoe(mimo_v2::archs::MimoV2VllmFp8SwaMoe),
     Qwen35VllmNvfp4GdnDense(qwen35::archs::Qwen35VllmNvfp4GdnDense),
@@ -164,6 +165,7 @@ impl IterArchSel {
             Self::Glm53FlashVllmNvfp4DpAttnEpMoeDflash2(arch) => arch,
             Self::Glm53FlashNvfp4DpAttnKdaTpFusedEpMoeDflash2(arch) => arch,
             Self::Glm52SglangNvfp4TpDsaMoe(arch) => arch,
+            Self::Hy41FlashSglangNvfp4Dfly(arch) => arch,
             Self::InklingVllmNvfp4RelAttnMoe(arch) => arch,
             Self::MimoV2VllmFp8SwaMoe(arch) => arch,
             Self::Qwen35VllmNvfp4GdnDense(arch) => arch,

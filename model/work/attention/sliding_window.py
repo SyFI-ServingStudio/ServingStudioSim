@@ -71,16 +71,20 @@ def _exact_request(interaction: AttnInteraction) -> tuple[int, int]:
     return int(query), int(cached)
 
 
-@dataclass
-class SlidingWindowGQA(GQA):
-    #: Keys a query sees, its own included (vLLM/FlashAttention window ``(W - 1, 0)``).
-    window: int = field(default=0, kw_only=True)
+class SlidingWindowGeometry:
+    """Exact per-request work of a causal sliding window.
 
+    Mixed into a dataclass spec that defines ``window``, ``flops_per_pair``,
+    ``kv_entry_bytes`` (one cached key) and ``phase_compute_dtype``.
+    """
+
+    split_attention_phases = True
     needs_request_geometry = True
 
-    def __post_init__(self) -> None:
-        if isinstance(self.window, bool) or not isinstance(self.window, int) or self.window < 1:
-            raise ValueError(f"sliding window must be a positive integer, got {self.window!r}")
+    #: Keys a query sees, its own included (vLLM/FlashAttention window ``(W - 1, 0)``).
+    window: int
+    flops_per_pair: float
+    kv_entry_bytes: float
 
     def _pairs(self, append: int, prefix: int) -> float:
         return capped_cumulative(prefix + append, self.window) - capped_cumulative(
@@ -124,3 +128,12 @@ class SlidingWindowGQA(GQA):
 
     def cache_write_bytes(self, wl: Workload) -> float:
         return sum(row.bytes for row in self.semantic_segments(wl) if row.bucket == "embedding")
+
+
+@dataclass
+class SlidingWindowGQA(SlidingWindowGeometry, GQA):
+    window: int = field(default=0, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.window, bool) or not isinstance(self.window, int) or self.window < 1:
+            raise ValueError(f"sliding window must be a positive integer, got {self.window!r}")

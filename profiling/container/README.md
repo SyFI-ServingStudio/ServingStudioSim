@@ -10,6 +10,7 @@ names their tags:
 | `vllm` | `vllm_env` | the vLLM reference engine (`reference_engines/vllm`): vLLM's official image pinned by digest, with the patches applied to its installed vLLM. Also runs vLLM alignment captures |
 | `sglang` | `sglang_env` | the SGLang reference engine (`reference_engines/sglang`): SGLang's official image pinned by digest, with the patches applied to its checkout, plus `nvtx`. Also runs SGLang alignment captures |
 | `sglang-ergo` | `sglang_ergo_env` | SGLang's image for Amazon Ergo (`reference_engines/sglang-ergo`), a later build with newer DeepGEMM and FlashInfer. Runs `mega_moe_relu2_postnorm`/`deepgemm_gathered_output` and `all_reduce`/`sglang_communicator` |
+| `sglang-hy41` | `sglang_hy41_env` | SGLang's image for Tencent Hy4.1-flash (`reference_engines/sglang-hy41`), with its Engram, IndexPool and iHC kernels. Also runs its alignment captures |
 | `flashinfer-kda` | `flashinfer_kda_env` | FlashInfer's KDA nightly, Torch 2.11 cu130, TVM/TIRx (`requirements/flashinfer_kda.txt`) |
 | `msa2` | `msa2_env` | MiniMax's official MSA v2 kernels (github.com/MiniMax-AI/MSA `nv_dev` at a pinned commit, in `/opt/msa`), CUDA 13.4, Torch 2.10 cu130, CuTe DSL 4.9 (`requirements/msa2.txt`) |
 | `vllm-deepgemm` | `vllm_deepgemm_e1f418c2_env` | DeepGEMM built at the revision SSEngine pins (`vllm-project/DeepGEMM` e1f418c2), on vLLM's official v0.33.0 image (Torch cu130). For the `mega_mhc` form that SSEngine runs and vLLM does not |

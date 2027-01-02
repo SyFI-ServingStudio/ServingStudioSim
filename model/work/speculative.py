@@ -12,6 +12,8 @@ mechanism, chosen by the stages the model declares:
 - **DSpark** also runs once: it projects the context of the target's rows,
   forwards one non-causal block of ``k`` rows per request (anchor first), and
   fixes the ``k`` drafts by a sequential rank-limited Markov bias.
+- **DFly** drafts at the start of a verify, so only for the requests that verify: one
+  causal block of ``k`` rows per request over keys the target already cached.
 """
 
 import json
@@ -20,7 +22,7 @@ from collections import defaultdict
 from dataclasses import replace
 
 from .core import AttnInteraction, Workload
-from .models import dflash2, dspark
+from .models import dflash2, dfly, dspark
 
 #: :attr:`Workload.stages` key for the proposer's first draft pass. It forwards
 #: the target's whole scheduled batch, because it is the pass that fills the MTP
@@ -35,6 +37,7 @@ PROPOSER_STAGES = {
     "mtp": frozenset({DRAFT_FIRST_STAGE, DRAFT_RECURRENT_STAGE}),
     "dflash2": frozenset(dflash2.STAGES),
     "dspark": frozenset(dspark.STAGES),
+    "dfly": frozenset(dfly.STAGES),
 }
 
 
@@ -154,6 +157,8 @@ def aggregate_workload(totals: dict, proposer: str | None = "mtp") -> Workload:
         stages = _dflash2_stages(result, endpoints, depth)
     elif proposer == "dspark":
         stages = dspark.stage_workloads(result, endpoints, depth)
+    elif proposer == "dfly":
+        stages = dfly.stage_workloads(result, depth)
     else:
         stages = {DRAFT_FIRST_STAGE: workload(target, endpoint_head=True)}
         if depth > 1:

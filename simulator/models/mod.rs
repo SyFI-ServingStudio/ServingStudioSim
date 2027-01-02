@@ -9,6 +9,7 @@ pub use model_ergo as ergo;
 pub use model_glm52 as glm52;
 pub use model_glm53_flash as glm53_flash;
 pub use model_glm54 as glm54;
+pub use model_hy41_flash as hy41_flash;
 pub use model_inkling as inkling;
 pub use model_kimi_k31 as kimi_k31;
 pub use model_llama3 as llama3;

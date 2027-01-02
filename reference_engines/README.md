@@ -17,6 +17,7 @@ kept as an official base plus our patches. One directory per engine:
 | `vllm-nightly` | main `c314ea5e` (2026-12-31) | `docker.io/vllm/vllm-openai:nightly-c314ea5e...` |
 | `sglang` | main `9d547e19` (2026-11-08) | `lmsysorg/sglang:nightly-dev-cu13-20261108-9d547e19` |
 | `sglang-ergo` | `f27c133c` (2026-12-01) | `lmsysorg/sglang:ergo` (amd64 only) |
+| `sglang-hy41` | `c7bde1f2` (2026-12-23) | `lmsysorg/sglang:hy4.1-flash` (amd64 pinned) |
 | `deepinfer` | main `a679bb8` | none; built from source on `nvidia/cuda:13.3.1-devel-ubuntu24.04` |
 
 Both tags are multi-platform indexes; BASE.yaml pins both platforms' manifests.
@@ -32,6 +33,11 @@ some weeks, so keep the built image; move to the first release that serves the m
 Ergo only from this later build, while the other SGLang kernels and captures were measured on
 the nightly. Its source is a private build close to `f27c133c` (BASE.yaml has the details), and
 its one patch is the alignment instrumentation that the B300 captures of 2026-12-02 ran.
+
+`sglang-hy41` is the same arrangement for Tencent Hy4.1-flash, whose Engram, IndexPool and iHC
+kernels and DFly drafter no earlier SGLang image has. Its image is ahead of `c7bde1f2` in the model's
+own files, so read the source in the image (or in `c7bde1f2` only for the shared parts). Its one
+patch is the alignment instrumentation.
 
 DeepInfer publishes no image (its README builds from source with
 `scripts/build.sh`), so its BASE.yaml pins the CUDA devel image its Dockerfile

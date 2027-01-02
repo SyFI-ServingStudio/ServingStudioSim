@@ -61,6 +61,13 @@ def selected_prefix_sum(n, topk: int, pool: int):
     return dense * (dense + 1) // 2 + tail
 
 
+def own_group_prefix_sum(n, groups: int, pool: int):
+    """``sum_{k=1..n}`` of the keys a query at context ``k`` attends when its own group,
+    up to itself, takes one of the ``groups`` selected: ``min(k, (groups - 1) * pool + 1
+    + (k - 1) mod pool)``."""
+    return n + selected_prefix_sum(n - 1, (groups - 1) * pool, pool)
+
+
 def selected_keys(k, topk: int, pool: int):
     # k <= 0 gives min(...) == k, so the outer max is the empty-context 0.
     return _maximum(_minimum(k, topk + k % pool), 0)

@@ -53,7 +53,7 @@ DOC = KernelDoc(
         "fuses in. Models use it wherever a tensor is normalized alone, for "
         "example before the attention projections. The input has m token rows "
         "of hidden features; input and weight are random normal. ε is 1e-6 "
-        "for flashinfer, sglang_cuda and vllm_gemma_native, 1e-5 for vllm_cuda, 1e-12 for "
+        "for flashinfer, sglang_cuda, sglang_jit and vllm_gemma_native, 1e-5 for vllm_cuda, 1e-12 for "
         "sglang_triton."
     ),
     category="Normalization",
@@ -65,14 +65,15 @@ DOC = KernelDoc(
         "GB/s = (2·m·hidden + hidden)·bytes per element / time",
         "vllm_gemma_native: y = x / √(mean(x²) + ε) · (1 + weight); same TFLOPS and GB/s "
         "counts as vllm_cuda",
-        "sglang_triton: counts as vllm_cuda, with a 4-byte weight; sglang_cuda: GB/s as vllm_cuda, "
+        "sglang_triton: counts as vllm_cuda, with a 4-byte weight; sglang_cuda and sglang_jit: GB/s as "
+        "vllm_cuda, "
         "no TFLOPS",
     ),
     default_metric="memory_bandwidth_gbps",
     method=(
         f"{CUPTI_METHOD} flashinfer, vllm_cuda and sglang_triton count only their norm kernel "
-        "(RMSNormKernel, rms_norm_kernel, fused_rmsnorm_kernel); vllm_gemma_native and "
-        "sglang_cuda count every launch of the call. All but flashinfer check one output against a "
+        "(RMSNormKernel, rms_norm_kernel, fused_rmsnorm_kernel); vllm_gemma_native, "
+        "sglang_cuda and sglang_jit count every launch of the call. All but flashinfer check one output against a "
         "PyTorch RMSNorm before timing."
     ),
     caveats=(
@@ -209,6 +210,28 @@ register(
         doc=BackendDoc(
             summary="FlashInfer's RMSNorm as built into SGLang's sgl_kernel library.",
             url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/layernorm.py",
+        ),
+    )
+)
+
+# SGLang's own RMSNorm on SM10x, compiled for the row width.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_jit",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.norm.rms_norm_sglang_jit",
+            function_name="profile_rms_norm_sglang_jit",
+        ),
+        table_name=KIND,
+        args_schema=RmsNormArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary="SGLang's RMSNorm compiled for its row width, as RMSNorm.forward_cuda calls it on SM10x.",
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/layernorm/norm.py",
         ),
     )
 )

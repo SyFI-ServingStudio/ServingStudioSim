@@ -50,7 +50,10 @@ from profiling.kernels import (
     dsa_paged_mqa_logits_decode,  # noqa: F401
     dsa_persistent_topk_decode,  # noqa: F401
     dsa_pooled_index_cache_update,  # noqa: F401
+    dsa_pooled_index_cache_write,  # noqa: F401
+    dsa_pooled_logits_decode,  # noqa: F401
     dsa_pooled_logits_page_table,  # noqa: F401
+    dsa_pooled_logits_prefill,  # noqa: F401
     dsa_pooled_topk_page_table,  # noqa: F401
     dsa_sparse_index_remap,  # noqa: F401
     dsa_sparse_mla_attention,  # noqa: F401
@@ -102,6 +105,7 @@ from profiling.kernels import (
     hc_combine,  # noqa: F401
     hc_combine_norm,  # noqa: F401
     hc_down_silu,  # noqa: F401
+    hc_fused_post_pre_rms_norm,  # noqa: F401
     hc_up_gate_mix,  # noqa: F401
     host_row_cache_admit,  # noqa: F401
     host_row_cache_copy,  # noqa: F401
@@ -136,6 +140,7 @@ from profiling.kernels import (
     mla_cache_append,  # noqa: F401
     mla_norm_rope_cache_write,  # noqa: F401
     mla_query_rope_fp8_quant,  # noqa: F401
+    mla_rope_cache_write_query_concat,  # noqa: F401
     mla_rope_quantize_fp8,  # noqa: F401
     moe_align_block_size,  # noqa: F401
     moe_alltoall,  # noqa: F401

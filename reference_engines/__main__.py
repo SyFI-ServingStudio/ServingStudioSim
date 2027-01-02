@@ -80,6 +80,11 @@ _BASE_HEADER = {
         "SGLang reference engine for Amazon Ergo: the upstream commit patches/ apply to and its official image.\n"
         "Read by reference_engines (README.md); change it with `just ref bump-base sglang-ergo`."
     ),
+    "sglang-hy41": (
+        "SGLang reference engine for Tencent Hy4.1-flash: the upstream commit patches/ apply to "
+        "and its official image.\n"
+        "Read by reference_engines (README.md); change it with `just ref bump-base sglang-hy41`."
+    ),
     "deepinfer": (
         "DeepInfer reference engine: the upstream commit patches/ apply to, the CUDA image its\n"
         "Dockerfile builds it on, and the vendor submodule commits that upstream commit pins.\n"

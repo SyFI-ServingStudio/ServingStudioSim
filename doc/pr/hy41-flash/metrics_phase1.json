@@ -1,0 +1,612 @@
+{
+  "cases": {
+    "tp2_c8192_s128/01_tp2_diverse_100": {
+      "analyzer_schema": {
+        "e2e": 1,
+        "iteration": 3,
+        "workload": 1
+      },
+      "available": true,
+      "directory": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100",
+      "issues": [],
+      "metrics": {
+        "decode_batch_mean_pct": -0.39632571904681946,
+        "e2e_mean_pct": -1.6039801112297414,
+        "gpu_time_multiplier": 1.0132601342868826,
+        "iteration_cycle_mean_pct": 1.3826084550482953,
+        "iterations_pct": 0.1513546238837593,
+        "kernel_abs_pct": 4.666519906365274,
+        "kernel_signed_pct": 2.9561202225856142,
+        "map_coverage_pct": 99.92157524926868,
+        "output_tps_pct": -1.4433840353520022,
+        "prefill_tokens_mean_pct": -0.15141646664462716,
+        "scheduled_kv_mean_pct": -3.704245994542543,
+        "server_tpot_mean_pct": 0.9180754174617167,
+        "server_ttft_mean_pct": -5.180191245552413
+      },
+      "provenance": {
+        "analysis_log_dir": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/analysis_kernel",
+        "capture_calibration": {
+          "speculative_acceptance": {
+            "accepted_tokens_per_position": {
+              "0": 20111,
+              "1": 18540,
+              "2": 17190,
+              "3": 15975,
+              "4": 14921,
+              "5": 13634,
+              "6": 12329
+            },
+            "num_drafts": 22733,
+            "rule": "the workload pass's spec_decode_metrics.json: accepted_tokens_per_position[0] / num_drafts, then accepted[k] / accepted[k-1]",
+            "source": "profile_workload/spec_decode_metrics.json",
+            "value": [
+              0.884661,
+              0.921884,
+              0.927184,
+              0.929319,
+              0.934022,
+              0.913746,
+              0.904283
+            ]
+          },
+          "speculative_acceptance_by_output_position": {
+            "rule": "the workload pass's metrics_jsonl decode_request_progress: per bucket of output_tokens_before, the distribution of accepted drafts 0..K per verify round (calibration.buckets_from_metrics)",
+            "source": "profile_workload/sglang/hy41_flash_b200_tp2_dfly_01_tp2_diverse_100_workload_metrics.jsonl",
+            "tokens_per_round": {
+              "1": 2.881449,
+              "1024": 6.27867,
+              "128": 5.119229,
+              "2048": 6.693695,
+              "32": 3.881931,
+              "4096": 7.349149,
+              "512": 5.412158
+            },
+            "value": [
+              {
+                "from": 1,
+                "p": [
+                  0.3765093304061471,
+                  0.19758507135016465,
+                  0.12952799121844127,
+                  0.09659714599341383,
+                  0.04720087815587267,
+                  0.04939626783754116,
+                  0.02305159165751921,
+                  0.0801317233809001
+                ]
+              },
+              {
+                "from": 32,
+                "p": [
+                  0.3157208088714938,
+                  0.13763861709067188,
+                  0.0958904109589041,
+                  0.06784083496412263,
+                  0.060013046314416174,
+                  0.0502283105022831,
+                  0.050880626223091974,
+                  0.2217873450750163
+                ]
+              },
+              {
+                "from": 128,
+                "p": [
+                  0.18848626534190532,
+                  0.09117475160724722,
+                  0.07977790765634132,
+                  0.06808883693746347,
+                  0.056399766218585626,
+                  0.05902980713033314,
+                  0.05581531268264173,
+                  0.4012273524254822
+                ]
+              },
+              {
+                "from": 512,
+                "p": [
+                  0.13526416295353277,
+                  0.09229789942711648,
+                  0.08370464672183323,
+                  0.07670273711012095,
+                  0.06047103755569701,
+                  0.06301718650541056,
+                  0.054423933800127305,
+                  0.4341183959261617
+                ]
+              },
+              {
+                "from": 1024,
+                "p": [
+                  0.07550077041602465,
+                  0.06317411402157165,
+                  0.057451023552718465,
+                  0.055910191503411845,
+                  0.048206031256878716,
+                  0.05480959718247854,
+                  0.04864626898525204,
+                  0.5963020030816641
+                ]
+              },
+              {
+                "from": 2048,
+                "p": [
+                  0.055724236470798355,
+                  0.041793177353098766,
+                  0.03875692087872835,
+                  0.04090016074298982,
+                  0.04054295409894624,
+                  0.07072691552062868,
+                  0.04500803714949098,
+                  0.6665475977853188
+                ]
+              },
+              {
+                "from": 4096,
+                "p": [
+                  0.019536701088473347,
+                  0.01590845660061401,
+                  0.01981579681830868,
+                  0.018420318169132012,
+                  0.025118615685180017,
+                  0.03349148758024002,
+                  0.10354451576890873,
+                  0.7641641082891432
+                ]
+              }
+            ]
+          }
+        },
+        "iteration_count": 2803,
+        "predict_log_dir": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/timing_predict",
+        "profile_log_dir": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_nsys",
+        "request_population_audit": {
+          "all_ok": true,
+          "arrival_time_scale": 1.0,
+          "available": true,
+          "checks": {
+            "arrival_time_scale_matches": true,
+            "per_request_lengths_arrivals_and_completion": true,
+            "simulated_population": true,
+            "unique_simulated_ids": true
+          },
+          "identities": [
+            {
+              "request_id": 0,
+              "source_id": "0"
+            },
+            {
+              "request_id": 1,
+              "source_id": "1"
+            },
+            {
+              "request_id": 2,
+              "source_id": "2"
+            },
+            {
+              "request_id": 3,
+              "source_id": "3"
+            },
+            {
+              "request_id": 4,
+              "source_id": "4"
+            },
+            {
+              "request_id": 5,
+              "source_id": "5"
+            },
+            {
+              "request_id": 6,
+              "source_id": "6"
+            },
+            {
+              "request_id": 7,
+              "source_id": "7"
+            },
+            {
+              "request_id": 8,
+              "source_id": "8"
+            },
+            {
+              "request_id": 9,
+              "source_id": "9"
+            },
+            {
+              "request_id": 10,
+              "source_id": "10"
+            },
+            {
+              "request_id": 11,
+              "source_id": "11"
+            },
+            {
+              "request_id": 12,
+              "source_id": "12"
+            },
+            {
+              "request_id": 13,
+              "source_id": "13"
+            },
+            {
+              "request_id": 14,
+              "source_id": "14"
+            },
+            {
+              "request_id": 15,
+              "source_id": "15"
+            },
+            {
+              "request_id": 16,
+              "source_id": "16"
+            },
+            {
+              "request_id": 17,
+              "source_id": "17"
+            },
+            {
+              "request_id": 18,
+              "source_id": "18"
+            },
+            {
+              "request_id": 19,
+              "source_id": "19"
+            },
+            {
+              "request_id": 20,
+              "source_id": "20"
+            },
+            {
+              "request_id": 21,
+              "source_id": "21"
+            },
+            {
+              "request_id": 22,
+              "source_id": "22"
+            },
+            {
+              "request_id": 23,
+              "source_id": "23"
+            },
+            {
+              "request_id": 24,
+              "source_id": "24"
+            },
+            {
+              "request_id": 25,
+              "source_id": "25"
+            },
+            {
+              "request_id": 26,
+              "source_id": "26"
+            },
+            {
+              "request_id": 27,
+              "source_id": "27"
+            },
+            {
+              "request_id": 28,
+              "source_id": "28"
+            },
+            {
+              "request_id": 29,
+              "source_id": "29"
+            },
+            {
+              "request_id": 30,
+              "source_id": "30"
+            },
+            {
+              "request_id": 31,
+              "source_id": "31"
+            },
+            {
+              "request_id": 32,
+              "source_id": "32"
+            },
+            {
+              "request_id": 33,
+              "source_id": "33"
+            },
+            {
+              "request_id": 34,
+              "source_id": "34"
+            },
+            {
+              "request_id": 35,
+              "source_id": "35"
+            },
+            {
+              "request_id": 36,
+              "source_id": "36"
+            },
+            {
+              "request_id": 37,
+              "source_id": "37"
+            },
+            {
+              "request_id": 38,
+              "source_id": "38"
+            },
+            {
+              "request_id": 39,
+              "source_id": "39"
+            },
+            {
+              "request_id": 40,
+              "source_id": "40"
+            },
+            {
+              "request_id": 41,
+              "source_id": "41"
+            },
+            {
+              "request_id": 42,
+              "source_id": "42"
+            },
+            {
+              "request_id": 43,
+              "source_id": "43"
+            },
+            {
+              "request_id": 44,
+              "source_id": "44"
+            },
+            {
+              "request_id": 45,
+              "source_id": "45"
+            },
+            {
+              "request_id": 46,
+              "source_id": "46"
+            },
+            {
+              "request_id": 47,
+              "source_id": "47"
+            },
+            {
+              "request_id": 48,
+              "source_id": "48"
+            },
+            {
+              "request_id": 49,
+              "source_id": "49"
+            },
+            {
+              "request_id": 50,
+              "source_id": "50"
+            },
+            {
+              "request_id": 51,
+              "source_id": "51"
+            },
+            {
+              "request_id": 52,
+              "source_id": "52"
+            },
+            {
+              "request_id": 53,
+              "source_id": "53"
+            },
+            {
+              "request_id": 54,
+              "source_id": "54"
+            },
+            {
+              "request_id": 55,
+              "source_id": "55"
+            },
+            {
+              "request_id": 56,
+              "source_id": "56"
+            },
+            {
+              "request_id": 57,
+              "source_id": "57"
+            },
+            {
+              "request_id": 58,
+              "source_id": "58"
+            },
+            {
+              "request_id": 59,
+              "source_id": "59"
+            },
+            {
+              "request_id": 60,
+              "source_id": "60"
+            },
+            {
+              "request_id": 61,
+              "source_id": "61"
+            },
+            {
+              "request_id": 62,
+              "source_id": "62"
+            },
+            {
+              "request_id": 63,
+              "source_id": "63"
+            },
+            {
+              "request_id": 64,
+              "source_id": "64"
+            },
+            {
+              "request_id": 65,
+              "source_id": "65"
+            },
+            {
+              "request_id": 66,
+              "source_id": "66"
+            },
+            {
+              "request_id": 67,
+              "source_id": "67"
+            },
+            {
+              "request_id": 68,
+              "source_id": "68"
+            },
+            {
+              "request_id": 69,
+              "source_id": "69"
+            },
+            {
+              "request_id": 70,
+              "source_id": "70"
+            },
+            {
+              "request_id": 71,
+              "source_id": "71"
+            },
+            {
+              "request_id": 72,
+              "source_id": "72"
+            },
+            {
+              "request_id": 73,
+              "source_id": "73"
+            },
+            {
+              "request_id": 74,
+              "source_id": "74"
+            },
+            {
+              "request_id": 75,
+              "source_id": "75"
+            },
+            {
+              "request_id": 76,
+              "source_id": "76"
+            },
+            {
+              "request_id": 77,
+              "source_id": "77"
+            },
+            {
+              "request_id": 78,
+              "source_id": "78"
+            },
+            {
+              "request_id": 79,
+              "source_id": "79"
+            },
+            {
+              "request_id": 80,
+              "source_id": "80"
+            },
+            {
+              "request_id": 81,
+              "source_id": "81"
+            },
+            {
+              "request_id": 82,
+              "source_id": "82"
+            },
+            {
+              "request_id": 83,
+              "source_id": "83"
+            },
+            {
+              "request_id": 84,
+              "source_id": "84"
+            },
+            {
+              "request_id": 85,
+              "source_id": "85"
+            },
+            {
+              "request_id": 86,
+              "source_id": "86"
+            },
+            {
+              "request_id": 87,
+              "source_id": "87"
+            },
+            {
+              "request_id": 88,
+              "source_id": "88"
+            },
+            {
+              "request_id": 89,
+              "source_id": "89"
+            },
+            {
+              "request_id": 90,
+              "source_id": "90"
+            },
+            {
+              "request_id": 91,
+              "source_id": "91"
+            },
+            {
+              "request_id": 92,
+              "source_id": "92"
+            },
+            {
+              "request_id": 93,
+              "source_id": "93"
+            },
+            {
+              "request_id": 94,
+              "source_id": "94"
+            },
+            {
+              "request_id": 95,
+              "source_id": "95"
+            },
+            {
+              "request_id": 96,
+              "source_id": "96"
+            },
+            {
+              "request_id": 97,
+              "source_id": "97"
+            },
+            {
+              "request_id": 98,
+              "source_id": "98"
+            },
+            {
+              "request_id": 99,
+              "source_id": "99"
+            }
+          ],
+          "limitations": "Declared arrivals are checked; concurrency may delay actual release. Latency samples remain unpaired distributions.",
+          "mapping_basis": "independent CSV row order before scheduling",
+          "mismatched_source_ids": [],
+          "requests": 100,
+          "simulated_arrival_time_scale": 1.0
+        },
+        "simulation_log_dir": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/simulation",
+        "workload_profile_log_dir": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload"
+      },
+      "reports": {
+        "e2e": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/analysis_e2e/reports/alignment_e2e_report.json",
+        "iteration": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/analysis_kernel/reports/alignment_iteration_report.json",
+        "workload": "logs/20270101_2_hy41_phase1/01_tp2_diverse_100/analysis_e2e/reports/alignment_workload_report.json"
+      }
+    }
+  },
+  "formulas": {
+    "decode_batch_mean_pct": "ratio(workload.metrics.decode_batch_size.{simulated,measured}.mean)",
+    "e2e_mean_pct": "ratio(e2e.latency.e2e.{simulated,measured}_ms.mean)",
+    "gpu_time_multiplier": "iteration.meta.recommended_gpu_time_multiplier",
+    "iteration_cycle_mean_pct": "ratio(workload.metrics.iteration_cycle_ms.{simulated,measured}.mean)",
+    "iterations_pct": "ratio(workload.meta.{simulated,measured}_iterations)",
+    "kernel_abs_pct": "iteration.comparison.all.absolute_error_pct",
+    "kernel_signed_pct": "iteration.comparison.all.signed_error_pct",
+    "map_coverage_pct": "iteration.mapping.coverage.measured_duration_fraction * 100",
+    "output_tps_pct": "ratio(e2e.throughput.simulated_completion_tps, e2e.throughput.measured_client_completion_tps)",
+    "prefill_tokens_mean_pct": "ratio(workload.metrics.prefill_tokens.{simulated,measured}.mean)",
+    "scheduled_kv_mean_pct": "ratio(workload.metrics.scheduled_kv_tokens.{simulated,measured}.mean)",
+    "server_tpot_mean_pct": "ratio(e2e.latency.server_tpot.{simulated,measured}_ms.mean)",
+    "server_ttft_mean_pct": "ratio(e2e.latency.server_ttft.{simulated,measured}_ms.mean)"
+  },
+  "generated_by": "python -m launcher alignment-campaign extract",
+  "pack": "hy41_flash_nvfp4_b200_sglang_dfly",
+  "roots": [
+    "logs/20270101_2_hy41_phase1"
+  ],
+  "schema_version": 1
+}

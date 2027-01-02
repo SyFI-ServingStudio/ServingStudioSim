@@ -60,7 +60,10 @@ pub mod dsa_mqa_topk_prefill;
 pub mod dsa_paged_mqa_logits_decode;
 pub mod dsa_persistent_topk_decode;
 pub mod dsa_pooled_index_cache_update;
+pub mod dsa_pooled_index_cache_write;
+pub mod dsa_pooled_logits_decode;
 pub mod dsa_pooled_logits_page_table;
+pub mod dsa_pooled_logits_prefill;
 pub mod dsa_pooled_topk_page_table;
 pub mod dsa_sparse_index_remap;
 pub mod dsa_sparse_mla_attention;
@@ -108,6 +111,7 @@ pub mod hadamard_fp8_quant_weight_scale;
 pub mod hc_combine;
 pub mod hc_combine_norm;
 pub mod hc_down_silu;
+pub mod hc_fused_post_pre_rms_norm;
 pub mod hc_up_gate_mix;
 pub mod host_row_cache_admit;
 pub mod host_row_cache_copy;
@@ -124,6 +128,7 @@ pub mod layered_kv_norm_rope_cache_write;
 pub mod kv_compress_store;
 pub mod kv_index_cat;
 pub mod logits_topk;
+pub mod logits_topk_by_width;
 pub mod mega_gate;
 pub mod mega_mhc;
 pub mod mega_moe;
@@ -138,6 +143,7 @@ pub mod mhc_terminal_head;
 pub mod mla_cache_append;
 pub mod mla_norm_rope_cache_write;
 pub mod mla_query_rope_fp8_quant;
+pub mod mla_rope_cache_write_query_concat;
 pub mod mla_rope_quantize_fp8;
 pub mod moe_align_block_size;
 pub mod moe_alltoall;
@@ -231,6 +237,7 @@ pub use moe_grouped_topk::{MoeGroupedTopkKernel, MoeGroupedTopkKernelConfig, Moe
 pub use attention_state_merge::{AttentionStateMergeKernel, AttentionStateMergeKernelConfig, AttentionStateMergeKernelInput, AttentionStateMergeSpec};
 pub use batched_gemm_group_fp8_quant::{BatchedGemmGroupFp8QuantKernel, BatchedGemmGroupFp8QuantKernelConfig, BatchedGemmGroupFp8QuantKernelInput, BatchedGemmGroupFp8QuantSpec};
 pub use mla_norm_rope_cache_write::{MlaNormRopeCacheWriteKernel, MlaNormRopeCacheWriteKernelConfig, MlaNormRopeCacheWriteKernelInput, MlaNormRopeCacheWriteSpec};
+pub use mla_rope_cache_write_query_concat::{MlaRopeCacheWriteQueryConcatKernel, MlaRopeCacheWriteQueryConcatKernelConfig, MlaRopeCacheWriteQueryConcatKernelInput, MlaRopeCacheWriteQueryConcatSpec};
 pub use mla_query_rope_fp8_quant::{MlaQueryRopeFp8QuantKernel, MlaQueryRopeFp8QuantKernelConfig, MlaQueryRopeFp8QuantKernelInput, MlaQueryRopeFp8QuantSpec};
 pub use moe_nvfp4_input_staging::{MoeNvfp4InputStagingKernel, MoeNvfp4InputStagingKernelConfig, MoeNvfp4InputStagingKernelInput, MoeNvfp4InputStagingSpec};
 pub use flash_attention_train_forward::{FlashAttentionTrainForwardKernel, FlashAttentionTrainForwardKernelConfig, FlashAttentionTrainForwardKernelInput, FlashAttentionTrainForwardSpec};
@@ -367,9 +374,21 @@ pub use dsa_pooled_index_cache_update::{
     DsaPooledIndexCacheUpdateKernel, DsaPooledIndexCacheUpdateKernelConfig,
     DsaPooledIndexCacheUpdateKernelInput, DsaPooledIndexCacheUpdateSpec,
 };
+pub use dsa_pooled_index_cache_write::{
+    DsaPooledIndexCacheWriteKernel, DsaPooledIndexCacheWriteKernelConfig,
+    DsaPooledIndexCacheWriteKernelInput, DsaPooledIndexCacheWriteSpec,
+};
+pub use dsa_pooled_logits_decode::{
+    DsaPooledLogitsDecodeKernel, DsaPooledLogitsDecodeKernelConfig,
+    DsaPooledLogitsDecodeRequests, DsaPooledLogitsDecodeSpec,
+};
 pub use dsa_pooled_logits_page_table::{
     DsaPooledLogitsPageTableKernel, DsaPooledLogitsPageTableKernelConfig,
     DsaPooledLogitsPageTableKernelInput, DsaPooledLogitsPageTableSpec,
+};
+pub use dsa_pooled_logits_prefill::{
+    DsaPooledLogitsPrefillKernel, DsaPooledLogitsPrefillKernelConfig,
+    DsaPooledLogitsPrefillKernelInput, DsaPooledLogitsPrefillSpec, SHARED_KEY_TILES_MIN_ROWS,
 };
 pub use dsa_pooled_topk_page_table::{
     DsaPooledTopkPageTableKernel, DsaPooledTopkPageTableKernelConfig,
@@ -381,7 +400,7 @@ pub use dsa_sparse_index_remap::{
 };
 pub use dsa_sparse_mla_attention::{
     DsaSparseMlaAttentionKernel, DsaSparseMlaAttentionKernelConfig,
-    DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, ValidCountsPattern,
+    DsaSparseMlaAttentionKernelInput, DsaSparseMlaAttentionSpec, ValidCountsPattern, sglang_flashmla_rows_at_once,
 };
 pub use dsa_sparse_mla_prefill::{
     DsaSparseMlaPrefillKernel, DsaSparseMlaPrefillKernelConfig, DsaSparseMlaPrefillKernelInput,
@@ -564,6 +583,9 @@ pub use hc_combine_norm::{HcCombineNormKernel, HcCombineNormSpec};
 pub use hc_down_silu::{
     HcDownSiluKernel, HcDownSiluSpec, HcLowRankKernelConfig, HcLowRankKernelInput,
 };
+pub use hc_fused_post_pre_rms_norm::{
+    HcFusedPostPreRmsNormKernel, HcFusedPostPreRmsNormKernelConfig, HcFusedPostPreRmsNormKernelInput, HcFusedPostPreRmsNormSpec,
+};
 pub use hc_up_gate_mix::{HcUpGateMixKernel, HcUpGateMixSpec};
 pub use host_row_cache_admit::{
     HostRowCacheAdmitKernel, HostRowCacheAdmitKernelConfig, HostRowCacheAdmitKernelInput,
@@ -617,6 +639,10 @@ pub use kv_index_cat::{
 };
 pub use logits_topk::{
     LogitsTopkKernel, LogitsTopkKernelConfig, LogitsTopkKernelInput, LogitsTopkSpec,
+};
+pub use logits_topk_by_width::{
+    LogitsTopkByWidthKernel, LogitsTopkByWidthKernelConfig,
+    LogitsTopkByWidthKernelInput, LogitsTopkByWidthSpec,
 };
 pub use mega_gate::{MegaGateKernel, MegaGateKernelConfig, MegaGateKernelInput, MegaGateSpec};
 pub use mega_mhc::{MegaMhcKernel, MegaMhcKernelConfig, MegaMhcKernelInput, MegaMhcSpec};

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import torch
 
-from profiling.runners.attention.dsa_persistent_topk_decode import VLLM_TOP_K
-
 
 def dsa_persistent_topk_decode_reference(
     logits: torch.Tensor,
@@ -88,8 +86,8 @@ def _validate(
 
     if type(top_k) is not int:
         raise TypeError("top_k must be a Python int")
-    if top_k not in VLLM_TOP_K:
-        raise ValueError(f"top_k must be one of {sorted(VLLM_TOP_K)}, got {top_k}")
+    if top_k < 1:
+        raise ValueError(f"top_k must be positive, got {top_k}")
     if type(max_seq_len) is not int:
         raise TypeError("max_seq_len must be a Python int")
     if max_seq_len < 0:

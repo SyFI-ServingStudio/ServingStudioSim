@@ -505,9 +505,7 @@ def test_rejects_wrong_logits_inner_stride_atomically() -> None:
     [
         (True, TypeError, "top_k must be a Python int"),
         (512.0, TypeError, "top_k must be a Python int"),
-        (0, ValueError, "top_k must be one of"),
-        (256, ValueError, "top_k must be one of"),
-        (4096, ValueError, "top_k must be one of"),
+        (0, ValueError, "top_k must be positive"),
     ],
 )
 def test_rejects_invalid_top_k_atomically(

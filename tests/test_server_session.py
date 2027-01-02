@@ -6,10 +6,12 @@ and the load generator is the real capture path.
 
 import dataclasses
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -394,3 +396,88 @@ def test_a_numbered_excerpt_counts_from_the_first_measured_iteration(tmp_path):
     assert window(cfg, metrics, {}, measured_from_mark=False) == (0, 239, None)
     whole = _pass(tmp_path, "x", "nsys")
     assert window(whole, metrics, {}, measured_from_mark=True) == (None, None, None)
+
+
+def _sglang_config(tmp_path, build, **server):
+    return ProfileConfig(
+        name="x",
+        gpu="nvidia_b200",
+        log_dir=str(tmp_path),
+        engine="sglang",
+        engine_build=build,
+        profile_kind="nsys",
+        workload=LoadGeneratorConfig(
+            frontend=IndependentFrontendConfig(path="x.csv"), text_file="t", tokenizer="t"
+        ),
+        server=ServerConfig(model_path="m", **server),
+    )
+
+
+def test_sglang_control_requests_carry_the_key_their_server_was_given(tmp_path):
+    """A build that guards /start_profile answers 403 without the same key on both sides."""
+    import http.server
+    import stat
+    import threading
+
+    import yaml
+
+    from alignment.profiler import sglang_server
+
+    flag, path = sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "sglang-hy41"))
+    assert flag == "--config"
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    (key,) = yaml.safe_load(Path(path).read_text()).values()
+    accepted = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            ok = self.headers.get("Authorization") == f"Bearer {key}"
+            accepted.append((self.path, ok))
+            self.send_response(200 if ok else 403)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        sglang_server.reset_prefix_cache(url)
+        sglang_server.set_cuda_profile(url, active=True)
+        sglang_server.set_cuda_profile(url, active=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert accepted == [("/flush_cache", True), ("/start_profile", True), ("/stop_profile", True)]
+
+
+def test_only_the_sglang_build_that_guards_its_profiler_gets_a_key(tmp_path):
+    from alignment.credentials import is_credential_name
+    from alignment.profiler import sglang_server
+
+    assert sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "")) == []
+    guarded = _sglang_config(tmp_path, "sglang-hy41", extra_args=["--config=mine.yaml"])
+    with pytest.raises(ValueError, match="--config"):
+        sglang_server.cuda_profiler_server_args(guarded)
+    # nsys writes the server's environment into its report.
+    env = sglang_server.build_server_env(str(tmp_path / "venv/bin/python"), "0")
+    assert not [name for name in env if is_credential_name(name)]
+
+
+def test_a_server_does_not_get_the_key_of_the_one_before_it(tmp_path, monkeypatch):
+    """A launch without an nsys pass asks for no profiler, and still resets the prefix cache."""
+    from alignment.profiler import sglang_server
+
+    patch = monkeypatch.setattr
+    patch(alignment_runner, "_resolve_fork_python", lambda _: str(tmp_path / "venv/bin/python"))
+    patch(alignment_runner.runtime_artifacts, "prepare_python_runtime", lambda *_: None)
+    patch(sglang_server, "validate_nsys_capture_environment", lambda *_a, **_k: None)
+    guarded = _sglang_config(tmp_path, "sglang-hy41")
+    nsys = NsysConfig(capture_mode="cuda_profiler_api")
+    launch = alignment_runner._server_launch
+    assert "--config" in launch([dataclasses.replace(guarded, nsys=nsys)])[2]
+    assert sglang_server._admin_headers()
+    plain = dataclasses.replace(_sglang_config(tmp_path, ""), profile_kind="workload_metrics")
+    assert "--config" not in launch([plain, plain])[2]
+    assert sglang_server._admin_headers() == {}

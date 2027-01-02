@@ -2311,6 +2311,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-hy41-flash"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "contract",
+ "kernel",
+ "language",
+ "model-shared",
+ "model-testing",
+ "op",
+ "schema-derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "model-inkling"
 version = "0.1.0"
 dependencies = [
@@ -3318,6 +3335,7 @@ dependencies = [
  "model-glm52",
  "model-glm53-flash",
  "model-glm54",
+ "model-hy41-flash",
  "model-inkling",
  "model-kimi-k31",
  "model-llama3",

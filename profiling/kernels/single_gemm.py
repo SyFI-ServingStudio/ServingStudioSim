@@ -344,6 +344,67 @@ register(
     )
 )
 
+# SGLang's BF16 linear since its low-row tuning, on the image that has it: up to 16 rows a CUDA
+# graph captures FlashInfer's mm_bf16, whose kernel is tuned per shape and row bucket.
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_bf16_dispatch",
+        # `auto` is the CuTe DSL backend on SM100 and SM103 only.
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.sglang_bf16_dispatch",
+            function_name="profile_single_gemm_sglang_bf16_dispatch",
+        ),
+        tactic_label=tactic_labels.sglang_bf16_dispatch,
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "A BF16 linear layer of SGLang inside a CUDA graph: up to 16 rows FlashInfer's "
+                "mm_bf16(backend='cute-dsl'), tuned once per weight shape at 1, 2, 4, 8 and 16 "
+                "rows (k a multiple of 128); above, SGLang's CuTe DSL GEMM where "
+                "use_cutedsl_bf16_gemm(m, n, k) takes the shape, else F.linear. SM10x only."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/unquant.py",
+        ),
+        subprocess_env="sglang_hy41_env",
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_fused_a_dispatch",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            sm_targets=frozenset({"sm_100f"}),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.gemm.sglang_bf16_dispatch",
+            function_name="profile_single_gemm_sglang_fused_a_dispatch",
+        ),
+        table_name=KIND,
+        args_schema=SingleGemmArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        doc=BackendDoc(
+            summary=(
+                "SGLang's linear_with_fused_a_gemm, MLA's fused query and KV down projection: "
+                "dsv3_fused_a_gemm up to 16 rows (n a multiple of 16, k of 256), above that the "
+                "same layer as sglang_bf16_dispatch. SM10x only."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/gemm/fused_a_gemm.py",
+        ),
+        subprocess_env="sglang_hy41_env",
+    )
+)
+
 # DeepGEMM FP8 dense kernel — same wire schema / table, FP8 compute
 # (dtype = fp8_e4m3, fp8 in / bf16 out). subprocess_env=None (default env;
 # deep_gemm is a pinned project dep, see CLAUDE.md / `just sync`).

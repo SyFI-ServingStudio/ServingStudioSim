@@ -110,3 +110,12 @@ def test_sglang_triton_runs_in_the_ergo_image():
     assert spec.subprocess_env == "sglang_ergo_env"
     assert spec.supports.compute == frozenset({DType.BF16})
     assert spec.runner_ref.load() is not None
+
+
+def test_sglang_jit_runs_in_the_image_that_has_it():
+    from profiling.db.registry import find_kernel_profiler_spec
+
+    spec = find_kernel_profiler_spec(KIND, "sglang_jit")
+    assert spec.subprocess_env == "sglang_hy41_env"
+    assert spec.supports.compute == frozenset({DType.BF16})
+    assert spec.runner_ref.load() is not None

@@ -57,7 +57,8 @@ DOC = KernelDoc(
         "counts both of its launches after five warm-up calls. "
         "vllm_cuda counts only concat_and_cache_mla_kernel, after checking that"
         " every slot holds its row, and sglang_cuda counts every launch of its "
-        "call after one setup call."
+        "call after one setup call. sglang_jit checks that every slot holds its row, then "
+        "counts every launch after three warm-up calls."
     ),
     caveats=(
         "sglang_cuda scatters bytes that are already FP8; vllm_cuda can convert"
@@ -138,6 +139,35 @@ register(
                 "SGLang set_mla_kv_buffer_triton, a Triton kernel that scatters "
                 "pre-quantized FP8 rows."
             ),
+        ),
+    )
+)
+
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_jit",
+        supports=BackendSupport(
+            compute=frozenset({DType.BF16}),
+            kv=frozenset({DType.BF16}),
+            # Its bulk store needs SM90 (`is_arch_support_pdl`, `set_mla_kv_buffer.py`).
+            min_compute_capability=(9, 0),
+        ),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.mla_prep_sglang",
+            function_name="profile_mla_cache_append_sglang_jit",
+        ),
+        table_name=KIND,
+        args_schema=MlaCacheAppendArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's compiled scatter of BF16 rows: one bulk store per row, 4 rows a block "
+                "up to 768 rows and 8 above."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/kvcache/set_mla_kv_buffer.py",
         ),
     )
 )

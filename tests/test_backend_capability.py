@@ -113,6 +113,8 @@ def test_supported_backends_filters_options_by_dtype():
         "sglang_tiny_or_linear",
         "sglang_bf16_auto",
         "sglang_fused_a_auto",
+        "sglang_bf16_dispatch",
+        "sglang_fused_a_dispatch",
         "flashinfer_cutedsl_bf16",
     ]
     assert supported_backends("flashinfer_attn_prefill", DType.FP8_E4M3) == ["fa3"]

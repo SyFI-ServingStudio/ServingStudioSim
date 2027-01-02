@@ -445,7 +445,7 @@ def _server_launch(cfgs: Sequence[ProfileConfig]) -> tuple[Any, str, list[str], 
     if nsys_passes:
         server_argv += list(driver.NSYS_CAPTURE_SERVER_ARGS)
         if nsys_passes[0].nsys.capture_mode == "cuda_profiler_api":
-            server_argv += list(driver.CUDA_PROFILER_SERVER_ARGS)
+            server_argv += driver.cuda_profiler_server_args(lead)
     runtime_provenance = runtime_artifacts.prepare_python_runtime(fork_python, lead.python_runtime)
     env = driver.build_server_env(
         fork_python,
@@ -781,7 +781,9 @@ class _Session:
         if position:
             self.driver.reset_prefix_cache(self.base_url)
         known_reports = self._raw_reports()
-        speculative = self.driver.speculative_decode_enabled(cfg.server)
+        counters = self.driver.SPEC_DECODE_COUNTERS and self.driver.speculative_decode_enabled(
+            cfg.server
+        )
         window = _NsysWindow(self.driver, self.base_url, cfg) if item.is_nsys else None
         boundary: dict[str, Any] = {}
         peer_marks: dict[int, int] = {}
@@ -799,7 +801,7 @@ class _Session:
             if window is not None:
                 self.report_due = self.raw_reports is not None
                 window.open()
-            if speculative:
+            if counters:
                 boundary["counters"] = self.driver.fetch_spec_decode_metrics(self.base_url)
             boundary["start_ns"] = time.monotonic_ns()
             print("[profile] frontend ready; measurement begins", flush=True)
@@ -837,7 +839,7 @@ class _Session:
             complete = drive_summary["replay_outcome"] == "complete"
             # Null only for a replay cut short on a server that cannot tell.
             drive_summary["reached_idle"] = True if idle or complete else None
-            if speculative and complete:
+            if counters and complete:
                 drive_summary["spec_decode_metrics_before"] = boundary["counters"]
                 drive_summary["spec_decode_metrics_after"] = (
                     self.driver.fetch_spec_decode_metrics(self.base_url)
@@ -1218,7 +1220,7 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
 
     speculative = driver.speculative_decode_enabled(cfg.server)
     spec_artifacts = {}
-    if speculative and replay_complete:
+    if speculative and replay_complete and driver.SPEC_DECODE_COUNTERS:
         before = drive_summary.get("spec_decode_metrics_before")
         after = drive_summary.get("spec_decode_metrics_after")
         if before is None or after is None:
@@ -1242,6 +1244,12 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
     n_metrics = record_extraction.extract_metrics_jsonl(
         measurement_log, metrics_jsonl, dp_size=cfg.server.dp_size, records=records
     )
+    if speculative and replay_complete and not driver.SPEC_DECODE_COUNTERS:
+        acceptance = spec_decode.from_progress(metrics_jsonl)
+        if acceptance is not None:
+            spec_metrics_path = log_dir / "spec_decode_metrics.json"
+            spec_metrics_path.write_text(json.dumps(acceptance, indent=2))
+            spec_artifacts["spec_decode_metrics_json"] = str(spec_metrics_path)
 
     if is_routing:
         # These passes deliberately disable the engine's timing instrumentation.

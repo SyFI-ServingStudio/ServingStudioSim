@@ -37,11 +37,15 @@
 //! CTAs per cluster by the waves they take (15.4, 18.8, 19.0, 25.9 us at 1 to 4 rows).
 //! The latter attends two key banks under one softmax: `selected_k` is both banks'
 //! width, its last [`WINDOW_SLOTS`] the second one's.
+//!
+//! `sglang_flashmla_bf16` has its own grid too ([`sink_query_axis`]): FlashMLA gives a query one SM
+//! for each 64 heads it is padded to, so its time steps where the rows fill another wave of SMs
+//! (B200, 32 heads, 2048 slots: 40.9 us at 148 rows, 73.9 at 149, 77.0 at 296, 109.5 at 297).
 
 use crate::bridge::{de_backends, ArgsPayload, DType, KernelKind};
 use crate::cache::{CacheKind, Extrapolation};
 use crate::kernels::dsa_sparse_mla_prefill::{ensure_nvfp4_cache, MAX_LAUNCH_QUERY_ROWS};
-use crate::kernels::engine::{BackendGrid, Basis, KernelSpec, PastGrid, register_kernel};
+use crate::kernels::engine::{BackendGrid, Basis, KernelSpec, PastGrid, register_kernel, sm_count};
 use crate::sweep::{Axis, SweepGrid};
 use crate::{Coords, Dim, KernelConfig, SweepCoords};
 
@@ -132,6 +136,44 @@ fn planned_group_query_axis(group_size: u32) -> Vec<u32> {
 /// The last point of [`planned_decode_grid`]'s cache tokens. Every row has read its
 /// `selected_k` long before, so more tokens are the same launch.
 const PLANNED_CACHE_END: u32 = 1_048_576;
+
+/// SGLang's FlashMLA over a BF16 cache, with a learnable sink in each softmax.
+pub const SGLANG_FLASHMLA_BACKEND: &str = "sglang_flashmla_bf16";
+
+/// Waves of SMs whose both sides [`sink_query_axis`] measures. The tenth step is 5% of the time.
+const MEASURED_WAVES: u32 = 10;
+
+/// Rows a [`SGLANG_FLASHMLA_BACKEND`] launch works on at a time: one for each SM, or for two when SGLang pads the heads to 128 and not 64.
+pub fn sglang_flashmla_rows_at_once(config: &DsaSparseMlaAttentionKernelConfig) -> anyhow::Result<u32> {
+    let sms = sm_count(&config.gpu_name)?;
+    Ok(if config.num_heads.get() <= 32 { sms } else { sms / 2 })
+}
+
+/// Rows of a [`SGLANG_FLASHMLA_BACKEND`] launch, in whole groups of `group_size`: both sides of each of the first waves of
+/// SMs, points inside the first wave, then powers of two.
+fn sink_query_axis(config: &DsaSparseMlaAttentionKernelConfig, group_size: u32) -> Vec<u32> {
+    let wave = sglang_flashmla_rows_at_once(config).expect("validate_config checks the SM count");
+    let steps = (1..=MEASURED_WAVES).map(|waves| waves * wave / group_size).flat_map(|groups| [groups, groups + 1]);
+    let inside = [1, wave / 4, wave / 2, 3 * wave / 4].map(|rows| rows / group_size);
+    let past = (10..=16).map(|power| (1 << power) / group_size);
+    let mut axis: Vec<u32> = inside.into_iter().chain(steps).chain(past).map(|groups| groups.max(1) * group_size).collect();
+    axis.sort_unstable();
+    axis.dedup();
+    axis
+}
+
+/// Second axis of a [`SGLANG_FLASHMLA_BACKEND`] grid: the prefix of a causal tail, else the cache tokens. Time is linear in
+/// the valid slots between these points, lowest at 128, and flat once every row has `selected_k`.
+fn sink_cache_axis(config: &DsaSparseMlaAttentionKernelConfig) -> Vec<u32> {
+    let (first, full, last) = match config.valid_counts_pattern {
+        ValidCountsPattern::CausalTail => (0, config.selected_k - 1, 983_040),
+        ValidCountsPattern::SpeculativeGroups { group_size } => (group_size, config.selected_k + group_size - 1, 1_048_576),
+        ValidCountsPattern::UniformFull | ValidCountsPattern::PooledUniformFull { .. } => (1, config.selected_k, 1_048_576),
+    };
+    let filling = [32, 128, 256, 512, 1024, 1536, 2048].into_iter().filter(|&tokens| first < tokens && tokens < full);
+    let spread = [32_768, last].into_iter().filter(|&tokens| tokens > full);
+    [first].into_iter().chain(filling).chain([full]).chain(spread).collect()
+}
 
 /// Which valid-slot-count shape a config sweeps.
 ///
@@ -256,6 +298,15 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
                 config.selected_k
             );
         }
+        if config.backends.contains(&SGLANG_FLASHMLA_BACKEND) {
+            sm_count(&config.gpu_name)?;
+            anyhow::ensure!(
+                config.selected_k >= 128 && !matches!(config.valid_counts_pattern, ValidCountsPattern::PooledUniformFull { .. }),
+                "{SGLANG_FLASHMLA_BACKEND} needs selected_k of at least 128 and an unpooled pattern, got {} and {:?}",
+                config.selected_k,
+                config.valid_counts_pattern
+            );
+        }
         match config.valid_counts_pattern {
             ValidCountsPattern::UniformFull | ValidCountsPattern::CausalTail => {}
             ValidCountsPattern::SpeculativeGroups { group_size } => {
@@ -324,18 +375,25 @@ impl KernelSpec for DsaSparseMlaAttentionSpec {
     }
 
     fn backend_grid(config: &Self::Config, backend: &'static str) -> Option<BackendGrid> {
-        let query_axis = match config.valid_counts_pattern {
+        let grid = match config.valid_counts_pattern {
+            pattern if backend == SGLANG_FLASHMLA_BACKEND => {
+                let group_size = match pattern {
+                    ValidCountsPattern::SpeculativeGroups { group_size } => group_size,
+                    _ => 1,
+                };
+                SweepGrid::new(vec![Axis::values(sink_query_axis(config, group_size)), Axis::values(sink_cache_axis(config))])
+            }
             _ if !plans_by_rows(backend) => return None,
-            ValidCountsPattern::UniformFull => PLANNED_QUERY_AXIS.to_vec(),
-            ValidCountsPattern::SpeculativeGroups { group_size } => planned_group_query_axis(group_size),
+            ValidCountsPattern::UniformFull => planned_decode_grid(PLANNED_QUERY_AXIS.to_vec(), config.selected_k),
+            ValidCountsPattern::SpeculativeGroups { group_size } => planned_decode_grid(planned_group_query_axis(group_size), config.selected_k),
             ValidCountsPattern::CausalTail | ValidCountsPattern::PooledUniformFull { .. } => return None,
         };
-        let grid = planned_decode_grid(query_axis, config.selected_k);
         let rows = Self::enumerate(config, &grid, backend);
         Some(BackendGrid::new(grid, Self::Input::coord_field_names(), CacheKind::Cache2DLinear(Extrapolation::Sum), Vec::new(), rows))
     }
 
     fn backend_coords(_config: &Self::Config, kind_coords: &Coords) -> Coords {
+        // Every row has its `selected_k` slots long before the last cache point of a backend's own grid.
         Coords::new([kind_coords[0], kind_coords[1].min(f64::from(PLANNED_CACHE_END))])
     }
 
@@ -621,7 +679,7 @@ mod tests {
         canonical_valid_counts, causal_prefix_axis, planned_group_query_axis, speculative_cache_axis, speculative_query_axis,
         DsaSparseMlaAttentionKernelConfig, DsaSparseMlaAttentionKernelInput,
         DsaSparseMlaAttentionSpec, CAUSAL_QUERY_AXIS, SPECULATIVE_CACHE_AXIS,
-        PRIMS_TS_NVFP4_BACKEND, SPARSE_DECODE_NVFP4_BACKEND, SPECULATIVE_QUERY_AXIS, UNIFORM_CACHE_AXIS, UNIFORM_QUERY_AXIS,
+        PRIMS_TS_NVFP4_BACKEND, SGLANG_FLASHMLA_BACKEND, SPARSE_DECODE_NVFP4_BACKEND, SPECULATIVE_QUERY_AXIS, UNIFORM_CACHE_AXIS, UNIFORM_QUERY_AXIS,
     };
     use crate::bridge::{ArgsPayload, DType};
     use crate::cache::{CacheKind, Extrapolation};
@@ -1601,6 +1659,38 @@ mod tests {
         let input = DsaSparseMlaAttentionKernelInput { num_queries: 64, num_cache_tokens: 8_000_000 };
         let kind = DsaSparseMlaAttentionSpec::cache_coords(&config, &input);
         assert_eq!(&*DsaSparseMlaAttentionSpec::backend_coords(&config, &kind), &[64.0, 1_048_576.0]);
+    }
+
+    fn sink_config(num_heads: u32, pattern: ValidCountsPattern) -> DsaSparseMlaAttentionKernelConfig {
+        DsaSparseMlaAttentionKernelConfig {
+            backends: vec![SGLANG_FLASHMLA_BACKEND],
+            gpu_name: "NVIDIA B200".to_string(),
+            num_heads: num_heads.into(),
+            ..config(pattern)
+        }
+    }
+
+    /// Catches a line drawn across a step at a full wave of SMs (40.9 us at 148 rows, 73.9 at 149), and a grid past the
+    /// 500-coordinate ceiling.
+    #[test]
+    fn sink_attention_measures_both_sides_of_each_wave() {
+        let verify = ValidCountsPattern::SpeculativeGroups { group_size: 8 };
+        for (num_heads, pattern, around) in [
+            (32, ValidCountsPattern::CausalTail, [148.0, 149.0, 1480.0, 1481.0]),
+            (32, ValidCountsPattern::UniformFull, [148.0, 149.0, 1480.0, 1481.0]),
+            (64, ValidCountsPattern::UniformFull, [74.0, 75.0, 740.0, 741.0]),
+            (32, verify, [144.0, 152.0, 1480.0, 1488.0]),
+        ] {
+            let config = sink_config(num_heads, pattern);
+            DsaSparseMlaAttentionSpec::validate_config(&config).unwrap();
+            let own = DsaSparseMlaAttentionSpec::backend_grid(&config, SGLANG_FLASHMLA_BACKEND).unwrap();
+            let [queries, tokens] = own.grid.axes() else { panic!("two axes") };
+            assert!([queries, tokens].iter().all(|axis| axis.windows(2).all(|pair| pair[0] < pair[1])));
+            assert!(around.iter().all(|rows| queries.contains(rows)), "{queries:?}");
+            assert!(queries.len() * tokens.len() <= 500 && own.specs.iter().all(Option::is_some));
+            assert!(own.specs.iter().flatten().all(|row| !row.fields()["valid_counts"].as_str().unwrap().starts_with("u:0x")));
+        }
+        assert!(DsaSparseMlaAttentionSpec::validate_config(&DsaSparseMlaAttentionKernelConfig { selected_k: 64, ..sink_config(32, verify) }).is_err());
     }
 
     #[test]

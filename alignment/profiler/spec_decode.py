@@ -1,6 +1,12 @@
-"""Normalize cumulative serving counters into replay acceptance evidence."""
+"""Normalize an engine's acceptance evidence over one replay.
+
+It is either the engine's cumulative counters or its step records.
+"""
 
 from __future__ import annotations
+
+import json
+from pathlib import Path
 
 
 def replay_delta(before: dict, after: dict) -> dict:
@@ -37,8 +43,52 @@ def replay_delta(before: dict, after: dict) -> dict:
     if sum(positions.values()) != accepted:
         raise ValueError("spec-decode position counters do not sum to accepted tokens")
     return {
+        **_summary("replay_prometheus_delta", drafts, draft_tokens, accepted, positions),
+        "before": before,
+        "after": after,
+    }
+
+
+def from_progress(metrics_jsonl: Path) -> dict | None:
+    """The same counts from the replay's `decode_request_progress` rows, None without a verify.
+
+    Then there is no acceptance to report: every request stopped at its first
+    token, or the engine records only how wide each verify was.
+
+    One verify of one request is one draft. A request that had finished before
+    the step was processed is left out: the engine discards that verify's
+    output and counts none of it.
+    """
+    drafts = draft_tokens = accepted = 0
+    width = 0
+    reached: dict[int, int] = {}
+    with Path(metrics_jsonl).open() as rows:
+        for line in rows:
+            record = json.loads(line)
+            for step in record.get("decode_request_progress") or []:
+                if step.get("request_finished_before") or not step["drafted_tokens"]:
+                    continue
+                count = step["accepted_draft_tokens"]
+                drafts += 1
+                draft_tokens += step["drafted_tokens"]
+                accepted += count
+                width = max(width, step["drafted_tokens"])
+                reached[count] = reached.get(count, 0) + 1
+    if not drafts:
+        return None
+    positions = {
+        str(position): sum(n for count, n in reached.items() if count > position)
+        for position in range(width)
+    }
+    return _summary("decode_request_progress", drafts, draft_tokens, accepted, positions)
+
+
+def _summary(
+    scope: str, drafts: int, draft_tokens: int, accepted: int, positions: dict[str, int]
+) -> dict:
+    return {
         "schema_version": 1,
-        "counter_scope": "replay_prometheus_delta",
+        "counter_scope": scope,
         "num_drafts": drafts,
         "draft_tokens": draft_tokens,
         "accepted_tokens": accepted,
@@ -49,6 +99,4 @@ def replay_delta(before: dict, after: dict) -> dict:
         "per_position_acceptance_rates": {
             position: count / drafts if drafts else None for position, count in positions.items()
         },
-        "before": before,
-        "after": after,
     }
