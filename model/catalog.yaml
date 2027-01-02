@@ -65,6 +65,10 @@ Inferact/GLM-5.4-NVFP4:
   name: GLM-5.4 NVFP4
   family: GLM
   config: glm54_nvfp4
+RadixArk/Hy4.1-flash-NVFP4:
+  name: Hy4.1-flash NVFP4
+  family: Hunyuan
+  config: hy41_flash_nvfp4
 zai-org/GLM-5.3-Flash:
   name: GLM-5.3-Flash
   family: GLM

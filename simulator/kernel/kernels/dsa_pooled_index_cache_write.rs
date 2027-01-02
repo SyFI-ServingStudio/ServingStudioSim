@@ -38,7 +38,7 @@ impl KernelSpec for DsaPooledIndexCacheWriteSpec {
     type Input = DsaPooledIndexCacheWriteKernelInput;
 
     const KIND: KernelKind = "dsa_pooled_index_cache_write";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     fn sweep_grid(_config: &Self::Config) -> SweepGrid {
         // One program per pool: 148, 296 and 592 are whole waves of B200's SMs.

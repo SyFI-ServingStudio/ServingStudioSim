@@ -73,7 +73,7 @@ impl KernelSpec for DsaPooledLogitsDecodeSpec {
     type Input = DsaPooledLogitsDecodeRequests;
 
     const KIND: KernelKind = "dsa_pooled_logits_decode";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn sweep_grid(config: &Self::Config) -> SweepGrid {
         SweepGrid::new(vec![batch_axis(config.next_n), Axis::values(PREFIX_AXIS)])

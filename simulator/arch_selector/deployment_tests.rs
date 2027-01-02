@@ -297,7 +297,7 @@ fn compare_type(tag: &str) {
 }
 
 /// Archs no preset uses, with their GPU, model config and graph sizes that some batches fit and some do not. The Ergo one also runs the fused collectives, which no preset turns on.
-fn unlisted() -> [Deployment; 5] {
+fn unlisted() -> [Deployment; 6] {
     const B200: &str = "NVIDIA B200";
     let default_backends = |gpu: &str, model_config: &str, mut arch: Value| {
         arch["model_config"] = json!(model_config);
@@ -316,6 +316,7 @@ fn unlisted() -> [Deployment; 5] {
         default_backends(B200, "model/config/deepseek_v41_flash.json", json!({ "type": "deepseek_v41_vllm_pp", "fp8": true, "max_model_len": 131072, "routing": "uniform", "pp_size": 4, "max_num_batched_tokens": 2048, "max_num_seqs": 64, "cudagraph_capture_sizes": [8, 64, 256] })),
         default_backends(B200, "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_pp", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64] })),
         default_backends(B200, "model/config/ergo_mxfp4.json", json!({ "type": "ergo_vllm_mxfp4_tp_attn_ep_moe", "routing": "uniform", "prefill_cudagraph_capture_token_sizes": [512, 2048], "decode_cudagraph_capture_request_sizes": [8, 64], "fused_ag_min_rows": 0, "fused_rs_min_rows": 0 })),
+        default_backends(B200, "model/config/hy41_flash_nvfp4.json", json!({ "type": "hy41_flash_sglang_nvfp4_dfly", "fp8": false, "routing": "uniform", "tp_size": 2, "draft_tokens": 7, "max_model_len": 131136, "max_running_requests": 128, "chunked_prefill_size": 8192 })),
         // The deployment profiling/README.md asks to measure first.
         Deployment { no_rows_yet: true, ..default_backends("AWS Trainium2 LNC2", "model/config/llama3_8b.json", json!({ "type": "llama3_vllm_neuron_tp", "fp8": false, "prefill_token_buckets": [512], "decode_request_buckets": [1, 2, 4, 8, 16, 32, 64, 128], "kv_blocks": 6782 })) },
     ]

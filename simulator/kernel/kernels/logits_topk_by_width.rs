@@ -53,7 +53,7 @@ impl KernelSpec for LogitsTopkByWidthSpec {
     type Input = LogitsTopkByWidthKernelInput;
 
     const KIND: KernelKind = "logits_topk_by_width";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Rough);
 
     fn profile_kind() -> KernelKind {
         LogitsTopkSpec::KIND

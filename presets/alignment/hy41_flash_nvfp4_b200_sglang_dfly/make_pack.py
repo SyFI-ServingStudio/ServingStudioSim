@@ -59,6 +59,7 @@ def variant() -> dict:
         "arch": {
             "type": "hy41_flash_sglang_nvfp4_dfly",
             "model_config": "model/config/hy41_flash_nvfp4.json",
+            "fp8": False,
             "tp_size": 2,
             "draft_tokens": DRAFT_TOKENS,
             "routing": "corpus",

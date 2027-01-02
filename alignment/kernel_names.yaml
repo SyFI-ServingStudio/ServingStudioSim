@@ -4,11 +4,12 @@
 # `shared`: names that many ops launch, used below by their key.
 shared:
   gemm: '^(?!.*splitKreduce).*(nvjet_sm\d+_t|nvjet_\w*gemm|cutlass::Kernel2|cublasLt::|internal::gemvx)'
-  any elementwise: 'elementwise_kernel|triton_poi_fused|act_and_mul_kernel|gather_kernel|CatArray|index_kernel|reduce_kernel|embedding_kernel|states_kernel|^_\w+_kernel$|^mhc_pre_big_fuse|MXFP8QuantizeLinear'
+  any elementwise: 'elementwise_kernel|triton_poi_fused|act_and_mul_kernel|gather_kernel|CatArray|index_kernel|reduce_kernel|embedding_kernel|states_kernel|^_\w+_kernel$|^mhc_pre_big_fuse|MXFP8QuantizeLinear|concat_mla_absorb_q_kernel|small_field_copy_kernel|assign_extend_cache_locs|compute_(cuda|position)_kernel|argmax_(finalize_)?kernel|DeviceScan(Init)?Kernel|indexSelect|torch_vendorquackrmsnorm'
 
 all_reduce:
   nccl: ['ncclDevKernel']
   sglang_nccl: ['ncclDevKernel_AllReduce']
+  sglang_communicator_eager: ['all_reduce_1shot_push_kernel|ncclDevKernel_AllReduce']
 all_reduce_fusion:
   flashinfer_mnnvl: ['trtllm_mnnvl_allreduce::(one|two)shot']
 single_gemm:
@@ -19,14 +20,18 @@ single_gemm:
   deepgemm: ['sm100_fp8_fp4_gemm_1d1d']
   torch_linear_sglang: [gemm, '? splitKreduce']
   sglang_tiny_or_linear: ['^(?!.*splitKreduce).*(tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
+  sglang_bf16_dispatch: ['TgvGemmCuteExtKernel|dense_bf16_gemm|^nvjet_|cublasLt::', '? splitKreduce']
+  sglang_fused_a_dispatch: ['fused_a_gemm_kernel|TgvGemmCuteExtKernel|dense_bf16_gemm|^nvjet_|cublasLt::', '? splitKreduce']
   sglang_triton_block32_fp8: ['per_token_group_quant_8bit', '_w8a8_block_fp8_matmul|sm120_fp8_gemv_kernel']
 gemm_fp32_output:
   vllm_gate_linear: ['LLBf16(Dotprod|SplitK)|^(?!.*splitKreduce).*(nvjet_sm\d+_t|cublasLt::)', '? splitKreduce']
   deepgemm_cublaslt: [gemm, '? splitKreduce']
-  torch_cublas: [gemm, '? splitKreduce']
+  torch_cublas: ['^(?!.*splitKreduce).*(nvjet_|cutlass::Kernel2|cublasLt::|internal::gemvx|cutlass3x_\w+_simt_\wgemm)', '? splitKreduce']
   sglang_linear_bf16_fp32: [gemm, '? splitKreduce']
-  sglang_router_auto: ['^(?!.*splitKreduce).*(tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
+  sglang_router_auto: ['^(?!.*splitKreduce).*(nvjet_sm\d+_t|tiny_(simt|mma)_kernel|cutlass::Kernel2|cublasLt::|internal::gemvx)', '? splitKreduce']
 batched_gemm:
+  sglang_mla_q_absorb: ['TgvGemmCuteExtKernel|dense_bf16_gemm|^nvjet_|cublasLt::', '? splitKreduce']
+  sglang_mla_v_up: ['TgvGemmCuteExtKernel|dense_bf16_gemm|^nvjet_|cublasLt::', '? splitKreduce']
   torch_mla_q_absorb: [gemm, '? splitKreduce']
   torch_bmm_head_weights: [gemm, '? splitKreduce']
   vllm_cutedsl_head_gemv: ['uv_quant_?HeadKernel|HeadKernel']
@@ -47,6 +52,7 @@ elementwise:
 rms_norm:
   vllm_cuda: ['rms_norm_kernel']
   sglang_cuda: ['RMSNormKernel']
+  sglang_jit: ['sglang::rmsnorm_kernel']
 mhc_pre_rms_norm:
   vllm_tilelang: ['hc_prenorm_gemm', 'mhc_pre_big_fuse_with_norm']
 mhc_fused_post_pre_rms_norm:
@@ -77,12 +83,30 @@ kda_chunk_prefill:
     - 'recompute_w_u_fwd'
     - 'chunk_gated_delta_rule_fwd'
     - 'chunk_gla_fwd'
+hc_fused_post_pre_rms_norm:
+  sglang_auto: ['? sglang::rmsnorm_kernel', '_hy4_ihc_(pre|post)_stage1|hy4_ihc_cluster6', '? hy4_ihc_stage2']
+hc_combine:
+  sglang_triton: ['_hy4_ihc_post_kernel']
 q_kv_rms_norm:
+  sglang_jit: ['fused_mla_qka_rmsnorm_kernel']
   vllm_triton: ['fused_q_kv_rmsnorm']
 hadamard_fp8_quant:
   vllm_triton: ['_fwht_quant']
 dsa_pooled_index_cache_update:
+  sglang_triton: ['_verify_update_kernel']
   vllm_fork_triton: ['_kpool_decode_update']
+dsa_pooled_index_cache_write:
+  sglang_triton: ['_pool_write_kernel']
+dsa_pooled_logits_decode:
+  sglang_triton: ['_logits_(rows_)?kernel']
+dsa_pooled_logits_prefill:
+  sglang_triton: ['_logits_(rows_)?kernel']
+logits_topk_by_width:
+  flashinfer_unsorted: ['fast_topk_clusters_exact_kernel']
+dsa_indexer_q_rope_quant:
+  sglang_triton: ['_query_kernel']
+dsa_pooled_topk_page_table:
+  sglang_triton: ['_expand_kernel|_keys_to_tokens_kernel']
 dsa_mqa_logits_prefill:
   deepgemm_fp8: ['cp_gather_indexer_k_quant_cache', 'sm100_mqa_logits']
 dsa_topk_prefill:
@@ -91,17 +115,28 @@ dsa_topk_prefill:
 dsa_paged_mqa_logits_decode:
   deepgemm_fp8: ['sm100_paged_mqa_logits']
 dsa_persistent_topk_decode:
+  flashinfer_radix: ['FilteredTopKUnifiedKernel']
   flashinfer_gvr2: ['topk_decodeGvrRegClusKernel|topk_decodeGvrMainKernel']
   vllm_cuda: ['persistent_topk_kernel']
 mla_cache_append:
+  sglang_jit: ['set_mla_kv_buffer_kernel']
+mla_rope_cache_write_query_concat:
+  sglang_jit: ['fused_mla_rope64_kv512_qpad_kernel']
   vllm_cuda: ['concat_and_cache_mla']
 dsa_sparse_index_remap:
   vllm_triton: ['^kernel$|^sparse_mla_index_remap_kernel$']
 dsa_sparse_mla_attention:
+  sglang_flashmla_bf16: ['sparse_attn_fwd_kernel']
   flashinfer_prims_ts_nvfp4: ['prims_tsvariantsmla_decodekernel.*MlaDec', '? parallel_gmem_reduction_kernel.*mla_decode']
   vllm_sparse_decode_nvfp4: ['opssparse_decode_Kernel']
   flashinfer_trtllm_fp8: ['^fmha.*SparseP1']
 nvfp4_fused_moe:
+  flashinfer_trtllm_sm100_sglang:
+    - 'routingIndices(HistogramScores|BlockScores|DynBlock)'
+    - '? routingIndices(Coop|Cluster|BlockPermutation)'
+    - '^bmm_'
+    - '^bmm_'
+    - 'finalizeKernel'
   flashinfer_trtllm_fp8_block_sm100:
     - 'routingIndices(HistogramScores|BlockScores)'
     - 'routingIndices(Coop|Cluster)'
@@ -199,4 +234,7 @@ mega_moe:
 attention_state_merge:
   vllm_triton: ['_merge_banks_kernel']
 silu_and_mul:
+  sglang_cuda_fast_math: ['act_and_mul_kernel']
+nvfp4_quant:
+  flashinfer_cutedsl_static_scale: ['NVFP4QuantizeLinear']
   vllm_cuda: ['act_and_mul_kernel']
