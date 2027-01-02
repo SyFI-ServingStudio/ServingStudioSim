@@ -214,7 +214,7 @@ register(
     )
 )
 
-# SGLang's own RMSNorm on SM10x, compiled for the row width, in SGLang's Hy4.1-flash image.
+# SGLang's own RMSNorm on SM10x, compiled for the row width.
 register(
     KernelProfilerSpec(
         kernel_kind=KIND,

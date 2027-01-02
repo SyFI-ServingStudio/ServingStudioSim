@@ -49,19 +49,22 @@ def replay_delta(before: dict, after: dict) -> dict:
     }
 
 
-def from_progress(metrics_jsonl: Path) -> dict:
-    """The same counts from the replay's `decode_request_progress` rows.
+def from_progress(metrics_jsonl: Path) -> dict | None:
+    """The same counts from the replay's `decode_request_progress` rows, None if the engine records none.
 
     One verify of one request is one draft. A request that had finished before
     the step was processed is left out: the engine discards that verify's
     output and counts none of it.
     """
+    recorded = False
     drafts = draft_tokens = accepted = 0
     width = 0
     reached: dict[int, int] = {}
     with Path(metrics_jsonl).open() as rows:
         for line in rows:
-            for step in json.loads(line).get("decode_request_progress") or []:
+            record = json.loads(line)
+            recorded |= "decode_request_progress" in record
+            for step in record.get("decode_request_progress") or []:
                 if step.get("request_finished_before") or not step["drafted_tokens"]:
                     continue
                 count = step["accepted_draft_tokens"]
@@ -70,6 +73,8 @@ def from_progress(metrics_jsonl: Path) -> dict:
                 accepted += count
                 width = max(width, step["drafted_tokens"])
                 reached[count] = reached.get(count, 0) + 1
+    if not recorded:
+        return None
     if not drafts:
         raise ValueError(f"{metrics_jsonl} has no verify step of a running request")
     positions = {

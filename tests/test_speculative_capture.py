@@ -131,6 +131,13 @@ def test_step_records_without_a_verify_are_rejected(tmp_path):
         from_progress(write_progress(tmp_path / "metrics.jsonl", [[], [(0, True)]]))
 
 
+def test_an_engine_that_records_only_verify_widths_has_no_acceptance(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    row = {"schema_version": 3, "decode_kv_lens": [100], "decode_query_lens": [8]}
+    path.write_text(json.dumps(row) + "\n")
+    assert from_progress(path) is None
+
+
 @pytest.mark.parametrize(
     ("extra_args", "enabled"),
     [

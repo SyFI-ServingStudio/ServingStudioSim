@@ -1245,11 +1245,11 @@ def finalize_profile(cfg: ProfileConfig) -> dict:
         measurement_log, metrics_jsonl, dp_size=cfg.server.dp_size, records=records
     )
     if speculative and replay_complete and not driver.SPEC_DECODE_COUNTERS:
-        spec_metrics_path = log_dir / "spec_decode_metrics.json"
-        spec_metrics_path.write_text(
-            json.dumps(spec_decode.from_progress(metrics_jsonl), indent=2)
-        )
-        spec_artifacts["spec_decode_metrics_json"] = str(spec_metrics_path)
+        acceptance = spec_decode.from_progress(metrics_jsonl)
+        if acceptance is not None:
+            spec_metrics_path = log_dir / "spec_decode_metrics.json"
+            spec_metrics_path.write_text(json.dumps(acceptance, indent=2))
+            spec_artifacts["spec_decode_metrics_json"] = str(spec_metrics_path)
 
     if is_routing:
         # These passes deliberately disable the engine's timing instrumentation.

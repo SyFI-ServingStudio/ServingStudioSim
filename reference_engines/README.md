@@ -36,9 +36,8 @@ its one patch is the alignment instrumentation that the B300 captures of 2026-12
 
 `sglang-hy41` is the same arrangement for Tencent Hy4.1-flash, whose Engram, IndexPool and iHC
 kernels and DFly drafter no earlier SGLang image has. Its image is ahead of `c7bde1f2` in the model's
-own files, so read the source in the image (or in `c7bde1f2` only for the shared parts). Its second
-patch is an open upstream change (sgl-project/sglang#61207) that can keep the Engram tables in host
-memory; drop it when the base contains it.
+own files, so read the source in the image (or in `c7bde1f2` only for the shared parts). Its one
+patch is the alignment instrumentation.
 
 DeepInfer publishes no image (its README builds from source with
 `scripts/build.sh`), so its BASE.yaml pins the CUDA devel image its Dockerfile
