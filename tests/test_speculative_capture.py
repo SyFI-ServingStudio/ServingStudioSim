@@ -126,9 +126,10 @@ def test_step_records_give_the_same_counts_as_the_counters(tmp_path):
     }
 
 
-def test_step_records_without_a_verify_are_rejected(tmp_path):
-    with pytest.raises(ValueError, match="no verify step"):
-        from_progress(write_progress(tmp_path / "metrics.jsonl", [[], [(0, True)]]))
+@pytest.mark.parametrize("steps", [[[], []], [[], [(0, True)]]])
+def test_a_replay_that_ends_at_the_first_token_has_no_acceptance(tmp_path, steps):
+    """Only prefill steps, or a verify launched before its request was known to be done."""
+    assert from_progress(write_progress(tmp_path / "metrics.jsonl", steps)) is None
 
 
 def test_an_engine_that_records_only_verify_widths_has_no_acceptance(tmp_path):

@@ -6,10 +6,12 @@ and the load generator is the real capture path.
 
 import dataclasses
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -396,19 +398,37 @@ def test_a_numbered_excerpt_counts_from_the_first_measured_iteration(tmp_path):
     assert window(whole, metrics, {}, measured_from_mark=True) == (None, None, None)
 
 
+def _sglang_config(tmp_path, build, **server):
+    return ProfileConfig(
+        name="x",
+        gpu="nvidia_b200",
+        log_dir=str(tmp_path),
+        engine="sglang",
+        engine_build=build,
+        profile_kind="nsys",
+        server=ServerConfig(model_path="m", **server),
+    )
+
+
 def test_sglang_control_requests_carry_the_key_their_server_was_given(tmp_path):
-    """SGLang answers 403 on /start_profile without an admin key on both sides."""
+    """A build that guards /start_profile answers 403 without the same key on both sides."""
     import http.server
+    import stat
     import threading
+
+    import yaml
 
     from alignment.profiler import sglang_server
 
-    env = sglang_server.build_server_env(str(tmp_path / "venv/bin/python"), "0")
+    flag, path = sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "sglang-hy41"))
+    assert flag == "--config"
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    (key,) = yaml.safe_load(Path(path).read_text()).values()
     accepted = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
-            ok = self.headers.get("Authorization") == f"Bearer {env['SGLANG_ADMIN_API_KEY']}"
+            ok = self.headers.get("Authorization") == f"Bearer {key}"
             accepted.append((self.path, ok))
             self.send_response(200 if ok else 403)
             self.end_headers()
@@ -427,3 +447,16 @@ def test_sglang_control_requests_carry_the_key_their_server_was_given(tmp_path):
         server.shutdown()
         server.server_close()
     assert accepted == [("/flush_cache", True), ("/start_profile", True), ("/stop_profile", True)]
+
+
+def test_only_the_sglang_build_that_guards_its_profiler_gets_a_key(tmp_path):
+    from alignment.credentials import is_credential_name
+    from alignment.profiler import sglang_server
+
+    assert sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "")) == []
+    guarded = _sglang_config(tmp_path, "sglang-hy41", extra_args=["--config=mine.yaml"])
+    with pytest.raises(ValueError, match="--config"):
+        sglang_server.cuda_profiler_server_args(guarded)
+    # nsys writes the server's environment into its report.
+    env = sglang_server.build_server_env(str(tmp_path / "venv/bin/python"), "0")
+    assert not [name for name in env if is_credential_name(name)]

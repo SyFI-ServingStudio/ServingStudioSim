@@ -445,7 +445,7 @@ def _server_launch(cfgs: Sequence[ProfileConfig]) -> tuple[Any, str, list[str], 
     if nsys_passes:
         server_argv += list(driver.NSYS_CAPTURE_SERVER_ARGS)
         if nsys_passes[0].nsys.capture_mode == "cuda_profiler_api":
-            server_argv += list(driver.CUDA_PROFILER_SERVER_ARGS)
+            server_argv += driver.cuda_profiler_server_args(lead)
     runtime_provenance = runtime_artifacts.prepare_python_runtime(fork_python, lead.python_runtime)
     env = driver.build_server_env(
         fork_python,

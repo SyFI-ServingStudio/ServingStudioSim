@@ -39,13 +39,17 @@ supported forward-compatibility path on data-center GPUs.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import secrets
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from alignment.image_runtime import in_image
 from reference_engines import source_dir
@@ -58,16 +62,9 @@ SGLANG_SOURCE_ROOT = source_dir("sglang") / "python"
 
 HEALTH_ENDPOINTS = ("/health", "/v1/models")
 
-# Nothing to add at launch: SGLang takes the profiler activity per request, so
-# the CUDA profiler is selected on /start_profile instead of by a launch flag.
-CUDA_PROFILER_SERVER_ARGS: tuple[str, ...] = ()
-
-# SGLang serves /start_profile and /stop_profile only to a caller with the admin
-# key, and to nobody when the server has none. The server listens on this host for
-# one capture, so the key is a fixed word rather than a secret. Builds from before
-# the rule ignore both the variable and the header.
-ADMIN_KEY = "vibesim-capture"
-ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_KEY}"}
+# Engine builds that serve /start_profile and /stop_profile only to a caller with
+# the server's admin key, and to nobody when the server has none.
+ADMIN_KEY_BUILDS = frozenset({"sglang-hy41"})
 
 # Nothing: a capture measures the server as it actually runs. Overlap
 # scheduling in particular must stay on -- it is what puts scheduler CPU work
@@ -116,6 +113,43 @@ def validate_nsys_capture_environment(
             f"  uv pip install --python {fork_python} nvtx\n"
             f"Import error: {detail}"
         )
+
+
+@functools.cache
+def _admin_key() -> tuple[str, Any]:
+    """This process's admin key and the config file that gives it to its server.
+
+    A file, because an nsys report records the server's environment and command
+    line. Only this user can read it, and it is gone when this process ends.
+    """
+    key = secrets.token_hex(32)
+    config = tempfile.NamedTemporaryFile("w", prefix="sglang-", suffix=".yaml")
+    config.write(f'admin-api-key: "{key}"\n')
+    config.flush()
+    return key, config
+
+
+def _admin_headers() -> dict[str, str]:
+    """For a control request: the key, if this process's server was given one."""
+    if not _admin_key.cache_info().currsize:
+        return {}
+    return {"Authorization": f"Bearer {_admin_key()[0]}"}
+
+
+def cuda_profiler_server_args(cfg: ProfileConfig) -> list[str]:
+    """What lets a capture arm the CUDA profiler of `cfg`'s server.
+
+    SGLang takes the profiler activity per request, so no flag selects it; some
+    builds only serve that request to the holder of an admin key.
+    """
+    if cfg.image_engine not in ADMIN_KEY_BUILDS:
+        return []
+    if any(arg.split("=", 1)[0] == "--config" for arg in cfg.server.extra_args):
+        raise ValueError(
+            "server.extra_args has --config, which SGLang accepts once and a capture of "
+            f"{cfg.image_engine} needs for its admin key: pass those options as flags"
+        )
+    return ["--config", _admin_key()[1].name]
 
 
 def build_server_argv(fork_python: str, cfg: ServerConfig) -> list[str]:
@@ -199,7 +233,6 @@ def build_server_env(
     # NVTX gate rather than a private one, so the scheduler gate has to be on for
     # an NSYS capture to carry iteration-named spans.
     env["SGLANG_ENABLE_NVTX_SCHEDULER"] = "1"
-    env["SGLANG_ADMIN_API_KEY"] = ADMIN_KEY
 
     library_paths: list[str] = []
     if driver_compat_lib_dir:
@@ -313,7 +346,7 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
         f"{base_url}/{action}",
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json", **ADMIN_HEADERS},
+        headers={"Content-Type": "application/json", **_admin_headers()},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -326,7 +359,7 @@ def set_cuda_profile(base_url: str, *, active: bool, timeout: float | None = Non
 def reset_prefix_cache(base_url: str) -> None:
     """Empty the radix cache of a drained server; SGLang answers 400 when it is not."""
     request = urllib.request.Request(
-        f"{base_url}/flush_cache", data=b"", method="POST", headers=ADMIN_HEADERS
+        f"{base_url}/flush_cache", data=b"", method="POST", headers=_admin_headers()
     )
     try:
         with urllib.request.urlopen(request, timeout=120.0) as response:

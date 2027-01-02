@@ -51,11 +51,6 @@ DEFAULT_API_SERVER_COUNT = 4
 # the setting took effect.
 _API_SERVERS_STARTED_RE = re.compile(r"Started (\d+) API server processes")
 
-# Enables the /start_profile and /stop_profile routes. Those routes fan CUDA
-# profiler control into the actual GPU worker, which is the reliable
-# targeted-capture boundary for the spawned EngineCore.
-CUDA_PROFILER_SERVER_ARGS = ("--profiler-config.profiler=cuda",)
-
 # Nothing extra: vLLM's per-iteration NVTX range already brackets one forward,
 # and the eager/CUDA-graph tradeoff a capture may want is a `ServerConfig` knob
 # rather than something the driver decides.
@@ -90,6 +85,15 @@ def api_server_count(cfg: ServerConfig) -> int:
     if type(count) is not int or count < 1:
         raise ValueError(f"server.api_server_count must be a positive integer, got {count!r}")
     return count
+
+
+def cuda_profiler_server_args(_cfg: ProfileConfig) -> list[str]:
+    """Enables the /start_profile and /stop_profile routes.
+
+    Those routes fan CUDA profiler control into the actual GPU worker, which is
+    the reliable targeted-capture boundary for the spawned EngineCore.
+    """
+    return ["--profiler-config.profiler=cuda"]
 
 
 def build_server_argv(fork_python: str, cfg: ServerConfig) -> list[str]:
