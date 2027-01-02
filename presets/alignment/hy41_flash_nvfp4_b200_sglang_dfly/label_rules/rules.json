@@ -1,0 +1,5290 @@
+{
+ "rules": [
+  {
+   "operation": "attn.all_reduce",
+   "name": "ncclDevKernel_AllReduce",
+   "after": "attn.wo",
+   "type": "attention",
+   "role": "attn all reduce",
+   "slot_suffixes": [
+    "attn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "attn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after": "attn.wo",
+   "type": "attention",
+   "role": "attn all reduce",
+   "slot_suffixes": [
+    "attn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "attn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after_name": "flashinfergemmkernelsdense_bf16_gemm",
+   "before_name": "sglang::hy4_ihc_cluster6_3072_kernel",
+   "type": "attention",
+   "role": "attn all reduce",
+   "slot_suffixes": [
+    "attn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "attn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "before": "ffn.hc_post_pre",
+   "type": "attention",
+   "role": "attn all reduce",
+   "slot_suffixes": [
+    "attn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "RMSNormTile",
+   "after": "ffn.all_reduce",
+   "before_name": "<none>",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "RMSNormTile",
+   "after": "ffn.all_reduce",
+   "before_name": "_hy4_ihc_post_stage1",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "_hy4_ihc_post_stage1",
+   "after": "<none>",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "_hy4_ihc_post_stage1",
+   "after": "attn.hc_pre",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "_hy4_ihc_post_stage1",
+   "after": "ffn.all_reduce",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "_hy4_ihc_pre_stage1",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "hy4_ihc_stage2",
+   "after": "attn.hc_pre",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "sglang::hy4_ihc_cluster6_3072_kernel",
+   "before": "attn.output_gate",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.hc_pre",
+   "name": "sglang::hy4_ihc_cluster6_3072_kernel",
+   "before_name": "<none>",
+   "type": "attention",
+   "role": "attn hc pre",
+   "slot_suffixes": [
+    "attn.hc_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.expand",
+   "name": "_expand_kernel",
+   "type": "attention",
+   "role": "attn index expand",
+   "slot_suffixes": [
+    "attn.index.expand"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_and_weights",
+   "name": "nvjet_sm100_ts",
+   "before_name": "at::native::elementwise_kernel",
+   "type": "attention",
+   "role": "attn index key and weights",
+   "slot_suffixes": [
+    "attn.index.key_and_weights"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_and_weights",
+   "name": "nvjet_sm100_tst_32x64_64x16_4x1_v_bz_splitK_TNN",
+   "type": "attention",
+   "role": "attn index key and weights",
+   "slot_suffixes": [
+    "attn.index.key_and_weights"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_and_weights",
+   "name": "nvjet_sm100_tst_32x64_64x16_4x2_2cta_h_bz_splitK_TNN",
+   "type": "attention",
+   "role": "attn index key and weights",
+   "slot_suffixes": [
+    "attn.index.key_and_weights"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_and_weights",
+   "name": "nvjet_sm100_tst_64x32_64x16_2x4_2cta_h_bz_splitK_TNT",
+   "type": "attention",
+   "role": "attn index key and weights",
+   "slot_suffixes": [
+    "attn.index.key_and_weights"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_and_weights",
+   "name": "nvjet_sm100_tst_64x32_64x16_4x2_2cta_h_bz_splitK_TNT",
+   "type": "attention",
+   "role": "attn index key and weights",
+   "slot_suffixes": [
+    "attn.index.key_and_weights"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_and_weights",
+   "name": "splitKreduce_kernel",
+   "after": "attn.index.key_and_weights",
+   "type": "attention",
+   "role": "attn index key and weights",
+   "slot_suffixes": [
+    "attn.index.key_and_weights"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_norm",
+   "name": "kernel_cutlass_kernel_torch_vendorquackrmsnormRMSNorm_object",
+   "type": "attention",
+   "role": "attn index key norm",
+   "slot_suffixes": [
+    "attn.index.key_norm"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_update",
+   "name": "_verify_update_kernel",
+   "type": "attention",
+   "role": "attn index key update",
+   "slot_suffixes": [
+    "attn.index.key_update"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.key_write",
+   "name": "_pool_write_kernel",
+   "type": "attention",
+   "role": "attn index key write",
+   "slot_suffixes": [
+    "attn.index.key_write"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.logits",
+   "name": "_logits_kernel",
+   "type": "attention",
+   "role": "attn index logits",
+   "slot_suffixes": [
+    "attn.index.logits"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.logits",
+   "name": "_logits_rows_kernel",
+   "type": "attention",
+   "role": "attn index logits",
+   "slot_suffixes": [
+    "attn.index.logits"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.query",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o2048102410241_tensorptrbf16gmemalign32o102410241_tensorpt_0",
+   "type": "attention",
+   "role": "attn index query",
+   "slot_suffixes": [
+    "attn.index.query"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.query",
+   "name": "nvjet_sm100_ts",
+   "before_name": "_query_kernel",
+   "type": "attention",
+   "role": "attn index query",
+   "slot_suffixes": [
+    "attn.index.query"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.query_rope_quant",
+   "name": "_query_kernel",
+   "type": "attention",
+   "role": "attn index query rope quant",
+   "slot_suffixes": [
+    "attn.index.query_rope_quant"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "<unnamed>::elementwise_kernel_with_index",
+   "after": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::_scatter_gather_elementwise_kernel",
+   "after_name": "compute_cuda_kernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::_scatter_gather_elementwise_kernel",
+   "before_name": "at_cuda_detail::cub::detail::scan::DeviceScanInitKernel",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::elementwise_kernel",
+   "after": "attn.index.key_and_weights",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::elementwise_kernel",
+   "after": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::<unnamed>::launch_clamp_scalar(at::TensorIteratorBase &, c10::Scalar, c10::Scalar, at::native::detail::ClampLimits)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "after": "<none>",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::index_elementwise_kernel",
+   "after": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::index_elementwise_kernel",
+   "before": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)4>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "before_name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)8>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)8>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "before_name": "<unnamed>::elementwise_kernel_with_index",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "attn.index.expand",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "attn.wq_b",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "before": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)2, at::native::AUnaryFunctor<long, long, long, at::native::binary_internal::MulFunctor<long>>, std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)2, at::native::BUnaryFunctor<long, long, long, at::native::binary_internal::div_floor_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>, std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)2, at::native::CUDAFunctor_add<long>, std::array<char *, (unsigned long)3>, (bool)0>(int, T2, T3)",
+   "after_name": "at_cuda_detail::cub::detail::scan::DeviceScanKernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)2, at::native::CUDAFunctor_add<long>, std::array<char *, (unsigned long)3>, (bool)0>(int, T2, T3)",
+   "before_name": "at_cuda_detail::cub::detail::scan::DeviceScanInitKernel",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at::native::vectorized_gather_kernel",
+   "before": "attn.wk_c",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at_cuda_detail::cub::detail::scan::DeviceScanInitKernel",
+   "after": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "at_cuda_detail::cub::detail::scan::DeviceScanKernel",
+   "before": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.tensors",
+   "name": "compute_cuda_kernel",
+   "before": "attn.index.tensors",
+   "type": "attention",
+   "role": "attn index tensors",
+   "slot_suffixes": [
+    "attn.index.key_members",
+    "attn.index.key_ring",
+    "attn.index.layout",
+    "attn.index.save_for_draft",
+    "attn.index.weights_to_fp32"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.topk",
+   "name": "flashinfer::sampling::FilteredTopKUnifiedKernel",
+   "type": "attention",
+   "role": "attn index topk",
+   "slot_suffixes": [
+    "attn.index.topk"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.index.topk",
+   "name": "flashinfer::sampling::fast_topk_clusters_exact_kernel",
+   "type": "attention",
+   "role": "attn index topk",
+   "slot_suffixes": [
+    "attn.index.topk"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.kv_store",
+   "name": "sglang::set_mla_kv_buffer_kernel",
+   "type": "attention",
+   "role": "attn kv store",
+   "slot_suffixes": [
+    "attn.kv_store"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "TgvGemmCuteExtKernel",
+   "before": "attn.wqkv_a",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "before": "attn.wqkv_a",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "nvjet_sm100_ts",
+   "before": "attn.wqkv_a",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "nvjet_sm100_tst_128x256_64x6_2x2f_2cta_h_bz_TNT",
+   "after_name": "hy4_ihc_stage2",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "nvjet_sm100_tst_128x48_64x11_2x2_2cta_h_bz_TNT",
+   "after_name": "hy4_ihc_stage2",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "nvjet_sm100_tst_128x56_64x9_2x2_h_bz_TNT",
+   "after_name": "hy4_ihc_stage2",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "nvjet_sm100_tst_256x128_64x5_2x1_2cta_v_bz_TNT",
+   "after_name": "hy4_ihc_stage2",
+   "before_name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate",
+   "name": "nvjet_sm100_tst_64x64_64x16_2x2_2cta_h_bz_TNT",
+   "after_name": "hy4_ihc_stage2",
+   "type": "attention",
+   "role": "attn output gate",
+   "slot_suffixes": [
+    "attn.output_gate"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate_mul",
+   "name": "_fused_sigmoid_mul_kernel",
+   "after": "attn.wv_c",
+   "type": "attention",
+   "role": "attn output gate mul",
+   "slot_suffixes": [
+    "attn.output_gate_mul"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.output_gate_mul",
+   "name": "_fused_sigmoid_mul_kernel",
+   "before": "attn.wo",
+   "type": "attention",
+   "role": "attn output gate mul",
+   "slot_suffixes": [
+    "attn.output_gate_mul"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.qkv_norm",
+   "name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "after": "attn.wqkv_a",
+   "type": "attention",
+   "role": "attn qkv norm",
+   "slot_suffixes": [
+    "attn.qkv_norm"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.qkv_norm",
+   "name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "before": "attn.wq_b",
+   "type": "attention",
+   "role": "attn qkv norm",
+   "slot_suffixes": [
+    "attn.qkv_norm"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.query_concat",
+   "name": "sglang::concat_mla_absorb_q_kernel",
+   "type": "attention",
+   "role": "attn query concat",
+   "slot_suffixes": [
+    "attn.query_concat"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.rope",
+   "name": "sglang::fused_rope_kernel",
+   "type": "attention",
+   "role": "attn rope",
+   "slot_suffixes": [
+    "attn.rope"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.rope_store_concat",
+   "name": "sglang::fused_mla_rope64_kv512_qpad_kernel",
+   "after": "attn.wk_c",
+   "type": "attention",
+   "role": "attn rope store concat",
+   "slot_suffixes": [
+    "attn.rope_store_concat"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.rope_store_concat",
+   "name": "sglang::fused_mla_rope64_kv512_qpad_kernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn rope store concat",
+   "slot_suffixes": [
+    "attn.rope_store_concat"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.sink_padding",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "attn.query_concat",
+   "type": "attention",
+   "role": "attn sink padding",
+   "slot_suffixes": [
+    "attn.sink_padding"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.sink_padding",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after_name": "sglang::fused_mla_rope64_kv512_qpad_kernel",
+   "type": "attention",
+   "role": "attn sink padding",
+   "slot_suffixes": [
+    "attn.sink_padding"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.sparse_mla",
+   "name": "sparse_attn_fwd_kernel",
+   "after": "attn.rope_store_concat",
+   "type": "attention",
+   "role": "attn sparse mla",
+   "slot_suffixes": [
+    "attn.sparse_mla"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.sparse_mla",
+   "name": "sparse_attn_fwd_kernel",
+   "after_name": "sglang::concat_mla_absorb_q_kernel",
+   "type": "attention",
+   "role": "attn sparse mla",
+   "slot_suffixes": [
+    "attn.sparse_mla"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.window_mla",
+   "name": "sparse_attn_fwd_kernel",
+   "after": "<none>",
+   "type": "attention",
+   "role": "attn window mla",
+   "slot_suffixes": [
+    "attn.window_mla"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.window_mla",
+   "name": "sparse_attn_fwd_kernel",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn window mla",
+   "slot_suffixes": [
+    "attn.window_mla"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.window_tokens",
+   "name": "_window_kernel",
+   "type": "attention",
+   "role": "attn window tokens",
+   "slot_suffixes": [
+    "attn.window_tokens"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wk_c",
+   "name": "nvjet_sm100_ts",
+   "after_name": "_expand_kernel",
+   "type": "attention",
+   "role": "attn wk c",
+   "slot_suffixes": [
+    "attn.wk_c"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wk_c",
+   "name": "nvjet_sm100_ts",
+   "before": "attn.rope_store_concat",
+   "type": "attention",
+   "role": "attn wk c",
+   "slot_suffixes": [
+    "attn.wk_c"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wk_c",
+   "name": "nvjet_sm100_ts",
+   "before_name": "sglang::fused_rope_kernel",
+   "type": "attention",
+   "role": "attn wk c",
+   "slot_suffixes": [
+    "attn.wk_c"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wo",
+   "name": "TgvGemmCuteExtKernel",
+   "after": "attn.output_gate_mul",
+   "type": "attention",
+   "role": "attn wo",
+   "slot_suffixes": [
+    "attn.wo"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wo",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "before": "attn.all_reduce",
+   "type": "attention",
+   "role": "attn wo",
+   "slot_suffixes": [
+    "attn.wo"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wo",
+   "name": "nvjet_sm100_ts",
+   "after": "<none>",
+   "before_name": "sglang::all_reduce_1shot_push_kernel",
+   "type": "attention",
+   "role": "attn wo",
+   "slot_suffixes": [
+    "attn.wo"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wo",
+   "name": "nvjet_sm100_ts",
+   "after": "attn.output_gate_mul",
+   "type": "attention",
+   "role": "attn wo",
+   "slot_suffixes": [
+    "attn.wo"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wo",
+   "name": "nvjet_sm100_ts",
+   "after_name": "_fused_sigmoid_mul_kernel",
+   "before_name": "splitKreduce_kernel",
+   "type": "attention",
+   "role": "attn wo",
+   "slot_suffixes": [
+    "attn.wo"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wo",
+   "name": "nvjet_sm100_tst_64x80_64x16_2x1_2cta_v_bz_splitK_TNT",
+   "type": "attention",
+   "role": "attn wo",
+   "slot_suffixes": [
+    "attn.wo"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wo",
+   "name": "splitKreduce_kernel",
+   "after": "attn.wo",
+   "type": "attention",
+   "role": "attn wo",
+   "slot_suffixes": [
+    "attn.wo"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "TgvGemmCuteExtKernel",
+   "after_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "before": "attn.index.key_and_weights",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o4096102410241_tensorptrbf16gmemalign32o102410241_tensorpt_0",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o8192102410241_tensorptrbf16gmemalign32o102410241_tensorpt_0",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_ts",
+   "after": "attn.qkv_norm",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_ts",
+   "after_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_ts",
+   "before": "attn.wk_c",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_tst_128x256_64x6_2x1_2cta_v_bz_TNT",
+   "after_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_tst_128x40_64x10_2x2_h_bz_TNT",
+   "after_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_tst_128x48_64x11_2x2_2cta_h_bz_TNT",
+   "after_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_tst_64x16_64x16_2x2_2cta_h_bz_TNT",
+   "before": "attn.index.key_and_weights",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_tst_64x32_64x16_2x2_2cta_h_bz_TNT",
+   "before": "attn.index.key_and_weights",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wq_b",
+   "name": "nvjet_sm100_tst_64x48_64x16_2x2_2cta_h_bz_TNT",
+   "before": "attn.index.key_and_weights",
+   "type": "attention",
+   "role": "attn wq b",
+   "slot_suffixes": [
+    "attn.wq_b"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_ts",
+   "after": "attn.output_gate",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_ts",
+   "before": "attn.qkv_norm",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_128x192_64x7_2x1_2cta_v_bz_TNT",
+   "before_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_144x128_64x8_4x2_2cta_h_bz_TNN",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_160x192_64x6_1x2_2cta_h_bz_TNN",
+   "after_name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_176x128_64x8_1x2_2cta_h_bz_TNN",
+   "before_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_64x112_64x14_2x1_2cta_v_bz_TNT",
+   "before_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_64x80_64x16_2x1_2cta_v_bz_TNT",
+   "before_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_64x96_64x15_2x1_2cta_v_bz_TNT",
+   "before_name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_80x128_64x10_4x2_2cta_h_bz_TNN",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_80x64_64x16_4x2_2cta_h_bz_TNN",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "nvjet_sm100_tst_96x64_64x15_1x2_2cta_h_bz_TNN",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wqkv_a",
+   "name": "sglang::fused_a_gemm_kernel",
+   "before": "attn.qkv_norm",
+   "type": "attention",
+   "role": "attn wqkv a",
+   "slot_suffixes": [
+    "attn.wqkv_a"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wv_c",
+   "name": "nvjet_sm100_ts",
+   "after": "attn.sparse_mla",
+   "type": "attention",
+   "role": "attn wv c",
+   "slot_suffixes": [
+    "attn.wv_c"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wv_c",
+   "name": "nvjet_sm100_ts",
+   "after": "attn.window_mla",
+   "type": "attention",
+   "role": "attn wv c",
+   "slot_suffixes": [
+    "attn.wv_c"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "attn.wv_c",
+   "name": "nvjet_sm100_ts",
+   "before": "attn.output_gate_mul",
+   "type": "attention",
+   "role": "attn wv c",
+   "slot_suffixes": [
+    "attn.wv_c"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "before": "draft.attn.output_norm",
+   "type": "attention",
+   "role": "draft attn all reduce",
+   "slot_suffixes": [
+    "draft.attn.all_reduce"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "draft.attn.input_norm",
+   "name": "RMSNormTile",
+   "after": "<none>",
+   "before_name": "<none>",
+   "type": "attention",
+   "role": "draft attn input norm",
+   "slot_suffixes": [
+    "draft.attn.input_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.input_norm",
+   "name": "RMSNormTile",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "before_name": "<none>",
+   "type": "attention",
+   "role": "draft attn input norm",
+   "slot_suffixes": [
+    "draft.attn.input_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.output_gate",
+   "name": "TgvGemmCuteExtKernel",
+   "before": "draft.attn.wqkv_a",
+   "type": "attention",
+   "role": "draft attn output gate",
+   "slot_suffixes": [
+    "draft.attn.output_gate"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.output_gate",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "before": "draft.attn.wqkv_a",
+   "type": "attention",
+   "role": "draft attn output gate",
+   "slot_suffixes": [
+    "draft.attn.output_gate"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.output_gate",
+   "name": "nvjet_sm100_ts",
+   "before": "draft.attn.wqkv_a",
+   "type": "attention",
+   "role": "draft attn output gate",
+   "slot_suffixes": [
+    "draft.attn.output_gate"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.output_gate_mul",
+   "name": "_fused_sigmoid_mul_kernel",
+   "before": "draft.attn.wo",
+   "type": "attention",
+   "role": "draft attn output gate mul",
+   "slot_suffixes": [
+    "draft.attn.output_gate_mul"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.output_norm",
+   "name": "RMSNormTile",
+   "after_name": "sglang::all_reduce_1shot_push_kernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "attention",
+   "role": "draft attn output norm",
+   "slot_suffixes": [
+    "draft.attn.output_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.qkv_norm",
+   "name": "sglang::fused_mla_qka_rmsnorm_kernel",
+   "before": "draft.attn.wq_b",
+   "type": "attention",
+   "role": "draft attn qkv norm",
+   "slot_suffixes": [
+    "draft.attn.qkv_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.residual_add",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "draft.attn.output_norm",
+   "type": "attention",
+   "role": "draft attn residual add",
+   "slot_suffixes": [
+    "draft.attn.residual_add"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.rope_store_concat",
+   "name": "sglang::fused_mla_rope64_kv512_qpad_kernel",
+   "after": "draft.attn.wk_c",
+   "type": "attention",
+   "role": "draft attn rope store concat",
+   "slot_suffixes": [
+    "draft.attn.rope_store_concat"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.sparse_mla",
+   "name": "sparse_attn_fwd_kernel",
+   "before": "draft.attn.wv_c",
+   "type": "attention",
+   "role": "draft attn sparse mla",
+   "slot_suffixes": [
+    "draft.attn.sparse_mla"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wk_c",
+   "name": "nvjet_sm100_tst_128x16_64x12_2x2_2cta_h_bz_TNT",
+   "after_name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "draft attn wk c",
+   "slot_suffixes": [
+    "draft.attn.wk_c"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wk_c",
+   "name": "nvjet_sm100_tst_128x32_64x11_2x2_2cta_h_bz_TNT",
+   "after_name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "draft attn wk c",
+   "slot_suffixes": [
+    "draft.attn.wk_c"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wk_c",
+   "name": "nvjet_sm100_tst_128x48_64x11_2x2_2cta_h_bz_TNT",
+   "after_name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "draft attn wk c",
+   "slot_suffixes": [
+    "draft.attn.wk_c"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wk_c",
+   "name": "nvjet_sm100_tst_128x64_64x10_2x2_2cta_h_bz_TNT",
+   "after_name": "nvjet_sm100_ts",
+   "type": "attention",
+   "role": "draft attn wk c",
+   "slot_suffixes": [
+    "draft.attn.wk_c"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wk_c",
+   "name": "nvjet_sm100_tst_128x8_64x12_2x2_h_bz_TNT",
+   "after_name": "flashinfergemmkernelsdense_bf16_gemm",
+   "type": "attention",
+   "role": "draft attn wk c",
+   "slot_suffixes": [
+    "draft.attn.wk_c"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wk_c",
+   "name": "nvjet_sm100_tst_64x8_64x16_4x1_v_bz_TNT",
+   "after_name": "flashinfergemmkernelsdense_bf16_gemm",
+   "type": "attention",
+   "role": "draft attn wk c",
+   "slot_suffixes": [
+    "draft.attn.wk_c"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wo",
+   "name": "TgvGemmCuteExtKernel",
+   "before": "draft.attn.all_reduce",
+   "type": "attention",
+   "role": "draft attn wo",
+   "slot_suffixes": [
+    "draft.attn.wo"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wo",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "before": "draft.attn.all_reduce",
+   "type": "attention",
+   "role": "draft attn wo",
+   "slot_suffixes": [
+    "draft.attn.wo"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wo",
+   "name": "nvjet_sm100_ts",
+   "before": "draft.attn.all_reduce",
+   "type": "attention",
+   "role": "draft attn wo",
+   "slot_suffixes": [
+    "draft.attn.wo"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wq_b",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "before": "draft.attn.wk_c",
+   "type": "attention",
+   "role": "draft attn wq b",
+   "slot_suffixes": [
+    "draft.attn.wq_b"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wq_b",
+   "name": "nvjet_sm100_ts",
+   "before": "draft.attn.wk_c",
+   "type": "attention",
+   "role": "draft attn wq b",
+   "slot_suffixes": [
+    "draft.attn.wq_b"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wqkv_a",
+   "name": "nvjet_sm100_ts",
+   "before": "draft.attn.qkv_norm",
+   "type": "attention",
+   "role": "draft attn wqkv a",
+   "slot_suffixes": [
+    "draft.attn.wqkv_a"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wqkv_a",
+   "name": "sglang::fused_a_gemm_kernel",
+   "before": "draft.attn.qkv_norm",
+   "type": "attention",
+   "role": "draft attn wqkv a",
+   "slot_suffixes": [
+    "draft.attn.wqkv_a"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.attn.wv_c",
+   "name": "nvjet_sm100_ts",
+   "before": "draft.attn.output_gate_mul",
+   "type": "attention",
+   "role": "draft attn wv c",
+   "slot_suffixes": [
+    "draft.attn.wv_c"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.act",
+   "name": "sglang::act_and_mul_kernel",
+   "after": "draft.correction.gate_up",
+   "type": "model",
+   "role": "draft correction act",
+   "slot_suffixes": [
+    "draft.correction.step0.act",
+    "draft.correction.step1.act",
+    "draft.correction.step2.act",
+    "draft.correction.step3.act",
+    "draft.correction.step4.act",
+    "draft.correction.step5.act",
+    "draft.correction.step6.act"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.add",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "draft.correction.output",
+   "type": "model",
+   "role": "draft correction add",
+   "slot_suffixes": [
+    "draft.correction.step0.add",
+    "draft.correction.step1.add",
+    "draft.correction.step2.add",
+    "draft.correction.step3.add",
+    "draft.correction.step4.add",
+    "draft.correction.step5.add",
+    "draft.correction.step6.add"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "before_name": "at::native::elementwise_kernel",
+   "type": "model",
+   "role": "draft correction all reduce",
+   "slot_suffixes": [
+    "draft.correction.step0.all_reduce",
+    "draft.correction.step1.all_reduce",
+    "draft.correction.step2.all_reduce",
+    "draft.correction.step3.all_reduce",
+    "draft.correction.step4.all_reduce",
+    "draft.correction.step5.all_reduce",
+    "draft.correction.step6.all_reduce"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "draft.correction.best_of_gpus",
+   "name": "_ll_keys_kernel",
+   "after": "draft.correction.best_of_shard",
+   "type": "model",
+   "role": "draft correction best of gpus",
+   "slot_suffixes": [
+    "draft.correction.step0.best_of_gpus",
+    "draft.correction.step1.best_of_gpus",
+    "draft.correction.step2.best_of_gpus",
+    "draft.correction.step3.best_of_gpus",
+    "draft.correction.step4.best_of_gpus",
+    "draft.correction.step5.best_of_gpus",
+    "draft.correction.step6.best_of_gpus"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.best_of_shard",
+   "name": "_shard_key_kernel",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "type": "model",
+   "role": "draft correction best of shard",
+   "slot_suffixes": [
+    "draft.correction.step0.best_of_shard",
+    "draft.correction.step1.best_of_shard",
+    "draft.correction.step2.best_of_shard",
+    "draft.correction.step3.best_of_shard",
+    "draft.correction.step4.best_of_shard",
+    "draft.correction.step5.best_of_shard",
+    "draft.correction.step6.best_of_shard"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.concat",
+   "name": "at::native::<unnamed>::CatArrayBatchedCopy_vectorized",
+   "before": "draft.correction.gate_up",
+   "type": "model",
+   "role": "draft correction concat",
+   "slot_suffixes": [
+    "draft.correction.step0.concat",
+    "draft.correction.step1.concat",
+    "draft.correction.step2.concat",
+    "draft.correction.step3.concat",
+    "draft.correction.step4.concat",
+    "draft.correction.step5.concat",
+    "draft.correction.step6.concat"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.down",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "after": "draft.correction.act",
+   "type": "model",
+   "role": "draft correction down",
+   "slot_suffixes": [
+    "draft.correction.step0.down",
+    "draft.correction.step1.down",
+    "draft.correction.step2.down",
+    "draft.correction.step3.down",
+    "draft.correction.step4.down",
+    "draft.correction.step5.down",
+    "draft.correction.step6.down"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.embedding",
+   "name": "_vocab_parallel_embedding_kernel",
+   "after": "<none>",
+   "type": "model",
+   "role": "draft correction embedding",
+   "slot_suffixes": [
+    "draft.correction.step0.embedding",
+    "draft.correction.step1.embedding",
+    "draft.correction.step2.embedding",
+    "draft.correction.step3.embedding",
+    "draft.correction.step4.embedding",
+    "draft.correction.step5.embedding",
+    "draft.correction.step6.embedding"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.embedding",
+   "name": "_vocab_parallel_embedding_kernel",
+   "before": "draft.correction.embedding_all_reduce",
+   "type": "model",
+   "role": "draft correction embedding",
+   "slot_suffixes": [
+    "draft.correction.step0.embedding",
+    "draft.correction.step1.embedding",
+    "draft.correction.step2.embedding",
+    "draft.correction.step3.embedding",
+    "draft.correction.step4.embedding",
+    "draft.correction.step5.embedding",
+    "draft.correction.step6.embedding"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.embedding_all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after": "draft.correction.embedding",
+   "type": "model",
+   "role": "draft correction embedding all reduce",
+   "slot_suffixes": [
+    "draft.correction.step0.embedding_all_reduce",
+    "draft.correction.step1.embedding_all_reduce",
+    "draft.correction.step2.embedding_all_reduce",
+    "draft.correction.step3.embedding_all_reduce",
+    "draft.correction.step4.embedding_all_reduce",
+    "draft.correction.step5.embedding_all_reduce",
+    "draft.correction.step6.embedding_all_reduce"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "draft.correction.embedding_all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after_name": "_vocab_parallel_embedding_kernel",
+   "before_name": "<none>",
+   "type": "model",
+   "role": "draft correction embedding all reduce",
+   "slot_suffixes": [
+    "draft.correction.step0.embedding_all_reduce",
+    "draft.correction.step1.embedding_all_reduce",
+    "draft.correction.step2.embedding_all_reduce",
+    "draft.correction.step3.embedding_all_reduce",
+    "draft.correction.step4.embedding_all_reduce",
+    "draft.correction.step5.embedding_all_reduce",
+    "draft.correction.step6.embedding_all_reduce"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "draft.correction.embedding_all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after_name": "at::native::elementwise_kernel",
+   "type": "model",
+   "role": "draft correction embedding all reduce",
+   "slot_suffixes": [
+    "draft.correction.step0.embedding_all_reduce",
+    "draft.correction.step1.embedding_all_reduce",
+    "draft.correction.step2.embedding_all_reduce",
+    "draft.correction.step3.embedding_all_reduce",
+    "draft.correction.step4.embedding_all_reduce",
+    "draft.correction.step5.embedding_all_reduce",
+    "draft.correction.step6.embedding_all_reduce"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "draft.correction.embedding_norm",
+   "name": "RMSNormTile",
+   "before": "draft.correction.concat",
+   "type": "model",
+   "role": "draft correction embedding norm",
+   "slot_suffixes": [
+    "draft.correction.step0.embedding_norm",
+    "draft.correction.step1.embedding_norm",
+    "draft.correction.step2.embedding_norm",
+    "draft.correction.step3.embedding_norm",
+    "draft.correction.step4.embedding_norm",
+    "draft.correction.step5.embedding_norm",
+    "draft.correction.step6.embedding_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.first_token",
+   "name": "triton_poi_fused_add_bitwise_and_bitwise_not_bitwise_or_ge_lt_mul_sub_0",
+   "type": "model",
+   "role": "draft correction first token",
+   "slot_suffixes": [
+    "draft.correction.first_token"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.gate_up",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o3072614461441_tensorptrbf16gmemalign32o614461441_tensorpt_0",
+   "before_name": "sglang::act_and_mul_kernel",
+   "type": "model",
+   "role": "draft correction gate up",
+   "slot_suffixes": [
+    "draft.correction.step0.gate_up",
+    "draft.correction.step1.gate_up",
+    "draft.correction.step2.gate_up",
+    "draft.correction.step3.gate_up",
+    "draft.correction.step4.gate_up",
+    "draft.correction.step5.gate_up",
+    "draft.correction.step6.gate_up"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.hidden_norm",
+   "name": "RMSNormTile",
+   "after": "<none>",
+   "before_name": "RMSNormTile",
+   "type": "model",
+   "role": "draft correction hidden norm",
+   "slot_suffixes": [
+    "draft.correction.step0.hidden_norm",
+    "draft.correction.step1.hidden_norm",
+    "draft.correction.step2.hidden_norm",
+    "draft.correction.step3.hidden_norm",
+    "draft.correction.step4.hidden_norm",
+    "draft.correction.step5.hidden_norm",
+    "draft.correction.step6.hidden_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.hidden_norm",
+   "name": "RMSNormTile",
+   "after": "draft.correction.embedding_all_reduce",
+   "type": "model",
+   "role": "draft correction hidden norm",
+   "slot_suffixes": [
+    "draft.correction.step0.hidden_norm",
+    "draft.correction.step1.hidden_norm",
+    "draft.correction.step2.hidden_norm",
+    "draft.correction.step3.hidden_norm",
+    "draft.correction.step4.hidden_norm",
+    "draft.correction.step5.hidden_norm",
+    "draft.correction.step6.hidden_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.output",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o604161281281_tensorptrbf16gmemalign32o1281281_tensorptrbf_0",
+   "type": "model",
+   "role": "draft correction output",
+   "slot_suffixes": [
+    "draft.correction.step0.output",
+    "draft.correction.step1.output",
+    "draft.correction.step2.output",
+    "draft.correction.step3.output",
+    "draft.correction.step4.output",
+    "draft.correction.step5.output",
+    "draft.correction.step6.output"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.correction.slot_scale",
+   "name": "at::native::elementwise_kernel",
+   "after": "draft.correction.all_reduce",
+   "type": "model",
+   "role": "draft correction slot scale",
+   "slot_suffixes": [
+    "draft.correction.step0.slot_scale",
+    "draft.correction.step1.slot_scale",
+    "draft.correction.step2.slot_scale",
+    "draft.correction.step3.slot_scale",
+    "draft.correction.step4.slot_scale",
+    "draft.correction.step5.slot_scale",
+    "draft.correction.step6.slot_scale"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.embedding",
+   "name": "_vocab_parallel_embedding_kernel",
+   "after_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "draft embedding",
+   "slot_suffixes": [
+    "draft.embedding"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.embedding",
+   "name": "_vocab_parallel_embedding_kernel",
+   "after_name": "at::native::vectorized_gather_kernel",
+   "type": "model",
+   "role": "draft embedding",
+   "slot_suffixes": [
+    "draft.embedding"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.embedding_all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after": "draft.embedding",
+   "type": "model",
+   "role": "draft embedding all reduce",
+   "slot_suffixes": [
+    "draft.embedding_all_reduce"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "draft.ffn.act",
+   "name": "sglang::act_and_mul_kernel",
+   "after": "draft.ffn.gate_up",
+   "type": "ffn",
+   "role": "draft ffn act",
+   "slot_suffixes": [
+    "draft.ffn.act"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "ffn",
+   "role": "draft ffn all reduce",
+   "slot_suffixes": [
+    "draft.ffn.all_reduce"
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "draft.ffn.down",
+   "name": "TgvGemmCuteExtKernel",
+   "after_name": "sglang::act_and_mul_kernel",
+   "type": "ffn",
+   "role": "draft ffn down",
+   "slot_suffixes": [
+    "draft.ffn.down"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.down",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "after": "draft.ffn.act",
+   "type": "ffn",
+   "role": "draft ffn down",
+   "slot_suffixes": [
+    "draft.ffn.down"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.down",
+   "name": "nvjet_sm100_ts",
+   "before": "draft.ffn.all_reduce",
+   "type": "ffn",
+   "role": "draft ffn down",
+   "slot_suffixes": [
+    "draft.ffn.down"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.gate_up",
+   "name": "TgvGemmCuteExtKernel",
+   "after_name": "RMSNormTile",
+   "type": "ffn",
+   "role": "draft ffn gate up",
+   "slot_suffixes": [
+    "draft.ffn.gate_up"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.gate_up",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o9216307230721_tensorptrbf16gmemalign32o307230721_tensorpt_0",
+   "type": "ffn",
+   "role": "draft ffn gate up",
+   "slot_suffixes": [
+    "draft.ffn.gate_up"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.gate_up",
+   "name": "nvjet_sm100_ts",
+   "after_name": "RMSNormTile",
+   "before_name": "sglang::act_and_mul_kernel",
+   "type": "ffn",
+   "role": "draft ffn gate up",
+   "slot_suffixes": [
+    "draft.ffn.gate_up"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.mlp_norm",
+   "name": "RMSNormTile",
+   "after": "draft.attn.residual_add",
+   "type": "ffn",
+   "role": "draft ffn mlp norm",
+   "slot_suffixes": [
+    "draft.ffn.mlp_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.ffn.residual_add",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after_name": "sglang::all_reduce_1shot_push_kernel",
+   "type": "ffn",
+   "role": "draft ffn residual add",
+   "slot_suffixes": [
+    "draft.ffn.residual_add"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.fusion.concat",
+   "name": "at::native::<unnamed>::CatArrayBatchedCopy_vectorized",
+   "before": "draft.fusion.projection",
+   "type": "model",
+   "role": "draft fusion concat",
+   "slot_suffixes": [
+    "draft.fusion.concat"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.fusion.embedding_norm",
+   "name": "RMSNormTile",
+   "after": "draft.embedding_all_reduce",
+   "type": "model",
+   "role": "draft fusion embedding norm",
+   "slot_suffixes": [
+    "draft.fusion.embedding_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.fusion.hidden_norm",
+   "name": "RMSNormTile",
+   "after": "draft.fusion.embedding_norm",
+   "type": "model",
+   "role": "draft fusion hidden norm",
+   "slot_suffixes": [
+    "draft.fusion.hidden_norm"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.fusion.projection",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o3072614461441_tensorptrbf16gmemalign32o614461441_tensorpt_0",
+   "before_name": "<none>",
+   "type": "model",
+   "role": "draft fusion projection",
+   "slot_suffixes": [
+    "draft.fusion.projection"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.head.lm_head",
+   "name": "nvjet_sm100_ts",
+   "after_name": "at::native::elementwise_kernel",
+   "type": "model",
+   "role": "draft head lm head",
+   "slot_suffixes": [
+    "draft.head.lm_head"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.head.lm_head",
+   "name": "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_TNT",
+   "type": "model",
+   "role": "draft head lm head",
+   "slot_suffixes": [
+    "draft.head.lm_head"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "_build_draft_topk_kernel",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "_fused_dsa_target_verify_metadata_kernel",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "assign_extend_cache_locs",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::<unnamed>::CatArrayBatchedCopy_alignedK_contig<at::native::<unnamed>::OpaqueType<(unsigned int)8>, unsigned int, (int)2, (int)128, (int)1, (int)16>(T1 *, at::native::<unnamed>::CatArrInputTensorMetadata<T1, T2, T4, T5>, at::native::<unnamed>::TensorSizeStride<T2, (unsigned int)4>, int, T2)",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::<unnamed>::indexSelectSmallIndex",
+   "before_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::elementwise_kernel",
+   "after": "draft.tensors",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "after": "<none>",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float>>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "after": "<none>",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 12)]::operator ()() const::[lambda(c10::BFloat16) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "after": "<none>",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::index_elementwise_kernel",
+   "after": "<none>",
+   "before_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::index_elementwise_kernel",
+   "after": "draft.tensors",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)8>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "before_name": "<none>",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::unrolled_elementwise_kernel",
+   "after": "draft.tensors",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "draft.tensors",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)8, at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, at::native::binary_internal::MulFunctor<float>>, std::array<char *, (unsigned long)3>, (bool)0>(int, T2, T3)",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "draft.tensors",
+   "name": "sglang::small_field_copy_kernel",
+   "after": "draft.tensors",
+   "type": "model",
+   "role": "draft tensors",
+   "slot_suffixes": [
+    "draft.block",
+    "draft.fusion.slot0.add",
+    "draft.fusion.slot0.gate",
+    "draft.fusion.slot0.store",
+    "draft.fusion.slot1.add",
+    "draft.fusion.slot1.gate",
+    "draft.fusion.slot1.store",
+    "draft.fusion.slot2.add",
+    "draft.fusion.slot2.gate",
+    "draft.fusion.slot2.store",
+    "draft.head.slots_first",
+    "draft.inputs",
+    "draft.outputs",
+    "draft.token_tables"
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "embedding",
+   "name": "_vocab_parallel_embedding_kernel",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "type": "model",
+   "role": "embedding",
+   "slot_suffixes": [
+    "embedding"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "embedding_all_reduce",
+   "name": "ncclDevKernel_AllReduce",
+   "after_name": "_vocab_parallel_embedding_kernel",
+   "type": "model",
+   "role": "embedding all reduce",
+   "slot_suffixes": [
+    "embedding_all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "embedding_all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "before_name": "<unnamed>::elementwise_kernel_with_index",
+   "type": "model",
+   "role": "embedding all reduce",
+   "slot_suffixes": [
+    "embedding_all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "engram.all_reduce",
+   "name": "ncclDevKernel_AllReduce",
+   "before_name": "_engram_combine_kernel",
+   "type": "model",
+   "role": "engram all reduce",
+   "slot_suffixes": [
+    "engram.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "engram.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after": "engram.key_value",
+   "type": "model",
+   "role": "engram all reduce",
+   "slot_suffixes": [
+    "engram.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "engram.combine",
+   "name": "_engram_combine_kernel",
+   "type": "model",
+   "role": "engram combine",
+   "slot_suffixes": [
+    "engram.combine"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "engram.hc_post",
+   "name": "_hy4_ihc_post_kernel",
+   "before_name": "_engram_lookup_kernel",
+   "type": "model",
+   "role": "engram hc post",
+   "slot_suffixes": [
+    "engram.hc_post"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "engram.key_value",
+   "name": "nvjet_sm100_ts",
+   "after_name": "_engram_lookup_kernel",
+   "type": "model",
+   "role": "engram key value",
+   "slot_suffixes": [
+    "engram.key_value"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "engram.lookup",
+   "name": "_engram_lookup_kernel",
+   "type": "model",
+   "role": "engram lookup",
+   "slot_suffixes": [
+    "engram.lookup"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "engram.output_norm",
+   "name": "RMSNormTile",
+   "before": "engram.hc_post",
+   "type": "model",
+   "role": "engram output norm",
+   "slot_suffixes": [
+    "engram.output_norm"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.add_shared",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "ffn.shared.down",
+   "type": "ffn",
+   "role": "ffn add shared",
+   "slot_suffixes": [
+    "ffn.add_shared"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.add_shared",
+   "name": "at::native::vectorized_elementwise_kernel<(int)8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char *, (unsigned long)3>, (bool)0>(int, T2, T3)",
+   "after": "<none>",
+   "type": "ffn",
+   "role": "ffn add shared",
+   "slot_suffixes": [
+    "ffn.add_shared"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.all_reduce",
+   "name": "ncclDevKernel_AllReduce",
+   "after": "<none>",
+   "type": "ffn",
+   "role": "ffn all reduce",
+   "slot_suffixes": [
+    "ffn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "ffn.all_reduce",
+   "name": "ncclDevKernel_AllReduce",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "type": "ffn",
+   "role": "ffn all reduce",
+   "slot_suffixes": [
+    "ffn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "ffn.all_reduce",
+   "name": "ncclDevKernel_AllReduce",
+   "before": "engram.output_norm",
+   "type": "ffn",
+   "role": "ffn all reduce",
+   "slot_suffixes": [
+    "ffn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "ffn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "type": "ffn",
+   "role": "ffn all reduce",
+   "slot_suffixes": [
+    "ffn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "ffn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "before": "attn.hc_pre",
+   "type": "ffn",
+   "role": "ffn all reduce",
+   "slot_suffixes": [
+    "ffn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "ffn.all_reduce",
+   "name": "sglang::all_reduce_1shot_push_kernel",
+   "before": "engram.output_norm",
+   "type": "ffn",
+   "role": "ffn all reduce",
+   "slot_suffixes": [
+    "ffn.all_reduce"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "ffn.dense.act",
+   "name": "sglang::act_and_mul_kernel",
+   "after": "ffn.dense.gate_up",
+   "type": "ffn",
+   "role": "ffn dense act",
+   "slot_suffixes": [
+    "ffn.dense.act"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.dense.down",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "after": "ffn.dense.act",
+   "type": "ffn",
+   "role": "ffn dense down",
+   "slot_suffixes": [
+    "ffn.dense.down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.dense.down",
+   "name": "nvjet_sm100_ts",
+   "after": "ffn.dense.act",
+   "type": "ffn",
+   "role": "ffn dense down",
+   "slot_suffixes": [
+    "ffn.dense.down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.dense.down",
+   "name": "splitKreduce_kernel",
+   "after": "ffn.dense.down",
+   "type": "ffn",
+   "role": "ffn dense down",
+   "slot_suffixes": [
+    "ffn.dense.down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.dense.gate_up",
+   "name": "kernel_cutlass_kernel_TgvGemmCuteExtKernel_cta128x64x128_2cta1_pdl1_bias0_outbfloat16_tensorptrbf16gmemalign32oi641i64_tensorptrbf16gmemalign32oi641i64_tensorptrbf16gmemalign32o1i64i64_te_0",
+   "type": "ffn",
+   "role": "ffn dense gate up",
+   "slot_suffixes": [
+    "ffn.dense.gate_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.dense.gate_up",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o13824307230721_tensorptrbf16gmemalign32o307230721_tensorp_0",
+   "type": "ffn",
+   "role": "ffn dense gate up",
+   "slot_suffixes": [
+    "ffn.dense.gate_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.dense.gate_up",
+   "name": "nvjet_sm100_ts",
+   "after_name": "hy4_ihc_stage2",
+   "before_name": "sglang::act_and_mul_kernel",
+   "type": "ffn",
+   "role": "ffn dense gate up",
+   "slot_suffixes": [
+    "ffn.dense.gate_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.dense.gate_up",
+   "name": "nvjet_sm100_tst_128x32_64x11_4x1_2cta_v_bz_TNT",
+   "after": "ffn.hc_post_pre",
+   "type": "ffn",
+   "role": "ffn dense gate up",
+   "slot_suffixes": [
+    "ffn.dense.gate_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.experts",
+   "name": "bmm_",
+   "type": "ffn",
+   "role": "ffn experts",
+   "slot_suffixes": [
+    "ffn.experts"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.experts",
+   "name": "moe::dev::",
+   "type": "ffn",
+   "role": "ffn experts",
+   "slot_suffixes": [
+    "ffn.experts"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.hc_post_pre",
+   "name": "RMSNormTile",
+   "before": "ffn.hc_post_pre",
+   "type": "ffn",
+   "role": "ffn hc post pre",
+   "slot_suffixes": [
+    "ffn.hc_post_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.hc_post_pre",
+   "name": "_hy4_ihc_post_stage1",
+   "before": "ffn.hc_post_pre",
+   "type": "ffn",
+   "role": "ffn hc post pre",
+   "slot_suffixes": [
+    "ffn.hc_post_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.hc_post_pre",
+   "name": "hy4_ihc_stage2",
+   "before": "ffn.dense.gate_up",
+   "type": "ffn",
+   "role": "ffn hc post pre",
+   "slot_suffixes": [
+    "ffn.hc_post_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.hc_post_pre",
+   "name": "hy4_ihc_stage2",
+   "before": "ffn.router",
+   "type": "ffn",
+   "role": "ffn hc post pre",
+   "slot_suffixes": [
+    "ffn.hc_post_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.hc_post_pre",
+   "name": "sglang::hy4_ihc_cluster6_3072_kernel",
+   "after": "attn.all_reduce",
+   "type": "ffn",
+   "role": "ffn hc post pre",
+   "slot_suffixes": [
+    "ffn.hc_post_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.hc_post_pre",
+   "name": "sglang::hy4_ihc_cluster6_3072_kernel",
+   "before": "ffn.router",
+   "type": "ffn",
+   "role": "ffn hc post pre",
+   "slot_suffixes": [
+    "ffn.hc_post_pre"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.latent_down",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "after_name": "sglang::tiny_mma_kernel",
+   "type": "ffn",
+   "role": "ffn latent down",
+   "slot_suffixes": [
+    "ffn.latent_down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.latent_down",
+   "name": "nvjet_sm100_ts",
+   "after": "ffn.router",
+   "type": "ffn",
+   "role": "ffn latent down",
+   "slot_suffixes": [
+    "ffn.latent_down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.latent_down",
+   "name": "nvjet_sm100_ts",
+   "before_name": "kernel_cutlass_kernel_flashinferquantizationkernelsnvfp4_qua",
+   "type": "ffn",
+   "role": "ffn latent down",
+   "slot_suffixes": [
+    "ffn.latent_down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.latent_down",
+   "name": "splitKreduce_kernel",
+   "after": "ffn.latent_down",
+   "type": "ffn",
+   "role": "ffn latent down",
+   "slot_suffixes": [
+    "ffn.latent_down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.latent_up",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o3072153615361_tensorptrbf16gmemalign32o153615361_tensorpt_0",
+   "type": "ffn",
+   "role": "ffn latent up",
+   "slot_suffixes": [
+    "ffn.latent_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.latent_up",
+   "name": "nvjet_sm100_ts",
+   "after": "ffn.experts",
+   "type": "ffn",
+   "role": "ffn latent up",
+   "slot_suffixes": [
+    "ffn.latent_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.quant",
+   "name": "kernel_cutlass_kernel_flashinferquantizationkernelsnvfp4_qua",
+   "type": "ffn",
+   "role": "ffn quant",
+   "slot_suffixes": [
+    "ffn.quant"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_ts",
+   "after_name": "sglang::hy4_ihc_cluster6_3072_kernel",
+   "before_name": "splitKreduce_kernel",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x192_64x7_4x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x224_64x7_2x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x256_64x6_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x64_64x10_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x80_64x10_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x96_64x9_2x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x96_64x9_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_128x96_64x9_4x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_256x128_64x5_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_32x64_64x16_2x2_2cta_h_bz_TNN",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_32x64_64x16_4x2_2cta_h_bz_TNN",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_48x64_64x16_1x2_2cta_h_bz_TNN",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x112_64x14_2x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x112_64x14_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x128_64x13_2x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x32_64x16_2x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x32_64x16_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x32_64x16_2x2_2cta_h_bz_splitK_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x32_64x16_2x4_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x64_64x16_2x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x64_64x16_2x4_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x80_64x16_2x2_2cta_h_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "nvjet_sm100_tss_64x96_64x15_2x1_2cta_v_bz_TNT",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "sglang::tiny_mma_kernel",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.router",
+   "name": "splitKreduce_kernel",
+   "after": "ffn.router",
+   "type": "ffn",
+   "role": "ffn router",
+   "slot_suffixes": [
+    "ffn.router"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.shared.act",
+   "name": "sglang::act_and_mul_kernel",
+   "after": "ffn.shared.gate_up",
+   "type": "ffn",
+   "role": "ffn shared act",
+   "slot_suffixes": [
+    "ffn.shared.act"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.shared.down",
+   "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_bf16_gemm_warp_splitkCpAsyncWarpSplitKKernel_object_at__tensorptrbf16gmemalign32o30727687681_tensorptrbf16gmemalign32o7687681_tensorptrbf1_0",
+   "type": "ffn",
+   "role": "ffn shared down",
+   "slot_suffixes": [
+    "ffn.shared.down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.shared.down",
+   "name": "nvjet_sm100_ts",
+   "after": "ffn.shared.act",
+   "type": "ffn",
+   "role": "ffn shared down",
+   "slot_suffixes": [
+    "ffn.shared.down"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.shared.gate_up",
+   "name": "flashinfergemmkernelsdense_bf16_gemm",
+   "after": "ffn.latent_up",
+   "type": "ffn",
+   "role": "ffn shared gate up",
+   "slot_suffixes": [
+    "ffn.shared.gate_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.shared.gate_up",
+   "name": "nvjet_sm100_ts",
+   "after": "ffn.latent_up",
+   "type": "ffn",
+   "role": "ffn shared gate up",
+   "slot_suffixes": [
+    "ffn.shared.gate_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "ffn.shared.gate_up",
+   "name": "splitKreduce_kernel",
+   "after": "ffn.shared.gate_up",
+   "type": "ffn",
+   "role": "ffn shared gate up",
+   "slot_suffixes": [
+    "ffn.shared.gate_up"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.all_gather",
+   "name": "ncclDevKernel_AllGather_RING",
+   "type": "model",
+   "role": "head all gather",
+   "slot_suffixes": [
+    "head.all_gather"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "head.argmax",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "head.all_gather",
+   "type": "model",
+   "role": "head argmax",
+   "slot_suffixes": [
+    "head.argmax"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.best_of_gpus",
+   "name": "_all_gather_kernel_inner",
+   "type": "model",
+   "role": "head best of gpus",
+   "slot_suffixes": [
+    "head.best_of_gpus"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.best_of_gpus",
+   "name": "_ll_keys_kernel",
+   "after": "head.rendezvous",
+   "type": "model",
+   "role": "head best of gpus",
+   "slot_suffixes": [
+    "head.best_of_gpus"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.best_of_shard",
+   "name": "_shard_key_kernel",
+   "after": "head.lm_head",
+   "type": "model",
+   "role": "head best of shard",
+   "slot_suffixes": [
+    "head.best_of_shard"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.hc_post",
+   "name": "_hy4_ihc_post_kernel",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "model",
+   "role": "head hc post",
+   "slot_suffixes": [
+    "head.hc_post"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.lm_head",
+   "name": "nvjet_sm100_ts",
+   "before_name": "_shard_key_kernel",
+   "type": "model",
+   "role": "head lm head",
+   "slot_suffixes": [
+    "head.lm_head"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.lm_head",
+   "name": "nvjet_sm100_tss_256x8_64x6_2x1_v_bz_splitK_TNT",
+   "type": "model",
+   "role": "head lm head",
+   "slot_suffixes": [
+    "head.lm_head"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.lm_head",
+   "name": "splitKreduce_kernel",
+   "after": "head.lm_head",
+   "type": "model",
+   "role": "head lm head",
+   "slot_suffixes": [
+    "head.lm_head"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.gates",
+   "name": "cutlass3x_sm100_simt_sgemm_f32_f32_f32_f32_f32_32x32x16_1x1x1_3_tnn_align1_bias_f32_relu",
+   "type": "model",
+   "role": "head mix gates",
+   "slot_suffixes": [
+    "head.mix.gates"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.gates",
+   "name": "cutlass::Kernel2",
+   "type": "model",
+   "role": "head mix gates",
+   "slot_suffixes": [
+    "head.mix.gates"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.gates",
+   "name": "splitKreduce_kernel",
+   "after": "head.mix.gates",
+   "type": "model",
+   "role": "head mix gates",
+   "slot_suffixes": [
+    "head.mix.gates"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float>>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "type": "model",
+   "role": "head mix tensors",
+   "slot_suffixes": [
+    "head.mix.gate_scale",
+    "head.mix.inverse_norm",
+    "head.mix.mean_square",
+    "head.mix.square",
+    "head.mix.sum",
+    "head.mix.to_bf16",
+    "head.mix.to_fp32",
+    "head.mix.weigh"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<float>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "type": "model",
+   "role": "head mix tensors",
+   "slot_suffixes": [
+    "head.mix.gate_scale",
+    "head.mix.inverse_norm",
+    "head.mix.mean_square",
+    "head.mix.square",
+    "head.mix.sum",
+    "head.mix.to_bf16",
+    "head.mix.to_fp32",
+    "head.mix.weigh"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.tensors",
+   "name": "at::native::reduce_kernel",
+   "type": "model",
+   "role": "head mix tensors",
+   "slot_suffixes": [
+    "head.mix.gate_scale",
+    "head.mix.inverse_norm",
+    "head.mix.mean_square",
+    "head.mix.square",
+    "head.mix.sum",
+    "head.mix.to_bf16",
+    "head.mix.to_fp32",
+    "head.mix.weigh"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "head.mix.tensors",
+   "type": "model",
+   "role": "head mix tensors",
+   "slot_suffixes": [
+    "head.mix.gate_scale",
+    "head.mix.inverse_norm",
+    "head.mix.mean_square",
+    "head.mix.square",
+    "head.mix.sum",
+    "head.mix.to_bf16",
+    "head.mix.to_fp32",
+    "head.mix.weigh"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.mix.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "before": "head.mix.tensors",
+   "type": "model",
+   "role": "head mix tensors",
+   "slot_suffixes": [
+    "head.mix.gate_scale",
+    "head.mix.inverse_norm",
+    "head.mix.mean_square",
+    "head.mix.square",
+    "head.mix.sum",
+    "head.mix.to_bf16",
+    "head.mix.to_fp32",
+    "head.mix.weigh"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.norm",
+   "name": "RMSNormTile",
+   "after": "head.mix.tensors",
+   "type": "model",
+   "role": "head norm",
+   "slot_suffixes": [
+    "head.norm"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.output_norm",
+   "name": "RMSNormTile",
+   "before": "head.hc_post",
+   "type": "model",
+   "role": "head output norm",
+   "slot_suffixes": [
+    "head.output_norm"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "head.rendezvous",
+   "name": "ncclDevKernel_AllReduce_f32_RING(ncclDevKernelArgsStorage<(unsigned long)4096>)",
+   "type": "model",
+   "role": "head rendezvous",
+   "slot_suffixes": [
+    "head.rendezvous"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "synchronizing"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "<unnamed>::elementwise_kernel_with_index",
+   "after": "embedding_all_reduce",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "<unnamed>::elementwise_kernel_with_index",
+   "after": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "<unnamed>::elementwise_kernel_with_index",
+   "before": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "_fused_correct_drafts_and_bonus_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "_keys_to_tokens_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::<unnamed>::CatArrayBatchedCopy_vectorized",
+   "after": "<none>",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::<unnamed>::indexSelectSmallIndex",
+   "before_name": "<none>",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::_scatter_gather_elementwise_kernel",
+   "after_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::_scatter_gather_elementwise_kernel",
+   "before_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::_scatter_gather_elementwise_kernel<(int)128, (int)8, void at::native::_cuda_scatter_gather_internal_kernel<(bool)1, at::native::OpaqueType<(int)8>, long>::operator ()<at::native::TensorAssign>(at::TensorIterator &, long, long, long, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel",
+   "after": "step.tensors",
+   "before_name": "at::native::vectorized_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel",
+   "after_name": "_fused_correct_drafts_and_bonus_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::<unnamed>::masked_fill_kernel(at::TensorIterator &, const c10::Scalar &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, bool) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::<unnamed>::where_kernel_impl(at::TensorIterator &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(bool, unsigned long, unsigned long) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "before": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<long, long, long, at::native::BitwiseXorFunctor<long>>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<long, long, long, at::native::binary_internal::MulFunctor<long>>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<long, long, long, at::native::remainder_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long, long) (instance 1)]>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 4)]::operator ()() const::[lambda(long) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "after": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::<unnamed>::CompareFunctor<long>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "after_name": "<unnamed>::elementwise_kernel_with_index",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 12)]::operator ()() const::[lambda(c10::BFloat16) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+   "after_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::index_elementwise_kernel",
+   "after_name": "at::native::index_elementwise_kernel",
+   "before_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::index_elementwise_kernel",
+   "before": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)2>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "after_name": "at::native::vectorized_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)4>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "before_name": "<unnamed>::elementwise_kernel_with_index",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_kernel_impl<at::native::OpaqueType<(int)8>>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "after": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_put_kernel_impl<at::native::OpaqueType<(int)4>>(at::TensorIterator &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native::index_put_kernel_impl<at::native::OpaqueType<(int)8>>(at::TensorIterator &, c10::ArrayRef<long>, c10::ArrayRef<long>)::[lambda(char *, const char *, long) (instance 1)]>(at::TensorIteratorBase &, c10::ArrayRef<long>, c10::ArrayRef<long>, const T1 &, bool)::[lambda(int) (instance 1)]>(long, T3)",
+   "after": "<none>",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::unrolled_elementwise_kernel",
+   "before": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 3)]::operator ()() const::[lambda(int) (instance 1)], std::array<char *, (unsigned long)2>, (int)4, TrivialOffsetCalculator<(int)1, unsigned int>, TrivialOffsetCalculator<(int)1, unsigned int>, at::native::memory::LoadWithCast<(int)1>, at::native::memory::StoreWithCast<(int)1>>(int, T1, T2, T4, T5, T6, T7)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "head.norm",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::vectorized_elementwise_kernel",
+   "after": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)2, void at::native::converting_copy_kernel_cuda<int, long>(at::TensorIteratorBase &)::[lambda(int) (instance 1)], std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)",
+   "before": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)4, at::native::CUDAFunctor_add<int>, std::array<char *, (unsigned long)3>, (bool)0>(int, T2, T3)",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>, (bool)0>(int, T2, T3)",
+   "before": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>, (bool)0>(int, T2, T3)",
+   "before_name": "at::native::index_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at::native::vectorized_gather_kernel",
+   "after_name": "at::native::unrolled_elementwise_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at_cuda_detail::cub::detail::scan::DeviceScanInitKernel",
+   "after": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "at_cuda_detail::cub::detail::scan::DeviceScanKernel",
+   "after": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "compute_cuda_kernel",
+   "before": "step.tensors",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "compute_position_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "sglang::argmax_finalize_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "sglang::argmax_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  },
+  {
+   "operation": "step.tensors",
+   "name": "sglang::small_field_copy_kernel",
+   "after_name": "compute_position_kernel",
+   "type": "model",
+   "role": "step tensors",
+   "slot_suffixes": [
+    "commit",
+    "engram_hash",
+    "head.gather_last_rows",
+    "inputs",
+    "streams"
+   ],
+   "excluded_slot_prefixes": [
+    "unified.draft."
+   ],
+   "phase": "forward",
+   "cross_rank": "independent"
+  }
+ ]
+}
