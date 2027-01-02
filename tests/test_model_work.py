@@ -2126,9 +2126,12 @@ def test_every_public_arch_on_an_fp4_checkpoint_is_labeled_fp4():
         raw = json.loads(config.read_text())
         # Only the compute dtype matters here, so per-layer ModelOpt exclusions
         # (GLM-5.3-Flash NVFP4) need no layer resolution. Qwen3.8-Flash-Next's
-        # per-layer list (PLE table, MTP experts) only its own builder reads, so
-        # it reports the scheme that builder resolved.
-        if raw["architectures"][0] == "Qwen4ExpForConditionalGeneration":
+        # per-layer list (PLE table, MTP experts) and Hy4.1-flash's inner wildcards
+        # only their own builders read, so they report the scheme that builder resolved.
+        if raw["architectures"][0] in (
+            "Qwen4ExpForConditionalGeneration",
+            "HYV4FlashForConditionalGeneration",
+        ):
             quant = build_model(raw).quant
         else:
             quant = parse_quantization_config(raw, layer_qualified_exclusions=True)
