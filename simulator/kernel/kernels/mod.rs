@@ -388,7 +388,7 @@ pub use dsa_pooled_logits_page_table::{
 };
 pub use dsa_pooled_logits_prefill::{
     DsaPooledLogitsPrefillKernel, DsaPooledLogitsPrefillKernelConfig,
-    DsaPooledLogitsPrefillKernelInput, DsaPooledLogitsPrefillSpec,
+    DsaPooledLogitsPrefillKernelInput, DsaPooledLogitsPrefillSpec, SHARED_KEY_TILES_MIN_ROWS,
 };
 pub use dsa_pooled_topk_page_table::{
     DsaPooledTopkPageTableKernel, DsaPooledTopkPageTableKernelConfig,

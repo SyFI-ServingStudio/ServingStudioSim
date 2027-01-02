@@ -6,6 +6,7 @@
 
 use std::marker::PhantomData;
 
+use kernel::bridge::DType;
 use kernel::kernels::engine::{Kernel, KernelSpec};
 use kernel::kernels::{
     GroupedRmsNormKernelConfig, GroupedRmsNormKernelInput, GroupedRmsNormSpec, HcCombineKernelConfig, HcCombineNormSpec, HcCombineSpec,
@@ -67,7 +68,7 @@ pub fn hc_combine(name: &str, pending: PendingCombine, streams: Tensor, stream_c
     dsl::record_op(name, Box::new(StreamOpDescription::<HcCombineSpec>::new(name, pending, streams, stream_count)), reads, vec![], vec![streams]);
 }
 
-/// The weights of a sublayer's input: the gates [2·stream_count, stream_count·hidden], one half to mix the streams
+/// The weights of a sublayer's input: the gates [2·stream_count, stream_count·hidden] (fp32), one half to mix the streams
 /// and one to write the sublayer's output back, and the RMSNorm of the mix [hidden].
 #[derive(Clone, Copy, Debug)]
 pub struct StreamGateWeights {
@@ -77,11 +78,12 @@ pub struct StreamGateWeights {
 
 /// Mixes the streams into the next sublayer's input by gates computed from them, and normalizes it. With `pending`, the same launch first
 /// normalizes that output by `output_norm` and writes it back to the streams (in place), so no RMSNorm of it belongs beside this call.
-/// Returns (input [rows, hidden], the logits that write the next output back [rows, stream_count]).
+/// Returns (input [rows, hidden], the logits that write the next output back [rows, stream_count], fp32).
 pub fn hc_fused_post_pre_rms_norm(name: &str, pending: Option<(PendingCombine, Tensor)>, streams: Tensor, weights: StreamGateWeights, stream_count: u32) -> (Tensor, Tensor) {
     let info = dsl::tensor_info(streams);
     let width = info.last_fixed_dimension().clone();
     assert_eq!(width.get() % stream_count, 0, "{name}: stream width {} is not a multiple of the stream count {stream_count}", width.get());
+    assert_eq!(dsl::tensor_info(weights.gates).dtype, DType::Fp32, "{name}: the gates are computed in fp32");
     let hidden = width / stream_count;
     let op_description = HcFusedPostPreRmsNorm {
         config: HcFusedPostPreRmsNormKernelConfig {
@@ -95,8 +97,8 @@ pub fn hc_fused_post_pre_rms_norm(name: &str, pending: Option<(PendingCombine, T
         row_count_source: info.row_count_source(),
     };
     let reads = pending.into_iter().flat_map(|(pending, norm)| pending.reads().chain([norm])).chain([streams, weights.gates, weights.input_norm]).collect();
-    let output = |part: &str, width: Dim| NewOutput { name: format!("{name}.{part}"), shape: vec![info.shape[0].clone(), Extent::Fixed(width)], dtype: info.dtype };
-    let outputs = vec![output("input", hidden), output("injection", stream_count.into())];
+    let output = |part: &str, width: Dim, dtype| NewOutput { name: format!("{name}.{part}"), shape: vec![info.shape[0].clone(), Extent::Fixed(width)], dtype };
+    let outputs = vec![output("input", hidden, info.dtype), output("injection", stream_count.into(), DType::Fp32)];
     let outputs = dsl::record_op(name, Box::new(op_description), reads, outputs, if pending.is_some() { vec![streams] } else { vec![] });
     (outputs[0], outputs[1])
 }
@@ -316,3 +318,22 @@ impl SingleKernelOp for ScaledSilu {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_write_back_logits_are_fp32_beside_bf16_streams() {
+        drop(dsl::record("NVIDIA B200", || {
+            let streams = dsl::input_port("streams", vec![Extent::BatchRows(RowCountSource::PaddedTokens), Extent::Fixed(Dim::lit(4 * 64))], DType::Bf16, false);
+            let weights = StreamGateWeights {
+                gates: dsl::parameter("gates", vec![8.into(), (4 * 64).into()], DType::Fp32),
+                input_norm: dsl::parameter("norm", vec![64.into()], DType::Bf16),
+            };
+            dsl::begin_program("forward".into());
+            let (input, injection) = hc_fused_post_pre_rms_norm("hc", None, streams, weights, 4);
+            dsl::end_program();
+            assert_eq!((input.dtype(), injection.dtype()), (DType::Bf16, DType::Fp32));
+        }));
+    }
+}

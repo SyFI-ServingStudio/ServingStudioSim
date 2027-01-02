@@ -15,7 +15,7 @@ use kernel::kernels::{
     DsaPooledIndexCacheWriteSpec, DsaPooledLogitsDecodeKernelConfig, DsaPooledLogitsDecodeRequests, DsaPooledLogitsDecodeSpec,
     DsaPooledLogitsPrefillKernelConfig, DsaPooledLogitsPrefillKernelInput, DsaPooledLogitsPrefillSpec, DsaPooledTopkPageTableKernelConfig,
     DsaPooledTopkPageTableKernelInput, DsaPooledTopkPageTableSpec, LogitsTopkByWidthKernel, LogitsTopkByWidthKernelConfig, LogitsTopkByWidthKernelInput,
-    LogitsTopkByWidthSpec,
+    LogitsTopkByWidthSpec, SHARED_KEY_TILES_MIN_ROWS,
 };
 use kernel::{BackendDefaults, BuildError, CostNode, CostTreeBuilder, Dim, Evaluator, KernelConfig, LeafMetrics, PerfApiBridge, Probe};
 use language::batch::{IterationBatch, RowCountSource};
@@ -204,7 +204,7 @@ impl SingleKernelOp for VerifyLogits {
     }
 }
 
-/// Scores the keys each prefill row may select, in one launch of all the chunks' rows; its split into slices is in its price.
+/// Scores the keys each prefill row may select, all the chunks' rows together; the price includes the launches the rows are cut into.
 ///
 /// The kernel was measured on one request's chunk. Chunks of several are priced as the one chunk that scores as many keys. The launch also
 /// fills the columns between a short row's own keys and the longest request's, which this leaves out.
@@ -235,7 +235,15 @@ impl SingleKernelOp for PrefillLogits {
         &self.config
     }
     fn input(&self, batch: &IterationBatch) -> DsaPooledLogitsPrefillKernelInput {
-        equivalent_chunk(&batch.prefill_chunk_pairs)
+        let mut chunk = equivalent_chunk(&batch.prefill_chunk_pairs);
+        // Fewer rows may not move it to the other kernel.
+        if batch.prefill_token_count() >= SHARED_KEY_TILES_MIN_ROWS {
+            chunk.num_queries = chunk.num_queries.max(SHARED_KEY_TILES_MIN_ROWS);
+        }
+        chunk
+    }
+    fn work_input(&self, batch: &IterationBatch) -> Option<DsaPooledLogitsPrefillKernelInput> {
+        Some(equivalent_chunk(&batch.prefill_chunk_pairs))
     }
     fn launches(&self, batch: &IterationBatch) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
@@ -475,5 +483,22 @@ mod tests {
             config: DsaPooledLogitsDecodeKernelConfig { backends: Vec::new(), gpu_name: String::new(), next_n: 8, num_heads: 16.into(), head_dim: 128.into(), pool_size: 4, dtype: KEY_DTYPE },
         };
         assert_eq!(logits.input(&batch).prefix_lens, [1000]);
+    }
+
+    #[test]
+    fn short_chunks_are_scored_by_the_kernel_of_all_their_rows() {
+        let op = PrefillLogits {
+            config: DsaPooledLogitsPrefillKernelConfig { backends: Vec::new(), gpu_name: String::new(), num_heads: 16.into(), head_dim: 128.into(), pool_size: 4, dtype: KEY_DTYPE },
+        };
+        let rows = |chunks: &[(u32, u32)]| {
+            let batch = IterationBatch { prefill_chunk_pairs: chunks.to_vec(), ..Default::default() };
+            (op.input(&batch).num_queries, op.work_input(&batch).unwrap().num_queries)
+        };
+        // 2 x 32 rows score as many keys as 45 rows do, and run on the kernel that starts at 64.
+        assert_eq!(rows(&[(0, 32), (0, 32)]), (64, 45));
+        assert_eq!(rows(&[(0, 31), (0, 32)]), (44, 44));
+        assert_eq!(rows(&[(0, 63)]), (63, 63));
+        assert_eq!(rows(&[(0, 64)]), (64, 64));
+        assert_eq!(rows(&[(0, 300), (0, 400)]), (500, 500));
     }
 }

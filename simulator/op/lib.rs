@@ -177,7 +177,7 @@ pub use tensor_parallel::{
 };
 pub use elementwise::{
     add, copy_layout, copy_request_state, copy_streams, mean_of_streams, cross_entropy, cross_entropy_backward, cross_entropy_chunk_backward, cross_entropy_chunk_forward, elementwise, elementwise_in_units,
-    elementwise_with_bytes, embedding, embedding_backward, embedding_backward_new_gradient, embedding_with_token_ids, rope_backward, row_reduction, row_stream, swiglu, StateCopy,
+    elementwise_with_bytes, embedding, embedding_backward, embedding_backward_new_gradient, embedding_with_token_ids, rope_backward, row_reduction, row_stream, store_rows, swiglu, StateCopy,
 };
 pub use flash_attention_train::{flash_attention_train_backward, flash_attention_train_forward};
 pub use optimizer::{multi_tensor_adam, multi_tensor_l2norm};

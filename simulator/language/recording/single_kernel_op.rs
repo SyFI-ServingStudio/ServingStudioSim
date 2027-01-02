@@ -20,6 +20,10 @@ pub trait SingleKernelOp: Clone + Debug + Send + Sync + 'static {
     fn config(&self) -> &<Self::Spec as KernelSpec>::Config;
     /// What the kernel is launched on in an iteration. Like [`Self::launches`], it must not read `config.backends`, which is empty here.
     fn input(&self, batch: &IterationBatch) -> <Self::Spec as KernelSpec>::Input;
+    /// The launch that gives the call its FLOPs and bytes, when [`Self::input`] stands for its time alone.
+    fn work_input(&self, _batch: &IterationBatch) -> Option<<Self::Spec as KernelSpec>::Input> {
+        None
+    }
     /// Whether it launches for this batch when the predicates around the call hold, such as only with decode requests. Both the price
     /// and [`BuiltOp::launches_slot`] ask this. The input is recorded either way.
     fn launches(&self, _batch: &IterationBatch) -> bool {
@@ -77,7 +81,14 @@ where
     }
     fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
         let input = self.op.input(batch);
-        let metrics = if active && self.op.launches(batch) { Probe::eval(&self.kernel, &input) } else { LeafMetrics::ZERO };
+        let mut metrics = LeafMetrics::ZERO;
+        if active && self.op.launches(batch) {
+            metrics = Probe::eval(&self.kernel, &input);
+            if let Some(work) = self.op.work_input(batch) {
+                let work = Probe::eval(&self.kernel, &work).m;
+                (metrics.m.flops, metrics.m.bytes) = (work.flops, work.bytes);
+            }
+        }
         evaluator.push(metrics, || input.into());
     }
     fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {

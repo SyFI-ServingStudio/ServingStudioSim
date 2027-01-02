@@ -58,7 +58,7 @@ impl Deployment {
     fn stream_weights(&self, name: &str) -> StreamGateWeights {
         let streams = Dim::param("hc_mult", self.model.hc_mult);
         StreamGateWeights {
-            gates: weight(&format!("{name}.hc.gates"), vec![2 * streams.clone(), streams * self.hidden()]),
+            gates: dsl::parameter(&format!("{name}.hc.gates.weight"), vec![2 * streams.clone(), streams * self.hidden()], DType::Fp32),
             input_norm: self.norm_weight(&format!("{name}.input_norm")),
         }
     }
@@ -227,6 +227,7 @@ impl Engram {
         let model = &deployment.model;
         let name = format!("layers.{layer}.engram");
         let column_dim = Dim::param("engram_column_dim", model.engram_column_dim);
+        // An even share. SGLang gives each GPU whole heads, whose sizes differ by less than 0.01%.
         let rows = u32::try_from(model.engram_table_rows / u64::from(deployment.tp())).expect("one GPU's Engram rows fit u32");
         Engram {
             table: weight(&format!("{name}.table"), vec![Dim::param("engram_rows", rows), column_dim.clone()]),

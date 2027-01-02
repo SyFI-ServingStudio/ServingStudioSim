@@ -200,6 +200,8 @@ fn other_gpu_counts_build() {
         build(tp_size);
     }
     assert!(engine(3).check(&config()).unwrap_err().to_string().contains("do not split over 3 GPUs"));
+    let unknown = Engine { gpu_name: "NVIDIA GB200 Superchip".into(), ..engine(2) };
+    assert!(unknown.check(&config()).unwrap_err().to_string().contains("no sm_count"));
 }
 
 #[test]

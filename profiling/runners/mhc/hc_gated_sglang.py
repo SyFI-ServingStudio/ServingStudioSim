@@ -7,7 +7,7 @@ sigmoid of a dot product with the RMS-normalized streams. No matrix mixes the st
   the finished block's output RMSNorm, its post, the next block's pre and input RMSNorm.
   ``hy4_ihc_post_pre_norm`` takes the output RMSNorm while ``ihc_fuses_out_norm`` holds (below
   64 rows); above, ``RMSNorm`` runs first. On SM10x at hidden 3072 the call is one cluster
-  kernel while one wave of clusters holds the rows (40 on B200), else a Triton stage 1 and a
+  kernel while one wave of clusters holds the rows, else a Triton stage 1 and a
   CUDA stage 2. Stage 1 blocks tokens from 64 rows and uses tensor cores from 128.
 - ``hc_combine:sglang_triton`` -- ``fused_hy4_ihc_post``, the post alone.
 """

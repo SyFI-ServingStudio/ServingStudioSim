@@ -32,7 +32,10 @@ pub struct DsaPooledLogitsPrefillKernelInput {
     pub prefix_len: u32,
 }
 
-/// The kernel changes at 64 rows. Without a prefix the work grows with the square of the
+/// From this many rows on, the framework scores with a kernel that shares key tiles across rows.
+pub const SHARED_KEY_TILES_MIN_ROWS: u32 = 64;
+
+/// Both sides of [`SHARED_KEY_TILES_MIN_ROWS`] are measured. Without a prefix the work grows with the square of the
 /// rows, so the points from 256 on are at most 1.5x apart.
 const QUERIES_AXIS: [u32; 17] = [
     1, 16, 63, 64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384,

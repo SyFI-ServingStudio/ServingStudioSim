@@ -63,6 +63,7 @@ impl Engine {
 
     pub fn check(&self, model: &Hy41FlashCfg) -> Result<()> {
         ensure!(self.max_running_requests > 0 && self.chunked_prefill_size > 0 && self.tp_size > 0, "tp_size, max_running_requests and chunked_prefill_size must be positive");
+        ensure!(common::gpu::sm_count(&self.gpu_name).is_some(), "gpu/spec.json records no sm_count for {}, which sets how many attention rows run at once", self.gpu_name);
         ensure!(self.verify_rows() == model.draft.block_size, "draft_tokens {} must be the draft's block of {} without the committed token", self.draft_tokens, model.draft.block_size);
         ensure!(self.max_model_len > self.verify_rows() && self.max_model_len <= model.max_position_embeddings,
             "max_model_len {} must hold a verification step and be at most the model's {}", self.max_model_len, model.max_position_embeddings);

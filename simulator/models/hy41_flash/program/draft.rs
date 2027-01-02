@@ -126,17 +126,17 @@ impl Deployment {
 
     /// `HYV4DFlyFusion`: one projection of the anchor's embedding and the target's hidden state, added to each slot through its own gate.
     fn fuse_target_hidden(&self, fusion: &Fusion, block: Tensor) -> Tensor {
-        let slot = dsl::view_with_rows(block, REQUESTS, "draft.fusion.slot");
+        let slots: Vec<Tensor> = (0..self.model.draft.fused_slots).map(|slot| dsl::view_with_rows(block, REQUESTS, &format!("draft.fusion.slot{slot}"))).collect();
         let target_hidden = dsl::input_port("draft.target_hidden", vec![Extent::BatchRows(REQUESTS), Extent::Fixed(self.hidden())], DType::Bf16, false);
-        let anchor = self.norm("draft.fusion.embedding_norm", slot, fusion.embedding_norm);
+        let anchor = self.norm("draft.fusion.embedding_norm", slots[0], fusion.embedding_norm);
         let target = self.norm("draft.fusion.hidden_norm", target_hidden, fusion.hidden_norm);
         let fused = linear("draft.fusion.projection", self.concat("draft.fusion.concat", anchor, target), fusion.projection);
-        for fused_slot in 0..self.model.draft.fused_slots {
+        for (fused_slot, slot) in slots.into_iter().enumerate() {
             let name = |call: &str| format!("draft.fusion.slot{fused_slot}.{call}");
             let bytes = self.hidden() * DType::Bf16.size_bytes();
             let gated = op::elementwise_with_bytes(&name("gate"), &[fused, fusion.gate], REQUESTS, bytes.clone(), bytes, self.hidden(), DType::Bf16);
             let sum = op::add(&name("add"), slot, gated);
-            op::elementwise(&name("store"), &[sum], vec![self.hidden()], DType::Bf16);
+            op::store_rows(&name("store"), sum, slot);
         }
         block
     }

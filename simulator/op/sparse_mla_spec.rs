@@ -929,7 +929,7 @@ pub fn sparse_mla_packed_prefill(name: &str, query: Tensor, indices: Tensor, hea
 
 /// The decode requests' sparse MLA in one launch with rows_per_request rows each. A request's last row reads its rows and at most
 /// `most_context` tokens before them. Each row has an SM to itself, so rows that all run at once take as long as the longest request, and more
-/// rows take their mean work, but never less than that request. Output as in [`sparse_mla_prefill`].
+/// rows take their mean work, but never less than that request. FLOPs and bytes are always those of the mean. Output as in [`sparse_mla_prefill`].
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_mla_request_groups(name: &str, query: Tensor, indices: Tensor, heads: Dim, attention: &SparseLatentAttention, rows_per_request: u32, most_context: u32) -> Tensor {
     record_one_launch_attention(name, query, indices, heads, attention, ValidCountsPattern::SpeculativeGroups { group_size: rows_per_request },
@@ -973,18 +973,28 @@ impl SingleKernelOp for OneLaunchSparseMla {
                 DsaSparseMlaAttentionKernelInput { num_queries, num_cache_tokens: num_queries + equivalent_prefix(&batch.prefill_chunk_pairs, self.config.selected_k) }
             }
             AttentionRows::RequestGroups { rows_per_request, most_context } => {
-                let requests = batch.decode_request_count();
-                let num_queries = requests * rows_per_request;
-                let read = || batch.decode_requests.iter().map(|request| request.kv_len.saturating_sub(rows_per_request).min(most_context) + rows_per_request);
-                let mean = read().map(u64::from).sum::<u64>().div_ceil(u64::from(requests.max(1))) as u32;
+                let (mean, longest) = request_reads(batch, rows_per_request, most_context);
+                let num_queries = batch.decode_request_count() * rows_per_request;
                 let waves = num_queries.div_ceil(self.rows_at_once).max(1);
-                DsaSparseMlaAttentionKernelInput { num_queries, num_cache_tokens: mean.max(read().max().unwrap_or(0).div_ceil(waves)) }
+                DsaSparseMlaAttentionKernelInput { num_queries, num_cache_tokens: mean.max(longest.div_ceil(waves)) }
             }
         }
+    }
+    fn work_input(&self, batch: &IterationBatch) -> Option<DsaSparseMlaAttentionKernelInput> {
+        let AttentionRows::RequestGroups { rows_per_request, most_context } = self.rows else { return None };
+        let (mean, _) = request_reads(batch, rows_per_request, most_context);
+        Some(DsaSparseMlaAttentionKernelInput { num_queries: batch.decode_request_count() * rows_per_request, num_cache_tokens: mean })
     }
     fn launches(&self, batch: &IterationBatch) -> bool {
         self.input(batch).num_queries > 0
     }
+}
+
+/// The tokens the last row of a decode request reads, its rows and at most `most_context` before them: the requests' mean and the longest.
+fn request_reads(batch: &IterationBatch, rows_per_request: u32, most_context: u32) -> (u32, u32) {
+    let read = || batch.decode_requests.iter().map(|request| request.kv_len.saturating_sub(rows_per_request).min(most_context) + rows_per_request);
+    let requests = u64::from(batch.decode_request_count().max(1));
+    (read().map(u64::from).sum::<u64>().div_ceil(requests) as u32, read().max().unwrap_or(0))
 }
 
 /// The prefix after which one chunk with the rows of all `chunks` reads as many tokens as they do: 0 when they read fewer than a chunk
@@ -1171,13 +1181,16 @@ mod tests {
             let request = |kv_len| DecodeRequest { kv_len, query_len: 7, committed_rows: 0 };
             let input = |short, long| {
                 let requests = [vec![request(107); short], vec![request(50_000); long]].concat();
-                let input = op.input(&IterationBatch { decode_requests: requests, ..Default::default() });
-                (input.num_queries, input.num_cache_tokens)
+                let batch = IterationBatch { decode_requests: requests, ..Default::default() };
+                let (input, work) = (op.input(&batch), op.work_input(&batch).unwrap());
+                assert_eq!(input.num_queries, work.num_queries);
+                (input.num_queries, input.num_cache_tokens, work.num_cache_tokens)
             };
             // 14 rows run at once and the longest sets the time. 700 are five waves of the mean work; with one long request among them, a fifth of it.
-            assert_eq!(input(1, 1), (14, 2_055));
-            assert_eq!(input(50, 50), (700, 1_081));
-            assert_eq!(input(99, 1), (700, 411));
+            // The work is always the mean.
+            assert_eq!(input(1, 1), (14, 2_055, 1_081));
+            assert_eq!(input(50, 50), (700, 1_081, 1_081));
+            assert_eq!(input(99, 1), (700, 411, 127));
         });
         drop(recording);
     }
