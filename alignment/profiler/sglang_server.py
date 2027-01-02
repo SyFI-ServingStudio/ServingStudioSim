@@ -39,7 +39,6 @@ supported forward-compatibility path on data-center GPUs.
 
 from __future__ import annotations
 
-import functools
 import json
 import os
 import secrets
@@ -49,7 +48,6 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
 
 from alignment.image_runtime import in_image
 from reference_engines import source_dir
@@ -115,33 +113,38 @@ def validate_nsys_capture_environment(
         )
 
 
-@functools.cache
-def _admin_key() -> tuple[str, Any]:
-    """This process's admin key and the config file that gives it to its server.
+class _AdminKey:
+    """A server's admin key, and the config file that gives it to the server.
 
     A file, because an nsys report records the server's environment and command
-    line. Only this user can read it, and it is gone when this process ends.
+    line. Only this user can read it, and it is gone with this object.
     """
-    key = secrets.token_hex(32)
-    config = tempfile.NamedTemporaryFile("w", prefix="sglang-", suffix=".yaml")
-    config.write(f'admin-api-key: "{key}"\n')
-    config.flush()
-    return key, config
+
+    def __init__(self) -> None:
+        self.key = secrets.token_hex(32)
+        self._file = tempfile.NamedTemporaryFile("w", prefix="sglang-", suffix=".yaml")
+        self._file.write(f'admin-api-key: "{self.key}"\n')
+        self._file.flush()
+        self.config = self._file.name
+
+
+#: Of the server this process launched last; None when it was given none.
+_admin_key: _AdminKey | None = None
 
 
 def _admin_headers() -> dict[str, str]:
-    """For a control request: the key, if this process's server was given one."""
-    if not _admin_key.cache_info().currsize:
-        return {}
-    return {"Authorization": f"Bearer {_admin_key()[0]}"}
+    """For a control request to the server this process launched."""
+    return {"Authorization": f"Bearer {_admin_key.key}"} if _admin_key is not None else {}
 
 
 def cuda_profiler_server_args(cfg: ProfileConfig) -> list[str]:
-    """What lets a capture arm the CUDA profiler of `cfg`'s server.
+    """What lets a capture arm the CUDA profiler of `cfg`'s server, about to be launched.
 
     SGLang takes the profiler activity per request, so no flag selects it; some
     builds only serve that request to the holder of an admin key.
     """
+    global _admin_key
+    _admin_key = None
     if cfg.image_engine not in ADMIN_KEY_BUILDS:
         return []
     if any(arg.split("=", 1)[0] == "--config" for arg in cfg.server.extra_args):
@@ -149,7 +152,8 @@ def cuda_profiler_server_args(cfg: ProfileConfig) -> list[str]:
             "server.extra_args has --config, which SGLang accepts once and a capture of "
             f"{cfg.image_engine} needs for its admin key: pass those options as flags"
         )
-    return ["--config", _admin_key()[1].name]
+    _admin_key = _AdminKey()
+    return ["--config", _admin_key.config]
 
 
 def build_server_argv(fork_python: str, cfg: ServerConfig) -> list[str]:

@@ -453,7 +453,11 @@ def test_only_the_sglang_build_that_guards_its_profiler_gets_a_key(tmp_path):
     from alignment.credentials import is_credential_name
     from alignment.profiler import sglang_server
 
+    sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "sglang-hy41"))
+    assert sglang_server._admin_headers()
+    # Another server of the same process does not get the last one's key.
     assert sglang_server.cuda_profiler_server_args(_sglang_config(tmp_path, "")) == []
+    assert sglang_server._admin_headers() == {}
     guarded = _sglang_config(tmp_path, "sglang-hy41", extra_args=["--config=mine.yaml"])
     with pytest.raises(ValueError, match="--config"):
         sglang_server.cuda_profiler_server_args(guarded)
