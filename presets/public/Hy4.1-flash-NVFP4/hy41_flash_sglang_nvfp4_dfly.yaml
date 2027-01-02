@@ -1,0 +1,20 @@
+# SGLang's Hy4.1-flash NVFP4 on 2x B200 (TP2) verifying the DFly draft that ships in the checkpoint, at 7 draft tokens.
+checkpoint: RadixArk/Hy4.1-flash-NVFP4
+gpu: NVIDIA B200
+arch:
+  type: hy41_flash_sglang_nvfp4_dfly
+  fp8: false
+  tp_size: 2
+  max_model_len: ${max_model_len}
+  max_running_requests: 128
+  chunked_prefill_size: 8192
+  draft_tokens: 7
+  routing: ${routing}
+  token_corpus_file: ${token_corpus_file}
+sweep:
+  max_model_len: [8192, 65536, 131072]
+compound:
+  workload:
+    diverse_100:
+      routing: corpus
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json

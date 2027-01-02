@@ -2,7 +2,7 @@
 schema_version: 1
 pack: hy41_flash_nvfp4_b200_sglang_dfly
 description: Tencent Hy4.1-flash NVFP4 with its DFly drafter (7 drafts) under SGLang's Hy4.1-flash image on two
-  B200s (TP2), chunk 8192, 128 running requests. alignment Phase 1 (diverse_100) only.
+  B200s (TP2), 128 running requests. alignment Phase 1 is diverse_100 at chunk 8192.
 recorded_on:
   host: b200_cayenne
   gpu: NVIDIA B200
@@ -12,6 +12,136 @@ recorded_on:
   device_roles:
     primary: 0,1
 variants:
+  tp2_c2048_s128:
+    deployment: unified
+    gpu: NVIDIA B200
+    replicas: 1
+    checkpoint: hy41_flash_nvfp4
+    engine: sglang
+    engine_build: sglang-hy41
+    backend: openai
+    run_name_prefix: hy41_flash_b200_tp2_dfly
+    python_runtime:
+      packages:
+      - name: nvtx
+        version: 0.2.16
+        index_url: https://pypi.org/simple
+      environment:
+        HF_HUB_OFFLINE: '1'
+        OMP_NUM_THREADS: '8'
+    server:
+      tp_size: 2
+      dp_size: 1
+      expert_parallel_size: 1
+      expert_count_reduction_group_size: 2
+      chunk_size: 2048
+      served_model_name: hy41-flash
+      extra_args: [--trust-remote-code, --language-model-only, --quantization, modelopt_fp4, --speculative-algorithm,
+        DFLY, --max-running-requests, '128', --random-seed, '0']
+    arch:
+      type: hy41_flash_sglang_nvfp4_dfly
+      model_config: model/config/hy41_flash_nvfp4.json
+      fp8: false
+      tp_size: 2
+      draft_tokens: 7
+      routing: corpus
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json
+    worker:
+      type: speculative
+      max_batch_tokens: 2048
+      max_num_seqs: 128
+      batch_policy: separate-prefill-priority
+      draft_tokens: 7
+      acceptance_seed: 73
+      kv_admission_policy: bounded-future
+      kv_page_size: 1
+      kv_max_future_tokens: 4096
+      kv_initial_new_token_ratio: 0.7
+      kv_minimum_new_token_ratio: 0.098
+      kv_new_token_ratio_decay_steps: 600
+      kv_retract_decode_steps: 20
+      decode_retraction_policy: length
+    profile_passes:
+    - kind: workload_metrics
+      name: profile_workload
+      trace: workload
+    - kind: nsys
+      name: profile_nsys
+      trace: workload
+    - kind: token_corpus
+      name: profile_corpus
+      trace: workload
+    input_builder:
+      type: speculative_engine_text
+      draft_tokens: 7
+      measured_phase: forward
+      group_assignment: per_dp_rank
+    label_rules: label_rules/manifest.json
+  tp2_c4096_s128:
+    deployment: unified
+    gpu: NVIDIA B200
+    replicas: 1
+    checkpoint: hy41_flash_nvfp4
+    engine: sglang
+    engine_build: sglang-hy41
+    backend: openai
+    run_name_prefix: hy41_flash_b200_tp2_dfly
+    python_runtime:
+      packages:
+      - name: nvtx
+        version: 0.2.16
+        index_url: https://pypi.org/simple
+      environment:
+        HF_HUB_OFFLINE: '1'
+        OMP_NUM_THREADS: '8'
+    server:
+      tp_size: 2
+      dp_size: 1
+      expert_parallel_size: 1
+      expert_count_reduction_group_size: 2
+      chunk_size: 4096
+      served_model_name: hy41-flash
+      extra_args: [--trust-remote-code, --language-model-only, --quantization, modelopt_fp4, --speculative-algorithm,
+        DFLY, --max-running-requests, '128', --random-seed, '0']
+    arch:
+      type: hy41_flash_sglang_nvfp4_dfly
+      model_config: model/config/hy41_flash_nvfp4.json
+      fp8: false
+      tp_size: 2
+      draft_tokens: 7
+      routing: corpus
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json
+    worker:
+      type: speculative
+      max_batch_tokens: 4096
+      max_num_seqs: 128
+      batch_policy: separate-prefill-priority
+      draft_tokens: 7
+      acceptance_seed: 73
+      kv_admission_policy: bounded-future
+      kv_page_size: 1
+      kv_max_future_tokens: 4096
+      kv_initial_new_token_ratio: 0.7
+      kv_minimum_new_token_ratio: 0.098
+      kv_new_token_ratio_decay_steps: 600
+      kv_retract_decode_steps: 20
+      decode_retraction_policy: length
+    profile_passes:
+    - kind: workload_metrics
+      name: profile_workload
+      trace: workload
+    - kind: nsys
+      name: profile_nsys
+      trace: workload
+    - kind: token_corpus
+      name: profile_corpus
+      trace: workload
+    input_builder:
+      type: speculative_engine_text
+      draft_tokens: 7
+      measured_phase: forward
+      group_assignment: per_dp_rank
+    label_rules: label_rules/manifest.json
   tp2_c8192_s128:
     deployment: unified
     gpu: NVIDIA B200
@@ -45,7 +175,7 @@ variants:
       tp_size: 2
       draft_tokens: 7
       routing: corpus
-      token_corpus_file: null
+      token_corpus_file: hf://datasets/UW-SyFI/servingstudio-workload@4a54dc1630312f07df8a9bd951d236fd7ef41cc8/hy41_flash_nvfp4/sglang_dfly_k7/diverse_100/capture/20270101/manifest.json
     worker:
       type: speculative
       max_batch_tokens: 8192
@@ -99,7 +229,185 @@ cases:
     path: trace/diverse_100.csv
   attn_gpu_memory_gb:
     value: 45.48
-    status: measured
-    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in the workload pass''s
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
       server log, the same on both ranks.'
     evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: measured
+- index: 2
+  name: tp2_prefill_heavy_c16_k2048
+  variant: tp2_c2048_s128
+  purpose: Prefill time over prompt length, in chunks of 2048.
+  coverage: [prefill_scaling, chunk_boundary]
+  max_model_len: 131136
+  max_concurrency: 16
+  chunk_size: 2048
+  speculative_acceptance: *id001
+  speculative_acceptance_by_output_position: *id001
+  profile_arrival_mode: saturated
+  simulation_arrival_mode: saturated
+  gpu_memory_utilization: 0.85
+  capture_seconds: 20.0
+  device_role: primary
+  workload_trace:
+    file: traces/02_tp2_prefill_heavy_c16_k2048.csv
+    shapes: [[1024, 32], [2047, 32], [2048, 64], [3000, 32], [4096, 64], [6000, 32], [8192, 64], [12288, 32], [
+        16384, 128], [32768, 64], [65536, 32]]
+    repeats: 3
+  attn_gpu_memory_gb:
+    value: 45.48
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
+      server log, the same on both ranks.'
+    evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: provisional
+- index: 3
+  name: tp2_prefill_heavy_c16_k8192
+  variant: tp2_c8192_s128
+  purpose: Prefill time over prompt length, in chunks of 8192.
+  coverage: [prefill_scaling, chunk_boundary]
+  max_model_len: 131136
+  max_concurrency: 16
+  chunk_size: 8192
+  speculative_acceptance: *id001
+  speculative_acceptance_by_output_position: *id001
+  profile_arrival_mode: saturated
+  simulation_arrival_mode: saturated
+  gpu_memory_utilization: 0.85
+  capture_seconds: 20.0
+  device_role: primary
+  workload_trace:
+    file: traces/03_tp2_prefill_heavy_c16_k8192.csv
+    shapes: [[1024, 32], [2047, 32], [2048, 64], [3000, 32], [4096, 64], [6000, 32], [8192, 64], [12288, 32], [
+        16384, 128], [32768, 64], [65536, 32]]
+    repeats: 3
+  attn_gpu_memory_gb:
+    value: 45.48
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
+      server log, the same on both ranks.'
+    evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: provisional
+- index: 4
+  name: tp2_quadrant_c48_k4096
+  variant: tp2_c4096_s128
+  purpose: Short and long prompts with short and long outputs, in chunks of 4096.
+  coverage: [io_quadrants, continuous_batching]
+  max_model_len: 131136
+  max_concurrency: 48
+  chunk_size: 4096
+  speculative_acceptance: *id001
+  speculative_acceptance_by_output_position: *id001
+  profile_arrival_mode: saturated
+  simulation_arrival_mode: saturated
+  gpu_memory_utilization: 0.85
+  capture_seconds: 30.0
+  device_role: primary
+  workload_trace:
+    file: traces/04_tp2_quadrant_c48_k4096.csv
+    shapes: [[128, 128], [128, 4096], [4096, 128], [3072, 3072]]
+    repeats: 12
+  attn_gpu_memory_gb:
+    value: 45.48
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
+      server log, the same on both ranks.'
+    evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: provisional
+- index: 5
+  name: tp2_churn_c128_k8192
+  variant: tp2_c8192_s128
+  purpose: Short requests at the running-request limit.
+  coverage: [completion_churn, request_cap, batching]
+  max_model_len: 131136
+  max_concurrency: 128
+  chunk_size: 8192
+  speculative_acceptance: *id001
+  speculative_acceptance_by_output_position: *id001
+  profile_arrival_mode: saturated
+  simulation_arrival_mode: saturated
+  gpu_memory_utilization: 0.85
+  capture_seconds: 20.0
+  device_role: primary
+  workload_trace:
+    file: traces/05_tp2_churn_c128_k8192.csv
+    shapes: [[16, 64], [64, 128], [256, 64], [512, 256], [1024, 32], [128, 512], [2048, 128], [32, 1024]]
+    repeats: 32
+  attn_gpu_memory_gb:
+    value: 45.48
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
+      server log, the same on both ranks.'
+    evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: provisional
+- index: 6
+  name: tp2_agent_long_c1_k8192
+  variant: tp2_c8192_s128
+  purpose: One long-context request at a time.
+  coverage: [long_context, long_decode, low_concurrency]
+  max_model_len: 131136
+  max_concurrency: 1
+  chunk_size: 8192
+  speculative_acceptance: *id001
+  speculative_acceptance_by_output_position: *id001
+  profile_arrival_mode: saturated
+  simulation_arrival_mode: saturated
+  gpu_memory_utilization: 0.85
+  capture_seconds: 30.0
+  device_role: primary
+  workload_trace:
+    file: traces/06_tp2_agent_long_c1_k8192.csv
+    shapes: [[65536, 4096], [122880, 2048], [16384, 4096], [98304, 3072]]
+    repeats: 1
+  attn_gpu_memory_gb:
+    value: 45.48
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
+      server log, the same on both ranks.'
+    evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: provisional
+- index: 7
+  name: tp2_agent_long_c4_k2048
+  variant: tp2_c2048_s128
+  purpose: Four long-context requests at a time, in chunks of 2048.
+  coverage: [long_context, long_decode, low_concurrency]
+  max_model_len: 131136
+  max_concurrency: 4
+  chunk_size: 2048
+  speculative_acceptance: *id001
+  speculative_acceptance_by_output_position: *id001
+  profile_arrival_mode: saturated
+  simulation_arrival_mode: saturated
+  gpu_memory_utilization: 0.85
+  capture_seconds: 30.0
+  device_role: primary
+  workload_trace:
+    file: traces/07_tp2_agent_long_c4_k2048.csv
+    shapes: [[32768, 2048], [65536, 2048], [98304, 1024], [122880, 1024], [49152, 4096], [81920, 512]]
+    repeats: 2
+  attn_gpu_memory_gb:
+    value: 45.48
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
+      server log, the same on both ranks.'
+    evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: provisional
+- index: 8
+  name: tp2_agent_long_c8_k4096
+  variant: tp2_c4096_s128
+  purpose: Eight requests of 8k to 123k context at a time, in chunks of 4096.
+  coverage: [long_context, long_decode, mixed]
+  max_model_len: 131136
+  max_concurrency: 8
+  chunk_size: 4096
+  speculative_acceptance: *id001
+  speculative_acceptance_by_output_position: *id001
+  profile_arrival_mode: saturated
+  simulation_arrival_mode: saturated
+  gpu_memory_utilization: 0.85
+  capture_seconds: 30.0
+  device_role: primary
+  workload_trace:
+    file: traces/08_tp2_agent_long_c8_k4096.csv
+    shapes: [[16384, 1024], [49152, 512], [81920, 2048], [110592, 1024], [24576, 4096], [65536, 1024], [8192, 2048],
+      [122880, 512]]
+    repeats: 2
+  attn_gpu_memory_gb:
+    value: 45.48
+    derived_from: '`KV Cache is allocated. ... #tokens: 843328, KV size: 42.37 GB` (GiB) in case 1''s workload pass''s
+      server log, the same on both ranks.'
+    evidence: logs/20270101_2_hy41_phase1/01_tp2_diverse_100/profile_workload
+    status: provisional
