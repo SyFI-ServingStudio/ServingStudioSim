@@ -249,13 +249,18 @@ impl Deployment {
             .call("verify.head.best_of_shard", &["triton"])
             .call("verify.head.best_of_gpus", &["triton"])
             .call("prefill.head.argmax", &["triton"])
-            .call("prefill.attn.query_concat", &["triton"]);
+            .call("prefill.attn.query_concat", &["triton"])
+            // Sums and casts of whole rows are bound by their bytes. The `torch_sglang` row of their bytes times a reduction or cast of uint8,
+            // with two to four times the elements (`profiling/runners/elementwise/torch.py`).
+            .call("draft.attn.residual_add", &["triton"])
+            .call("draft.ffn.residual_add", &["triton"]);
         if self.engine.tp_size > 1 {
             // These two go through NCCL and not SGLang's own all-reduce.
             defaults = defaults.call("verify.head.rendezvous", &["nccl"]).call("prefill.head.all_gather", &["nccl"]);
         }
         for slot in 0..self.engine.draft_tokens {
             defaults = defaults
+                .call(&format!("draft.correction.step{slot}.add"), &["triton"])
                 .call(&format!("draft.correction.step{slot}.best_of_shard"), &["triton"])
                 .call(&format!("draft.correction.step{slot}.best_of_gpus"), &["triton"]);
         }
@@ -271,10 +276,14 @@ impl Deployment {
                 .call(&pass.name("attn.index.key_and_weights"), &["torch_linear_sglang"])
                 .call(&pass.name("attn.window_tokens"), &["triton"])
                 .call(&pass.name("ffn.router"), &["sglang_router_auto"])
+                .call(&pass.name("ffn.add_shared"), &["triton"])
                 .call(&pass.name("engram.key_value"), &["torch_linear_sglang"])
                 .call(&pass.name("engram.lookup"), &["triton"])
                 .call(&pass.name("engram.combine"), &["triton"])
+                .call(&pass.name("head.mix.to_fp32"), &["triton"])
                 .call(&pass.name("head.mix.gates"), &["torch_cublas"])
+                .call(&pass.name("head.mix.sum"), &["triton"])
+                .call(&pass.name("head.mix.to_bf16"), &["triton"])
                 .call(&pass.name("head.lm_head"), &["sglang_linear_bf16_fp32"]);
         }
         defaults
