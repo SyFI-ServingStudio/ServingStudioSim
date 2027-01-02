@@ -155,7 +155,7 @@ impl Deployment {
             self.engine.draft_tokens, self.model.draft.selected_tokens);
         let output = self.finish_attention(&name, &layer.attention, attended, projected.gate());
         let hidden = op::add(&name("residual_add"), hidden, self.norm(&name("output_norm"), output, layer.output_norm));
-        let input = self.norm("draft.ffn.input_norm", hidden, layer.mlp_norm);
+        let input = self.norm("draft.ffn.mlp_norm", hidden, layer.mlp_norm);
         let output = self.gated_mlp(&|call| format!("draft.ffn.{call}"), input, layer.gate_up, layer.down);
         op::add("draft.ffn.residual_add", hidden, op::all_reduce("draft.ffn.all_reduce", output, self.group()))
     }

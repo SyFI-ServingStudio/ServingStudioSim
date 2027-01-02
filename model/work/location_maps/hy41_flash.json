@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "mapping_id": "hy41_flash",
+  "mapping_id": "hy41-flash",
   "arch_types": ["hy41_flash_sglang_nvfp4_dfly"],
   "locations": [
     {"calls": ["verify.embedding", "prefill.embedding"], "semantics": ["embedding"]},
@@ -55,7 +55,7 @@
     {"calls": ["draft.attn.wv_c"], "semantics": ["dfly_draft.v_up"]},
     {"calls": ["draft.attn.wo"], "semantics": ["dfly_draft.o_proj"]},
     {"calls": ["draft.attn.output_norm"], "semantics": ["dfly_draft.attn_out_norm"]},
-    {"calls": ["draft.ffn.input_norm"], "semantics": ["dfly_draft.post_norm"]},
+    {"calls": ["draft.ffn.mlp_norm"], "semantics": ["dfly_draft.post_norm"]},
     {"calls": ["draft.ffn.gate_up"], "semantics": ["dfly_draft.gate_up"]},
     {"calls": ["draft.ffn.down"], "semantics": ["dfly_draft.down"]},
     {"calls": ["draft.head.norm"], "semantics": ["dfly_draft.final_norm"]},
