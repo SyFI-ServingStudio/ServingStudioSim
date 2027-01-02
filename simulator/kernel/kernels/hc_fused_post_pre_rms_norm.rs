@@ -53,7 +53,7 @@ impl KernelSpec for HcFusedPostPreRmsNormSpec {
     type Input = HcFusedPostPreRmsNormKernelInput;
 
     const KIND: KernelKind = "hc_fused_post_pre_rms_norm";
-    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::Untested);
+    const PAST_GRID: PastGrid<Self::Config, Self::Input> = PastGrid::Trend(Basis::HeldOut);
 
     /// `sglang_auto` changes kernels after 45 rows (B200, one wave of clusters), at 64 and at 128; both sides are measured.
     /// From 128 it runs 64 rows a block, and the fourth block still shows: from 193 rows, and from 208 of the multiples of 16.
