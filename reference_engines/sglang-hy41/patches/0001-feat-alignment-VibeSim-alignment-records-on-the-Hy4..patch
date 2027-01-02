@@ -16,11 +16,11 @@ whichever of the two runs first, while output_ids still excludes the step's toke
  python/sglang/srt/eplb/eplb_manager.py        |  31 +
  python/sglang/srt/layers/moe/topk.py          |   7 +-
  python/sglang/srt/managers/schedule_batch.py  |   9 +
- python/sglang/srt/managers/scheduler.py       |  69 ++
+ python/sglang/srt/managers/scheduler.py       |  70 ++
  .../batch_result_processor.py                 |  88 ++
  .../sglang/srt/managers/tokenizer_manager.py  |  73 +-
- .../srt/observability/vibesim_alignment.py    | 913 ++++++++++++++++++
- 11 files changed, 1236 insertions(+), 10 deletions(-)
+ .../srt/observability/vibesim_alignment.py    | 929 ++++++++++++++++++
+ 11 files changed, 1253 insertions(+), 10 deletions(-)
  create mode 100644 python/sglang/srt/observability/vibesim_alignment.py
 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
@@ -274,7 +274,7 @@ index 419b5e0017d9c54ab03001b7a47d7b8957a8170b..150d6f89b9ae46e889e026e23f29ee96
  
      def maybe_evict_swa(self) -> None:
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe31d592fea 100644
+index f981af7dcc62f8ce2ea670e35b39711346676337..da7f1721bec68b11a821d596fb77d84a2e2d1483 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -435,6 +435,7 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
@@ -285,7 +285,7 @@ index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe3
  from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
  from sglang.srt.observability.req_time_stats import (
      flush_trace_batch,
-@@ -6576,6 +6577,31 @@ class Scheduler(
+@@ -6576,6 +6577,32 @@ class Scheduler(
          """Run a batch."""
          launch = self._on_step_launch(batch)
  
@@ -296,6 +296,7 @@ index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe3
 +                is_extend=batch.forward_mode.is_extend(),
 +                prefix_lens=batch.prefix_lens,
 +                extend_lens=batch.extend_lens,
++                chunk_is_last=[req is not batch.chunked_req for req in batch.reqs],
 +                seq_lens=batch.seq_lens,
 +                # Speculative runs emit the schema-4 shape; the verify widths
 +                # and accepted counts are filled in from the verify result.
@@ -317,7 +318,7 @@ index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe3
          if self.forward_sleep_time is not None:
              logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")
              time.sleep(self.forward_sleep_time)
-@@ -6589,6 +6615,15 @@ class Scheduler(
+@@ -6589,6 +6616,15 @@ class Scheduler(
                  ret.forward_launch = launch
              return ret
  
@@ -333,7 +334,7 @@ index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe3
          # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
          if self.disaggregation_mode == DisaggregationMode.PREFILL:
              # A load-back submitted in this build may still be writing pages that a
-@@ -6912,6 +6947,19 @@ class Scheduler(
+@@ -6912,6 +6948,19 @@ class Scheduler(
          self._maybe_report_active_ranks()
  
          ret.forward_launch = launch
@@ -353,7 +354,7 @@ index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe3
          return ret
  
      def _maybe_report_active_ranks(self) -> None:
-@@ -7062,6 +7110,7 @@ class Scheduler(
+@@ -7062,6 +7111,7 @@ class Scheduler(
                  batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
  
      @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
@@ -361,7 +362,7 @@ index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe3
      def process_batch_result(
          self,
          batch: ScheduleBatch,
-@@ -7118,6 +7167,13 @@ class Scheduler(
+@@ -7118,6 +7168,13 @@ class Scheduler(
          if self.enable_fpm:
              self.metrics_reporter._emit_forward_pass_metrics(batch, result)
  
@@ -375,7 +376,7 @@ index f981af7dcc62f8ce2ea670e35b39711346676337..a76472aac951738cab8dacdfbbb97fe3
          self._maybe_clear_mm_inputs(batch)
          self.maybe_send_health_check_signal()
          self.metrics_reporter.update_device_timer()
-@@ -8581,6 +8637,19 @@ def run_scheduler_process(
+@@ -8581,6 +8638,19 @@ def run_scheduler_process(
          display_dp_rank=display_dp_rank,
          display_moe_ep_rank=display_moe_ep_rank,
      )
@@ -706,10 +707,10 @@ index 7655119c79ece2c39b1166639f2a179d303d01a8..07619f1877023bff5f1c3ba007b8818e
          meta_info: Dict[str, Any],
 diff --git a/python/sglang/srt/observability/vibesim_alignment.py b/python/sglang/srt/observability/vibesim_alignment.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c7f87bfeb
+index 0000000000000000000000000000000000000000..af96f0b48779040323f8925a41b0c5e379b515b7
 --- /dev/null
 +++ b/python/sglang/srt/observability/vibesim_alignment.py
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,929 @@
 +# Copyright 2023-2024 SGLang Team
 +# Licensed under the Apache License, Version 2.0 (the "License");
 +# you may not use this file except in compliance with the License.
@@ -803,6 +804,8 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +
 +    launch_monotonic_ns: int = 0
 +    prefill_chunk_pairs: list[list[int]] = []
++    # Beside each pair: whether the chunk ends its prompt.
++    prefill_chunk_is_last: list[bool] = []
 +    decode_kv_lens: list[int] = []
 +    nvtx_range_id: Optional[tuple] = None
 +    # Speculative runs only. `speculative` switches the record to the schema-4
@@ -820,6 +823,7 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +    is_extend: bool,
 +    prefix_lens: Optional[Sequence[int]],
 +    extend_lens: Optional[Sequence[int]],
++    chunk_is_last: Sequence[bool],
 +    seq_lens: Optional[Sequence[int]],
 +    speculative: bool = False,
 +) -> IterationGeometry:
@@ -837,14 +841,17 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +            return IterationGeometry(
 +                launch_monotonic_ns=launch_monotonic_ns, speculative=speculative
 +            )
-+        pairs = [
-+            [int(prefix), int(extend)]
-+            for prefix, extend in zip(prefix_lens, extend_lens)
++        chunks = [
++            ([int(prefix), int(extend)], bool(is_last))
++            for prefix, extend, is_last in zip(
++                prefix_lens, extend_lens, chunk_is_last, strict=True
++            )
 +            if int(extend) > 0
 +        ]
 +        return IterationGeometry(
 +            launch_monotonic_ns=launch_monotonic_ns,
-+            prefill_chunk_pairs=pairs,
++            prefill_chunk_pairs=[pair for pair, _ in chunks],
++            prefill_chunk_is_last=[is_last for _, is_last in chunks],
 +            speculative=speculative,
 +        )
 +
@@ -964,6 +971,7 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +    observed_start_monotonic_ns: int,
 +    observed_end_monotonic_ns: int,
 +    prefill_chunk_pairs: Sequence[Sequence[int]],
++    prefill_chunk_is_last: Sequence[bool],
 +    decode_kv_lens: Sequence[int],
 +    speculative: bool = False,
 +    decode_request_progress: Optional[Sequence[dict[str, Any]]] = None,
@@ -976,12 +984,16 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +    rather than the sum because attention cost depends on both the query length
 +    and the context it attends over.
 +
++    `prefill_chunk_is_last` says which of those chunks end their prompt. Only then
++    can the request decode next, and a record names no request to infer it by.
++
 +    `decode_kv_lens` is the context length of each single-token request, which
 +    is the other axis of that same attention cost.
 +    """
 +    prefill_pairs = [
 +        [int(prefix), int(extend)] for prefix, extend in prefill_chunk_pairs
 +    ]
++    chunk_is_last = [bool(is_last) for is_last in prefill_chunk_is_last]
 +    decode_lens = [int(length) for length in decode_kv_lens]
 +    if speculative and (decode_request_progress is not None or not decode_lens):
 +        return _build_spec_iteration_record(
@@ -989,6 +1001,7 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +            observed_start_monotonic_ns=observed_start_monotonic_ns,
 +            observed_end_monotonic_ns=observed_end_monotonic_ns,
 +            prefill_pairs=prefill_pairs,
++            prefill_chunk_is_last=chunk_is_last,
 +            progress=list(decode_request_progress or []),
 +        )
 +    # A speculative decode batch whose verify result never reported progress
@@ -1009,6 +1022,7 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +        # by the verify step that admits them, not here.
 +        "decode_tokens_scheduled": len(decode_lens),
 +        "prefill_chunk_pairs": prefill_pairs,
++        "prefill_chunk_is_last": chunk_is_last,
 +        "decode_kv_lens": decode_lens,
 +    }
 +
@@ -1019,6 +1033,7 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +    observed_start_monotonic_ns: int,
 +    observed_end_monotonic_ns: int,
 +    prefill_pairs: list[list[int]],
++    prefill_chunk_is_last: list[bool],
 +    progress: list[dict[str, Any]],
 +) -> dict[str, Any]:
 +    """Schema-4 iteration record: the batch's verify geometry, per request.
@@ -1043,6 +1058,7 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +        "decode_requests": len(progress),
 +        "decode_tokens_scheduled": sum(query_lens),
 +        "prefill_chunk_pairs": prefill_pairs,
++        "prefill_chunk_is_last": prefill_chunk_is_last,
 +        "decode_kv_lens": [int(row["kv_len"]) for row in progress],
 +        "decode_query_lens": query_lens,
 +        "decode_request_progress": progress,
@@ -1181,6 +1197,7 @@ index 0000000000000000000000000000000000000000..4164893ca08e92fb162dede292710b1c
 +        observed_start_monotonic_ns=geometry.launch_monotonic_ns,
 +        observed_end_monotonic_ns=observed_end_monotonic_ns,
 +        prefill_chunk_pairs=geometry.prefill_chunk_pairs,
++        prefill_chunk_is_last=geometry.prefill_chunk_is_last,
 +        decode_kv_lens=geometry.decode_kv_lens,
 +        speculative=geometry.speculative,
 +        decode_request_progress=geometry.decode_request_progress,

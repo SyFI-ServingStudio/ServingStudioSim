@@ -233,7 +233,7 @@ impl Deployment {
             .kind::<DsaSparseMlaAttentionSpec>(&["sglang_flashmla_bf16"])
             .kind::<MlaRopeCacheWriteQueryConcatSpec>(&["sglang_jit"])
             .kind::<MlaCacheAppendSpec>(&["sglang_jit"])
-            .kind::<RopeRotateSpec>(&["sglang_jit"])
+            .kind::<RopeRotateSpec>(&["sglang_fused_rope"])
             .kind::<DsaPooledIndexCacheUpdateSpec>(&["sglang_triton"])
             .kind::<DsaPooledIndexCacheWriteSpec>(&["sglang_triton"])
             .kind::<DsaPooledLogitsDecodeSpec>(&["sglang_triton"])

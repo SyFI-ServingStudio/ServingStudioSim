@@ -193,6 +193,7 @@ mhc_post_combine_rms_norm:
   sglang_auto: ['mhc_post_combine_norm_(decode|prefill)_kernel|_mhc_post_split_h_kernel|mhc_post_tilelang_kernel', '? _hc_combine_norm']
 rope_rotate:
   sglang_jit: ['deepseek_rope_kernel']
+  sglang_fused_rope: ['fused_rope_kernel']
 layered_kv_norm_rope_cache_write:
   sglang_jit: ['fused_k_norm_rope_flashmla']
 kv_compress_store:

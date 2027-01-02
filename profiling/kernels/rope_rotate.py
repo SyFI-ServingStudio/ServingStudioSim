@@ -89,4 +89,28 @@ register(
     )
 )
 
+register(
+    KernelProfilerSpec(
+        kernel_kind=KIND,
+        backend="sglang_fused_rope",
+        supports=BackendSupport(compute=frozenset({DType.BF16})),
+        runner_ref=RunnerRef(
+            module_name="profiling.runners.attention.rope_rotate_sglang",
+            function_name="profile_rope_rotate_sglang_fused_rope",
+        ),
+        table_name=KIND,
+        args_schema=RopeRotateArgs,
+        metric_family=MetricFamily.COMPUTE,
+        batch_outlier_policy=BatchOutlierPolicy(),
+        subprocess_env="sglang_hy41_env",
+        doc=BackendDoc(
+            summary=(
+                "SGLang's apply_rope_with_cos_sin_cache_inplace, the rotation of its general MLA "
+                "path. The same launch turns the row's one key head, as MLA calls it. Forward only."
+            ),
+            url="https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/jit/csrc/elementwise/rope.cuh",
+        ),
+    )
+)
+
 __all__ = ["KIND", "RopeRotateArgs"]
