@@ -12,7 +12,7 @@ use kernel::bridge::DType;
 use kernel::kernels::{
     DsaPersistentTopkDecodeKernelConfig, DsaPersistentTopkDecodeRequests, DsaPersistentTopkDecodeSpec, DsaPooledIndexCacheUpdateKernelConfig,
     DsaPooledIndexCacheUpdateKernelInput, DsaPooledIndexCacheUpdateSpec, DsaPooledIndexCacheWriteKernelConfig, DsaPooledIndexCacheWriteKernelInput,
-    DsaPooledIndexCacheWriteSpec, DsaPooledLogitsDecodeKernelConfig, DsaPooledLogitsDecodeRequests, DsaPooledLogitsDecodeSpec, DsaPooledLogitsPrefillKernel,
+    DsaPooledIndexCacheWriteSpec, DsaPooledLogitsDecodeKernelConfig, DsaPooledLogitsDecodeRequests, DsaPooledLogitsDecodeSpec,
     DsaPooledLogitsPrefillKernelConfig, DsaPooledLogitsPrefillKernelInput, DsaPooledLogitsPrefillSpec, DsaPooledTopkPageTableKernelConfig,
     DsaPooledTopkPageTableKernelInput, DsaPooledTopkPageTableSpec, LogitsTopkByWidthKernel, LogitsTopkByWidthKernelConfig, LogitsTopkByWidthKernelInput,
     LogitsTopkByWidthSpec,
@@ -204,7 +204,10 @@ impl SingleKernelOp for VerifyLogits {
     }
 }
 
-/// Scores the keys each prefill row may select. The slot sums one launch per request; one launch's own split into slices is in its price.
+/// Scores the keys each prefill row may select, in one launch of all the chunks' rows; its split into slices is in its price.
+///
+/// The kernel was measured on one request's chunk. Chunks of several are priced as the one chunk that scores as many keys. The launch also
+/// fills the columns between a short row's own keys and the longest request's, which this leaves out.
 pub fn pooled_key_logits_prefill(name: &str, query: Tensor, head_weights: Tensor, index: &PooledKeyIndex) -> Tensor {
     check_query(name, query, head_weights, index);
     let description = PrefillLogits {
@@ -220,43 +223,33 @@ pub fn pooled_key_logits_prefill(name: &str, query: Tensor, head_weights: Tensor
     dsl::record_op(name, Box::new(description), vec![query, head_weights], vec![index.logits_output(name, query)], vec![])[0]
 }
 
+#[derive(Clone, Debug)]
 struct PrefillLogits {
     config: DsaPooledLogitsPrefillKernelConfig,
 }
 
-impl OpDescription for PrefillLogits {
-    fn fold_key(&self) -> String {
-        format!("dsa_pooled_logits_prefill one_launch_per_prefill {:?}", self.config)
-    }
-    fn build(&self, name: String, call_name: &str, backend_defaults: &BackendDefaults, bridge: &PerfApiBridge) -> Result<Box<dyn BuiltOp>, BuildError> {
-        let mut config = self.config.clone();
-        config.backends = backend_defaults.backends_for::<DsaPooledLogitsPrefillSpec>(call_name, config.compute_dtype())?;
-        Ok(Box::new(BuiltPrefillLogits { kernel: DsaPooledLogitsPrefillKernel::build(name.clone(), config, bridge)?, name }))
-    }
-}
+impl SingleKernelOp for PrefillLogits {
+    type Spec = DsaPooledLogitsPrefillSpec;
 
-struct BuiltPrefillLogits {
-    name: String,
-    kernel: DsaPooledLogitsPrefillKernel,
-}
-
-fn prefill_scorings(batch: &IterationBatch) -> impl Iterator<Item = DsaPooledLogitsPrefillKernelInput> + '_ {
-    batch.prefill_chunk_pairs.iter().map(|&(prefix_len, num_queries)| DsaPooledLogitsPrefillKernelInput { num_queries, prefix_len })
-}
-
-impl BuiltOp for BuiltPrefillLogits {
-    fn compile(&self, builder: &mut CostTreeBuilder) -> CostNode {
-        builder.leaf(self.name.clone(), self.kernel.kind(), self.kernel.describe_config())
+    fn config(&self) -> &DsaPooledLogitsPrefillKernelConfig {
+        &self.config
     }
-    fn eval(&self, batch: &IterationBatch, active: bool, evaluator: &mut Evaluator) {
-        let metrics = if active { sum_launches(&self.kernel, prefill_scorings(batch)) } else { LeafMetrics::ZERO };
-        evaluator.push(metrics, || prefill_scorings(batch).next().unwrap_or(DsaPooledLogitsPrefillKernelInput { num_queries: 0, prefix_len: 0 }).into());
+    fn input(&self, batch: &IterationBatch) -> DsaPooledLogitsPrefillKernelInput {
+        equivalent_chunk(&batch.prefill_chunk_pairs)
     }
-    fn launches_slot(&self, batch: &IterationBatch, _slot: usize) -> bool {
+    fn launches(&self, batch: &IterationBatch) -> bool {
         !batch.prefill_chunk_pairs.is_empty()
     }
-    fn slot_launches(&self, batch: &IterationBatch, _slot: usize) -> Option<OpLaunches> {
-        Some(OpLaunches::of(prefill_scorings(batch)))
+}
+
+/// The one chunk that scores as many keys as all `chunks`: with their rows if they have a prefix on average, else with fewer rows and none.
+fn equivalent_chunk(chunks: &[(u32, u32)]) -> DsaPooledLogitsPrefillKernelInput {
+    let rows: u64 = chunks.iter().map(|&(_, append)| u64::from(append)).sum();
+    // A row at position p has p tokens before it, so a chunk has append·(2·prefix + append) / 2 in all.
+    let twice_read: u64 = chunks.iter().map(|&(prefix, append)| u64::from(append) * (2 * u64::from(prefix) + u64::from(append))).sum();
+    match twice_read.checked_sub(rows * rows) {
+        Some(before) => DsaPooledLogitsPrefillKernelInput { num_queries: rows as u32, prefix_len: (before / (2 * rows).max(1)) as u32 },
+        None => DsaPooledLogitsPrefillKernelInput { num_queries: twice_read.isqrt() as u32, prefix_len: 0 },
     }
 }
 
@@ -452,6 +445,18 @@ mod tests {
         // Up to 384 columns a row takes every pool, so nothing is selected.
         assert_eq!(slices(&[(0, 1540)]), []);
         assert_eq!(slices(&[(0, 1541)]), [(1541, 512)]);
+    }
+
+    #[test]
+    fn packed_chunks_score_as_one_chunk_with_as_many_keys() {
+        let equivalent = |chunks: &[(u32, u32)]| { let input = equivalent_chunk(chunks); (input.num_queries, input.prefix_len) };
+        for (prefix, append) in [(0, 1), (0, 8_192), (64, 300), (122_880, 8_192)] {
+            assert_eq!(equivalent(&[(prefix, append)]), (append, prefix));
+        }
+        // 100 rows after 1,000 tokens and 100 after none read 110,000 tokens: 200 rows after 450.
+        assert_eq!(equivalent(&[(1_000, 100), (0, 100)]), (200, 450));
+        // 32 chunks of 256 rows read as much as the first 1,448 rows of a prompt, not as 32 launches.
+        assert_eq!(equivalent(&[(0, 256); 32]), (1_448, 0));
     }
 
     #[test]

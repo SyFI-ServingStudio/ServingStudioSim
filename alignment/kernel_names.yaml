@@ -120,9 +120,9 @@ dsa_persistent_topk_decode:
   vllm_cuda: ['persistent_topk_kernel']
 mla_cache_append:
   sglang_jit: ['set_mla_kv_buffer_kernel']
+  vllm_cuda: ['concat_and_cache_mla']
 mla_rope_cache_write_query_concat:
   sglang_jit: ['fused_mla_rope64_kv512_qpad_kernel']
-  vllm_cuda: ['concat_and_cache_mla']
 dsa_sparse_index_remap:
   vllm_triton: ['^kernel$|^sparse_mla_index_remap_kernel$']
 dsa_sparse_mla_attention:
@@ -236,6 +236,6 @@ attention_state_merge:
   vllm_triton: ['_merge_banks_kernel']
 silu_and_mul:
   sglang_cuda_fast_math: ['act_and_mul_kernel']
+  vllm_cuda: ['act_and_mul_kernel']
 nvfp4_quant:
   flashinfer_cutedsl_static_scale: ['NVFP4QuantizeLinear']
-  vllm_cuda: ['act_and_mul_kernel']

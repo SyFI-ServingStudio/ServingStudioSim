@@ -421,7 +421,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -441,7 +441,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -460,7 +460,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -479,7 +479,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -498,7 +498,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -517,7 +517,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -536,7 +536,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -555,7 +555,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -574,7 +574,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -594,7 +594,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -613,7 +613,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -632,7 +632,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -651,7 +651,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -670,7 +670,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -689,7 +689,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -707,7 +707,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -726,7 +726,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -746,7 +746,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -765,7 +765,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -784,7 +784,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -803,7 +803,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -822,7 +822,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."
@@ -841,7 +841,7 @@
     "attn.index.key_ring",
     "attn.index.layout",
     "attn.index.save_for_draft",
-    "attn.index.weights_to_fp32"
+    "attn.index.key_to_fp32"
    ],
    "excluded_slot_prefixes": [
     "unified.draft."

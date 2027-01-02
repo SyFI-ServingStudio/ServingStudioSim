@@ -143,12 +143,16 @@ pub const SGLANG_FLASHMLA_BACKEND: &str = "sglang_flashmla_bf16";
 /// Waves of SMs whose both sides [`sink_query_axis`] measures. The tenth step is 5% of the time.
 const MEASURED_WAVES: u32 = 10;
 
+/// Rows a [`SGLANG_FLASHMLA_BACKEND`] launch works on at a time: one for each SM, or for two when SGLang pads the heads to 128 and not 64.
+pub fn sglang_flashmla_rows_at_once(config: &DsaSparseMlaAttentionKernelConfig) -> anyhow::Result<u32> {
+    let sms = sm_count(&config.gpu_name)?;
+    Ok(if config.num_heads.get() <= 32 { sms } else { sms / 2 })
+}
+
 /// Rows of a [`SGLANG_FLASHMLA_BACKEND`] launch, in whole groups of `group_size`: both sides of each of the first waves of
 /// SMs, points inside the first wave, then powers of two.
 fn sink_query_axis(config: &DsaSparseMlaAttentionKernelConfig, group_size: u32) -> Vec<u32> {
-    let sms = sm_count(&config.gpu_name).expect("validate_config checks the SM count");
-    // SGLang pads up to 32 heads to 64, and more to 128.
-    let wave = if config.num_heads.get() <= 32 { sms } else { sms / 2 };
+    let wave = sglang_flashmla_rows_at_once(config).expect("validate_config checks the SM count");
     let steps = (1..=MEASURED_WAVES).map(|waves| waves * wave / group_size).flat_map(|groups| [groups, groups + 1]);
     let inside = [1, wave / 4, wave / 2, 3 * wave / 4].map(|rows| rows / group_size);
     let past = (10..=16).map(|power| (1 << power) / group_size);

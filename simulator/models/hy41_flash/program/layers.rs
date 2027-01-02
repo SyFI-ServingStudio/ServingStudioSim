@@ -12,7 +12,7 @@ use crate::rules::PAGE_TOKENS;
 
 /// `eps` of the fused norm of the query and KV latents, which SGLang does not take from the checkpoint.
 const LATENT_NORM_EPS: f64 = 1e-6;
-/// Raw keys each request keeps for the pools its later rows complete (`_fallback_ring_rows`, `models/hunyuan_v4_flash.py`).
+/// Raw keys each request keeps for the pools its later rows complete (`INDEXPOOL_RING_SIZE`, `configs/hy_v4_flash.py`).
 const RAW_KEY_RING: u32 = 32;
 /// Most bytes of index scores one prefill launch writes, and the step their width is rounded to (`FlashIndexPool._select`).
 const MAX_LOGITS_BYTES: u64 = 512 << 20;
@@ -361,7 +361,7 @@ impl Deployment {
         };
         let attended = match pass {
             Pass::Prefill => op::sparse_mla_packed_prefill(&name(call), query, tokens, heads, &sparse),
-            _ => op::sparse_mla_request_groups(&name(call), query, tokens, heads, &sparse, self.engine.verify_rows(), sparse.max_model_len),
+            _ => op::sparse_mla_request_groups(&name(call), query, tokens, heads, &sparse, self.engine.verify_rows(), sparse.selected_k),
         };
         let output = self.finish_attention(&name, &attention.projections, attended, projected.gate);
         streams.pending = Some(Pending { output, norm: attention.output_norm, injection });
@@ -379,10 +379,10 @@ impl Deployment {
             op::update_pooled_keys(&name("key_update"), key, language::batch::RowCountSource::Requests, &index);
             head_weights
         } else {
-            let head_weights = op::elementwise(&name("weights_to_fp32"), &[head_weights], vec![index.heads.clone()], DType::Fp32);
-            // PyTorch's own RMSNorm of 128 values, which has no row: by the bytes it moves.
+            // PyTorch's own RMSNorm of 128 values, which has no row: the conversion to FP32 and the norm, by the bytes each moves.
             let bytes = index.head_dim.clone() * key.dtype().size_bytes();
-            let key = op::elementwise_with_bytes(&name("key_norm"), &[key, weights.key_norm], ROWS, bytes.clone(), bytes, index.head_dim.clone(), key.dtype());
+            let in_fp32 = op::elementwise(&name("key_to_fp32"), &[key], vec![index.head_dim.clone()], DType::Fp32);
+            let key = op::elementwise_with_bytes(&name("key_norm"), &[in_fp32, weights.key_norm], ROWS, bytes.clone(), bytes, index.head_dim.clone(), key.dtype());
             helpers(&name("key_members"), "finds the pools the rows complete and gathers their keys and positions, older ones from the ring", 43);
             op::write_pooled_keys(&name("key_write"), key, &index);
             helpers(&name("key_ring"), "keeps the keys of incomplete pools and finds each row's pool count", 21);

@@ -5,6 +5,9 @@ from __future__ import annotations
 import itertools
 import random
 
+import yaml
+
+from alignment.kernel_order import NAMES as NAMES_FILE
 from alignment.kernel_order import (
     Launched,
     compare,
@@ -13,6 +16,7 @@ from alignment.kernel_order import (
     order_errors,
     report,
 )
+from profiling.db.registry import known_backends
 
 NAMES = {
     "shared": {"any elementwise": "elementwise_kernel", "gemm": "nvjet"},
@@ -171,3 +175,16 @@ def test_several_streams_are_only_counted() -> None:
 def test_a_kind_without_names_is_said() -> None:
     result = compare([_call("moe", "fused_moe", "trt")], [], NAMES)
     assert "not in kernel_names.yaml: fused_moe/trt ×1" in report(result)
+
+
+def test_every_named_backend_is_one_its_kind_has() -> None:
+    named = yaml.safe_load(NAMES_FILE.read_text())
+    # A kind priced from another kind's rows has no backends of its own here.
+    unknown = [
+        (kind, backend)
+        for kind, backends in named.items()
+        if kind != "shared" and known_backends(kind)
+        for backend in backends
+        if backend not in known_backends(kind)
+    ]
+    assert unknown == []

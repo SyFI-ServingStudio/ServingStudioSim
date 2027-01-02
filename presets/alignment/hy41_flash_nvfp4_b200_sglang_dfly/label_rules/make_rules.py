@@ -31,7 +31,7 @@ from launcher import kernel_listing  # noqa: E402
 GROUPS = [
     (r"draft\.correction\.step\d+\.(.+)", r"draft.correction.\1"),
     (r"draft\.(inputs|token_tables|block|outputs|fusion\.slot\d\.\w+|head\.slots_first)", "draft.tensors"),
-    (r"attn\.index\.(layout|key_ring|key_members|save_for_draft|weights_to_fp32)", "attn.index.tensors"),
+    (r"attn\.index\.(layout|key_ring|key_members|save_for_draft|key_to_fp32)", "attn.index.tensors"),
     (r"(inputs|engram_hash|streams|commit|outputs|head\.gather_last_rows)", "step.tensors"),
     (r"head\.mix\.(?!gates)\w+", "head.mix.tensors"),
 ]
