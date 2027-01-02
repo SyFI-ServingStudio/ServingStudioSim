@@ -76,10 +76,12 @@ TTFT does not change with the acceptance used: p50 is the same in both sets of r
 - Index top-k in verify steps reads 15-28% above the launch, and RoPE with the cache write 24-33%: rows are timed from a cold L2, and in the engine
   the inputs were just written. The width of the top-k rows is not the cause: 262,144 and 32,896 columns take the same time.
 - Engram's combine is an `elementwise` price and reads about 65% low. It is 0.4% of a verify step and 0.6% of a prefill step.
-- A prefill step that packs several prompts scores and attends in one launch. It is priced as the single chunk that reads as much, which is
-  exact for one prompt. The launch also fills the columns between a short prompt's own keys and the longest prompt's; the price leaves
-  that out. With two or more prompts in a step (16 of 133) the scoring launch reads about 10% low on average, and 68% low in the one step
+- A prefill step that packs several prompts scores all their rows together, cut into launches by a byte budget, and attends in one launch.
+  Each is priced as the single chunk that reads as much, which is exact for one prompt. The scoring also fills the
+  columns between a short prompt's own keys and the longest prompt's; the price leaves that out. With two or more prompts in a step (16 of 133) the scoring launch reads about 10% low on average, and 68% low in the one step
   where a 191-token chunk at position 122,688 shares the launch with 2,962 tokens of short prompts.
+- An attention launch takes as long as its longest request while every row has an SM. Past that, from 19 running requests on, the time
+  of uneven requests is a bound that no capture has checked: the largest verify step here held 13.
 - In the captured graph SGLang reduces 8-16 MiB buffers with another kernel than smaller ones. Only Engram reaches that, at about 35-68 running
   requests, and it has no rows.
 - The 2-GPU `nccl` rows of `all_reduce` up to 64 KiB are older than this work and slow: remeasured, 4 KiB takes 10.8 us and not 97.4,

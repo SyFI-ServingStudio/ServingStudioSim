@@ -22,15 +22,15 @@ to 8192 tokens, 1 to 128 requests in flight, context up to 123k; seven more case
 
 | Tier | Result |
 |---|---|
-| `just test-cpu`, Python | 8,272 passed, 49 skipped |
+| `just test-cpu`, Python | 8,275 passed, 48 skipped |
 | `just test-cpu`, Rust | 0 failed |
 | `just test-presets` | 315 passed, 1 skipped |
-| `just test-arch-golden` | 755 tests, 4 failed, all four also without this change |
+| `just test-arch-golden` | 758 tests, 4 failed, all four also without this change |
 | `just test-gpu` (B200) | 17 passed, 3 skipped |
 
 The four golden failures: three `kimi_k31` tests lack `profile.db` rows, and
 `kernels_say_truly_what_their_price_past_the_grid_rests_on` lacks a table of `fused_fp8_qkv_kv_cache`. The GPU tier warns that
-`llama3_8b` reads 1.6-2.6% above its golden; the same numbers came out before this change.
+`llama3_8b` reads 1.6-2.6% above its golden; the same numbers came out before this change. It ran before the review fixes, which move no price of it.
 
 ### Check 1, diverse_100
 
